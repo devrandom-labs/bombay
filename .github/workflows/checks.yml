@@ -9,17 +9,148 @@ on:
       - main
   workflow_dispatch:
   schedule:
-    - cron: '17 5 * * 1'
+    - cron: '17 3 * * *'
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  checks:
-    name: Nix Flake Check
+  flake_shards:
+    name: Flake shard (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 210
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: static-and-lint
+            verify_exhaustiveness: "true"
+            derivations: >-
+              architecture-rules
+              architecture-tests
+              cargo-deny
+              bombay-output-references
+              bombay-fmt
+              bombay-clippy
+              bombay-doc
+              bombay-doctest
+              bombay-build
+          - shard: workspace-tests
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-test
+              bombay-child-no-default-features
+              bombay-child-all-features
+              bombay-panic-unwind
+              bombay-panic-abort-rejected
+          - shard: examples
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-example-actor-templates
+              bombay-example-application-topology
+              bombay-example-axum
+              bombay-example-counter
+              bombay-example-remote-counter
+              bombay-example-supervision
+              bombay-example-worker-pool
+          - shard: minimum-compilers
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-minimum-compiler
+              bombay-minimum-remote
+          - shard: remote-suites
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-remote-debug
+              bombay-remote-release
+          - shard: protected-counter
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-protected-counter
+          - shard: coverage
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-owner-coverage
+          - shard: loom-and-law
+            verify_exhaustiveness: "false"
+            derivations: >-
+              bombay-entity-loom
+              bombay-observe-loom
+              bombay-driver-law-evidence
+              bombay-actor-execution-law-evidence
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            keep-env-derivations = true
+            keep-outputs = true
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: |
+            nix-${{ runner.os }}-${{ matrix.shard }}-
+            nix-${{ runner.os }}-
+          gc-max-store-size-linux: 1G
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-${{ matrix.shard }}-
+          purge-created: 0
+          purge-primary-key: never
+
+      - name: Verify flake evaluation and shard exhaustiveness
+        if: matrix.verify_exhaustiveness == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix flake check --no-build
+          expected=$(nix eval .#checks.x86_64-linux --json --apply builtins.attrNames | jq -r '.[]' | LC_ALL=C sort)
+          configured=$(printf '%s\n' \
+            architecture-rules architecture-tests cargo-deny bombay-output-references \
+            bombay-fmt bombay-clippy bombay-doc bombay-doctest bombay-build \
+            bombay-test bombay-child-no-default-features bombay-child-all-features \
+            bombay-panic-unwind bombay-panic-abort-rejected \
+            bombay-example-actor-templates bombay-example-application-topology \
+            bombay-example-axum bombay-example-counter bombay-example-remote-counter \
+            bombay-example-supervision bombay-example-worker-pool \
+            bombay-minimum-compiler bombay-minimum-remote \
+            bombay-remote-debug bombay-remote-release \
+            bombay-protected-counter bombay-owner-coverage \
+            bombay-entity-loom bombay-observe-loom \
+            bombay-driver-law-evidence bombay-actor-execution-law-evidence \
+            | LC_ALL=C sort)
+          if [[ "$expected" != "$configured" ]]; then
+            echo "Flake check shards in .github/workflows/checks.yml do not match flake.nix checks:" >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$configured") >&2 || true
+            exit 1
+          fi
+
+      - name: Build flake check shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=()
+          for check in ${{ matrix.derivations }}; do
+            targets+=(".#checks.x86_64-linux.$check")
+          done
+          nix build --no-link -L "${targets[@]}"
+
+  fuzz_and_miri:
+    name: Fuzz and Miri campaigns
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       actions: write
       contents: read
@@ -41,15 +172,15 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
-          restore-prefixes-first-match: nix-${{ runner.os }}-
+          primary-key: nix-${{ runner.os }}-fuzz-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          restore-prefixes-first-match: |
+            nix-${{ runner.os }}-fuzz-
+            nix-${{ runner.os }}-
           gc-max-store-size-linux: 1G
           purge: true
-          purge-prefixes: nix-${{ runner.os }}-
+          purge-prefixes: nix-${{ runner.os }}-fuzz-
           purge-created: 0
           purge-primary-key: never
-      - name: Flake Check
-        run: nix flake check -L
 
       - name: Bounded Driver fuzz campaign
         id: driver_fuzz
@@ -90,6 +221,27 @@ jobs:
           path: target/miri-evidence/
           if-no-files-found: error
           retention-days: 14
+
+  checks:
+    name: Nix Flake Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - flake_shards
+      - fuzz_and_miri
+    if: always()
+    permissions:
+      contents: read
+    steps:
+      - name: Verify all parallel flake shards and fuzz campaigns succeeded
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "flake_shards=${{ needs.flake_shards.result }}"
+          echo "fuzz_and_miri=${{ needs.fuzz_and_miri.result }}"
+          if [[ "${{ needs.flake_shards.result }}" != "success" || "${{ needs.fuzz_and_miri.result }}" != "success" ]]; then
+            exit 1
+          fi
 
   incoming_schedules:
     name: Incoming schedules (${{ matrix.profile }})
