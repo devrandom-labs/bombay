@@ -387,6 +387,7 @@ dependencies = [
 name = "bombay-example-remote-counter"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bombay-rs",
  "futures-util",
  "serde",

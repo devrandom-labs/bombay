@@ -216,7 +216,10 @@ async fn held_receiver() {
     let (handoff, control) = oneshot::channel();
     let handoff = RefCell::new(Some(handoff));
     let node = Application::new(Counter::new().stop_on_shutdown())
-        .open_node(network::configuration(address, &certificates, Role::Serve))
+        .open_node(
+            network::configuration(address, &certificates, Role::Serve)
+                .expect("the configured server credentials meet the Counter limit"),
+        )
         .await
         .unwrap_or_else(|_| panic!("the actual receiving Node opens"));
     let runtime = node.runtime_id();
@@ -544,7 +547,10 @@ async fn waiting_caller() {
     });
     let node = scope
         .with_root(actor)
-        .open_node(network::configuration(address, &certificates, Role::Call))
+        .open_node(
+            network::configuration(address, &certificates, Role::Call)
+                .expect("the configured caller credentials meet the Counter limit"),
+        )
         .await
         .unwrap_or_else(|_| panic!("the actual calling Node opens"));
     let runtime = node.runtime_id();
@@ -1094,7 +1100,10 @@ async fn mailbox_receiver() {
     let handoff = RefCell::new(Some(handoff));
     let node = Application::new(Counter::new().stop_on_shutdown())
         .mailbox_capacity(MailboxCapacity::new(2).expect("two actual actor slots"))
-        .open_node(network::configuration(address, &certificates, Role::Serve))
+        .open_node(
+            network::configuration(address, &certificates, Role::Serve)
+                .expect("the configured server credentials meet the Counter limit"),
+        )
         .await
         .unwrap_or_else(|(_, _, cause)| panic!("the ordinary Counter Node opens: {cause:?}"));
     let runtime = node.runtime_id();

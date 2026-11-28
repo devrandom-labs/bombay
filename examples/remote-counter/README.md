@@ -36,6 +36,8 @@ duration in seconds. The directory supplies
 `root-ca.pem`, `recipient-certificate.pem`, `recipient-private-key.pem`,
 `caller-certificate.pem` and `caller-private-key.pem`. The server listens;
 the customer connects. Use credentials issued for the configured DNS name.
+Each PEM file may contain up to 64 KiB. The program reads the selected
+credentials before opening its Node and refuses any oversized file.
 The assignment socket requires a Unix host.
 Each role supplies a 256 KiB session limit for established unicast receive
 buffers, including buffers still held after a link closes. Each role also

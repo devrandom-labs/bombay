@@ -72,7 +72,10 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     let (processed, acknowledged) = oneshot::channel();
     let processed = RefCell::new(Some(processed));
     let node = Application::new(Counter::new().stop_on_shutdown())
-        .open_node(network::configuration(address, &certificates, Role::Serve))
+        .open_node(
+            network::configuration(address, &certificates, Role::Serve)
+                .expect("the configured server credentials meet the Counter limit"),
+        )
         .await
         .unwrap_or_else(|_| panic!("the native receiving Node opens"));
     let runtime = node.runtime_id();
@@ -472,7 +475,10 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
     let (input_sender, input_receiver) = oneshot::channel();
     let input_sender = RefCell::new(Some(input_sender));
     let node = Application::new(Counter::new().stop_on_shutdown())
-        .open_node(network::configuration(address, &certificates, Role::Serve))
+        .open_node(
+            network::configuration(address, &certificates, Role::Serve)
+                .expect("the configured server credentials meet the Counter limit"),
+        )
         .await
         .unwrap_or_else(|_| panic!("the receiving Node opens"));
     let runtime = node.runtime_id();

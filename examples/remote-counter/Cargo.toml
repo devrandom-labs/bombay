@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+base64 = "0.22.1"
 bombay-rs = { path = "../../crates/bombay", features = ["remote"] }
 tokio = { workspace = true, features = ["macros", "net", "io-util", "time"] }
 serde.workspace = true

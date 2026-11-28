@@ -69,6 +69,8 @@ enum Refusal {
         #[source]
         cause: std::io::Error,
     },
+    #[error(transparent)]
+    Credentials(#[from] network::Refusal),
     #[error("counter deployment was refused")]
     Deployment {
         #[source]
@@ -281,7 +283,7 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
         configuration.address,
         &configuration.certificates,
         Role::Serve,
-    );
+    )?;
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
@@ -420,7 +422,7 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
         configuration.address,
         &configuration.certificates,
         Role::Call,
-    );
+    )?;
     let node = scope
         .with_root(caller)
         .open_node(network)

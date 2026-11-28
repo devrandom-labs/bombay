@@ -20,7 +20,14 @@ The five-slot Network mapping merged in
 after all eight checks passed. The [TLS listener repair](../prds/static-remote-actors.md#close-the-registered-tls-listener-by-its-bound-socket)
 merged in SDK PR #19 as `f0abe8f0`. SDK `1.10.14` and its four exact-pinned
 dependencies are verified on crates.io. Bombay's locked graphs and
-public Node test pass in both profiles. Hosted adoption remains open. The deployment-wide memory limit and NET1 remain open.
+public Node test pass in both profiles. [PR #499](https://github.com/devrandom-labs/bombay/pull/499)
+merged as `009ff54c` after all eight checks passed. The
+[current setup and TLS accounting](../prds/static-remote-actors.md#native-setup-buffers-and-tls-state)
+counts raw setup backing and the pinned Rustls wire-buffer capacities.
+The selected Counter's 64 KiB credential input limit now passes local debug
+and optimized process verification. The full deployment bound still needs
+native credential copies and decoding, remaining TLS, application and runtime
+storage, and the combined capacity case. NET1 remains open.
 
 Remote Actors receive limit (2026-11-27). PR #495 merged as `494f8f6e` after
 all eight checks passed, following SDK adoption in PR #494. The
