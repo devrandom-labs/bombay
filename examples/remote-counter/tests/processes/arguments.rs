@@ -1,9 +1,10 @@
 //! CLI-only controls; append under the existing processes test owner.
 //! Reuses that owner's Program kill-and-reap guard, not another runner.
-use super::Program;
-use std::fs::{File, Permissions};
-use std::io;
+use super::{Mode, Program, ProgramRole};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tempfile::Builder;
@@ -130,5 +131,79 @@ async fn each_role_accepts_only_its_actual_configuration_inputs() {
                 "the wait duration must be a positive integer\n"
             ),
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_refuses_each_oversized_credential_before_listening() {
+    let directory = Builder::new()
+        .prefix("counter-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("the credential controller owns a private directory");
+    let credentials = [
+        "recipient-certificate.pem",
+        "recipient-private-key.pem",
+        "root-ca.pem",
+    ];
+    let maximum = 64 * 1024;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let trace = tokio::time::timeout(Duration::from_secs(10), async {
+        for name in credentials {
+            let mut pem = fs::read(fixtures.join(name))?;
+            if pem.len() >= maximum {
+                return Err(io::Error::other(
+                    "the known credential needs room for padding",
+                ));
+            }
+            pem.resize(maximum, b'\n');
+            fs::write(directory.path().join(name), pem)?;
+        }
+        let serve = || {
+            Program::start(
+                ProgramRole::Serve,
+                Mode::Test,
+                "localhost:0",
+                directory.path(),
+                &directory.path().join("absent.sock"),
+                directory.path(),
+            )
+        };
+        let exact = serve()?.finish().await?;
+        let mut excess = Vec::new();
+        for name in credentials {
+            let mut credential = OpenOptions::new()
+                .append(true)
+                .open(directory.path().join(name))?;
+            credential.write_all(b"\n")?;
+            let refused = serve()?.finish().await?;
+            credential.set_len(maximum as u64)?;
+            excess.push((name, refused));
+        }
+        Ok::<_, io::Error>((exact, excess))
+    })
+    .await;
+    let removed = directory.close();
+    let (exact, excess) = trace
+        .expect("the four actual CLI journeys stay bounded")
+        .expect("all original process outcomes are acquired");
+    removed.expect("release the directory after all child processes exit");
+    let diagnostics = String::from_utf8(exact.stderr).expect("the server reports its listener");
+    let lines = diagnostics.lines().collect::<Vec<_>>();
+    assert!(
+        matches!(lines.as_slice(), [address, "counter assignment IO failed"]
+        if address.starts_with("counter listening: "))
+    );
+    assert_eq!(exact.status.code(), Some(1));
+    assert_eq!(exact.stdout.as_slice(), b"");
+    for (name, refused) in excess {
+        assert_eq!(refused.status.code(), Some(1), "{name}");
+        assert_eq!(refused.stdout.as_slice(), b"", "{name}");
+        assert_eq!(
+            String::from_utf8(refused.stderr).expect("bounded UTF-8 refusal"),
+            "counter Node could not open\n",
+            "{name} must be refused before starting the listener",
+        );
     }
 }

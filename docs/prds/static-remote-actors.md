@@ -2326,7 +2326,519 @@ The existing protected Counter test opened the configured TLS listener and
 verified its application result and joined Node cleanup in both profiles.
 The graph receipt under `release-8418/bombay-adoption` has SHA256
 `0264ab48ee679a8e1bb27ce28ff90a17335d426ba0d983030b69fc2bdcd99793`.
-Hosted delivery, the deployment-wide memory limit and NET1 remain open.
+[PR #499](https://github.com/devrandom-labs/bombay/pull/499) merged
+as `009ff54c` on November 28. All eight hosted checks passed on the
+identical preview tree. Linux ran the fragmented-request and Client
+schedules, 2,048 Driver inputs and four 1,024-input Observe campaigns.
+The eight artifact ZIPs match their official checksums. All five jobs on
+actual main also passed, including the flake and both bounded fuzz steps.
+The deployment-wide memory limit and NET1 remain open.
+[Main CI](https://github.com/devrandom-labs/bombay/actions/runs/46180567935)
+
+##### Established send buffers through close
+
+In the two-process Counter, each Node configures two shared TLS slots.
+The locked transport 1.10.8 keeps each slot with the original link
+and its transmit pipeline through the last queue release. The existing
+SDK retirement test passed on the published source in both profiles.
+Count at most four pipelines across both roles, including retiring ones.
+
+| Established fixed buffer backing across both roles | Ceiling in bytes |
+| --- | ---: |
+| Regular batches in all priorities | 311,296 |
+| Non-recycled batches in output rings, drain and active owners | 4,341,760 |
+| Keepalive batch in each serial write loop | 16,384 |
+| Subtotal | 4,669,440 |
+
+The regular count is 19 buffers per pipeline, each at most 4,096 bytes.
+The non-recycled count conservatively allows the 16 output slots and
+one 16-slot drain per priority, plus one current producer buffer per
+priority and one active consumer buffer per pipeline. The drain moves
+boxes out of the rings; a ring and an earlier drain have separate
+charges while their owners overlap. TLS uses one serial write loop.
+The receipt `deployment-current/transmit-accounting-009ff54c.json`
+binds this calculation to the locked archives and current application
+settings. The subtotal covers those fixed byte slices. Fragmentation
+borrows the original payload backing by shared reference. Charge that
+allocation once for its entire lifetime.
+
+An ordinary Counter request or successful reply adds up to 256 bytes of
+encoded metadata, including scratch slots reserved by the codec for
+integer fields. At most two owned header vectors sit beside the two
+borrowed body and proof slices. Including vector growth, the header
+vectors request at most **1,280 bytes** per serialization. The four
+32-byte descriptor slots and their previous array add at most **192
+bytes** when the descriptor store has only served the selected shapes.
+The codec releases the slices after each serialization. Each priority's
+descriptor vector can keep a larger allocation left by an earlier
+message. Other message shapes, reference-counting allocations and the
+whole pipeline history need separate accounting. See
+`deployment-current/outbound-encoding-009ff54c/acceptance.json`.
+
+##### Native setup buffers and TLS state
+
+The two current Counter sessions keep the established receive allowance
+at **524,288 bytes** combined. The locked transport still charges each
+buffer before allocating it and retains its charge through the last
+borrower. The source comparison to the earlier receive-limit delivery is
+in `deployment-current/established-receive-accounting-009ff54c.json`.
+
+The original TLS permit covers setup and established ownership. The
+current pair has at most four original TLS slots across both roles.
+In the locked uncompressed setup path, each open or accept makes at
+most two raw receives and awaits each direct write before starting the
+next one. Charging both receive buffers and one write per slot at the
+raw TLS link MTU of at most 65,535 bytes gives **786,420 bytes** of
+fixed setup backing, including a deferred OpenAck under its link.
+The earlier initial-open term remains a historical smaller scope.
+
+Buffered Rustls has one wire deframer per slot. Its initialized length
+is at most 65,535 bytes. On the pinned Rust 1.99.0 toolchain, growing
+this byte vector requests at most twice the old capacity or the needed
+length, with an eight-byte floor. Growth requires the old capacity to be
+smaller than the needed length. The request therefore stays within
+131,068 bytes per slot and **524,272 bytes** across the pair. That charge
+includes the initialized bytes. Shrinking and consuming bytes cannot
+increase it. Allowances for allocator overhead and any transient
+backing during reallocation remain separate.
+The pinned standard-library source and arithmetic are recorded in
+`deployment-current/wire-deframer-accounting-009ff54c.json`, SHA256
+`a4e10e323aa048752e89cf3ab0213ed1d45e0a321ab05040208f21ebaab02971`.
+
+The receive queue holds at most **262,140 bytes** of plaintext vector
+capacity across the same four slots. Tokio-Rustls only reads another wire
+batch when the plaintext queue is empty. Rustls keeps complete vectors for
+any partly consumed records and drops each vector when fully consumed.
+Decoded application payloads fit within the wire bytes processed in one
+pass, and the pinned slice copy requests the exact payload length. Count
+the wire buffer and plaintext vectors separately while both are allocated.
+Deque backing may persist after the queue empties. Its conservative
+ceiling is 87,376 descriptor slots across all four TLS slots. The pinned
+compiler verifies 24 bytes per descriptor on Apple Silicon and x86-64
+Linux, giving a separate **2,097,024-byte** requested capacity allowance
+on both targets. The layout checks are in
+`deployment-current/tls-receive-descriptors-009ff54c.json` and
+`deployment-current/tls-receive-descriptors-linux-009ff54c.json`.
+The locked source and arithmetic are in
+`deployment-current/tls-receive-accounting-009ff54c.json`, SHA256
+`24f09929bc45dd64e83251bdf3cd0f73aa42e77975cf9e080d7efa3c5c2ef401`.
+
+Rustls assembles fragmented handshake messages inside the same wire
+buffer. The raw assembly bytes are already charged there. Rustls separately
+retains a vector of ranges into that buffer. At most 16,384 ranges coexist
+in one slot, since each complete range includes its own four-byte header
+and the assembler coalesces incomplete ranges. The vector starts with 16
+slots and the pinned implementation doubles its capacity when full. The
+pinned compiler reports a 40-byte descriptor on Apple Silicon and x86-64
+Linux. Across four connections, the arrays request up to **2,621,440
+bytes** while retained, or **3,932,160 bytes** including the previous
+arrays during growth. Decoded handshake objects and allocator overhead
+remain separate. See
+`deployment-current/tls-handshake-descriptors-009ff54c.json`.
+
+The server listener and accepted streams share one configuration and
+server session cache. It keeps up to 256 entries after insertion, with
+257 during eviction. On the selected TLS profile, each encoded session
+value is at most 66,071 bytes before spare vector capacity, including its
+stored certificate chain. Rustls stores two copies of each 32-byte cache
+key. The pinned allocation rule allows at most **33,976,942 bytes** of
+requested capacity for keys and values in the shared cache, including
+eviction. See `deployment-current/tls-server-cache-accounting-009ff54c.json`.
+The pinned Apple Silicon and x86-64 Linux builds add at most **93,728
+bytes** for the table and eviction queue backing, including transient
+resize storage. The underlying key and value vectors keep their
+existing allocations when moved. Session values outside the cache
+remain separate. See `deployment-current/tls-server-cache-backing-009ff54c.json`
+and `deployment-current/tls-server-cache-backing-linux-009ff54c.json`.
+
+The direct caller constructs one client configuration per outgoing slot
+for one server name. Across its two slots, each configuration keeps eight
+tickets and can construct one replacement before evicting an older ticket.
+Their decoded ticket, certificate and secret vectors request at most
+**2,363,868 bytes** combined. Each ticket keeps a copy of the certificate
+bytes. The original chain in the connection, certificate descriptors,
+names and other decoded handshake allocations are separate. See
+`deployment-current/tls-client-cache-accounting-009ff54c.json`.
+
+Each client configuration reserves a 64-bucket table and a 32-slot
+eviction queue for the built-in name capacity, even though the
+configured connector uses one name. Its ticket deque reserves eight
+slots and evicts before extending. The two configurations request up
+to **31,904 bytes** for those arrays on both verified targets. The
+pinned layout includes the TLS 1.2 option in each table entry because
+the locked build compiles that field. See
+`deployment-current/tls-client-cache-backing-009ff54c.json`.
+
+The four original connections can retain **262,144 bytes** of peer
+certificate bodies, outside the cached copies. Each connection owns
+one verified chain capped by the certificate-list byte limit. Each of
+the two server slots can also hold one additional cloned chain while
+encoding its next ticket, for **131,072 bytes** of extra certificate
+backing. Status responses, verifier scratch and encoded values awaiting
+cache insertion remain open.
+See `deployment-current/tls-peer-certificates-accounting-009ff54c.json`.
+
+The cached client tickets and transient server ticket construction
+also own cloned certificate descriptor arrays. The certificate-list
+byte limit bounds the entries carried into each clone. The pinned
+`Vec::clone` reserves the initialized length, and the descriptor is
+24 bytes on both targets. These ticket copies add up to **10,485,600
+bytes** across both roles. The earlier payload terms cover the cloned
+DER data. Original connection arrays can inherit spare capacity from
+decoding. See
+`deployment-current/tls-ticket-certificate-descriptors-009ff54c.json`.
+
+The original peer certificate list also has a separate array bound.
+The decoder checks the list length before appending entries. The
+pinned compiler reports 48 bytes per TLS 1.3 entry with its optional
+status field and 24 bytes per plain DER descriptor. A conversion may
+reuse the larger decoded allocation. With overlap during growth or
+conversion, the arrays request at most **6,291,456 bytes** across the
+four original connections. See
+`deployment-current/tls-live-certificate-descriptors-009ff54c.json`.
+
+The TLS 1.3 caller borrows the certificate status response during
+decoding, then makes two length-sized copies on the way to certificate
+verification. Budget both copies on each of the two caller slots for
+**262,144 bytes** of additional requested backing. The server requests
+no client certificate extensions and retains no incoming status vector
+on this path. See
+`deployment-current/tls-status-response-009ff54c/acceptance.json`.
+
+The ordinary TLS writer admits plaintext against a 65,536-byte watermark.
+In the selected profile, it divides each admitted write into at most four
+records and allocates each record once with space for encryption and its
+header. Charge the whole first vector if a socket write only consumes its
+prefix. The four TLS slots therefore request at most **328,120 bytes**
+for ordinary encoded application output. Handshake and other control
+records use the same queue and still need a separate allowance, including
+its descriptor backing. See
+`deployment-current/tls-application-output-accounting-009ff54c.json`.
+
+At `009ff54c`, the established receive, fixed transmit, raw setup, wire
+buffer, received plaintext, ordinary TLS output and two cache payload terms
+total **43,435,490 bytes** of requested backing. The subtotal excludes the
+target-specific descriptor allowances, credentials, decoded handshake and
+control output, other provider and runtime allocations, and operating-system
+overhead. The eight source receipts and their distinct allocation owners
+are bound in `deployment-current/native-backing-009ff54c.json`. The full
+bound and combined acceptance case remain open.
+
+###### Credential loading
+
+The Counter takes TLS credentials from local files. On the exact
+process-test inputs, the receiving key and certificate total 2,945 file
+bytes and the caller's total 2,941. Each role reads the same 1,164-byte
+deployment root file. These numbers identify the fixture inputs for
+source accounting. The selected application and SDK impose no size
+ceiling on the configured credential files. The SDK reads the key and
+chain into owned vectors and parses the root file to EOF. The Counter's
+assignment input limit applies to its JSON input.
+
+The single listener builds its TLS configuration before binding and
+shares it with each accepted stream. Each outgoing connection reserves
+its TLS slot before constructing a fresh configuration. On the selected
+Tokio file path, a whole-file read uses a blocking task whose join
+handle detaches on drop. Account for a pending read and its output
+independently until its completion is established. A stream limit
+cannot supply a credential byte limit. The exact locked sources,
+fixture blobs and scope are in
+`deployment-current/credential-input-accounting-009ff54c.json`, SHA256
+`fa8e0fad46de9243423c2ff1abe5d9e30e281daa6513b812fae9b208ae94212c`.
+
+The original debug Counter opened its listener with an oversized
+fixture certificate. An initial 64 KiB Counter limit passed the
+process tests by passing the files as inline credential values.
+The signed `04bebe16` candidate is rejected and PR #500 is held as a
+draft. In the locked SDK, inline credential values enter the native
+endpoint configuration, which can appear in diagnostics. Retain the
+original successful and failing tests as scoped historical evidence.
+The candidate’s inline storage allowances do not apply to the retained
+file-based profile. Exact source and veto evidence is in
+`deployment-current/credential-inline-veto.json`, SHA256
+`9f5e705d641d40c51c95903f12a17ffdb3ccfb460f29901e194d66040f926f1b`.
+
+The correction keeps path-based credentials. In the existing TLS
+configuration, select a positive file-byte limit for the private key,
+certificate chain and private roots. The Counter selects 65,536 bytes
+per PEM file including text framing. Scope that opt-in policy to file
+input. Preserve the other configurations and current PEM parsing,
+mutual TLS, private roots and original failure causes. Read no more
+than one extra byte to establish the size refusal before parsing.
+The TLS loader must own this rule because a metadata check and later
+file read can see different contents.
+
+SDK exact source `f0abe8f0` selects TLS link 1.10.7. Use the existing
+configuration generator, endpoint parameter inspector and file loader.
+The small native regression supplies actual temporary files through
+the configuration, observes exact-limit custody and the original
+unlimited control, and checks all three one-extra refusals. Reuse
+already-locked `tempfile 3.27.0` for the owning test. Expected paths are
+the TLS configuration, TLS endpoint keys, TLS file loaders and their
+existing tests, the default configuration guide, TLS manifest and lock.
+No new public nominal types, runtime machinery or production dependency.
+The startup allocation and file-task lifetimes remain separate terms.
+
+The selected Bombay graph holds Behavior and Behavior Actors 0.31.0,
+Address 0.3.0, Communication 0.1.7, Timers 0.2.0 and Tokio 1.53.3.
+Observe continues in the existing Bombay owner. The change affects
+configured credentials before actor startup. The approved selected
+profile continues to use the private SDK file paths until the bounded
+reader has been verified, published and adopted.
+
+The reviewed SDK source `bee20ca1` passed all 24 native TLS link tests
+in debug and optimized builds. The test preserves the unlimited control
+and rejects zero, then checks exact-limit key and certificate bytes,
+complete roots, and one-byte excess on all three native file routes.
+TLS setup retains the original I/O cause. The native parameter is
+private to the TLS owner, so link commons stays at 1.10.3. The SDK source
+delta is +60/-9 in Rust production and +82/-2 in Rust tests, with one
+optional configuration field, zero new public types and no production
+dependency change.
+
+[SDK PR #20](https://github.com/devrandom-labs/bombay-zenoh/pull/20) began
+as signed `1446755c` on `f0abe8f0`. Its 21 release metadata paths leave
+the reviewed Rust source unchanged. Both locked dependency graphs,
+formatting, the TLS owner lints and the ten release selection tests
+passed. The candidate packages are Config and plugin trait 1.10.5,
+TLS link and link 1.10.8, transport 1.10.9, and SDK 1.10.15.
+The original package set remains the same in the follow-up below. Exact receipt
+`deployment-current/native-file-limit-local-acceptance.json` SHA256
+`2e535e920e8e3813772f0d50a8c179d6e80a2854256563a57ce1dca234107249`.
+
+With that candidate selected at 65,536 bytes per file, the pinned Rust
+reader can request up to 131,136 bytes for one raw credential vector,
+including the read-to-end reserve. A listener construction can keep
+three raw vectors while it parses roots, and each of two slot-owned
+outgoing attempts can keep two. The attached raw term is conservatively
+917,952 bytes. Parsed data and allocator overhead are separate.
+A timed-out outgoing attempt can drop the blocking read handle before
+the read and its result are released. With the selected Peer retry
+policy, the two slot-owned attempts alone cannot account for that
+storage. This is a source ownership gap. No runtime overlap or timeout
+trigger was inferred. Receipt
+`deployment-current/native-file-limit-attached-budget.json`, SHA256
+`16e0e22ab787d53fa20cdfb34f3b9d9d3114e35a274f5ebae142141438c460de`.
+
+The follow-up moves the original connection permit into the blocking
+credential read and its result. On normal join return the same permit
+to the connector. If the connector stops waiting, the worker's original
+result keeps the slot until it is discarded. No second permit, queue,
+shared allocation or timeout policy is required. The private TLS
+constructor already performs the file work and can borrow the
+connector's optional permit through that step. One existing owner test
+holds a finite worker without any network, ends the wait, and verifies
+that the existing slot admits a replacement only after worker release.
+The native connection, file loader and existing TLS tests are the
+expected paths.
+
+The SDK PR is now at signed `0ee252af`, with the same versions and
+lockfile. The 25 TLS owner tests passed in each profile. Inverting
+the permit transfer made the controlled worker test fail when it
+observed an available slot before release. Both healthy replays
+passed after restoring the exact source. Formatting and the TLS
+owner's strict lints passed. The follow-up changes three existing
+source paths, +47/-12 in production and +53/-11 in tests, with no
+configuration field, public type or dependency added in this step.
+Exact receipt `deployment-current/credential-custody-local-acceptance.json`,
+SHA256 `74cd1e7eb47527a901b09e26aad65647acd19240b2d1aee103b964c3d033de15`.
+Hosted run `46187945112` passed the owning contracts, archive checks,
+Rust 1.88 and Miri. All six candidate archive checksums and 243 packaged
+Rust source members match the accepted preview. [SDK PR #20](https://github.com/devrandom-labs/bombay-zenoh/pull/20)
+merged as `aad997e2` with the same tree. The exact
+[SDK main check](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46193664257)
+passed the owning contracts, compiler floor and Miri. The six main
+archives match the reviewed preview across 275 payload members,
+including all 243 Rust files. The VCS commit changes to actual main,
+and twelve internal lock checksums match the new archive bytes.
+The [guarded publisher](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46201520569)
+succeeded on that exact revision. The six non-yanked registry checksums,
+registry API receipts and published package bytes retained by the
+publisher all match the reviewed SDK main archives. See
+`deployment-current/credential-hosted-0ee252af/exact-main/publication/acceptance.json`.
+
+The candidate keeps the transport buffer owners and default values used
+by the eight-term subtotal. The source check also matched the relevant
+Zenoh workspace files against Bombay's registry archives. Keep Tokio
+1.53.3 and WebPKI 0.103.16 in both locks, and rustix 1.1.6 in the
+workspace lock.
+The SDK's tests use 1.53.1, 1.1.5 and 0.103.15 respectively. The examined
+certificate parsing sources match across the WebPKI versions. The
+application boundary still needs to run with Bombay's lock. See
+`deployment-current/credential-release-continuity-0ee252af.json`.
+
+For that candidate with the 65,536-byte cap selected, the one listener
+and two outgoing slots can request up to **851,968 bytes** for decoded
+credential vectors, trust-anchor copies and the listener's root-name hints.
+The PEM decoder allocates from the encoded body length and consumes its
+framing once. It retains keys from only one of the serial format passes.
+Trust anchors copy fields from the decoded roots, and the listener also
+copies the root names with their framing. The parser's separate line and
+body scratch vectors request up to **786,432 bytes** across the same three
+owners. These allowances are conditional on adoption, in addition to the
+bound for raw reads. Parser labels and errors, collection descriptors,
+signing-key internals and verification work remain separate. See
+`deployment-current/tls-credential-parsed-accounting-0ee252af.json`.
+
+The existing Counter process test reaches a real listener at the limit
+and observes Node startup refusal for each oversized file. It passed in
+debug and optimized builds with the published SDK. Removing the private
+Network limit let an oversized certificate reach the listener, failing
+the intended assertion in both profiles. Restoring the exact bytes and
+rebuilding restored both passes. The raw log from a stale executable on
+the first restore is retained separately. See
+`deployment-current/credential-boundary-baseline-continuity.json` and
+`deployment-current/bombay-native-credential-adoption/focused-acceptance.json`.
+
+Bombay sets the limit in the existing Network TLS mapping. All four
+layout checks pass in both profiles. The change touches ten existing
+paths, with five production Rust lines, one Rustdoc line and `+82/-3`
+test lines. It adds no public type. The existing SDK option and typed
+startup refusal carry the result. Across six package manifests, the
+archive preflight found 122 normal and build
+dependency edges and only the ten expected exact version changes.
+Features and compiler floors match. The TLS package adds a local test
+dependency that does not enter Bombay's graph. After registry
+verification, the two direct SDK pins in each manifest and the six
+versions and checksums in each lock were updated. The native mapping
+was applied separately from the lock update in the same worktree.
+Both patches passed Git's applicability and whitespace checks on
+`009ff54c`. The focused Runtime and Counter compiled against the
+locked registry graph. Full workspace and hosted gates remain open.
+See `deployment-current/bombay-credential-mapping-prepared.json`,
+`deployment-current/bombay-credential-graph-preflight/acceptance.json`,
+and `deployment-current/bombay-credential-locked-adoption-prepared/acceptance.json`.
+
+###### Counter assignment and checked copies
+
+The current Counter preserves the earlier seven production owners of
+the checked request and reply copies and finite provider. At the
+configured limits it can own 57,568 bytes of checked request and reply
+boxes and 162,176 logical bytes of accepted provider data. The first
+native reply refusal stays with its native original.
+
+During assignment, each role can retain 262,145 initialized input
+bytes, including the extra byte used to reject an oversized assignment.
+The pinned vector growth rule and the 8,192-byte buffered reader give
+**1,064,960 bytes** of requested read backing across the two roles.
+Count the raw vector while deserializing. Registry member identity and
+the latest production sources are in
+`deployment-current/provider-backing-009ff54c.json`.
+
+For accepted typed assignments, parsed text, boxed byte fields, the
+one growing byte vector and reused string scratch request up to
+**2,621,440 bytes** across both roles. The per-record validation
+parse fits within that allowance after the assignment parser drops.
+This is additional to the raw read backing. Malformed-field scratch and
+error allocations still need separate accounting. See
+`deployment-current/assignment-deserialize-backing-009ff54c.json`.
+
+The typed assignment may parse records before rejecting their count. Its
+two descriptor vectors request at most **9,568,256 bytes** across both
+roles, including one previous allocation per role during growth. The
+frame limit bounds the number of fully decoded entries. The pinned
+compiler reports 200-byte grant descriptors and 32-byte record
+descriptors on Apple Silicon and x86-64 Linux.
+
+For the accepted three-grant, six-record shape, validation and its
+collections request at most **4,880 bytes** across both roles. After
+validation each role retains one record-map leaf and three shared
+grants, at most **2,256 bytes** across the roles. These figures share
+allocation owners with the wider parse ceiling. The record map moves
+the existing byte boxes and shares the grant text, already accounted
+for separately. See
+`deployment-current/assignment-collections-009ff54c.json`.
+
+Each role sends its actual local binding once before reading the
+assignment. The SDK runtime ID is at most 32 lowercase hex digits, the
+longer role name uses five bytes, and the actor address uses at most 20
+decimal digits. The compact JSON and its newline use at most 91 bytes.
+The locked serializer allocates 128 bytes and the binding fits without
+growth. Allow **256 bytes** across the two roles, including when the
+output vectors coexist with the input backing. This excludes the original
+runtime ID strings and Unix socket backing. See
+`deployment-current/assignment-binding-output-009ff54c.json`.
+
+###### Local mailboxes and Client rows
+
+The caller and Counter roots and the caller's Requests and Results
+endpoints each reserve 1,024 user slots. Their four ring arrays request
+**196,608 bytes**. An Export row can own one reply client for Increment
+or Read, using the same slot count. A full target mailbox keeps the
+existing client for a retry. Stop uses its lifecycle capability and
+needs no reply client. The three Export rows add up to **73,728 bytes**
+in reply ring arrays, for **270,336 bytes** across these named and
+row-owned arrays. The pinned compiler gives the same layout on Apple
+Silicon and x86-64 Linux. Control blocks and backing still held outside
+the rows have separate owners.
+
+The Client's four request references reserve 32 bytes. Each submitted
+row can keep one charged reply and its first refused original, with
+up to four response-vector slots. Tokio allocates one 32-slot block
+for each submitted row even with a logical queue capacity of one. The
+one accepted reply and the final close fit within that same block.
+Across four rows this allows 16 response-vector slots and 128 queue
+slots. Their concrete row, channel and reply byte layouts remain open.
+See `deployment-current/counter-user-rings-009ff54c/acceptance.json`.
+
+###### Counted deployment backing
+
+The current transport subtotal is **150,521,186 bytes**. It combines the
+established receive, fixed transmit, setup and TLS backing with the
+separately allocated plaintext, handshake and registered reassembly
+descriptor arrays, and connection certificate copies. Receive slices
+keep their original backing charge. The named and row-owned user rings,
+Client references and checked application copies bring the counted
+subtotal to **150,849,122 bytes** on both verified targets. The server
+and client cache containers, both certificate descriptor terms and the
+caller certificate status copies bring the counted subtotal to
+**168,013,954 bytes**.
+
+Assignment storage stays separate. The counted normal-shape input,
+decode and collection backing totals 3,691,536 bytes. The wider list
+calculation accounts for 10,633,472 bytes of input, binding output and
+list backing before validation. The two assignment subtotals overlap.
+The wider subtotal leaves rejected-field scratch and errors open.
+
+The subtotals exclude the unverified whole transmit history, remaining
+TLS control and decoded state, runtime storage, transferred values,
+allocator and operating-system costs. The combined capacity and refusal
+witness still needs to run. See
+`deployment-current/counter-counted-memory-009ff54c.json`.
+
+###### Capacity witnesses
+
+The two current process tests passed with a held reply and queued work,
+and with a full actor mailbox and original input recovery. They provide
+the existing test owners for the combined witness. Their smaller
+application limits and separate traces leave the simultaneous full
+deployment capacity and one-beyond case open.
+The shipping Counter selects three native Get reservations per Node,
+three retained Export queries and request rows, and one active Client
+request with four retained request rows and one checked reply per row.
+Its ordinary caller sends only Increment, Read and Stop, waiting for
+each reply before issuing the next request. Use a test producer to
+exercise the four-row quota. At that quota the Client closes source
+admission and preserves the unread prefix. Actor mailbox Full and the
+first native reply refusal are separate outcomes. On the receiving side,
+queued and active Queries share the three retained-query permits. The
+callback takes the permit before sending to the queue, so the
+one-beyond case first meets the permit limit when all three are held.
+The combined witness must keep a blocked original and an unread reply
+observable together at those settings, verify the typed first refusal,
+and join cleanup. Observe the blocked sender before the fourth row is
+acquired. The fourth acquisition closes the source synchronously. A
+sender still waiting at that cut must return its original when polled
+after closure. Verify each native capacity at its reachable boundary
+without assuming one serialized Client can fill all three native slots.
+The existing process witness holds a reply before publication with two
+Client rows. The existing Client custody test captures an unread reply,
+a pending sender and the exact refusal at a one-row limit. Reuse their
+respective owners while checking the combined deployed settings.
+See `deployment-current/capacity-witness-owners-009ff54c.json`.
+Locked archive, source and CI evidence is in
+`deployment-current/setup-accounting-009ff54c.json`, SHA256
+`3ca59f3fdf001ff5b848d9c10974418422190655ff623c372d69ed07e3bf264f`.
 
 #### Registered capacity after normal close
 
@@ -2387,6 +2899,15 @@ owner. This is separate from receive batch backing. Allocator overhead,
 transferred references and the number of coexisting retiring owners
 remain open. The exact SDK and compiler inputs and both layout results
 are preserved in `acceptance-current/r14-receive-backing`.
+
+The registered allowance is verified against current Bombay `009ff54c`
+and locked transport `1.10.8`. The six allocation-owning source members
+match the earlier archives byte for byte. The protected Counter graph
+still selects the same buffer features, compiler and network limits.
+The 64 MiB retained and 96 MiB growth allowances therefore apply to the
+current registered set on both verified targets. Count the referenced
+receive batches separately under their original receive charge. See
+`deployment-current/registered-reassembly-009ff54c.json`.
 
 #### Verified profiles and inspection limits
 

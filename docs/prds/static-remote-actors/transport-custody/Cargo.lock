@@ -326,9 +326,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.10.14"
+version = "1.10.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f47c93f9115e97e31cd733c4cf2a1a16d41d5fd9b25727e23eed14e6eecc378e"
+checksum = "e6ba4f5dc6b85ef011e962a19b3f5a29ebcd9ae93e626e4f7d8cd4c87e12589d"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -377,9 +377,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-config"
-version = "1.10.4"
+version = "1.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97c0226fd7ec8cee51e91e9e590969166c49836c66b73e7e621ad1fe2736e284"
+checksum = "d9df03cd5cbc5ca73e4edd890cff9c266039f6b7eff009c85b31c75107725008"
 dependencies = [
  "bombay-validated-struct",
  "json5",
@@ -404,9 +404,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link"
-version = "1.10.7"
+version = "1.10.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10970a46344ed7951ad611e9acb698a3fdc9d56b1718129252bd42aeaa977985"
+checksum = "f193bec5577a5faa46b1626dc8801132e1b4c867192b56ed53911415cf71bc80"
 dependencies = [
  "bombay-zenoh-config",
  "bombay-zenoh-link-commons",
@@ -443,9 +443,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link-tls"
-version = "1.10.7"
+version = "1.10.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cc7fe00a6988968a21aa027c3b8ea1e4df28be3ad4f084ca5a243cc0e39a369"
+checksum = "129ee9799e89b4d51b6b088fd8c3a0adbb295f64507cb8424d4678ba631e18a0"
 dependencies = [
  "async-trait",
  "base64",
@@ -471,9 +471,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-plugin-trait"
-version = "1.10.4"
+version = "1.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55b5b4838e1ec8f8bb2a6715694715d5d9ee3f53338022b5f124da3828c22d10"
+checksum = "95271caa6b3def7d3899eae21156d6187517c8bfa60e3b1a910afa3bb8a92f5d"
 dependencies = [
  "bombay-zenoh-config",
  "git-version",
@@ -489,9 +489,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-transport"
-version = "1.10.8"
+version = "1.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f392955746c1fad889173d25274d791f93a8c14a303a75e6c370d49022768df"
+checksum = "f5a719898a42daa0d5e09a4205acca2beb682ac8e273fe4e9d8ce1b407c54e60"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",

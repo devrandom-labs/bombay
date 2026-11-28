@@ -20,7 +20,29 @@ The five-slot Network mapping merged in
 after all eight checks passed. The [TLS listener repair](../prds/static-remote-actors.md#close-the-registered-tls-listener-by-its-bound-socket)
 merged in SDK PR #19 as `f0abe8f0`. SDK `1.10.14` and its four exact-pinned
 dependencies are verified on crates.io. Bombay's locked graphs and
-public Node test pass in both profiles. Hosted adoption remains open. The deployment-wide memory limit and NET1 remain open.
+public Node test pass in both profiles. [PR #499](https://github.com/devrandom-labs/bombay/pull/499)
+merged as `009ff54c` after all eight checks passed. All five post-merge
+jobs also passed. The
+[current setup and TLS accounting](../prds/static-remote-actors.md#native-setup-buffers-and-tls-state)
+counts raw setup, wire-buffer, plaintext receive, ordinary encoded output
+and session-cache payload capacities. Handshake assembly reuses the wire
+buffer and reserves up to 3.75 MiB for its separate descriptors including
+growth. Current registered reassembly reserves up to 96 MiB for
+descriptor arrays including growth on both verified targets. The
+assignment record also accounts for the parsing lists and retained
+provider collections across both roles.
+The initial Counter credential limit is held as draft PR #500 after
+the inline credential review. [SDK PR #20](https://github.com/devrandom-labs/bombay-zenoh/pull/20)
+keeps the file inputs and applies the limit in the native reader. It
+merged as `aad997e2`. Both TLS owner profiles, hosted archive checks,
+Rust 1.88 and Miri passed on the exact SDK main. The
+[guarded publisher](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46201520569)
+published SDK 1.10.15 and its five pinned dependencies. All six
+registry checksums and source archives match the verified SDK main.
+The Bombay pins and native limit passed focused debug and optimized
+checks, including the process regression with the limit removed and
+restored. The workspace gates, deployment bound, and combined capacity case
+remain open, along with NET1.
 
 Remote Actors receive limit (2026-11-27). PR #495 merged as `494f8f6e` after
 all eight checks passed, following SDK adoption in PR #494. The

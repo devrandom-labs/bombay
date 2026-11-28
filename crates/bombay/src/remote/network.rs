@@ -16,6 +16,7 @@ use zenoh_protocol::core::{Locators, LocatorsStrategy};
 const MIN_BATCH_BYTES: u16 = 4_096;
 // Allow three reply fragments and their final marker behind a batch held by the writer.
 const DATA_BATCHES: usize = 5;
+const MAX_CREDENTIAL_FILE_BYTES: NonZeroU32 = NonZeroU32::new(65_536).unwrap();
 
 /// Explicit addresses, identities and native capacity for one Application.
 #[derive(Debug)]
@@ -62,6 +63,7 @@ pub struct ConnectionEndpoints {
 
 /// A credential file or its base64 contents, without implicit source fallback.
 pub enum CredentialSource {
+    /// The private TLS reader accepts at most 64 KiB per file, including PEM framing.
     File(PathBuf),
     Base64(Box<str>),
 }
@@ -233,6 +235,10 @@ impl Network {
         tls.set_enable_mtls(Some(true))
             .map_err(|_| NodeStartupRefusal::Unsupported {
                 field: "enable_mtls",
+            })?;
+        tls.set_max_credential_file_bytes(Some(MAX_CREDENTIAL_FILE_BYTES))
+            .map_err(|_| NodeStartupRefusal::Unsupported {
+                field: "transport/link/tls/max_credential_file_bytes",
             })?;
         tls.set_verify_name_on_connect(Some(true)).map_err(|_| {
             NodeStartupRefusal::Unsupported {
