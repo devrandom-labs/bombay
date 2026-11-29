@@ -1544,8 +1544,13 @@ cases. The hosted candidate's 157 Rust files match the exact preview.
 The merged release worktree was removed after its exact source, branch
 and package evidence were preserved. The
 [main verification run](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46271494233)
-on `1293cf7c` precedes publication. The Bombay dependency update and
-whole-deployment limit remain open.
+on `1293cf7c` passed at 15:03:50 UTC. The main archive matches all 157
+Rust files, eight immutable packages and the checked release tree.
+Receipt `release-1.10.16/main-1293cf7c/acceptance.json`, SHA256
+`9b87e7c068e7a5012b812c259e6fb2cfcacb2af97362926340b49f2c2c5654ec`.
+The [guarded publisher](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46276531654)
+is running against that exact merge. Registry verification and the
+Bombay dependency update follow. The whole-deployment limit remains open.
 
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
