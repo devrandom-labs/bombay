@@ -2799,9 +2799,24 @@ can keep an 8,992-byte Tokio queue block, a 640-byte queue control block,
 a 320-byte first-refusal allocation and a 64-byte semaphore. Include one
 more 64-byte semaphore for the active request gate. These allocations add
 40,128 bytes, for 54,528 bytes across the measured Client owners. The
-already-counted 32-byte request reference array is separate. Linux layouts,
-out-of-line values and locks, in-flight futures and final result storage
-remain open. See `deployment-current/client-row-layout-e66b1f23/acceptance.json`.
+already-counted 32-byte request reference array is separate. The exact
+x86-64 Linux build for `e66b1f23` gives the same row and response sizes.
+Its queue control, first refusal and semaphore are 512, 312 and 56
+bytes respectively. The total across the same Client owners is 53,944
+bytes, including its separate active-request gate.
+See `deployment-current/client-row-layout-e66b1f23/acceptance.json`
+and the Linux compiler receipts in the same directory.
+
+The Client task queue and shared route observation add 3,752 bytes on
+Apple Silicon and 3,744 bytes on Linux, including the fixed Export task
+queue. The serving Export uses up to three live request tasks. Request
+rows, publication results, diagnostics, the query gate and the native
+query channel add 112,312 and 112,168 bytes respectively. The channel
+allowance includes up to 21 physical list blocks under the pinned
+Tokio producer and reclamation rules. The initial block is counted
+once. Both optimized Counter binaries confirm the 4,624-byte combined
+peak for explicit Node execution and withdrawal boxes. Each Node
+disposes its execution box before it allocates the withdrawal box.
 
 ###### Counted deployment backing
 
@@ -2817,9 +2832,11 @@ caller certificate status copies bring the counted subtotal to
 **168,013,954 bytes**. The delivered private-file TLS profile adds
 **4,431,616 bytes** for the bounded credential reads, parser storage
 and separately charged certificate, key, trust and hint arrays. The
-counted transport and local subtotal is now **172,445,570 bytes** of
-requested backing on both verified targets. Backend and allocator costs
-remain open. See
+counted transport and local baseline is **172,445,570 bytes** of
+requested backing on both verified targets. The row, queue and Node
+allowances above give counted partial subtotals of **172,620,786 bytes**
+on Apple Silicon and **172,620,050 bytes** on x86-64 Linux. Backend and
+allocator costs remain open. See
 `deployment-current/bombay-native-credential-adoption/credential-descriptor-accounting.json`.
 
 Assignment storage stays separate. The counted normal-shape input,
@@ -2830,8 +2847,8 @@ The wider subtotal leaves rejected-field scratch and errors open.
 
 The subtotals exclude the unverified whole transmit history, remaining
 TLS control and decoded state, runtime storage, transferred values,
-allocator and operating-system costs. The combined capacity and refusal
-witness still needs to run. See
+allocator and operating-system costs. The capacity and refusal witnesses
+below retain separate source and verification records. See
 `deployment-current/counter-counted-memory-009ff54c.json`.
 
 ###### Capacity witnesses
@@ -2940,6 +2957,11 @@ the change. Test delta +142/-24, net +118, with zero production or public
 type changes. Receipt
 `deployment-current/counter-process-capacity-e66b1f23/acceptance.json`,
 SHA256 `5cee4e4bd8b8368f6d25db0f9da7026415991a982036cbccb04cde8f28b311a0`.
+The full local check on `2f2016bc` passed the optimized workspace,
+including both pressure parents. Strict Clippy rejected the implicit
+remaining `Poll` variant in the new test. Naming `Poll::Ready` explicitly
+keeps the same value, the same branch and all observations. The corrected
+source has its own check result.
 
 ###### Native Get and Export admission at the deployed limit
 

@@ -739,7 +739,7 @@ async fn waiting_caller() {
                         let admitted_waiter = match initial_send {
                             Poll::Pending =>
                                 poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await,
-                            ready => ready,
+                            ready @ Poll::Ready(_) => ready,
                         };
                         let fresh = producer.try_send(&destination, Operation::Read);
                         let released = resume.send(());
