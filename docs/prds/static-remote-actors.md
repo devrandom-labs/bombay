@@ -1504,9 +1504,15 @@ cases. The revised SDK delta is production +82/-107 (net -25), tests
 
 The two cases pass in debug and optimized builds on signed SDK
 `a5857715` with its locked Tokio 1.53.1. Formatting and strict Clippy
-also pass. The [SDK pull request](https://github.com/devrandom-labs/bombay-zenoh/pull/21)
-has hosted verification pending. Deployment adoption with Tokio 1.53.3,
-routing limits and the aggregate bound remain open.
+also pass. [SDK PR #21](https://github.com/devrandom-labs/bombay-zenoh/pull/21)
+merged as `602b5a51` at 13:01:42 UTC on November 29. The merge tree
+equals the checked preview. Required Linux CI passed the owning tests,
+archive checks, Rust 1.88 and both Miri cases. The six verified candidate
+archives match all 243 Rust source members of that preview.
+[Linux CI](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46259121245/job/141334492364)
+
+Publication, deployment adoption with Tokio 1.53.3, routing limits and
+the aggregate bound remain open.
 
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
