@@ -6,6 +6,7 @@ owns current dependency, implementation and verification facts. R05 is
 satisfied for the [configured compatibility matrix](#r05-configured-version-and-feature-compatibility).
 R10's selected semantic witness is locally satisfied by the
 [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
+R15 is satisfied for the [approved request ordering rules](#r15-request-ordering-and-reconnect).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
 Other rows retain their independent states. Semantic acceptance, exact-head
@@ -110,6 +111,37 @@ is `63d8dcf878ff74c4f15c3ed724e0aac68a5101f3cf05c3048ba2773555726b7e`.
 This satisfies R05 for the declared Counter deployment. Release of the
 tested 0.6.1 tree, other platforms and broader NET1 acceptance have their
 own delivery requirements.
+
+## R15 request ordering and reconnect
+
+A sequence identifies a protected request. Separate requests may finish in
+either order, including requests with the same sender, target or connection.
+A caller sequences dependent work by consuming the earlier processing reply.
+Local mailbox FIFO applies within its own lane. Each reply still belongs to
+its verified request and exact target.
+
+- The Client overlap cases compare the whole actor-origin and sequence
+  vector in emission order. Fresh replies arrive while the original reply
+  remains held. The tests compare acknowledgement order and exact actor
+  effects independently, including replay of the original request.
+- The cold association case runs two actual requests. A's late reply and
+  end-of-stream remain with A. B receives its own result and end-of-stream.
+  The original native-recipient swap failed the intended recipient check
+  in both profiles. The exact bytes and caller identities are checked.
+- The Router reconnect case replaces the actual TLS Router while the same
+  actor remains live. The receiver Reads are `[1, 2, 2]`, initialization
+  remains at one, and acknowledged replay causes no second mutation.
+  The original combined replay and initialization fault produced
+  `[1, 2, 3]` and two startup messages before restoration.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes all three groups in debug and optimized builds on the tree delivered
+as `a68b89c6`. The independent ordering review
+`a5097e53dd4e53d9209ab5b48de369fb07f245c066d2ca1ba2f282255bc601f2`
+links the original inverse executions and records their source revisions.
+This satisfies the selected ordering witness. The individual protected
+correlation fields in R04 and volatile actor restart in R03, R12 and R24
+retain their own acceptance requirements.
 
 ## Current R17 support record — fixed TLS profile (2026-10-24)
 
