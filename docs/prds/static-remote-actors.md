@@ -2956,12 +2956,20 @@ permit. It leaves scheduler storage after that permit returns and the
 routing table and its work to their respective owners. See
 `deployment-current/client-row-layout-e66b1f23/query-owner-acceptance.json`.
 
-The resulting counted partial subtotal is **172,709,155 bytes** on
-Apple Silicon and **172,708,267 bytes** on x86-64 Linux. PR #502 changed
-tests and records only, preserving the production sources and lock used
-to count these allocations. The figures apply to the selected checked
-Counter profile. The SDK matching candidate still awaits adoption and
-adds nothing to these deployed figures.
+The established transmit pipeline adds **96,384 bytes** of batch and
+ring allocation headers and slots. Each of the four reserved pipelines
+can hold up to 284 boxed batches at 56 bytes each. Eight priorities use
+one refill and one output ring each, at 512 bytes per ring. Fragment,
+drain-vector and other pipeline backing have separate owners. The
+Counter's compiler metadata on Linux and optimized deallocation sites on
+Apple Silicon agree at these two allocation boundaries. See
+`deployment-current/client-row-layout-e66b1f23/transmit-batch-layout/acceptance.json`.
+
+The counted partial subtotal is **172,805,539 bytes** on Apple Silicon
+and **172,804,651 bytes** on x86-64 Linux. PR #502 changed tests and
+records only, preserving the production sources and lock used to count
+these allocations. The figures apply to the selected Counter profile.
+The candidate SDK matching allocations remain pending adoption.
 
 Assignment storage stays separate. The counted normal-shape input,
 decode and collection backing totals 3,691,536 bytes. The wider list
