@@ -1064,6 +1064,12 @@ existing Recorded/Scheduled cold Node cases also pass in each profile, closing
 their current-version execution gap without adding another cancellation test.
 The earlier R06/R13 source reconciliation13af559d retains the precise
 post-processing borrowed-wait cancellation and original-custody scope.
+On main `a68b89c6`, the locked native transport logs `Scheduled` before
+attempting to enqueue the request. The selected drop policy can refuse
+that push, and the Client's native Get return does not carry its outcome.
+R06 still requires an independent trace linking the actual push outcome,
+mailbox admission and application processing for the same command. See
+`acceptance-current/transport-enqueue-a68b89c6/receipt.json`.
 Formatting and strict optimized remote all-target Clippy pass, including
 warnings and both mandatory extra denies. Independent healthy reviewa132d69c
 rechecks raw outcomes, toolchain, exact source archive and both executables.
@@ -2624,14 +2630,18 @@ fixture blobs and scope are in
 The original debug Counter opened its listener with an oversized
 fixture certificate. An initial 64 KiB Counter limit passed the
 process tests by passing the files as inline credential values.
-The signed `04bebe16` candidate is rejected and PR #500 is held as a
-draft. In the locked SDK, inline credential values enter the native
+The signed `04bebe16` candidate was rejected. PR #500 closed on November
+29 at 14:18:43 UTC after PR #501 delivered the file-based correction.
+In the locked SDK, inline credential values enter the native
 endpoint configuration, which can appear in diagnostics. Retain the
 original successful and failing tests as scoped historical evidence.
 The candidate’s inline storage allowances do not apply to the retained
 file-based profile. Exact source and veto evidence is in
 `deployment-current/credential-inline-veto.json`, SHA256
 `9f5e705d641d40c51c95903f12a17ffdb3ccfb460f29901e194d66040f926f1b`.
+The signed source and branch are preserved with the closure receipt
+`deployment-current/credential-inline-draft-closure/receipt.json`,
+SHA256 `be569e14cef0cceb66d1174fb28401070b9ecc6cf098209cdeb8bc0e9f6c7912`.
 
 The correction keeps path-based credentials. In the existing TLS
 configuration, select a positive file-byte limit for the private key,
