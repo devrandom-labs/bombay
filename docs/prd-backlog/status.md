@@ -54,9 +54,10 @@ allocations. The aggregate deployment memory bound and NET1 remain open.
 
 SDK [PR #21](https://github.com/devrandom-labs/bombay-zenoh/pull/21) limits
 matching updates to one pending refresh per listener. It merged as
-`602b5a51` after required Linux CI passed. Both local profiles pass the
-ownership and shutdown regressions. Registry publication and Bombay
-adoption remain open.
+`602b5a51` after required Linux CI passed. [SDK release PR #22](https://github.com/devrandom-labs/bombay-zenoh/pull/22)
+merged as `1293cf7c` with both matching regressions passing in both Linux
+profiles. The merged release worktree is removed. Main verification,
+registry publication and Bombay adoption remain open.
 
 Remote Actors receive limit (2026-11-27). PR #495 merged as `494f8f6e` after
 all eight checks passed, following SDK adoption in PR #494. The

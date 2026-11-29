@@ -1514,14 +1514,21 @@ archives match all 243 Rust source members of that preview.
 Publication, deployment adoption with Tokio 1.53.3, routing limits and
 the aggregate bound remain open.
 
-The release will advance only `bombay-zenoh` to 1.10.16. The five other
-packages from the prior release and the three earlier support packages
-remain at their published versions. The registry returned 404 for 1.10.16.
-Reuse the existing 16 release-owner paths within the prior approved set
-for the SDK manifest, exact pins, lockfiles, release selection, checks and
-guidance. The release adds no production Rust, configuration or public
-types. Keep the existing source, archive and compiler checks and run both
-matching regressions in the selected Linux release profile.
+[SDK release PR #22](https://github.com/devrandom-labs/bombay-zenoh/pull/22)
+merged as `1293cf7c` at 14:11:53 UTC on November 29. Its tree
+`4415a5ae` matches the checked preview. The release selects
+`bombay-zenoh` 1.10.16 alone, with all eight support packages fixed at
+their published versions. The 16 release paths add no production Rust
+or public types. Both matching cases passed in debug and optimized
+Linux builds, alongside archive verification, Rust 1.88 and both Miri
+cases. The hosted candidate's 157 Rust files match the exact preview.
+[Required CI](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46266019398/job/141356053691)
+
+The merged release worktree was removed after its exact source, branch
+and package evidence were preserved. The
+[main verification run](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46271494233)
+on `1293cf7c` precedes publication. The Bombay dependency update and
+whole-deployment limit remain open.
 
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
