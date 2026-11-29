@@ -2789,8 +2789,19 @@ up to four response-vector slots. Tokio allocates one 32-slot block
 for each submitted row even with a logical queue capacity of one. The
 one accepted reply and the final close fit within that same block.
 Across four rows this allows 16 response-vector slots and 128 queue
-slots. Their concrete row, channel and reply byte layouts remain open.
-See `deployment-current/counter-user-rings-009ff54c/acceptance.json`.
+slots. See `deployment-current/counter-user-rings-009ff54c/acceptance.json`.
+
+On Apple Silicon, pinned Rust 1.99 and the checked PR #501 dependencies
+give 656 bytes per allocated request row and 736 per response slot. The
+four request allocations add 2,624 bytes. The first insertion reserves four
+slots, so the four response vectors add 11,776 bytes. Each submitted row
+can keep an 8,992-byte Tokio queue block, a 640-byte queue control block,
+a 320-byte first-refusal allocation and a 64-byte semaphore. Include one
+more 64-byte semaphore for the active request gate. These allocations add
+40,128 bytes, for 54,528 bytes across the measured Client owners. The
+already-counted 32-byte request reference array is separate. Linux layouts,
+out-of-line values and locks, in-flight futures and final result storage
+remain open. See `deployment-current/client-row-layout-e66b1f23/acceptance.json`.
 
 ###### Counted deployment backing
 
