@@ -1514,6 +1514,15 @@ archives match all 243 Rust source members of that preview.
 Publication, deployment adoption with Tokio 1.53.3, routing limits and
 the aggregate bound remain open.
 
+The release will advance only `bombay-zenoh` to 1.10.16. The five other
+packages from the prior release and the three earlier support packages
+remain at their published versions. The registry returned 404 for 1.10.16.
+Reuse the existing 16 release-owner paths within the prior approved set
+for the SDK manifest, exact pins, lockfiles, release selection, checks and
+guidance. The release adds no production Rust, configuration or public
+types. Keep the existing source, archive and compiler checks and run both
+matching regressions in the selected Linux release profile.
+
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
 through shared payload and proof spans. The pool checkout can miss when
