@@ -326,9 +326,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.10.15"
+version = "1.10.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6ba4f5dc6b85ef011e962a19b3f5a29ebcd9ae93e626e4f7d8cd4c87e12589d"
+checksum = "080ebc8b5713195269ce207ce971243b46cf872389bddfb7cd6eb9a7f1448801"
 dependencies = [
  "ahash",
  "arc-swap",

@@ -1549,8 +1549,17 @@ Rust files, eight immutable packages and the checked release tree.
 Receipt `release-1.10.16/main-1293cf7c/acceptance.json`, SHA256
 `9b87e7c068e7a5012b812c259e6fb2cfcacb2af97362926340b49f2c2c5654ec`.
 The [guarded publisher](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46276531654)
-is running against that exact merge. Registry verification and the
-Bombay dependency update follow. The whole-deployment limit remains open.
+published [SDK 1.10.16](https://crates.io/crates/bombay-zenoh/1.10.16)
+on November 29 at 15:09:17 UTC. The registry and publisher archives
+match the checked main archive byte for byte. The package identifies
+`1293cf7c`, and its SHA256 is
+`080ebc8b5713195269ce207ce971243b46cf872389bddfb7cd6eb9a7f1448801`.
+Receipt `release-1.10.16/main-1293cf7c/registry/publication.json`.
+Bombay selects that published SDK in the runtime and transport-custody
+manifests and locks. Tokio 1.53.3, its feature selection and the eight
+SDK support versions stay fixed. This dependency change adds no Bombay
+production Rust or public types. Current deployment verification and
+the whole-deployment limit remain open.
 
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
