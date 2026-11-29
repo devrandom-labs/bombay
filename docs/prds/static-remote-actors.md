@@ -2959,13 +2959,23 @@ routing table and its work to their respective owners. See
 The established transmit pipeline adds **96,384 bytes** of batch and
 ring allocation headers and slots. Each of the four reserved pipelines
 can hold up to 284 boxed batches at 56 bytes each. Eight priorities use
-one refill and one output ring each, at 512 bytes per ring. Fragment,
-drain-vector and other pipeline backing have separate owners. The
+one refill and one output ring each, at 512 bytes per ring. Fragment
+and other pipeline backing have separate owners. The
 Counter's compiler metadata on Linux and optimized deallocation sites on
 Apple Silicon agree at these two allocation boundaries. See
 `deployment-current/client-row-layout-e66b1f23/transmit-batch-layout/acceptance.json`.
 
-The counted partial subtotal is **172,805,539 bytes** on Apple Silicon
+The Apple Silicon allowance includes **26,368 bytes** for temporary
+arrays while draining transmit queues. One writer drains each TLS
+pipeline. It takes up to 17 batch references per priority, moves them
+to a common array and releases the priority array before the next one.
+The common array grows from 128 to 256 slots at its peak. The allowance
+counts the old and new arrays during growth and both drain lock arrays.
+Linux uses the same slot limits. The byte allowance for its drain
+arrays remains open. See
+`deployment-current/client-row-layout-e66b1f23/transmit-drain-layout/acceptance.json`.
+
+The counted partial subtotal is **172,831,907 bytes** on Apple Silicon
 and **172,804,651 bytes** on x86-64 Linux. PR #502 changed tests and
 records only, preserving the production sources and lock used to count
 these allocations. The figures apply to the selected Counter profile.
