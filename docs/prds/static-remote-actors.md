@@ -2663,11 +2663,12 @@ Zenoh workspace files against Bombay's registry archives. Keep Tokio
 1.53.3 and WebPKI 0.103.16 in both locks, and rustix 1.1.6 in the
 workspace lock.
 The SDK's tests use 1.53.1, 1.1.5 and 0.103.15 respectively. The examined
-certificate parsing sources match across the WebPKI versions. The
-application boundary still needs to run with Bombay's lock. See
+certificate parsing sources match across the WebPKI versions. At that
+checkpoint, the application boundary still needed proof against
+Bombay's lock. See
 `deployment-current/credential-release-continuity-0ee252af.json`.
 
-For that candidate with the 65,536-byte cap selected, the one listener
+With the delivered 65,536-byte cap, the one listener
 and two outgoing slots can request up to **851,968 bytes** for decoded
 credential vectors, trust-anchor copies and the listener's root-name hints.
 The PEM decoder allocates from the encoded body length and consumes its
@@ -2675,9 +2676,9 @@ framing once. It retains keys from only one of the serial format passes.
 Trust anchors copy fields from the decoded roots, and the listener also
 copies the root names with their framing. The parser's separate line and
 body scratch vectors request up to **786,432 bytes** across the same three
-owners. These allowances are conditional on adoption, in addition to the
-bound for raw reads. Parser labels and errors, collection descriptors,
-signing-key internals and verification work remain separate. See
+owners. These allowances add to the bound for raw reads. Parser labels,
+errors and collections have separate charges. Signing-key internals
+and verification work remain open. See
 `deployment-current/tls-credential-parsed-accounting-0ee252af.json`.
 
 The existing Counter process test reaches a real listener at the limit
@@ -2704,7 +2705,17 @@ versions and checksums in each lock were updated. The native mapping
 was applied separately from the lock update in the same worktree.
 Both patches passed Git's applicability and whitespace checks on
 `009ff54c`. The focused Runtime and Counter compiled against the
-locked registry graph. Full workspace and hosted gates remain open.
+locked registry graph.
+
+The credential cap and SDK pins merged as `e66b1f23` on November 29.
+The reviewed tree passed all 28 local and eight hosted checks. Linux
+workspace and coverage each reported 1,073 passing cases across 123
+harnesses. The separate Counter confirmed the limit in both profiles.
+Driver ran 2,048 fuzz inputs and Observe ran four sets of 1,024. Linux
+coverage is supported by the check log. Miri was skipped.
+[PR #501](https://github.com/devrandom-labs/bombay/pull/501) ·
+[Hosted CI](https://github.com/devrandom-labs/bombay/actions/runs/46215954766)
+
 See `deployment-current/bombay-credential-mapping-prepared.json`,
 `deployment-current/bombay-credential-graph-preflight/acceptance.json`,
 and `deployment-current/bombay-credential-locked-adoption-prepared/acceptance.json`.
@@ -2792,7 +2803,13 @@ Client references and checked application copies bring the counted
 subtotal to **150,849,122 bytes** on both verified targets. The server
 and client cache containers, both certificate descriptor terms and the
 caller certificate status copies bring the counted subtotal to
-**168,013,954 bytes**.
+**168,013,954 bytes**. The delivered private-file TLS profile adds
+**4,431,616 bytes** for the bounded credential reads, parser storage
+and separately charged certificate, key, trust and hint arrays. The
+counted transport and local subtotal is now **172,445,570 bytes** of
+requested backing on both verified targets. Backend and allocator costs
+remain open. See
+`deployment-current/bombay-native-credential-adoption/credential-descriptor-accounting.json`.
 
 Assignment storage stays separate. The counted normal-shape input,
 decode and collection backing totals 3,691,536 bytes. The wider list
