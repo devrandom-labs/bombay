@@ -340,8 +340,8 @@ static hosting. Dynamic discovery and recovery history remain deferred.
 The selected diagnostic route inspects the original request and its
 configured authority after joining the Node. Client pressure, provider
 unavailability, missing completion and cleanup have distinct typed
-outcomes. The Counter retains at most four request rows and one retained
-response per operation. Presentation uses the operation, sequence and
+outcomes. The Counter allows four request rows, one active operation and one
+charged response. Presentation uses the operation, sequence and
 configured authority scope. Private payload and proof bytes remain with
 their owners. The record is available while those owners live. After
 disposal the record is unavailable and the operation remains uncertain
