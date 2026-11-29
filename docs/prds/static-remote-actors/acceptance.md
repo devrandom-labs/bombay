@@ -14,6 +14,7 @@ R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-suppo
 R19 is satisfied for [Query and Reply pressure](#r19-query-and-reply-pressure).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
 R21 is satisfied for [configured export availability and isolation](#r21-configured-availability-and-deployment-isolation).
+R22 is satisfied for [single-target commands and final results](#r22-single-target-commands-and-final-results).
 R25 is satisfied for [bounded post-join inspection](#r25-bounded-post-join-inspection).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
@@ -365,6 +366,29 @@ The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/ac
 passes the isolation, startup and Router recovery cases in both profiles
 on the tree delivered as `a68b89c6`. This satisfies R21 for configured
 static hosting. Dynamic discovery and recovery history remain deferred.
+
+## R22 single-target commands and final results
+
+The selected static Query contract promises one final result per Get.
+Increment and Read use separate Gets. On the locked SDK the native Peer
+uses the default `BestMatching`, which the public Client selects explicitly.
+Both set consolidation to `None`. The two live declarations are incomplete,
+so the overlap case requires actual receipt at both Export verifiers.
+
+The same authenticated Increment reaches both receivers. The scope check
+permits the exact assigned actor before its command executes. Independent
+local Reads after the two real cleanups give 1 at the assigned actor and
+0 at the other. The caller observes one processed Increment reply, one
+final Read reply from the separate Get and EOF for each. The
+[original scope-removal check](../cold-overlap.md#actual-counterfactual-restoration-and-final-source)
+made the unassigned actor reach 1 and failed the intended assertion in
+both profiles. The exact restored policy passes.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the two-receiver Export test and the separate public Client result
+tests in both profiles on the tree delivered as `a68b89c6`. This covers
+the declared static targeting and consolidation contract. General
+fan-out and streaming milestones remain outside that selected contract.
 
 ## R25 bounded post-join inspection
 
