@@ -2,8 +2,10 @@
 
 The dated prerequisite checkpoints below are historical evidence at their
 stated revisions. The [current feature status](../static-remote-actors.md#current-delivery--2026-11-11)
-owns current dependency, implementation and verification facts. R10's selected
-semantic witness is locally satisfied by the [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
+owns current dependency, implementation and verification facts. R05 is
+satisfied for the [configured compatibility matrix](#r05-configured-version-and-feature-compatibility).
+R10's selected semantic witness is locally satisfied by the
+[current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
@@ -57,6 +59,56 @@ transport-research retirement preserves the cohort-to-owner map and remaining
 debts in the parent PRD; deleting a historical controller adds no acceptance
 credit. R10/PR394 and R17/PR398 have actual reviewed delivery; dated pending
 wording inside their original records preserves the earlier source epoch.
+
+## R05 configured version and feature compatibility
+
+The supported Counter deployment uses wire version 1, schema version 1, the
+configured provider profile and the fixed TLS transport. Each supported pair
+below runs separate caller and receiver programs and observes Increment, a
+Read of 1, Stop and joined cleanup in both debug and optimized builds.
+
+| Caller Runtime | Receiver Runtime | Result |
+| --- | --- | --- |
+| 0.5.0 | 0.5.0 | Declared exchange and clean exit |
+| 0.5.0 | 0.6.1 | Declared exchange and clean exit |
+| 0.6.1 | 0.5.0 | Declared exchange and clean exit |
+| 0.6.1 | 0.6.1 | Declared exchange and clean exit |
+
+Nix builds the 0.5.0 programs from published source revision
+`940f77eb4674592b80e9987f8e2c008d35b47128` and its original lock. The
+`published_runtime_pairs_increment_read_and_stop_through_real_tls` test
+requires the historical binary matching its own build profile. Here 0.6.1 is
+the Runtime version in the tested main tree.
+
+The two-Node `configured_compatibility_*` cases cover the supported control
+and every configured incompatibility class. An unknown wire version, unknown
+schema version, different provider profile and required shared memory each
+return their typed incompatibility and leave the receiver's admission
+counters at zero. An independent local Read still returns 1. This is a check
+against declared configuration. Automatic negotiation, downgrade and other
+protocol profiles are outside the declared matrix.
+
+PR [#447](https://github.com/devrandom-labs/bombay/pull/447) delivered the
+compatibility tests in `2128d83f`. The original independent review
+(`d3ba19937d16ce9110ddbd562d4265627566eacb3992507229402190e98e5298`)
+records failures in debug and optimized builds after grouping removal of the
+three version and profile checks, and after separately allowing required
+shared memory. In each adverse case a real actor reply and nonzero admission
+counters fail the expected zero-admission assertion. The supported control
+and the unaffected incompatibilities pass, and all cases pass on restored source.
+The configured compatibility function is byte-identical in `a68b89c6`.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+reruns the real program pairs and the five configured cases on tree
+`78dd57e989a1b06c29f464ec6568b1e27b3da541`, delivered as `a68b89c6`.
+Its local Counter builds and runs through joined cleanup. The same job
+checks `bombay-rs --no-default-features --lib` and requires that the locked
+normal dependency tree exclude the remote SDK. The retained job log SHA-256
+is `63d8dcf878ff74c4f15c3ed724e0aac68a5101f3cf05c3048ba2773555726b7e`.
+
+This satisfies R05 for the declared Counter deployment. Release of the
+tested 0.6.1 tree, other platforms and broader NET1 acceptance have their
+own delivery requirements.
 
 ## Current R17 support record — fixed TLS profile (2026-10-24)
 
