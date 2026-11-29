@@ -1455,6 +1455,59 @@ was restored.
 
 #### SDK capacity boundaries
 
+##### Matching updates during a held observation
+
+The deployed Counter uses SDK 1.10.15 from `aad997e2` and Tokio
+1.53.3. Behavior and Actors 0.31.0 own the existing deterministic
+behavior and templates. Address 0.3.0 owns the local lease, Communication
+0.1.7 the mailbox, Observe the local joined outcomes, and Timers 0.2.0
+actor scheduling. The selected locks have no patches. Matching remains
+the SDK Session’s routing observation. It grants no admission or actor
+authority and changes none of those neighboring contracts.
+
+The SDK currently starts a task for each matching declaration change.
+Hold one active listener’s current observation while exercising real
+local subscribers. Keep one matching subscriber present after the last
+removal. The registered listener should retain at most one additional
+reference for the pending refresh, deliver the current match, deliver
+absence after its final subscriber leaves, and retire its callback.
+A failing reference-count observation must follow successful callback
+and retirement observations on the original implementation.
+
+The single SDK owner is `zenoh/src/api/session.rs`. On the unmodified
+SDK, the regression observed the match, absence and callback retirement,
+then failed in debug with nine additional listener owners. The count
+detects the original strong references. The task bound also depends on
+the source having one spawn site in registration and no spawn in updates.
+
+Keep one Tokio watch sender with the registration and one tracked
+receiver per listener. A declaration change signals a refresh without
+keeping a separate event or listener owner. The worker reads the current
+matching status and calls back only when it differs from the last one
+observed. Serialize the initial observation before publishing the
+registration. Release the Session state lock before snapshot lookup and
+callback. Removing the registration closes the signal and the worker
+holds a strong listener reference only while refreshing. Expect no new
+public types, dependencies or configuration.
+
+The first candidate passed the ownership regression in both profiles.
+Independent review identified an idle close case: the sender must close
+before a removed listener drops its callback, because that callback can
+call `Session::close` while the task tracker still owns the worker. A
+second test in the same SDK owner observes the result of that close from
+the existing callback drop contract. It failed at the native close
+timeout with the first candidate. The revised removal explicitly closes
+the signal before dropping the callback. Both tests received an author
+review of the observed outcomes and an independent review of the failing
+cases. The revised SDK delta is production +82/-107 (net -25), tests
++121/-0, and public types +0/-0.
+
+The two cases pass in debug and optimized builds on signed SDK
+`a5857715` with its locked Tokio 1.53.1. Formatting and strict Clippy
+also pass. The [SDK pull request](https://github.com/devrandom-labs/bombay-zenoh/pull/21)
+has hosted verification pending. Deployment adoption with Tokio 1.53.3,
+routing limits and the aggregate bound remain open.
+
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
 through shared payload and proof spans. The pool checkout can miss when

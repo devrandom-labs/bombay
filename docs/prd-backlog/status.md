@@ -52,6 +52,11 @@ Silicon and Linux builds account for the selected Client, Export and Node
 allocations. The aggregate deployment memory bound and NET1 remain open.
 [PR #502](https://github.com/devrandom-labs/bombay/pull/502)
 
+SDK [PR #21](https://github.com/devrandom-labs/bombay-zenoh/pull/21) limits
+matching updates to one pending refresh per listener. Both local profiles
+pass the ownership and shutdown regressions. Hosted verification and
+adoption into Bombay remain open.
+
 Remote Actors receive limit (2026-11-27). PR #495 merged as `494f8f6e` after
 all eight checks passed, following SDK adoption in PR #494. The
 [current memory record](../prds/static-remote-actors.md#counter-memory-with-the-session-limit)
