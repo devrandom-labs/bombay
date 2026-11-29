@@ -4,6 +4,7 @@ The dated prerequisite checkpoints below are historical evidence at their
 stated revisions. The [current feature status](../static-remote-actors.md#current-delivery--2026-11-11)
 owns current dependency, implementation and verification facts. R05 is
 satisfied for the [configured compatibility matrix](#r05-configured-version-and-feature-compatibility).
+R08 is satisfied for the [selected current-permission laws](#r08-current-permission-and-exact-retry).
 R09 is satisfied for the [bounded verification profiles](#r09-verification-capacity-and-delegation).
 R10's selected semantic witness is locally satisfied by the
 [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
@@ -113,14 +114,47 @@ This satisfies R05 for the declared Counter deployment. Release of the
 tested 0.6.1 tree, other platforms and broader NET1 acceptance have their
 own delivery requirements.
 
+## R08 current permission and exact retry
+
+The two deterministic Application verifiers use finite recorded lookup and
+scheduled oneshot transfer. Both distinguish accepted, invalid, stale and
+unavailable evidence. The scheduled path also retains the original receive
+error when the provider transfer ends. The rotation and revocation cases
+hold the same assigned actor while the authority changes, and verify the
+protected requests against the current grant.
+
+The Export prepares the typed command, obtains the current permission and
+time decision, and runs a nonwaiting mailbox attempt with the permission
+loan in scope. A Full retains the exact command. The next capacity
+observation leads to a new permission decision and a new nonwaiting
+attempt. The permission loan does not cross the capacity wait.
+
+The two `permission_admission` cases observe a real full mailbox, check
+the original allocation and distinguish revoked, expired and permitted
+retries by the actor's processing result. The protected Counter checks
+permission changes and deadline equality at the same retry boundary.
+The actual Node test retains a revoked Full without admission. Two
+Export tests advance expiry during decoding or construction and
+observe zero native admissions on the first attempt.
+
+The original awaited-send control failed on forbidden processing after
+revocation or expiry in debug and optimized builds. Review
+`3da63c409a19f04c1c70bb150f1dd378164aa302a8e6216afcf8cbb0002a3743`
+records that earlier source and the selected provider design. The
+[required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the current admission, rotation and expiry cases in both profiles
+on the tree delivered as `a68b89c6`. This satisfies R08 for the declared
+deterministic authority. Production identity and remote revocation
+propagation have separate requirements.
+
 ## R09 verification capacity and delegation
 
 The live Export test configures four queued queries, four retained native
 queries and two request rows. Two invalid inputs hold real verifier futures.
 Each of three excess queries reaches native end-of-stream and leaves a typed
 capacity diagnostic on the Export without entering a third verifier. A
-separate native health query completes while the two verifiers remain held. After release the
-verifier count returns to zero. The next valid request admits the original
+separate native health query completes while the two verifiers remain held.
+After release the verifier count returns to zero. The next valid request admits the original
 payload, returns its protected reply and produces the expected Ledger state.
 
 Recovery uses `RefusalRetention::Discharge`. Its extent is the existing open
