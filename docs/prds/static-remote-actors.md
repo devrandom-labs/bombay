@@ -2888,9 +2888,31 @@ and separately charged certificate, key, trust and hint arrays. The
 counted transport and local baseline is **172,445,570 bytes** of
 requested backing on both verified targets. The row, queue and Node
 allowances above give counted partial subtotals of **172,620,786 bytes**
-on Apple Silicon and **172,620,050 bytes** on x86-64 Linux. Backend and
-allocator costs remain open. See
+on Apple Silicon and **172,620,050 bytes** on x86-64 Linux. See
 `deployment-current/bombay-native-credential-adoption/credential-descriptor-accounting.json`.
+
+The two applications' startup and cleanup, root tasks, provider futures,
+Observe storage, and one-entry native matching channel add
+**79,905 bytes** on Apple Silicon and **79,865 bytes** on x86-64 Linux.
+The matching charge covers the registered listener, ring and signal held by
+the ordinary Client. The SDK refresh worker and registration table have
+separate charges. See
+`deployment-current/client-row-layout-e66b1f23/cleanup-runtime-acceptance.json`.
+
+The two native Sessions each admit three concurrent queries. The counted
+tables, permits, cancellation and timeout cells, keys and callback
+storage add **8,464 bytes** on Apple Silicon and **8,352 bytes** on
+x86-64 Linux. This timeout term covers cells while they own the Session
+permit. It leaves scheduler storage after that permit returns and the
+routing table and its work to their respective owners. See
+`deployment-current/client-row-layout-e66b1f23/query-owner-acceptance.json`.
+
+The resulting counted partial subtotal is **172,709,155 bytes** on
+Apple Silicon and **172,708,267 bytes** on x86-64 Linux. PR #502 changed
+tests and records only, preserving the production sources and lock used
+to count these allocations. The figures apply to the selected checked
+Counter profile. The SDK matching candidate still awaits adoption and
+adds nothing to these deployed figures.
 
 Assignment storage stays separate. The counted normal-shape input,
 decode and collection backing totals 3,691,536 bytes. The wider list
