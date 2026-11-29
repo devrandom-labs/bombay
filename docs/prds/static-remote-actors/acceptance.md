@@ -2,9 +2,21 @@
 
 The dated prerequisite checkpoints below are historical evidence at their
 stated revisions. The [current feature status](../static-remote-actors.md#current-delivery--2026-11-11)
-owns current dependency, implementation and verification facts. R10's selected
-semantic witness is locally satisfied by the [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
+owns current dependency, implementation and verification facts. R05 is
+satisfied for the [configured compatibility matrix](#r05-configured-version-and-feature-compatibility).
+R08 is satisfied for the [selected current-permission laws](#r08-current-permission-and-exact-retry).
+R09 is satisfied for the [bounded verification profiles](#r09-verification-capacity-and-delegation).
+R10's selected semantic witness is locally satisfied by the
+[current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
+R13 is satisfied for the [selected delivery and custody outcomes](#r13-delivery-uncertainty-and-original-custody).
+R15 is satisfied for the [approved request ordering rules](#r15-request-ordering-and-reconnect).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
+R19 is satisfied for [Query and Reply pressure](#r19-query-and-reply-pressure).
+R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
+R21 is satisfied for [configured export availability and isolation](#r21-configured-availability-and-deployment-isolation).
+R22 is satisfied for [single-target commands and final results](#r22-single-target-commands-and-final-results).
+R23 is satisfied for the [separate-process Counter](#r23-separate-process-counter).
+R25 is satisfied for [bounded post-join inspection](#r25-bounded-post-join-inspection).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
 failures and passing runs keep their original source scope.
@@ -58,6 +70,186 @@ debts in the parent PRD; deleting a historical controller adds no acceptance
 credit. R10/PR394 and R17/PR398 have actual reviewed delivery; dated pending
 wording inside their original records preserves the earlier source epoch.
 
+## R05 configured version and feature compatibility
+
+The supported Counter deployment uses wire version 1, schema version 1, the
+configured provider profile and the fixed TLS transport. Each supported pair
+below runs separate caller and receiver programs and observes Increment, a
+Read of 1, Stop and joined cleanup in both debug and optimized builds.
+
+| Caller Runtime | Receiver Runtime | Result |
+| --- | --- | --- |
+| 0.5.0 | 0.5.0 | Declared exchange and clean exit |
+| 0.5.0 | 0.6.1 | Declared exchange and clean exit |
+| 0.6.1 | 0.5.0 | Declared exchange and clean exit |
+| 0.6.1 | 0.6.1 | Declared exchange and clean exit |
+
+Nix builds the 0.5.0 programs from published source revision
+`940f77eb4674592b80e9987f8e2c008d35b47128` and its original lock. The
+`published_runtime_pairs_increment_read_and_stop_through_real_tls` test
+requires the historical binary matching its own build profile. Here 0.6.1 is
+the Runtime version in the tested main tree.
+
+The two-Node `configured_compatibility_*` cases cover the supported control
+and every configured incompatibility class. An unknown wire version, unknown
+schema version, different provider profile and required shared memory each
+return their typed incompatibility and leave the receiver's admission
+counters at zero. An independent local Read still returns 1. This is a check
+against declared configuration. Automatic negotiation, downgrade and other
+protocol profiles are outside the declared matrix.
+
+PR [#447](https://github.com/devrandom-labs/bombay/pull/447) delivered the
+compatibility tests in `2128d83f`. The original independent review
+(`d3ba19937d16ce9110ddbd562d4265627566eacb3992507229402190e98e5298`)
+records failures in debug and optimized builds after grouping removal of the
+three version and profile checks, and after separately allowing required
+shared memory. In each adverse case a real actor reply and nonzero admission
+counters fail the expected zero-admission assertion. The supported control
+and the unaffected incompatibilities pass, and all cases pass on restored source.
+The configured compatibility function is byte-identical in `a68b89c6`.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+reruns the real program pairs and the five configured cases on tree
+`78dd57e989a1b06c29f464ec6568b1e27b3da541`, delivered as `a68b89c6`.
+Its local Counter builds and runs through joined cleanup. The same job
+checks `bombay-rs --no-default-features --lib` and requires that the locked
+normal dependency tree exclude the remote SDK. The retained job log SHA-256
+is `63d8dcf878ff74c4f15c3ed724e0aac68a5101f3cf05c3048ba2773555726b7e`.
+
+This satisfies R05 for the declared Counter deployment. Release of the
+tested 0.6.1 tree, other platforms and broader NET1 acceptance have their
+own delivery requirements.
+
+## R08 current permission and exact retry
+
+The two deterministic Application verifiers use finite recorded lookup and
+scheduled oneshot transfer. Both distinguish accepted, invalid, stale and
+unavailable evidence. The scheduled path also retains the original receive
+error when the provider transfer ends. The rotation and revocation cases
+hold the same assigned actor while the authority changes, and verify the
+protected requests against the current grant.
+
+The Export prepares the typed command, obtains the current permission and
+time decision, and runs a nonwaiting mailbox attempt with the permission
+loan in scope. A Full retains the exact command. The next capacity
+observation leads to a new permission decision and a new nonwaiting
+attempt. The permission loan does not cross the capacity wait.
+
+The two `permission_admission` cases observe a real full mailbox, check
+the original allocation and distinguish revoked, expired and permitted
+retries by the actor's processing result. The protected Counter checks
+permission changes and deadline equality at the same retry boundary.
+The actual Node test retains a revoked Full without admission. Two
+Export tests advance expiry during decoding or construction and
+observe zero native admissions on the first attempt.
+
+The original awaited-send control failed on forbidden processing after
+revocation or expiry in debug and optimized builds. Review
+`3da63c409a19f04c1c70bb150f1dd378164aa302a8e6216afcf8cbb0002a3743`
+records that earlier source and the selected provider design. The
+[required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the current admission, rotation and expiry cases in both profiles
+on the tree delivered as `a68b89c6`. This satisfies R08 for the declared
+deterministic authority. Production identity and remote revocation
+propagation have separate requirements.
+
+## R09 verification capacity and delegation
+
+The live Export test configures four queued queries, four retained native
+queries and two request rows. Two invalid inputs hold real verifier futures.
+Each of three excess queries reaches native end-of-stream and leaves a typed
+capacity diagnostic on the Export without entering a third verifier. A
+separate native health query completes while the two verifiers remain held.
+After release the verifier count returns to zero. The next valid request admits the original
+payload, returns its protected reply and produces the expected Ledger state.
+
+Recovery uses `RefusalRetention::Discharge`. Its extent is the existing open
+export and authorized principal, under fair scheduling with finite verifier
+work and completed refusals discharged. `Retain` keeps each refused original
+until owner handoff. Filling that history can intentionally keep later
+requests out even after traffic stops.
+
+The selected deterministic profiles retain zero verification-cache entries.
+The protected boundary limits inputs to 8,192 bytes and proofs to 64 bytes.
+The finite delegation fixture has 26 configured evidence records, three
+current authority entries and an exact two-grant chain. Recorded and
+Scheduled each verify the two delegation edges across tenant, protocol,
+actor and operation. Both also check depth, anchors, current revocation and
+generation. These are input, count and lookup bounds. Replay and result
+retention have separate owners.
+
+The original request-row inverse admitted a third verifier, and the original
+delegation inverse allowed the forbidden effects through both providers.
+Each intended assertion failed in debug and optimized builds, then passed
+with the original owner restored. The source-specific review
+`465654d19af5c98e8d42ec830eea7a1434edb398294ca38258b9c18e6eb0eddd`
+links those executions and separates observed counts from structural bounds.
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the live capacity and both delegation cases in both profiles on
+the tree delivered as `a68b89c6`. This satisfies R09 for the declared
+finite providers and refusal policies.
+
+## R13 delivery uncertainty and original custody
+
+Configured incompatibility retains the exact caller User and leaves the
+native request `Unattempted`. At entry to the native Get the Client marks
+its attempt `Uncertain` and changes it only on an acquired native return.
+A successful Get does not establish remote mailbox admission. The
+receiving Export records its own admission and processing separately.
+
+In the real process loss case the native Counter processes Increment and
+an independent Read observes 1. The receiver withholds publication and
+joins cleanup. The ordinary caller reports `Uncertain(Increment)` and
+exits 2. The original timeout-to-Complete inverse instead exited 0
+and failed the process assertion in debug and optimized builds. The
+original restored caller passes.
+
+The recorded and scheduled cold Node cases cancel a borrowed wait after
+the first real Read has been admitted and processed, while its reply
+protection is still pending. A separate request completes. Resuming the
+same owner yields the first request's original admission, User and wire
+result. The Client and Export custody tests compare original allocations,
+native errors and reply ownership. A preserved original grants no
+authorization to resend an operation with uncertain delivery.
+
+Review `13af559d4ba69d49e36418066ccaeb1ea773f7b82d34858791fc38dc8e326f62`
+identifies each source and original adverse result. The
+[required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the configured refusal, both cold Node cases, the native custody
+checks and the process loss case in both profiles on the tree delivered
+as `a68b89c6`. This satisfies R13 for the declared request/reply path.
+
+## R15 request ordering and reconnect
+
+A sequence identifies a protected request. Separate requests may finish in
+either order, including requests with the same sender, target or connection.
+A caller sequences dependent work by consuming the earlier processing reply.
+Local mailbox FIFO applies within its own lane. Each reply still belongs to
+its verified request and exact target.
+
+- The Client overlap cases compare the whole actor-origin and sequence
+  vector in emission order. Fresh replies arrive while the original reply
+  remains held. The tests compare acknowledgement order and exact actor
+  effects independently, including replay of the original request.
+- The cold association case runs two actual requests. A's late reply and
+  end-of-stream remain with A. B receives its own result and end-of-stream.
+  The original native-recipient swap failed the intended recipient check
+  in both profiles. The exact bytes and caller identities are checked.
+- The Router reconnect case replaces the actual TLS Router while the same
+  actor remains live. The receiver Reads are `[1, 2, 2]`, initialization
+  remains at one, and acknowledged replay causes no second mutation.
+  The original combined replay and initialization fault produced
+  `[1, 2, 3]` and two startup messages before restoration.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes all three groups in debug and optimized builds on the tree delivered
+as `a68b89c6`. The independent ordering review
+`a5097e53dd4e53d9209ab5b48de369fb07f245c066d2ca1ba2f282255bc601f2`
+links the original inverse executions and records their source revisions.
+This satisfies the selected ordering witness. The individual protected
+correlation fields in R04 and volatile actor restart in R03, R12 and R24
+retain their own acceptance requirements.
+
 ## Current R17 support record — fixed TLS profile (2026-10-24)
 
 R17's literal dependency/configuration witness is locally satisfied for the tested profile below. This records existing executed evidence; it adds no networking implementation, public API or support for an untested platform. PR398 delivered this record as `e50f6e1c` after all six checks passed. Every other acceptance row retains its independently recorded state.
@@ -87,6 +279,179 @@ Durable original CI evidence is `/Users/joel/Code/devrandom/bombay/.git/session-
 ### Completion boundary
 
 This populates the literal R17 record: exact versions/features, explicit tested topologies, real processes using the declared profile, and typed failure when required configuration is absent. No further implementation or mandatory every-layout public application was identified for that scoped witness. The selected PRD explicitly defers broader ZEN-04 container/Kubernetes deployment certification; that backlog debt remains. Neither this table nor Peer success closes authenticated metadata/availability/deployment isolation in R21, R23 pressure/exit/scenario mapping, security, production identity, full AUTH1/NET1 or the full PRD. No existing row's literal required oracle is reduced.
+
+## R19 Query and Reply pressure
+
+The selected Counter sends Queries and receives Replies. The Client
+selects native Drop congestion policy and Network sets its refill wait
+to zero. The Export and Client callbacks transfer originals through
+bounded, nonwaiting ingress. The owning async task verifies, admits
+and receives the actor result.
+
+The live Query case holds two verifiers while three excess Queries reach
+EOF and leave typed capacity diagnostics. A separate completed health
+query precedes release. The next valid request produces the expected
+Ledger state and native result. The Reply case holds verification of
+the first valid response while four valid copies arrive. Health on the
+same Session completes before release. The held request and the next
+request acquire one original reply each. The first callback refusal
+retains its exact original, and later overflow is discharged. The real
+two-process Full case checks recovery with the same original message.
+Those observations distinguish a reply or processing receipt from EOF.
+
+The original Query threshold control admitted the third verifier. The
+original Client response threshold increase admitted a second copy of
+the held response. Both failed at the intended native-effect or original
+custody assertion in debug and optimized builds. Restoring each owner
+restored its controls. See reviews
+`34807f9fb3bbdf7c80a8d046b9b03102f85e020e91a73844469466e513185e06`
+and `aef93e5719305a565f54586096fc4c659fdcc49a0bf7f5202ae96ae013daa064`.
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the selected pressure cases in both profiles on the tree delivered
+as `a68b89c6`. R14 retains the aggregate SDK and deployment byte limits.
+
+## R20 mutual TLS and peer refusal
+
+The selected Runtime 0.6.1 configuration uses SDK 1.10.15, TLS link
+1.10.8, rustls 0.23.46 and rustls-webpki 0.103.16. The owning Network
+test reads back the native configuration and verifies TLS-only endpoints,
+mutual authentication, server name verification and disabled public PKI.
+
+In `foreign_client_is_refused_while_the_listener_remains_usable`, the
+same live listener accepts a configured peer before and after the two
+handshake failures. The good requests return protected Read values 0
+and 1. A foreign client certificate and key are tested independently of
+an unchanged client configured with the wrong server trust root. Both
+bad connections fail at native open, acquire no Session and issue no
+protected request. The test checks exact good requests and replies,
+the independent actor result and joined cleanup. The bad inputs cannot
+switch to another transport through this configuration.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the two owning tests in both profiles on the tree delivered as
+`a68b89c6`. The owning trust-root omission on the earlier Runtime 0.5
+source allowed the wrong-root caller to acquire a Session. The test
+closed that Session and failed the intended assertion in both profiles.
+The restored owner passed. The original review retains that source and
+the separate current passing executions.
+See receipt `4eda962cdefd46369d938b97ef5139687ac38338ceb466feb887ef76439e2c12`.
+
+TLS protects each connection. A router that terminates a TLS hop can
+read the relayed application content. The finite provider's proof
+does not encrypt the content end to end. Gateway authority and
+production identity remain separate requirements.
+
+## R21 configured availability and deployment isolation
+
+Configured TLS endpoints supply the route. Multicast discovery, gossip,
+automatic resolution and recovery caches are omitted. The authenticated
+configured binding defines the deployment, exact runtime and actor, and
+protocol. Availability for that binding is established by committed startup,
+certified target, actual declaration and an admitted protected command.
+The exact withdrawal and retirement outcomes close that observation.
+Native matching supplies route visibility only.
+
+The startup pair proves failed initialization leaves no ready export and
+committed initialization serves a protected Read. The C-08 Router recovery
+case uses the same bound live actor before and after replacement. The
+current compatible request resumes, and the original declaration and
+withdrawal outcomes are retained through cleanup.
+
+Two running deployments use the same stable names and key. Each accepts its
+own authenticated request and refuses an independently authenticated request
+for the other deployment. Both independent native counts are 1. Omitting the
+local placement comparison produced 2 at both receivers in both profiles.
+The exact restored test passes, as recorded in the original review
+`5a1a231c1301d76b586abe50447c2d5a8a6a23761b2075d1a2083532860b963c`.
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the isolation, startup and Router recovery cases in both profiles
+on the tree delivered as `a68b89c6`. This satisfies R21 for configured
+static hosting. Dynamic discovery and recovery history remain deferred.
+
+## R22 single-target commands and final results
+
+The selected static Query contract promises one final result per Get.
+Increment and Read use separate Gets. On the locked SDK the native Peer
+uses the default `BestMatching`, which the public Client selects explicitly.
+Both set consolidation to `None`. The two live declarations are incomplete,
+so the overlap case requires actual receipt at both Export verifiers.
+
+The same authenticated Increment reaches both receivers. The scope check
+permits the exact assigned actor before its command executes. Independent
+local Reads after the two real cleanups give 1 at the assigned actor and
+0 at the other. The caller observes one processed Increment reply, one
+final Read reply from the separate Get and EOF for each. The
+[original scope-removal check](../cold-overlap.md#actual-counterfactual-restoration-and-final-source)
+made the unassigned actor reach 1 and failed the intended assertion in
+both profiles. The exact restored policy passes.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the two-receiver Export test and the separate public Client result
+tests in both profiles on the tree delivered as `a68b89c6`. This covers
+the declared static targeting and consolidation contract. General
+fan-out and streaming milestones remain outside that selected contract.
+
+## R23 separate-process Counter
+
+The ordinary caller and receiver are separate OS processes. Their actual
+bindings have distinct runtime identities, and each creates its own
+Application. The success path uses the protected request encoding and
+native TLS exchange to observe Increment, Read 1 and joined Stop.
+
+The [owning scenario map](../static-remote-actors.md#process-outcomes-and-controlled-scenarios--r23)
+relates ordinary success, Full and retry of the same original, both Stop
+decisions, missing reply and exit after assignment EOF to their independent
+controlled observations. The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes those separate-process witnesses in both profiles on the tree
+delivered as `a68b89c6`.
+
+The earlier native-Get omission failed the checked process result in both
+profiles. On `a68b89c6`, replacing the protected envelope with the
+serialized operation alone independently produces `Uncertain(Increment)`
+in both profiles. The original process test fails at the expected result
+after both bindings, reaps and directory cleanup. The unchanged finite
+protector requires the original envelope. The same controller passes
+with the original program bytes restored. Review and restoration are
+bound to the control receipt
+`12c9a3de24b1601d71518d2b4e8bc25e19090326a0497ca938e63247add3c07f`.
+This satisfies the selected R23 process and scenario witness. Broader
+network-fault simulation has its own R24 acceptance.
+
+## R25 bounded post-join inspection
+
+The selected diagnostic route inspects the original request and its
+configured authority after joining the Node. Client pressure, provider
+unavailability, missing completion and cleanup have distinct typed
+outcomes. The Counter allows four request rows and one active operation.
+Each query allows one charged response plus its separately retained first
+refusal. Presentation uses the operation, sequence and
+configured authority scope. Private payload and proof bytes remain with
+their owners. The record is available while those owners live. After
+disposal the record is unavailable and the operation remains uncertain
+unless an independent result establishes its outcome.
+
+The process loss case observes processed Increment and caller uncertainty.
+The independently tested Client handoff retains the exact original request,
+protection and acquired native outcome for inspection. The loss parent
+does not itself consume the caller's request row. The permission diagnostic
+test presents a separate refused command after actual join. An empty writer
+returns `WriteZero`. The full writer presents the bounded fields and the
+test observes the same original cause, bytes and authority afterward.
+Presentation takes place after retirement is acquired.
+
+| Supported fact | Verified scope |
+| --- | --- |
+| Runtime and transport | Runtime 0.6.1, Engine 0.4.0, Behavior and Actors 0.31.0, SDK 1.10.15, Config 1.10.5 and TLS link 1.10.8 on `a68b89c6`. |
+| Identity | The finite configured provider supplies test authority. Production cryptography belongs to SELO1. |
+| Connectivity | Real Unix localhost Peer processes, and separate same-process TLS Router replacement tests. Alternative addresses and layouts have the evidence listed in R17. |
+| Compatibility | The four Runtime 0.5.0 and 0.6.1 pairs and refusals in R05. |
+| Capacity | The selected request counts, logical byte checks and joined outcomes retain their measured scope. Total deployment backing remains in R14. |
+
+Review `c7c5d15ad9e830e0d6ec71209e6f58e76ed8c42e7244634713426e1639cb2024`
+maps the independent witnesses and their ownership. The
+[required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the loss, custody, pressure and presentation witnesses in both
+profiles on the tree delivered as `a68b89c6`.
 
 ## Historical source checkpoints
 

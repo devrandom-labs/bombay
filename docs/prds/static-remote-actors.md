@@ -591,6 +591,17 @@ scope45/45. Author/independent source and counterexample reviews precede Root's
 debug/optimized execution. Current local law qualification is not full R16 or
 merged delivery; stopped candidates and all original obligations remain intact.
 
+### Current R16 evidence (2026-11-29)
+
+Merged PR #502's checked tree contains passing startup rejection and protected
+Read controls in both Linux test profiles. It also passes both independent
+withdrawal cases and same-path redeclaration with a fresh request issuer.
+The earlier early-declaration inverse retains its original-source scope.
+The remaining R16 witnesses are static grant refusal before publication and
+an old or unauthorized external action against a newer exact incarnation.
+The current redeclaration uses the same actor. See
+`acceptance-current/readiness/current-a68b89c6/receipt.json`.
+
 ## Process pressure and diagnostic qualification (2026-11-21)
 
 Current executed source6f30d7b8/731 on signed41376/Runtime0.6 passes formatting
@@ -1064,6 +1075,12 @@ existing Recorded/Scheduled cold Node cases also pass in each profile, closing
 their current-version execution gap without adding another cancellation test.
 The earlier R06/R13 source reconciliation13af559d retains the precise
 post-processing borrowed-wait cancellation and original-custody scope.
+On main `a68b89c6`, the locked native transport logs `Scheduled` before
+attempting to enqueue the request. The selected drop policy can refuse
+that push, and the Client's native Get return does not carry its outcome.
+R06 still requires an independent trace linking the actual push outcome,
+mailbox admission and application processing for the same command. See
+`acceptance-current/transport-enqueue-a68b89c6/receipt.json`.
 Formatting and strict optimized remote all-target Clippy pass, including
 warnings and both mandatory extra denies. Independent healthy reviewa132d69c
 rechecks raw outcomes, toolchain, exact source archive and both executables.
@@ -1454,6 +1471,95 @@ progress for the larger messages remain open. The temporary test input
 was restored.
 
 #### SDK capacity boundaries
+
+##### Matching updates during a held observation
+
+The deployed Counter uses SDK 1.10.15 from `aad997e2` and Tokio
+1.53.3. Behavior and Actors 0.31.0 own the existing deterministic
+behavior and templates. Address 0.3.0 owns the local lease, Communication
+0.1.7 the mailbox, Observe the local joined outcomes, and Timers 0.2.0
+actor scheduling. The selected locks have no patches. Matching remains
+the SDK Session’s routing observation. It grants no admission or actor
+authority and changes none of those neighboring contracts.
+
+The SDK currently starts a task for each matching declaration change.
+Hold one active listener’s current observation while exercising real
+local subscribers. Keep one matching subscriber present after the last
+removal. The registered listener should retain at most one additional
+reference for the pending refresh, deliver the current match, deliver
+absence after its final subscriber leaves, and retire its callback.
+A failing reference-count observation must follow successful callback
+and retirement observations on the original implementation.
+
+The single SDK owner is `zenoh/src/api/session.rs`. On the unmodified
+SDK, the regression observed the match, absence and callback retirement,
+then failed in debug with nine additional listener owners. The count
+detects the original strong references. The task bound also depends on
+the source having one spawn site in registration and no spawn in updates.
+
+Keep one Tokio watch sender with the registration and one tracked
+receiver per listener. A declaration change signals a refresh without
+keeping a separate event or listener owner. The worker reads the current
+matching status and calls back only when it differs from the last one
+observed. Serialize the initial observation before publishing the
+registration. Release the Session state lock before snapshot lookup and
+callback. Removing the registration closes the signal and the worker
+holds a strong listener reference only while refreshing. Expect no new
+public types, dependencies or configuration.
+
+The first candidate passed the ownership regression in both profiles.
+Independent review identified an idle close case: the sender must close
+before a removed listener drops its callback, because that callback can
+call `Session::close` while the task tracker still owns the worker. A
+second test in the same SDK owner observes the result of that close from
+the existing callback drop contract. It failed at the native close
+timeout with the first candidate. The revised removal explicitly closes
+the signal before dropping the callback. Both tests received an author
+review of the observed outcomes and an independent review of the failing
+cases. The revised SDK delta is production +82/-107 (net -25), tests
++121/-0, and public types +0/-0.
+
+The two cases pass in debug and optimized builds on signed SDK
+`a5857715` with its locked Tokio 1.53.1. Formatting and strict Clippy
+also pass. [SDK PR #21](https://github.com/devrandom-labs/bombay-zenoh/pull/21)
+merged as `602b5a51` at 13:01:42 UTC on November 29. The merge tree
+equals the checked preview. Required Linux CI passed the owning tests,
+archive checks, Rust 1.88 and both Miri cases. The six verified candidate
+archives match all 243 Rust source members of that preview.
+[Linux CI](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46259121245/job/141334492364)
+
+Publication, deployment adoption with Tokio 1.53.3, routing limits and
+the aggregate bound remain open.
+
+[SDK release PR #22](https://github.com/devrandom-labs/bombay-zenoh/pull/22)
+merged as `1293cf7c` at 14:11:53 UTC on November 29. Its tree
+`4415a5ae` matches the checked preview. The release selects
+`bombay-zenoh` 1.10.16 alone, with all eight support packages fixed at
+their published versions. The 16 release paths add no production Rust
+or public types. Both matching cases passed in debug and optimized
+Linux builds, alongside archive verification, Rust 1.88 and both Miri
+cases. The hosted candidate's 157 Rust files match the exact preview.
+[Required CI](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46266019398/job/141356053691)
+
+The merged release worktree was removed after its exact source, branch
+and package evidence were preserved. The
+[main verification run](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46271494233)
+on `1293cf7c` passed at 15:03:50 UTC. The main archive matches all 157
+Rust files, eight immutable packages and the checked release tree.
+Receipt `release-1.10.16/main-1293cf7c/acceptance.json`, SHA256
+`9b87e7c068e7a5012b812c259e6fb2cfcacb2af97362926340b49f2c2c5654ec`.
+The [guarded publisher](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46276531654)
+published [SDK 1.10.16](https://crates.io/crates/bombay-zenoh/1.10.16)
+on November 29 at 15:09:17 UTC. The registry and publisher archives
+match the checked main archive byte for byte. The package identifies
+`1293cf7c`, and its SHA256 is
+`080ebc8b5713195269ce207ce971243b46cf872389bddfb7cd6eb9a7f1448801`.
+Receipt `release-1.10.16/main-1293cf7c/registry/publication.json`.
+Bombay selects that published SDK in the runtime and transport-custody
+manifests and locks. Tokio 1.53.3, its feature selection and the eight
+SDK support versions stay fixed. This dependency change adds no Bombay
+production Rust or public types. Current deployment verification and
+the whole-deployment limit remain open.
 
 The locked SDK reserves a recycling pool per link using
 `transport.link.rx.buffer_size`. A receive batch can outlive the read
@@ -2549,14 +2655,18 @@ fixture blobs and scope are in
 The original debug Counter opened its listener with an oversized
 fixture certificate. An initial 64 KiB Counter limit passed the
 process tests by passing the files as inline credential values.
-The signed `04bebe16` candidate is rejected and PR #500 is held as a
-draft. In the locked SDK, inline credential values enter the native
+The signed `04bebe16` candidate was rejected. PR #500 closed on November
+29 at 14:18:43 UTC after PR #501 delivered the file-based correction.
+In the locked SDK, inline credential values enter the native
 endpoint configuration, which can appear in diagnostics. Retain the
 original successful and failing tests as scoped historical evidence.
 The candidate’s inline storage allowances do not apply to the retained
 file-based profile. Exact source and veto evidence is in
 `deployment-current/credential-inline-veto.json`, SHA256
 `9f5e705d641d40c51c95903f12a17ffdb3ccfb460f29901e194d66040f926f1b`.
+The signed source and branch are preserved with the closure receipt
+`deployment-current/credential-inline-draft-closure/receipt.json`,
+SHA256 `be569e14cef0cceb66d1174fb28401070b9ecc6cf098209cdeb8bc0e9f6c7912`.
 
 The correction keeps path-based credentials. In the existing TLS
 configuration, select a positive file-byte limit for the private key,
@@ -2835,9 +2945,67 @@ and separately charged certificate, key, trust and hint arrays. The
 counted transport and local baseline is **172,445,570 bytes** of
 requested backing on both verified targets. The row, queue and Node
 allowances above give counted partial subtotals of **172,620,786 bytes**
-on Apple Silicon and **172,620,050 bytes** on x86-64 Linux. Backend and
-allocator costs remain open. See
+on Apple Silicon and **172,620,050 bytes** on x86-64 Linux. See
 `deployment-current/bombay-native-credential-adoption/credential-descriptor-accounting.json`.
+
+The two applications' startup and cleanup, root tasks, provider futures,
+Observe storage, and one-entry native matching channel add
+**79,905 bytes** on Apple Silicon and **79,865 bytes** on x86-64 Linux.
+The matching charge covers the registered listener, ring and signal held by
+the ordinary Client. The SDK refresh worker and registration table have
+separate charges. The serving Counter declares an Export and the calling
+Counter declares one Client. The proposed SDK registers one worker and
+coalesces wakeups into one watch slot for that listener. The ring notification
+and the watch signal have separate allocations. Apply the candidate's
+first-registration measurements once after checking the released archive
+and optimized Counter allocation sites. See
+`deployment-current/client-row-layout-e66b1f23/cleanup-runtime-acceptance.json`.
+The source count is in `release-1.10.16/bombay-adoption-preflight/matching-topology.json`.
+
+The two native Sessions each admit three concurrent queries. The counted
+tables, permits, cancellation and timeout cells, keys and callback
+storage add **8,464 bytes** on Apple Silicon and **8,352 bytes** on
+x86-64 Linux. This timeout term covers cells while they own the Session
+permit. It leaves scheduler storage after that permit returns and the
+routing table and its work to their respective owners. See
+`deployment-current/client-row-layout-e66b1f23/query-owner-acceptance.json`.
+
+The established transmit pipeline adds **96,384 bytes** of batch and
+ring allocation headers and slots. Each of the four reserved pipelines
+can hold up to 284 boxed batches at 56 bytes each. Eight priorities use
+one refill and one output ring each, at 512 bytes per ring. Fragment
+and other pipeline backing have separate owners. The
+Counter's compiler metadata on Linux and optimized deallocation sites on
+Apple Silicon agree at these two allocation boundaries. See
+`deployment-current/client-row-layout-e66b1f23/transmit-batch-layout/acceptance.json`.
+
+The allowance on both hosts includes **26,368 bytes** for temporary
+arrays while draining transmit queues. One writer drains each TLS
+pipeline. It takes up to 17 batch references per priority, moves them
+to a common array and releases the priority array before the next one.
+The common array grows from 128 to 256 slots at its peak. The allowance
+counts the old and new arrays during growth and both drain lock arrays.
+Both optimized executables confirm the element sizes. See
+`deployment-current/client-row-layout-e66b1f23/transmit-drain-layout/acceptance.json`
+and its `linux/acceptance.json`.
+The native link joins its transmit task before it disables the producer.
+The disable operation owns at most eight lock guards. Its backing fits
+within the drain allowance because these two arrays have disjoint lifetimes.
+See `deployment-current/client-row-layout-e66b1f23/transmit-disable/acceptance.json`.
+
+Four pipelines add **28,288 bytes** on Apple Silicon and **27,776 bytes**
+on x86-64 Linux for their fixed producer and consumer records, shared
+status, notification holders, and per-priority records. The producer
+copies its final boxed array into one shared allocation before starting
+the consumer. That construction peak fits within the allowance for the
+same pipeline's live records plus drain. See
+`deployment-current/client-row-layout-e66b1f23/transmit-stage-layout/acceptance.json`.
+
+The counted partial subtotal is **172,860,195 bytes** on Apple Silicon
+and **172,858,795 bytes** on x86-64 Linux. PR #502 changed tests and
+records only, preserving the production sources and lock used to count
+these allocations. The figures apply to the selected Counter profile.
+The candidate SDK matching allocations remain pending adoption.
 
 Assignment storage stays separate. The counted normal-shape input,
 decode and collection backing totals 3,691,536 bytes. The wider list
@@ -2850,6 +3018,14 @@ TLS control and decoded state, runtime storage, transferred values,
 allocator and operating-system costs. The capacity and refusal witnesses
 below retain separate source and verification records. See
 `deployment-current/counter-counted-memory-009ff54c.json`.
+
+The ordinary Counter Query and its Reply use the configured zero-wait
+drop policy. On this path the fragment writer clears its live slice
+references on normal return and before an early drop after a fragment.
+The emptied descriptor array can retain its storage. A finite refill
+wait in other traffic can return `TransportClosed` before the clear, so
+control traffic needs a separate ownership proof. See
+`deployment-current/client-row-layout-e66b1f23/transmit-fragment-ownership/acceptance.json`.
 
 ###### Capacity witnesses
 
@@ -2961,7 +3137,24 @@ The full local check on `2f2016bc` passed the optimized workspace,
 including both pressure parents. Strict Clippy rejected the implicit
 remaining `Poll` variant in the new test. Naming `Poll::Ready` explicitly
 keeps the same value, the same branch and all observations. The corrected
-source has its own check result.
+source passed all 28 local checks.
+
+[PR #502](https://github.com/devrandom-labs/bombay/pull/502) merged
+as `a68b89c6` on November 29 at 11:26:46 UTC. The actual merge tree
+`78dd57e9` matches the reviewed source. All eight hosted checks passed.
+The Linux optimized workspace and coverage each passed 1,075 tests
+with seven controlled child registrations. Both Counter pressure
+parents passed in debug and optimized builds. The delivery is
+recorded in `native-final/merge/delivery.json`, SHA256
+`73662adec51877d48a8d0c7c59a7ea392246866b5b6beb6e4641801f3cbd1bf3`.
+The post-merge Linux run on exact main passed the flake, both Counter
+pressure parents in both profiles, and the same 1,075 named cases per
+workspace and coverage profile. All four coverage floors passed. The
+Driver and Observe campaigns kept their existing scope. See
+`native-final/main-a68b89c6/acceptance.json`, SHA256
+`76f1f8a6ae123c9a7339bbb4d5da85c9f984419e450ffd20d0ae591d03eec090`.
+[Passing main CI](https://github.com/devrandom-labs/bombay/actions/runs/46257276472)
+The complete deployment limit remains open.
 
 ###### Native Get and Export admission at the deployed limit
 
