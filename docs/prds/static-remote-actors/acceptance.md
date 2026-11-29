@@ -8,6 +8,7 @@ R08 is satisfied for the [selected current-permission laws](#r08-current-permiss
 R09 is satisfied for the [bounded verification profiles](#r09-verification-capacity-and-delegation).
 R10's selected semantic witness is locally satisfied by the
 [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
+R13 is satisfied for the [selected delivery and custody outcomes](#r13-delivery-uncertainty-and-original-custody).
 R15 is satisfied for the [approved request ordering rules](#r15-request-ordering-and-reconnect).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
@@ -182,6 +183,36 @@ The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/ac
 passes the live capacity and both delegation cases in both profiles on
 the tree delivered as `a68b89c6`. This satisfies R09 for the declared
 finite providers and refusal policies.
+
+## R13 delivery uncertainty and original custody
+
+Configured incompatibility retains the exact caller User and leaves the
+native request `Unattempted`. At entry to the native Get the Client marks
+its attempt `Uncertain` and changes it only on an acquired native return.
+A successful Get does not establish remote mailbox admission. The
+receiving Export records its own admission and processing separately.
+
+In the real process loss case the native Counter processes Increment and
+an independent Read observes 1. The receiver withholds publication and
+joins cleanup. The ordinary caller reports `Uncertain(Increment)` and
+exits 2. The original timeout-to-Complete inverse instead exited 0
+and failed the process assertion in debug and optimized builds. The
+original restored caller passes.
+
+The recorded and scheduled cold Node cases cancel a borrowed wait after
+the first real Read has been admitted and processed, while its reply
+protection is still pending. A separate request completes. Resuming the
+same owner yields the first request's original admission, User and wire
+result. The Client and Export custody tests compare original allocations,
+native errors and reply ownership. A preserved original grants no
+authorization to resend an operation with uncertain delivery.
+
+Review `13af559d4ba69d49e36418066ccaeb1ea773f7b82d34858791fc38dc8e326f62`
+identifies each source and original adverse result. The
+[required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the configured refusal, both cold Node cases, the native custody
+checks and the process loss case in both profiles on the tree delivered
+as `a68b89c6`. This satisfies R13 for the declared request/reply path.
 
 ## R15 request ordering and reconnect
 
