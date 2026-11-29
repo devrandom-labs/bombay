@@ -12,6 +12,7 @@ R13 is satisfied for the [selected delivery and custody outcomes](#r13-delivery-
 R15 is satisfied for the [approved request ordering rules](#r15-request-ordering-and-reconnect).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
+R21 is satisfied for [configured export availability and isolation](#r21-configured-availability-and-deployment-isolation).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
 failures and passing runs keep their original source scope.
@@ -305,6 +306,33 @@ TLS protects each connection. A router that terminates a TLS hop can
 read the relayed application content. The finite provider's proof
 does not encrypt the content end to end. Gateway authority and
 production identity remain separate requirements.
+
+## R21 configured availability and deployment isolation
+
+Configured TLS endpoints supply the route. Multicast discovery, gossip,
+automatic resolution and recovery caches are omitted. The authenticated
+configured binding defines the deployment, exact runtime and actor, and
+protocol. Availability for that binding is established by committed startup,
+certified target, actual declaration and an admitted protected command.
+The exact withdrawal and retirement outcomes close that observation.
+Native matching supplies route visibility only.
+
+The startup pair proves failed initialization leaves no ready export and
+committed initialization serves a protected Read. The C-08 Router recovery
+case uses the same bound live actor before and after replacement. The
+current compatible request resumes, and the original declaration and
+withdrawal outcomes are retained through cleanup.
+
+Two running deployments use the same stable names and key. Each accepts its
+own authenticated request and refuses an independently authenticated request
+for the other deployment. Both independent native counts are 1. Omitting the
+local placement comparison produced 2 at both receivers in both profiles.
+The exact restored test passes, as recorded in the original review
+`5a1a231c1301d76b586abe50447c2d5a8a6a23761b2075d1a2083532860b963c`.
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the isolation, startup and Router recovery cases in both profiles
+on the tree delivered as `a68b89c6`. This satisfies R21 for configured
+static hosting. Dynamic discovery and recovery history remain deferred.
 
 ## Historical source checkpoints
 
