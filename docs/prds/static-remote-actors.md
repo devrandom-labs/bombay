@@ -2939,8 +2939,14 @@ Observe storage, and one-entry native matching channel add
 **79,905 bytes** on Apple Silicon and **79,865 bytes** on x86-64 Linux.
 The matching charge covers the registered listener, ring and signal held by
 the ordinary Client. The SDK refresh worker and registration table have
-separate charges. See
+separate charges. The serving Counter declares an Export and the calling
+Counter declares one Client. The proposed SDK registers one worker and
+coalesces wakeups into one watch slot for that listener. The ring notification
+and the watch signal have separate allocations. Apply the candidate's
+first-registration measurements once after checking the released archive
+and optimized Counter allocation sites. See
 `deployment-current/client-row-layout-e66b1f23/cleanup-runtime-acceptance.json`.
+The source count is in `release-1.10.16/bombay-adoption-preflight/matching-topology.json`.
 
 The two native Sessions each admit three concurrent queries. The counted
 tables, permits, cancellation and timeout cells, keys and callback
