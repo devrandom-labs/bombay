@@ -3005,6 +3005,14 @@ allocator and operating-system costs. The capacity and refusal witnesses
 below retain separate source and verification records. See
 `deployment-current/counter-counted-memory-009ff54c.json`.
 
+The ordinary Counter Query and its Reply use the configured zero-wait
+drop policy. On this path the fragment writer clears its live slice
+references on normal return and before an early drop after a fragment.
+The emptied descriptor array can retain its storage. A finite refill
+wait in other traffic can return `TransportClosed` before the clear, so
+control traffic needs a separate ownership proof. See
+`deployment-current/client-row-layout-e66b1f23/transmit-fragment-ownership/acceptance.json`.
+
 ###### Capacity witnesses
 
 The Client capacity regression uses the existing `limits.rs` owner and
