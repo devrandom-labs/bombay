@@ -37,6 +37,7 @@ duration in seconds. The directory supplies
 `caller-certificate.pem` and `caller-private-key.pem`. The server listens;
 the customer connects. Use credentials issued for the configured DNS name.
 The assignment socket requires a Unix host.
+Bombay accepts up to 64 KiB per credential file, including the PEM framing.
 Each role supplies a 256 KiB session limit for established unicast receive
 buffers, including buffers still held after a link closes. Each role also
 supplies two TLS connection slots. A connection keeps its slot from setup

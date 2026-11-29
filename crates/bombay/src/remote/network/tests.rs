@@ -227,6 +227,10 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
         }
         let tls = config.transport().link().tls();
         assert_eq!(
+            tls.max_credential_file_bytes().map(NonZeroU32::get),
+            Some(65_536)
+        );
+        assert_eq!(
             config.transport().link().protocols().as_deref(),
             Some(["tls".to_owned()].as_slice())
         );
