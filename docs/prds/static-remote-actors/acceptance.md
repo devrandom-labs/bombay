@@ -13,6 +13,7 @@ R15 is satisfied for the [approved request ordering rules](#r15-request-ordering
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
 R21 is satisfied for [configured export availability and isolation](#r21-configured-availability-and-deployment-isolation).
+R25 is satisfied for [bounded post-join inspection](#r25-bounded-post-join-inspection).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
 failures and passing runs keep their original source scope.
@@ -333,6 +334,41 @@ The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/ac
 passes the isolation, startup and Router recovery cases in both profiles
 on the tree delivered as `a68b89c6`. This satisfies R21 for configured
 static hosting. Dynamic discovery and recovery history remain deferred.
+
+## R25 bounded post-join inspection
+
+The selected diagnostic route inspects the original request and its
+configured authority after joining the Node. Client pressure, provider
+unavailability, missing completion and cleanup have distinct typed
+outcomes. The Counter retains at most four request rows and one retained
+response per operation. Presentation uses the operation, sequence and
+configured authority scope. Private payload and proof bytes remain with
+their owners. The record is available while those owners live. After
+disposal the record is unavailable and the operation remains uncertain
+unless an independent result establishes its outcome.
+
+The process loss case observes processed Increment and caller uncertainty.
+The independently tested Client handoff retains the exact original request,
+protection and acquired native outcome for inspection. The loss parent
+does not itself consume the caller's request row. The permission diagnostic
+test presents a separate refused command after actual join. An empty writer
+returns `WriteZero`. The full writer presents the bounded fields and the
+test observes the same original cause, bytes and authority afterward.
+Presentation takes place after retirement is acquired.
+
+| Supported fact | Verified scope |
+| --- | --- |
+| Runtime and transport | Runtime 0.6.1, Engine 0.4.0, Behavior and Actors 0.31.0, SDK 1.10.15, Config 1.10.5 and TLS link 1.10.8 on `a68b89c6`. |
+| Identity | The finite configured provider supplies test authority. Production cryptography belongs to SELO1. |
+| Connectivity | Real Unix localhost Peer processes, and separate same-process TLS Router replacement tests. Alternative addresses and layouts have the evidence listed in R17. |
+| Compatibility | The four Runtime 0.5.0 and 0.6.1 pairs and refusals in R05. |
+| Capacity | The selected request counts, logical byte checks and joined outcomes retain their measured scope. Total deployment backing remains in R14. |
+
+Review `c7c5d15ad9e830e0d6ec71209e6f58e76ed8c42e7244634713426e1639cb2024`
+maps the independent witnesses and their ownership. The
+[required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the loss, custody, pressure and presentation witnesses in both
+profiles on the tree delivered as `a68b89c6`.
 
 ## Historical source checkpoints
 
