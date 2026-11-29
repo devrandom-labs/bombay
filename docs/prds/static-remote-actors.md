@@ -2903,6 +2903,36 @@ Locked archive, source and CI evidence is in
 `deployment-current/setup-accounting-009ff54c.json`, SHA256
 `3ca59f3fdf001ff5b848d9c10974418422190655ff623c372d69ed07e3bf264f`.
 
+###### Native Get and Export admission at the deployed limit
+
+Use the existing Export test owner and the locked SDK 1.10.15 callback,
+query reservation and matching APIs on `e66b1f23`. Reuse the TLS fixture
+credentials and set the Counter's three native Get, three Export query
+and three queue limits with its existing transport settings. Acquire one
+actual Export query and leave two waiting in its callback queue. The
+caller's next Get must report `NoPermits`. With those originals still
+owned, a separate request from the receiving Session can reach the same
+Export without borrowing a slot from the saturated caller. Observe its
+native EOF and the Export's typed capacity refusal before releasing
+accepted originals. Increase each limit by one in a separate inverse.
+The native increase must fail the typed Get refusal. The Export increase
+must accept an extra queued original and fail the early EOF assertion. Verify the retained payloads, charges,
+declaration withdrawal and Session closure. The test does not run the
+Counter actor, the ordinary Client or the full process witness. No
+production, API, dependency or new-path change is planned.
+
+The exact test passed in debug and optimized builds. The Network inverse
+allowed the fourth Get and failed the typed `NoPermits` assertion. The
+Export inverse admitted the excess Query and failed the early EOF
+assertion after cleanup. Both controls ran in debug. The exact owners
+were restored and both saved healthy executables passed again. Three
+accepted Query originals, one diagnostic, all three Export permits
+returned, native EOF, withdrawal and both Session closures were acquired.
+Two source reviews accepted the test. The delta is +193/-3 tests, with
+zero production and public type changes. Receipt
+`deployment-current/tls-query-capacity-e66b1f23/acceptance.json`,
+SHA256 `e48eac4709b0b978c2eceb40e2ae5f886b8072288e1b861e225272a2e107f5a3`.
+
 #### Registered capacity after normal close
 
 The existing TLS Router test uses a one-session limit. Exercise the selected

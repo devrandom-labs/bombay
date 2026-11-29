@@ -3,7 +3,7 @@ use super::query::Exports;
 use super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
-use crate::remote::json;
+use crate::remote::{Network, json};
 use crate::{
     ActorFailureAssessment, Application, ApplicationHandle, Completion, MailAddr, MailboxCapacity,
     RetirementAssessment, TrySendError,
@@ -17,14 +17,15 @@ use futures_util::FutureExt;
 use futures_util::future::{Either, OptionFuture};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::Wake;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::runtime::Builder;
-use tokio::sync::{mpsc as query_ingress, oneshot};
+use tokio::sync::{TryAcquireError, mpsc as query_ingress, oneshot};
+use tokio::task::yield_now;
 use tokio::time::timeout;
 use zenoh::Session;
 use zenoh::bytes::ZBytes;
@@ -1882,4 +1883,193 @@ queued_queries: maximum, retained_queries: maximum,
         assert_eq!(tail.len(), 1);
         assert!(tail[0].is_none());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_get_and_export_refuse_beyond_three_retained_queries() {
+    timeout(Duration::from_secs(10), retained_tls_queries())
+        .await
+        .expect("the TLS exchange and cleanup finish before the native deadline");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one TLS exchange retains all acquired queries and both classified excess attempts through exact cleanup"
+)]
+async fn retained_tls_queries() {
+    const PATH: &str = "bombay/counter/retained-queries";
+    let maximum = NonZeroUsize::new(3).unwrap();
+    let network = |address: &str, role: &EndpointRole| Network {
+        max_retained_queries: maximum,
+        max_sessions: NonZeroUsize::new(2).unwrap(),
+        max_pending_links: NonZeroUsize::new(2).unwrap(),
+        max_tls_connections: NonZeroUsize::new(2).unwrap(),
+        batch_bytes: NonZeroU16::new(4_096).unwrap(),
+        receive_buffer_bytes: NonZeroU32::new(256 * 1_024).unwrap(),
+        reassembly_bytes: NonZeroUsize::new(32_768).unwrap(),
+        ..configuration(address, role)
+    };
+    let receiver = zenoh::open(
+        network("tls/localhost:0", &EndpointRole::Receiver)
+            .to_configuration()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let [locator]: [_; 1] = receiver.info().locators().await.try_into().unwrap();
+    let receiver_id = receiver.zid();
+    let address = format!("tls/{}", locator.address().as_str());
+    let caller = zenoh::open(
+        network(&address, &EndpointRole::Caller)
+            .to_configuration()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut export = Export::new(
+        PATH,
+        ExportLimits {
+            queued_queries: maximum,
+            retained_queries: maximum,
+            retained_requests: maximum,
+            diagnostics: maximum,
+            refusals: RefusalRetention::Discharge,
+        },
+        limits(),
+        |bytes: &[u8]| serde_json::from_slice::<u8>(bytes),
+        submission(
+            |_: u8| Ok(|| CounterMessage::Increment),
+            |(): &(), _: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
+                Err::<Box<[u8]>, _>("no actor submission is served by this test")
+            },
+        ),
+        async |_: &[u8], _: &[u8]| Err::<(), _>("this test stops before verification"),
+        async |_: &[u8], (): &()| Err::<Box<[u8]>, _>("this test stops before protection"),
+        |(): &(), (): &()| true,
+        |(): &(), _: &str, _: MailAddr| Err::<(), _>("this test never admits actor work"),
+        |(): &(), _: &str, _: MailAddr| Err::<(), _>("this test never admits replies"),
+    );
+    let declared = <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(
+        &mut export,
+        &receiver,
+    )
+    .await;
+    let querier = caller
+        .declare_querier(PATH)
+        .allowed_destination(Locality::Remote)
+        .timeout(Duration::from_secs(60))
+        .consolidation(ConsolidationMode::None)
+        .await
+        .unwrap();
+    let matching = querier.matching_listener().await.unwrap();
+    while !querier.matching_status().await.unwrap().matching() {
+        matching.recv_async().await.unwrap();
+    }
+
+    let (incoming, issuer) = export
+        .active
+        .as_mut()
+        .expect("the actual Export owns its queue");
+    let slots = issuer.upgrade().expect("the callback owns admission");
+    let mut replies = Vec::new();
+    for marker in b'1'..=b'3' {
+        replies.push(querier.get().payload(vec![marker]).await.unwrap());
+    }
+    let active = incoming
+        .recv()
+        .await
+        .expect("the first native query arrived");
+    while incoming.len() < 2 {
+        yield_now().await;
+    }
+    let full = (incoming.len(), slots.available_permits());
+    let native_excess = querier.get().payload(vec![b'4']).await;
+
+    // The receiving Session has its own native Get budget. This local
+    // delivery visits exactly the same Export callback as the TLS Gets.
+    let export_excess = receiver
+        .get(PATH)
+        .allowed_destination(Locality::SessionLocal)
+        .timeout(Duration::from_secs(60))
+        .payload(vec![b'5'])
+        .await
+        .unwrap();
+    let excess_end = tokio::select! {
+        biased;
+        tail = export_excess.recv_async() => Some(tail),
+        () = async {
+            while incoming.len() == 2 {
+                yield_now().await;
+            }
+        } => None,
+    };
+    let at_refusal = (incoming.len(), slots.available_permits());
+    let refusal_count = export.ingress.lock().unwrap().len();
+
+    let mut originals = vec![active];
+    while let Ok(queued) = incoming.try_recv() {
+        originals.push(queued);
+    }
+    let mut markers = originals
+        .iter()
+        .map(|(query, _)| query.payload().unwrap().to_bytes().into_owned())
+        .collect::<Vec<_>>();
+    markers.sort_unstable();
+    drop(originals);
+    let released = slots.available_permits();
+    drop(slots);
+    let tails = {
+        let mut tails = Vec::new();
+        for original in replies {
+            tails.push(original.recv_async().await);
+        }
+        tails
+    };
+    let peer_ids = caller
+        .info()
+        .transports()
+        .await
+        .map(|peer| *peer.zid())
+        .collect::<Vec<_>>();
+    let matching_closed = matching.undeclare().await;
+    let querier_closed = querier.undeclare().await;
+    <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::withdraw(&mut export).await;
+    let caller_closed = caller.close().await;
+    let receiver_closed = receiver.close().await;
+    let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
+
+    assert!(declared.is_ok() && matches!(startup, Some(Ok(()))));
+    assert!(matches!(withdrawal, Some(Ok(()))));
+    assert!(
+        matching_closed.is_ok()
+            && querier_closed.is_ok()
+            && caller_closed.is_ok()
+            && receiver_closed.is_ok()
+    );
+    assert_eq!(peer_ids, [receiver_id]);
+    assert_eq!(
+        native_excess
+            .as_ref()
+            .err()
+            .and_then(|cause| cause.downcast_ref::<TryAcquireError>()),
+        Some(&TryAcquireError::NoPermits)
+    );
+    assert!(
+        matches!(excess_end, Some(Err(_))),
+        "the Export must refuse the next query before releasing any accepted original"
+    );
+    assert_eq!(full, (2, 0));
+    assert_eq!(at_refusal, (2, 0));
+    assert_eq!(refusal_count, 1);
+    assert!(matches!(
+        diagnostics.as_slice(),
+        [ExportError::IngressCapacity {
+            cause: TryAcquireError::NoPermits
+        }]
+    ));
+    assert_eq!(markers, [b"1".to_vec(), b"2".to_vec(), b"3".to_vec()]);
+    assert_eq!(released, 3);
+    assert_eq!(tails.len(), 3);
+    assert!(tails.iter().all(Result::is_err));
+    assert!(rows.is_empty());
 }
