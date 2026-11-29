@@ -2836,6 +2836,40 @@ witness still needs to run. See
 
 ###### Capacity witnesses
 
+The Client capacity regression uses the existing `limits.rs` owner and
+its ordinary `Exports::serve` path. On `e66b1f23` the locked Behavior and
+Actors are 0.31.0, Address 0.3.0, Communication 0.1.7, Timers 0.2.0, local
+Observe, Tokio 1.53.3 and SDK 1.10.15, with no overrides. The blocked
+sender uses the original Communication lane. The Client owns source
+closure and request/reply rows. The SDK owns the native Query and its
+separate timeout reservation. Add the four-row, one-reply case with
+1,024 actual source slots. While the first reply remains in verification,
+check that an unacquired capacity waiter sees closure, that a sender
+already holding admission can publish while slots are free, and that a
+new send returns its exact original. Then read the entire accepted FIFO
+prefix and joined results. Removing the quota close must expose available
+capacity and admit the new send before retirement can mask either fact.
+The initial debug test assumed closure would revoke the acquired sender.
+It failed in all three count cases. A focused replay read `Ready(Ok(()))`.
+That outcome matches Communication 0.1.7 and Bombay's existing installed
+shutdown custody test. Both the rejected test source and raw logs are
+retained in `deployment-current/client-capacity-e66b1f23`. This is a
+SessionLocal Client test. The public TLS process and the
+separate native Get and Export capacity witnesses retain their own scope.
+The SDK timeout task can retain a native reservation after FINAL, so an
+independent native test must observe that reservation through its release.
+Production code, types, locks and paths added are zero.
+
+The six focused cases pass in debug and optimized builds. The full
+case partitions 1,026 originals into four retained rows, 1,021 unread
+originals in order and one exact post-close refusal. Removing the quota
+close failed at the observed available capacity in both profiles. The
+production owner was restored byte for byte and both original executables
+passed the exact case again. Two reviews accepted the test. Production
+and public types remain unchanged. The test delta is +106/-18, net +88.
+Receipt `deployment-current/client-capacity-e66b1f23/acceptance.json`,
+SHA256 `1b51b07fb62243a1aff08fcfbd6ce1eb8d9ad06422fbcb002b1e43d32b37aca2`.
+
 The two current process tests passed with a held reply and queued work,
 and with a full actor mailbox and original input recovery. They provide
 the existing test owners for the combined witness. Their smaller
@@ -2856,8 +2890,9 @@ The combined witness must keep a blocked original and an unread reply
 observable together at those settings, verify the typed first refusal,
 and join cleanup. Observe the blocked sender before the fourth row is
 acquired. The fourth acquisition closes the source synchronously. A
-sender still waiting at that cut must return its original when polled
-after closure. Verify each native capacity at its reachable boundary
+sender still waiting to acquire admission returns its original. An
+already acquired sender can publish into a freed slot and its original
+then belongs to the same bounded unread prefix. Verify each native capacity at its reachable boundary
 without assuming one serialized Client can fill all three native slots.
 The existing process witness holds a reply before publication with two
 Client rows. The existing Client custody test captures an unread reply,

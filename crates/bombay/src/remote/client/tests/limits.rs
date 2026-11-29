@@ -8,6 +8,7 @@ use crate::remote::{
 };
 use crate::{MailAddr, SendError};
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
+use communication::Capacity;
 use futures_util::FutureExt;
 use futures_util::future::Either;
 use std::cell::{Cell, RefCell};
@@ -61,23 +62,30 @@ use requester::Scope;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_active_request_keeps_two_source_rows_and_three_native_responses() {
-    tokio::time::timeout(Duration::from_secs(10), retain_requests(2, 3))
+    tokio::time::timeout(Duration::from_secs(10), retain_requests(2, 3, 4))
         .await
         .expect("the complete actual native count trace joins before query expiry");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_active_request_keeps_four_source_rows_and_two_native_responses() {
-    tokio::time::timeout(Duration::from_secs(10), retain_requests(4, 2))
+    tokio::time::timeout(Duration::from_secs(10), retain_requests(4, 2, 8))
         .await
         .expect("the complete actual native count trace joins before query expiry");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_client_preserves_the_acquired_sender_and_refuses_the_next_original() {
+    tokio::time::timeout(Duration::from_secs(10), retain_requests(4, 1, 1_024))
+        .await
+        .expect("the full Client and its native reply trace join");
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "one finite native trace acquires cleanup, all original rows and replies before independent count oracles"
 )]
-async fn retain_requests(retained: usize, responses: usize) {
+async fn retain_requests(retained: usize, responses: usize, source_slots: usize) {
     let mut configuration = Config::default();
     configuration
         .set_mode(Some(WhatAmI::Peer))
@@ -119,7 +127,7 @@ async fn retain_requests(retained: usize, responses: usize) {
         .await
         .expect("the actual native receiving Queryable opens");
     let scope = ApplicationScope::new().client_capacity(
-        MailboxCapacity::new(retained + 1).expect("all original inputs fit before serving"),
+        MailboxCapacity::new(source_slots).expect("the exact source ring size fits"),
     );
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
@@ -134,8 +142,8 @@ async fn retain_requests(retained: usize, responses: usize) {
         .map(|_| RefCell::new(Vec::<(Scope, ProtectedMessage)>::new()))
         .collect::<Vec<_>>();
     let mut originals = Vec::new();
-    let mut admitted = Vec::new();
-    for sequence in 0..=retained {
+    let mut messages = Vec::new();
+    for sequence in 0..=source_slots + 1 {
         let mut claims = metadata(ProviderProfile::Recorded, "caller".into(), runtime.clone());
         claims.actor_generation = target_address.0;
         claims.request_sequence = u64::try_from(sequence).expect("the finite source sequence fits");
@@ -147,8 +155,26 @@ async fn retain_requests(retained: usize, responses: usize) {
         .expect("the actual declared read input encodes")
         .into_boxed_slice();
         originals.push((original.as_ptr(), original.to_vec()));
-        admitted.push(target.send(&source.recipient(), original).await);
+        messages.push(original);
     }
+    let later = messages
+        .pop()
+        .expect("the original first offered after closure");
+    let waiting = messages
+        .pop()
+        .expect("the original waiting for an open ring");
+    let destination = source.recipient();
+    let source_endpoint = destination.clone().interpret(&mut ExtractLocalEndpoint);
+    let mut admitted = Vec::new();
+    for original in messages {
+        admitted.push(target.send(&destination, original).await);
+    }
+    let mut sender = pin!(unconstrained(target.send(&destination, waiting)));
+    let initial_send = poll_fn(|context| Poll::Ready(sender.as_mut().poll(context))).await;
+    let sender_waited = initial_send.is_pending();
+    let mut readiness = pin!(source_endpoint.wait_for_capacity());
+    let initially_available =
+        poll_fn(|context| Poll::Ready(readiness.as_mut().poll(context))).await;
 
     let selected = RefCell::new(Vec::new());
     let protecting = Cell::new(0usize);
@@ -159,6 +185,9 @@ async fn retain_requests(retained: usize, responses: usize) {
     let (release, released) = oneshot::channel();
     let released = released.shared();
     let (publication, joined) = oneshot::channel();
+    let (verifying, verification) = oneshot::channel();
+    let (resume_reply, reply_released) = oneshot::channel();
+    let reply_gate = RefCell::new(Some((verifying, reply_released)));
     let mut client = Client::new(
         source,
         key,
@@ -208,14 +237,21 @@ async fn retain_requests(retained: usize, responses: usize) {
                 serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
             let position = usize::try_from(response.bombay.request_sequence)
                 .map_err(|_| VerificationError::Invalid)?;
-            recorded::verify(
+            let receipt = recorded::verify(
                 &ProtectedMessage {
                     protected: bytes.into(),
                     proof: proof.into(),
                 },
                 &registries[position],
             )
-            .await
+            .await?;
+            let held = reply_gate.borrow_mut().take();
+            if let Some((verifying, released)) = held {
+                let _verification =
+                    verifying.send(recorded::projection(&receipt).0.bombay.request_sequence);
+                released.await.map_err(VerificationError::Unavailable)?;
+            }
+            Ok::<_, VerificationError>(receipt)
         },
         |_: &recorded::Receipt, _: &[u8], _: &User<MailAddr, Box<[u8]>>| {
             decoding_calls.set(decoding_calls.get() + 1);
@@ -276,6 +312,9 @@ async fn retain_requests(retained: usize, responses: usize) {
             Poll::Pending => {
                 let native = async {
                     let mut received = Vec::new();
+                    let mut first_reply_gate = Some((verification, resume_reply, later));
+                    let mut held_reply = None;
+                    let mut pending_send = initial_send;
                     // This is the actual observed acquisition count, not expected N.
                     // It keeps an N/R substitution finite; final expectations stay N.
                     for _ in 0..initially_selected.len() {
@@ -334,6 +373,31 @@ async fn retain_requests(retained: usize, responses: usize) {
                                     .attachment(response_proof.to_vec())
                                     .await,
                             );
+                            if let Some((verification, resume_reply, later)) =
+                                first_reply_gate.take()
+                            {
+                                let sequence = verification.await;
+                                // These observations precede both reply completion
+                                // and joined retirement.
+                                let available = poll_fn(|context| {
+                                    Poll::Ready(readiness.as_mut().poll(context))
+                                })
+                                .await;
+                                if pending_send.is_pending() {
+                                    pending_send = poll_fn(|context| {
+                                        Poll::Ready(sender.as_mut().poll(context))
+                                    })
+                                    .await;
+                                }
+                                let mut late_sender =
+                                    pin!(unconstrained(target.send(&destination, later)));
+                                let late_send = poll_fn(|context| {
+                                    Poll::Ready(late_sender.as_mut().poll(context))
+                                })
+                                .await;
+                                held_reply =
+                                    Some((sequence, resume_reply.send(()), available, late_send));
+                            }
                         }
                         drop(query); // Actual FINAL, not a predicted timeout.
                         received.push((position, raw, proof, bytes, response_proof, published));
@@ -341,14 +405,14 @@ async fn retain_requests(retained: usize, responses: usize) {
                     // Last reply-policy completion is not assumed here. Actual
                     // retirement must acquire remaining native originals and EOF.
                     let joined = publication.send(());
-                    (received, joined)
+                    (received, joined, held_reply, pending_send)
                 };
                 let ((), received) = tokio::join!(serving.as_mut(), native);
                 received
             }
             Poll::Ready(()) => {
                 let joined = publication.send(());
-                (Vec::new(), joined)
+                (Vec::new(), joined, None, initial_send)
             }
         };
         (
@@ -415,7 +479,7 @@ async fn retain_requests(retained: usize, responses: usize) {
         }
         prefix_eof = Some(());
     }
-    let (received, joined_publication) = received;
+    let (received, joined_publication, held_reply, pending_send) = received;
     let last_query = received.last().map(|native| native.0);
     let protection_calls = protection_calls.borrow();
 
@@ -426,6 +490,29 @@ async fn retain_requests(retained: usize, responses: usize) {
         matches!(joined, Some(Ok(()))) && joined_publication.is_ok() && release_receipt.is_ok()
     );
     assert!(first_poll.is_pending());
+    assert!(
+        sender_waited,
+        "the original sender first waits on the full source"
+    );
+    assert!(initially_available.is_pending());
+    let Some((Ok(sequence), Ok(()), available, late_send)) = held_reply else {
+        panic!("the first actual reply stays in verification until the source observations");
+    };
+    assert_eq!(
+        Some(usize::try_from(sequence).unwrap()),
+        received.first().map(|native| native.0)
+    );
+    assert!(
+        matches!(available, Poll::Ready(Capacity::Closed)),
+        "the quota must close new admission before joined retirement, observed {available:?}"
+    );
+    assert!(matches!(pending_send, Poll::Ready(Ok(()))));
+    let Poll::Ready(Err(refused)) = late_send else {
+        panic!("the quota must return a new delivery's exact original, observed {late_send:?}");
+    };
+    let refused = refused.into_message();
+    assert_eq!(refused.as_ptr(), originals[source_slots + 1].0);
+    assert_eq!(refused.as_ref(), originals[source_slots + 1].1.as_slice());
     assert_eq!(source.address(), source_address);
     assert_eq!(initially_selected.len(), retained);
     assert_eq!(
@@ -434,12 +521,13 @@ async fn retain_requests(retained: usize, responses: usize) {
     );
     assert_eq!(rows.len(), retained);
     assert!(source_eof.is_none() && prefix_eof.is_some());
-    let [remaining]: [_; 1] = prefix
-        .try_into()
-        .unwrap_or_else(|_| panic!("only the one accepted input beyond N remains unread"));
-    assert_eq!(remaining.from, target_address);
-    assert_eq!(remaining.message.as_ptr(), originals[retained].0);
-    assert_eq!(remaining.message.as_ref(), originals[retained].1.as_slice());
+    let expected_prefix = &originals[retained..=source_slots];
+    assert_eq!(prefix.len(), expected_prefix.len());
+    for (remaining, (address, bytes)) in prefix.iter().zip(expected_prefix) {
+        assert_eq!(remaining.from, target_address);
+        assert_eq!(remaining.message.as_ptr(), *address);
+        assert_eq!(remaining.message.as_ref(), bytes.as_slice());
+    }
     assert_eq!(received.len(), retained);
     assert_eq!(protection_calls.len(), retained);
     assert_eq!(protecting.get(), 0);
