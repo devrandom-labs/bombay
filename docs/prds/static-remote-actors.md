@@ -2663,11 +2663,12 @@ Zenoh workspace files against Bombay's registry archives. Keep Tokio
 1.53.3 and WebPKI 0.103.16 in both locks, and rustix 1.1.6 in the
 workspace lock.
 The SDK's tests use 1.53.1, 1.1.5 and 0.103.15 respectively. The examined
-certificate parsing sources match across the WebPKI versions. The
-application boundary still needs to run with Bombay's lock. See
+certificate parsing sources match across the WebPKI versions. At that
+checkpoint, the application boundary still needed proof against
+Bombay's lock. See
 `deployment-current/credential-release-continuity-0ee252af.json`.
 
-For that candidate with the 65,536-byte cap selected, the one listener
+With the delivered 65,536-byte cap, the one listener
 and two outgoing slots can request up to **851,968 bytes** for decoded
 credential vectors, trust-anchor copies and the listener's root-name hints.
 The PEM decoder allocates from the encoded body length and consumes its
@@ -2675,9 +2676,9 @@ framing once. It retains keys from only one of the serial format passes.
 Trust anchors copy fields from the decoded roots, and the listener also
 copies the root names with their framing. The parser's separate line and
 body scratch vectors request up to **786,432 bytes** across the same three
-owners. These allowances are conditional on adoption, in addition to the
-bound for raw reads. Parser labels and errors, collection descriptors,
-signing-key internals and verification work remain separate. See
+owners. These allowances add to the bound for raw reads. Parser labels,
+errors and collections have separate charges. Signing-key internals
+and verification work remain open. See
 `deployment-current/tls-credential-parsed-accounting-0ee252af.json`.
 
 The existing Counter process test reaches a real listener at the limit
@@ -2704,7 +2705,17 @@ versions and checksums in each lock were updated. The native mapping
 was applied separately from the lock update in the same worktree.
 Both patches passed Git's applicability and whitespace checks on
 `009ff54c`. The focused Runtime and Counter compiled against the
-locked registry graph. Full workspace and hosted gates remain open.
+locked registry graph.
+
+The credential cap and SDK pins merged as `e66b1f23` on November 29.
+The reviewed tree passed all 28 local and eight hosted checks. Linux
+workspace and coverage each reported 1,073 passing cases across 123
+harnesses. The separate Counter confirmed the limit in both profiles.
+Driver ran 2,048 fuzz inputs and Observe ran four sets of 1,024. Linux
+coverage is supported by the check log. Miri was skipped.
+[PR #501](https://github.com/devrandom-labs/bombay/pull/501) ·
+[Hosted CI](https://github.com/devrandom-labs/bombay/actions/runs/46215954766)
+
 See `deployment-current/bombay-credential-mapping-prepared.json`,
 `deployment-current/bombay-credential-graph-preflight/acceptance.json`,
 and `deployment-current/bombay-credential-locked-adoption-prepared/acceptance.json`.
@@ -2778,8 +2789,34 @@ up to four response-vector slots. Tokio allocates one 32-slot block
 for each submitted row even with a logical queue capacity of one. The
 one accepted reply and the final close fit within that same block.
 Across four rows this allows 16 response-vector slots and 128 queue
-slots. Their concrete row, channel and reply byte layouts remain open.
-See `deployment-current/counter-user-rings-009ff54c/acceptance.json`.
+slots. See `deployment-current/counter-user-rings-009ff54c/acceptance.json`.
+
+On Apple Silicon, pinned Rust 1.99 and the checked PR #501 dependencies
+give 656 bytes per allocated request row and 736 per response slot. The
+four request allocations add 2,624 bytes. The first insertion reserves four
+slots, so the four response vectors add 11,776 bytes. Each submitted row
+can keep an 8,992-byte Tokio queue block, a 640-byte queue control block,
+a 320-byte first-refusal allocation and a 64-byte semaphore. Include one
+more 64-byte semaphore for the active request gate. These allocations add
+40,128 bytes, for 54,528 bytes across the measured Client owners. The
+already-counted 32-byte request reference array is separate. The exact
+x86-64 Linux build for `e66b1f23` gives the same row and response sizes.
+Its queue control, first refusal and semaphore are 512, 312 and 56
+bytes respectively. The total across the same Client owners is 53,944
+bytes, including its separate active-request gate.
+See `deployment-current/client-row-layout-e66b1f23/acceptance.json`
+and the Linux compiler receipts in the same directory.
+
+The Client task queue and shared route observation add 3,752 bytes on
+Apple Silicon and 3,744 bytes on Linux, including the fixed Export task
+queue. The serving Export uses up to three live request tasks. Request
+rows, publication results, diagnostics, the query gate and the native
+query channel add 112,312 and 112,168 bytes respectively. The channel
+allowance includes up to 21 physical list blocks under the pinned
+Tokio producer and reclamation rules. The initial block is counted
+once. Both optimized Counter binaries confirm the 4,624-byte combined
+peak for explicit Node execution and withdrawal boxes. Each Node
+disposes its execution box before it allocates the withdrawal box.
 
 ###### Counted deployment backing
 
@@ -2792,7 +2829,15 @@ Client references and checked application copies bring the counted
 subtotal to **150,849,122 bytes** on both verified targets. The server
 and client cache containers, both certificate descriptor terms and the
 caller certificate status copies bring the counted subtotal to
-**168,013,954 bytes**.
+**168,013,954 bytes**. The delivered private-file TLS profile adds
+**4,431,616 bytes** for the bounded credential reads, parser storage
+and separately charged certificate, key, trust and hint arrays. The
+counted transport and local baseline is **172,445,570 bytes** of
+requested backing on both verified targets. The row, queue and Node
+allowances above give counted partial subtotals of **172,620,786 bytes**
+on Apple Silicon and **172,620,050 bytes** on x86-64 Linux. Backend and
+allocator costs remain open. See
+`deployment-current/bombay-native-credential-adoption/credential-descriptor-accounting.json`.
 
 Assignment storage stays separate. The counted normal-shape input,
 decode and collection backing totals 3,691,536 bytes. The wider list
@@ -2802,11 +2847,45 @@ The wider subtotal leaves rejected-field scratch and errors open.
 
 The subtotals exclude the unverified whole transmit history, remaining
 TLS control and decoded state, runtime storage, transferred values,
-allocator and operating-system costs. The combined capacity and refusal
-witness still needs to run. See
+allocator and operating-system costs. The capacity and refusal witnesses
+below retain separate source and verification records. See
 `deployment-current/counter-counted-memory-009ff54c.json`.
 
 ###### Capacity witnesses
+
+The Client capacity regression uses the existing `limits.rs` owner and
+its ordinary `Exports::serve` path. On `e66b1f23` the locked Behavior and
+Actors are 0.31.0, Address 0.3.0, Communication 0.1.7, Timers 0.2.0, local
+Observe, Tokio 1.53.3 and SDK 1.10.15, with no overrides. The blocked
+sender uses the original Communication lane. The Client owns source
+closure and request/reply rows. The SDK owns the native Query and its
+separate timeout reservation. Add the four-row, one-reply case with
+1,024 actual source slots. While the first reply remains in verification,
+check that an unacquired capacity waiter sees closure, that a sender
+already holding admission can publish while slots are free, and that a
+new send returns its exact original. Then read the entire accepted FIFO
+prefix and joined results. Removing the quota close must expose available
+capacity and admit the new send before retirement can mask either fact.
+The initial debug test assumed closure would revoke the acquired sender.
+It failed in all three count cases. A focused replay read `Ready(Ok(()))`.
+That outcome matches Communication 0.1.7 and Bombay's existing installed
+shutdown custody test. Both the rejected test source and raw logs are
+retained in `deployment-current/client-capacity-e66b1f23`. This is a
+SessionLocal Client test. The public TLS process and the
+separate native Get and Export capacity witnesses retain their own scope.
+The SDK timeout task can retain a native reservation after FINAL, so an
+independent native test must observe that reservation through its release.
+Production code, types, locks and paths added are zero.
+
+The six focused cases pass in debug and optimized builds. The full
+case partitions 1,026 originals into four retained rows, 1,021 unread
+originals in order and one exact post-close refusal. Removing the quota
+close failed at the observed available capacity in both profiles. The
+production owner was restored byte for byte and both original executables
+passed the exact case again. Two reviews accepted the test. Production
+and public types remain unchanged. The test delta is +106/-18, net +88.
+Receipt `deployment-current/client-capacity-e66b1f23/acceptance.json`,
+SHA256 `1b51b07fb62243a1aff08fcfbd6ce1eb8d9ad06422fbcb002b1e43d32b37aca2`.
 
 The two current process tests passed with a held reply and queued work,
 and with a full actor mailbox and original input recovery. They provide
@@ -2828,8 +2907,9 @@ The combined witness must keep a blocked original and an unread reply
 observable together at those settings, verify the typed first refusal,
 and join cleanup. Observe the blocked sender before the fourth row is
 acquired. The fourth acquisition closes the source synchronously. A
-sender still waiting at that cut must return its original when polled
-after closure. Verify each native capacity at its reachable boundary
+sender still waiting to acquire admission returns its original. An
+already acquired sender can publish into a freed slot and its original
+then belongs to the same bounded unread prefix. Verify each native capacity at its reachable boundary
 without assuming one serialized Client can fill all three native slots.
 The existing process witness holds a reply before publication with two
 Client rows. The existing Client custody test captures an unread reply,
@@ -2839,6 +2919,79 @@ See `deployment-current/capacity-witness-owners-009ff54c.json`.
 Locked archive, source and CI evidence is in
 `deployment-current/setup-accounting-009ff54c.json`, SHA256
 `3ca59f3fdf001ff5b848d9c10974418422190655ff623c372d69ed07e3bf264f`.
+
+###### Separate-process Counter pressure at the deployed limits
+
+Reuse the existing pressure parent, both Nodes, finite assignment and
+Counter actor. Current `e66b1f23` selects Behavior and Actors 0.31.0,
+Address 0.3.0, Communication 0.1.7, Timers 0.2.0, local Observe, Tokio
+1.53.3 and SDK 1.10.15. The current root and fixture locks have no patches.
+Use the deployed 1/4/1 Client limits and three Export slots. Preserve
+the original Increment, Read and borrowed Node wait. Hold the first real
+verified reply at the caller. While the caller Node future is paused, an
+independent test source fills its 1,024 slots and polls one real send to
+Pending. Resume the same Node while verification is held. Its existing
+Client takes two more rows and closes new admission. Record the acquired
+sender still pending and the next exact closed refusal before releasing
+the reply. Finish the same acquired send alongside the original Source
+drain. The first actual trace falsified immediate completion: two pops
+were enough for closure but did not wake the parked sender. Locked
+Communication wakes on every eighth pop or before parking an empty
+consumer. Check both original wire pairs, the two genuine origin
+refusals, ordered unread custody and joined shutdown. No provider or production edit.
+Omitting only the quota close must change the fresh send outcome after
+cleanup. The native reply overflow and three native Get observations
+retain their independent witnesses, because this Counter Export emits
+one reply per operation. The total deployment memory bound stays open.
+
+The exact two-process parent passed in debug and optimized builds. The
+caller held the verified Increment reply beside the parked original,
+closed the fresh Read, then recovered 1,023 unread originals including
+the same parked Increment during drain. Its four acquired rows retain
+both original business operations and both typed origin refusals. Both
+children join cleanup. The quota-close control admitted the late Read
+and failed after cleanup in both builds. The exact owner was restored
+and both original executables passed. The existing actor-mailbox
+pressure parent also passed in both profiles. Two source reviews accepted
+the change. Test delta +142/-24, net +118, with zero production or public
+type changes. Receipt
+`deployment-current/counter-process-capacity-e66b1f23/acceptance.json`,
+SHA256 `5cee4e4bd8b8368f6d25db0f9da7026415991a982036cbccb04cde8f28b311a0`.
+The full local check on `2f2016bc` passed the optimized workspace,
+including both pressure parents. Strict Clippy rejected the implicit
+remaining `Poll` variant in the new test. Naming `Poll::Ready` explicitly
+keeps the same value, the same branch and all observations. The corrected
+source has its own check result.
+
+###### Native Get and Export admission at the deployed limit
+
+Use the existing Export test owner and the locked SDK 1.10.15 callback,
+query reservation and matching APIs on `e66b1f23`. Reuse the TLS fixture
+credentials and set the Counter's three native Get, three Export query
+and three queue limits with its existing transport settings. Acquire one
+actual Export query and leave two waiting in its callback queue. The
+caller's next Get must report `NoPermits`. With those originals still
+owned, a separate request from the receiving Session can reach the same
+Export without borrowing a slot from the saturated caller. Observe its
+native EOF and the Export's typed capacity refusal before releasing
+accepted originals. Increase each limit by one in a separate inverse.
+The native increase must fail the typed Get refusal. The Export increase
+must accept an extra queued original and fail the early EOF assertion. Verify the retained payloads, charges,
+declaration withdrawal and Session closure. The test does not run the
+Counter actor, the ordinary Client or the full process witness. No
+production, API, dependency or new-path change is planned.
+
+The exact test passed in debug and optimized builds. The Network inverse
+allowed the fourth Get and failed the typed `NoPermits` assertion. The
+Export inverse admitted the excess Query and failed the early EOF
+assertion after cleanup. Both controls ran in debug. The exact owners
+were restored and both saved healthy executables passed again. Three
+accepted Query originals, one diagnostic, all three Export permits
+returned, native EOF, withdrawal and both Session closures were acquired.
+Two source reviews accepted the test. The delta is +193/-3 tests, with
+zero production and public type changes. Receipt
+`deployment-current/tls-query-capacity-e66b1f23/acceptance.json`,
+SHA256 `e48eac4709b0b978c2eceb40e2ae5f886b8072288e1b861e225272a2e107f5a3`.
 
 #### Registered capacity after normal close
 

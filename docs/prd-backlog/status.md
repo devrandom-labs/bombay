@@ -1,4 +1,4 @@
-Remote Actors TLS retirement (2026-11-27). SDK PR #16 merged as
+Remote Actors TLS retirement (2026-11-29). SDK PR #16 merged as
 `a0ed5ec9` and the six registry packages are verified. Bombay PR #496
 merged as `31f2aa0f` after all eight checks passed. The
 [delivery record](../prds/static-remote-actors.md#bombay-adoption-scope)
@@ -39,10 +39,19 @@ Rust 1.88 and Miri passed on the exact SDK main. The
 [guarded publisher](https://github.com/devrandom-labs/bombay-zenoh/actions/runs/46201520569)
 published SDK 1.10.15 and its five pinned dependencies. All six
 registry checksums and source archives match the verified SDK main.
-The Bombay pins and native limit passed focused debug and optimized
-checks, including the process regression with the limit removed and
-restored. The workspace gates, deployment bound, and combined capacity case
-remain open, along with NET1.
+The Bombay pins and native credential limit merged as `e66b1f23` after all
+eight hosted checks passed. The separate Counter passed its exact-limit
+and oversized-file cases in both profiles. The whole deployment memory
+bound and combined capacity case remain open, along with NET1.
+[PR #501](https://github.com/devrandom-labs/bombay/pull/501)
+
+The next Remote Actors batch verifies deployed Client and Export limits
+and the real two-process Counter under pressure. Debug and optimized
+focused controls passed. Its tested source passed the local optimized
+workspace, with a strict Clippy correction pending full verification.
+The exact Apple Silicon and Linux builds now account for the selected
+Client, Export and Node allocations on both targets. The whole R14
+deployment memory bound and NET1 remain open.
 
 Remote Actors receive limit (2026-11-27). PR #495 merged as `494f8f6e` after
 all eight checks passed, following SDK adoption in PR #494. The

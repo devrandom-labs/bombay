@@ -7,7 +7,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::*;
 use bombay::remote::{
-    Attempt, Client, ClientLimits, Export, ExportLimits, RefusalRetention, json, reply, stop,
+    Attempt, Client, ClientError, ClientLimits, Export, ExportLimits, RefusalRetention, json,
+    reply, stop,
 };
 use bombay::{
     ActorFailureAssessment, ApplicationScope, MailboxCapacity, RetirementAssessment, TrySendError,
@@ -20,6 +21,7 @@ use std::cell::RefCell;
 use std::env;
 use std::fmt;
 use std::fs::{File, Permissions};
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
@@ -27,6 +29,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{self, Command, Stdio};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tempfile::Builder;
 use thiserror::Error;
@@ -35,6 +38,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::oneshot;
+use tokio::task::unconstrained;
 
 #[path = "../../../../crates/bombay/tests/protected_counter/custody.rs"]
 mod custody;
@@ -236,7 +240,7 @@ async fn held_receiver() {
             Err(Refusal::Scope)
         }
     };
-    let maximum = NonZeroUsize::new(2).unwrap();
+    let maximum = NonZeroUsize::new(3).unwrap();
     let export = Export::new(
         protocol::KEY,
         ExportLimits {
@@ -530,13 +534,23 @@ async fn waiting_caller() {
     let identity = RefCell::new(None::<Deployment>);
     let (handoff, control) = oneshot::channel();
     let handoff = RefCell::new(Some(handoff));
+    let (verifying, verification) = oneshot::channel();
+    let (selected_read, reading) = oneshot::channel();
+    let selected_read = RefCell::new(Some(selected_read));
+    let (resume, resumed) = oneshot::channel();
+    let reply_gate = RefCell::new(Some((verifying, resumed)));
     let scope = ApplicationScope::new();
     let requests = scope
         .external::<protocol::Requests>()
         .expect("the actual outgoing Source");
     let source_address = requests.address();
+    let destination = requests.recipient();
+    let producer = scope
+        .external::<protocol::Requests>()
+        .expect("the independent test producer owns its real identity");
+    let producer_address = producer.address();
     let actor = Burst {
-        requests: requests.recipient(),
+        requests: destination.clone(),
         replies: Vec::new(),
     }
     .with_deadline(Some(Instant::now() + Duration::from_secs(10)), |_| {
@@ -553,7 +567,7 @@ async fn waiting_caller() {
         protocol::KEY,
         ClientLimits {
             concurrent_requests: NonZeroUsize::new(1).unwrap(),
-            retained_requests: NonZeroUsize::new(2).unwrap(),
+            retained_requests: NonZeroUsize::new(4).unwrap(),
             retained_responses: NonZeroUsize::new(1).unwrap(),
         },
         limits(),
@@ -564,9 +578,14 @@ async fn waiting_caller() {
             let metadata = configured
                 .metadata(original.message)
                 .map_err(|cause| Refusal::Deployment { cause })?;
-            protocol::request(metadata, original.message)
-                .map(Some)
-                .map_err(|cause| Refusal::Protocol { cause })
+            let encoded = protocol::request(metadata, original.message)
+                .map_err(|cause| Refusal::Protocol { cause })?;
+            if original.message == Operation::Read
+                && let Some(selected) = selected_read.borrow_mut().take()
+            {
+                let _notice = selected.send(());
+            }
+            Ok::<_, Refusal>(Some(encoded))
         },
         async |bytes: &[u8], _: &User<MailAddr, Operation>| {
             identity
@@ -577,12 +596,18 @@ async fn waiting_caller() {
                 .map_err(|cause| Refusal::Deployment { cause })
         },
         async |bytes: &[u8], proof: &[u8]| {
-            identity
+            let receipt = identity
                 .borrow()
                 .as_ref()
                 .ok_or(Refusal::NotConfigured)?
                 .verify(Purpose::Reply, bytes, proof)
-                .map_err(|cause| Refusal::Deployment { cause })
+                .map_err(|cause| Refusal::Deployment { cause })?;
+            let gate = reply_gate.borrow_mut().take();
+            if let Some((verifying, resumed)) = gate {
+                let _verification = verifying.send(receipt.operation());
+                resumed.await.map_err(|cause| Refusal::Release { cause })?;
+            }
+            Ok::<_, Refusal>(receipt)
         },
         |receipt: &Receipt, bytes: &[u8], original: &User<MailAddr, Operation>| {
             let parsed: protocol::Response =
@@ -661,9 +686,12 @@ async fn waiting_caller() {
             });
         Ok::<_, deployment::Refusal>(target)
     });
-    let (outcome, selected) = {
+    let mut waiting = pin!(unconstrained(
+        producer.send(&destination, Operation::Increment)
+    ));
+    let (outcome, selected, pressure) = {
         // Keep BOTH original futures outside select's disposable borrowed waits.
-        let mut running = pin!(node.run());
+        let mut running = pin!(unconstrained(node.run()));
         let mut notice = pin!(async {
             let (mut input, output) = control
                 .await
@@ -683,16 +711,52 @@ async fn waiting_caller() {
                 let (_input, mut output, held) = notice.await;
                 let notified = write_control(&mut output, &Control::CompletedBeforeHeld).await;
                 let control_closed = output.shutdown().await;
-                (outcome, Either::Left((held, notified, control_closed)))
+                (
+                    outcome,
+                    Either::Left((held, notified, control_closed)),
+                    None,
+                )
             }
             Either::Right((_input, mut output, held)) => {
                 // Biased select polled the Node branch Pending before this actual
                 // held notice won. That borrowed wait has now been cancelled;
                 // the SAME pinned original Node future is still owned above.
                 let notified = write_control(&mut output, &Control::BorrowEnded).await;
-                let outcome = running.await;
+                let (outcome, pressure) = tokio::select! {
+                    biased;
+                    (verified, read_selected) = async { tokio::join!(verification, reading) } => {
+                        // Only this task polls the Node future. Its first
+                        // verified TLS reply stays held throughout the source
+                        // observations, including this uninterrupted fill.
+                        let admitted = (0..1_024)
+                            .map(|_| producer.try_send(&destination, Operation::Stop))
+                            .collect::<Vec<_>>();
+                        let initial_send =
+                            poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+                        let waited = initial_send.is_pending();
+                        let node_poll =
+                            poll_fn(|cx| Poll::Ready(running.as_mut().poll(cx))).await;
+                        let admitted_waiter = match initial_send {
+                            Poll::Pending =>
+                                poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await,
+                            ready @ Poll::Ready(_) => ready,
+                        };
+                        let fresh = producer.try_send(&destination, Operation::Read);
+                        let released = resume.send(());
+                        let outcome = match node_poll {
+                            Poll::Ready(actual) => actual,
+                            Poll::Pending => running.await,
+                        };
+                        (outcome, Some((verified, read_selected, admitted, waited, admitted_waiter, fresh, released)))
+                    }
+                    actual = running.as_mut() => (actual, None),
+                };
                 let control_closed = output.shutdown().await;
-                (outcome, Either::Right((held, notified, control_closed)))
+                (
+                    outcome,
+                    Either::Right((held, notified, control_closed)),
+                    pressure,
+                )
             }
         }
     };
@@ -709,14 +773,23 @@ async fn waiting_caller() {
     let (origin, native) = native.expect("the actual original Burst actor");
     let (mut source, _inputs, startup, withdrawal, joined, source_eof, rows, routes) =
         client.into_parts();
-    let mut unread = Vec::new();
-    let mut acquired_eof = None;
-    if source_eof.is_none() {
-        while let Some(original) = source.receive().await {
-            unread.push(original);
-        }
-        acquired_eof = Some(());
-    }
+    let pending = pressure
+        .as_ref()
+        .is_some_and(|(_, _, _, _, admitted, _, _)| admitted.is_pending());
+    let ((unread, acquired_eof), completed_waiter) = tokio::join!(
+        async {
+            let mut unread = Vec::new();
+            if source_eof.is_none() {
+                while let Some(original) = source.receive().await {
+                    unread.push(original);
+                }
+                (unread, Some(()))
+            } else {
+                (unread, None)
+            }
+        },
+        async { if pending { Some(waiting.await) } else { None } },
+    );
     let configured = identity.borrow();
     let configured = configured
         .as_ref()
@@ -790,8 +863,36 @@ async fn waiting_caller() {
     assert!(matches!(routes, (Some(Ok(())), Some(Ok(())), Some(Ok(())))));
     assert!(matches!(joined, Some(Ok(()))));
     assert!(source_eof.is_some() || acquired_eof.is_some());
-    assert_eq!(unread, []);
-    assert_eq!(rows.len(), 2);
+    let (verified, read_selected, admitted, waited, admitted_waiter, fresh, released) =
+        pressure.expect("source pressure was observed while the first verified reply waited");
+    assert!(
+        matches!(verified, Ok(Operation::Increment)) && read_selected.is_ok() && released.is_ok()
+    );
+    assert_eq!(admitted.len(), 1_024);
+    assert!(admitted.iter().all(Result::is_ok));
+    assert!(
+        waited && admitted_waiter.is_pending(),
+        "source outcomes: waited {waited}, acquired {admitted_waiter:?}, fresh {fresh:?}"
+    );
+    assert!(
+        matches!(fresh, Err(TrySendError::Closed(Operation::Read))),
+        "the fresh original must be closed at the fourth row before joined shutdown: {fresh:?}"
+    );
+    assert!(matches!(completed_waiter, Some(Ok(()))));
+    assert!(source_eof.is_none() && acquired_eof.is_some());
+    assert_eq!(unread.len(), 1_023);
+    let (waiting, tail) = unread
+        .split_last()
+        .expect("the acquired sender contributes one original");
+    assert_eq!(
+        (waiting.from, waiting.message),
+        (producer_address, Operation::Increment)
+    );
+    assert!(tail.iter().all(|original| {
+        original.from == producer_address && original.message == Operation::Stop
+    }));
+    assert_eq!(rows.len(), 4);
+    let mut pressure_rows = 0;
     let mut operations = Vec::new();
     for row in rows {
         let (
@@ -810,6 +911,22 @@ async fn waiting_caller() {
             _completed,
         ) = row;
         let operation = original.message;
+        if original.from == producer_address {
+            pressure_rows += 1;
+            assert_eq!(operation, Operation::Stop);
+            assert!(matches!(
+                refusal,
+                Some(ClientError::Origin { expected }) if expected == MailAddr(configured.caller().actor)
+            ));
+            assert!(encoded.is_none() && protected.is_none() && permission.is_none());
+            assert!(
+                capacity.is_none() && callback.is_none() && replies.is_empty() && eof.is_none()
+            );
+            assert!(matches!(query, Attempt::Unattempted));
+            assert!(matches!(protection_panics, (None, None, None)));
+            assert!(matches!(operation_panics, (None, None, None)));
+            continue;
+        }
         operations.push(operation);
         let grant = configured
             .metadata(operation)
@@ -869,6 +986,7 @@ async fn waiting_caller() {
             assert!(matches!(panics, (None, None, None)));
         }
     }
+    assert_eq!(pressure_rows, 2);
     operations.sort_unstable();
     assert_eq!(operations, [Operation::Increment, Operation::Read]);
 }
