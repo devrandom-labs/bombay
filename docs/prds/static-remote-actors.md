@@ -2975,8 +2975,16 @@ Both optimized executables confirm the element sizes. See
 `deployment-current/client-row-layout-e66b1f23/transmit-drain-layout/acceptance.json`
 and its `linux/acceptance.json`.
 
-The counted partial subtotal is **172,831,907 bytes** on Apple Silicon
-and **172,831,019 bytes** on x86-64 Linux. PR #502 changed tests and
+Four pipelines add **28,288 bytes** on Apple Silicon and **27,776 bytes**
+on x86-64 Linux for their fixed producer and consumer records, shared
+status, notification holders, and per-priority records. The producer
+copies its final boxed array into one shared allocation before starting
+the consumer. That construction peak fits within the allowance for the
+same pipeline's live records plus drain. See
+`deployment-current/client-row-layout-e66b1f23/transmit-stage-layout/acceptance.json`.
+
+The counted partial subtotal is **172,860,195 bytes** on Apple Silicon
+and **172,858,795 bytes** on x86-64 Linux. PR #502 changed tests and
 records only, preserving the production sources and lock used to count
 these allocations. The figures apply to the selected Counter profile.
 The candidate SDK matching allocations remain pending adoption.
