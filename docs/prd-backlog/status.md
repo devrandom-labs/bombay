@@ -45,13 +45,12 @@ and oversized-file cases in both profiles. The whole deployment memory
 bound and combined capacity case remain open, along with NET1.
 [PR #501](https://github.com/devrandom-labs/bombay/pull/501)
 
-The next Remote Actors batch verifies deployed Client and Export limits
-and the real two-process Counter under pressure. Debug and optimized
-focused controls passed. Its tested source passed the local optimized
-workspace, with a strict Clippy correction pending full verification.
-The exact Apple Silicon and Linux builds now account for the selected
-Client, Export and Node allocations on both targets. The whole R14
-deployment memory bound and NET1 remain open.
+Remote Actors capacity tests merged as `a68b89c6` on November 29. All
+eight hosted checks passed. The Linux debug and optimized Counter
+programs both passed the two-process pressure cases. The exact Apple
+Silicon and Linux builds account for the selected Client, Export and Node
+allocations. The aggregate deployment memory bound and NET1 remain open.
+[PR #502](https://github.com/devrandom-labs/bombay/pull/502)
 
 Remote Actors receive limit (2026-11-27). PR #495 merged as `494f8f6e` after
 all eight checks passed, following SDK adoption in PR #494. The

@@ -2961,7 +2961,17 @@ The full local check on `2f2016bc` passed the optimized workspace,
 including both pressure parents. Strict Clippy rejected the implicit
 remaining `Poll` variant in the new test. Naming `Poll::Ready` explicitly
 keeps the same value, the same branch and all observations. The corrected
-source has its own check result.
+source passed all 28 local checks.
+
+[PR #502](https://github.com/devrandom-labs/bombay/pull/502) merged
+as `a68b89c6` on November 29 at 11:26:46 UTC. The actual merge tree
+`78dd57e9` matches the reviewed source. All eight hosted checks passed.
+The Linux optimized workspace and coverage each passed 1,075 tests
+with seven controlled child registrations. Both Counter pressure
+parents passed in debug and optimized builds. The delivery is
+recorded in `native-final/merge/delivery.json`, SHA256
+`73662adec51877d48a8d0c7c59a7ea392246866b5b6beb6e4641801f3cbd1bf3`.
+The complete deployment limit remains open.
 
 ###### Native Get and Export admission at the deployed limit
 
