@@ -2974,6 +2974,10 @@ counts the old and new arrays during growth and both drain lock arrays.
 Both optimized executables confirm the element sizes. See
 `deployment-current/client-row-layout-e66b1f23/transmit-drain-layout/acceptance.json`
 and its `linux/acceptance.json`.
+The native link joins its transmit task before it disables the producer.
+The disable operation owns at most eight lock guards. Its backing fits
+within the drain allowance because these two arrays have disjoint lifetimes.
+See `deployment-current/client-row-layout-e66b1f23/transmit-disable/acceptance.json`.
 
 Four pipelines add **28,288 bytes** on Apple Silicon and **27,776 bytes**
 on x86-64 Linux for their fixed producer and consumer records, shared
