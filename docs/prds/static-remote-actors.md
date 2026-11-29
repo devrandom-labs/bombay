@@ -591,6 +591,17 @@ scope45/45. Author/independent source and counterexample reviews precede Root's
 debug/optimized execution. Current local law qualification is not full R16 or
 merged delivery; stopped candidates and all original obligations remain intact.
 
+### Current R16 evidence (2026-11-29)
+
+Merged PR #502's checked tree contains passing startup rejection and protected
+Read controls in both Linux test profiles. It also passes both independent
+withdrawal cases and same-path redeclaration with a fresh request issuer.
+The earlier early-declaration inverse retains its original-source scope.
+The remaining R16 witnesses are static grant refusal before publication and
+an old or unauthorized external action against a newer exact incarnation.
+The current redeclaration uses the same actor. See
+`acceptance-current/readiness/current-a68b89c6/receipt.json`.
+
 ## Process pressure and diagnostic qualification (2026-11-21)
 
 Current executed source6f30d7b8/731 on signed41376/Runtime0.6 passes formatting
