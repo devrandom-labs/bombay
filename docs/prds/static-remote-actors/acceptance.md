@@ -11,6 +11,7 @@ R10's selected semantic witness is locally satisfied by the
 R13 is satisfied for the [selected delivery and custody outcomes](#r13-delivery-uncertainty-and-original-custody).
 R15 is satisfied for the [approved request ordering rules](#r15-request-ordering-and-reconnect).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
+R19 is satisfied for [Query and Reply pressure](#r19-query-and-reply-pressure).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
 R21 is satisfied for [configured export availability and isolation](#r21-configured-availability-and-deployment-isolation).
 R25 is satisfied for [bounded post-join inspection](#r25-bounded-post-join-inspection).
@@ -277,6 +278,36 @@ Durable original CI evidence is `/Users/joel/Code/devrandom/bombay/.git/session-
 
 This populates the literal R17 record: exact versions/features, explicit tested topologies, real processes using the declared profile, and typed failure when required configuration is absent. No further implementation or mandatory every-layout public application was identified for that scoped witness. The selected PRD explicitly defers broader ZEN-04 container/Kubernetes deployment certification; that backlog debt remains. Neither this table nor Peer success closes authenticated metadata/availability/deployment isolation in R21, R23 pressure/exit/scenario mapping, security, production identity, full AUTH1/NET1 or the full PRD. No existing row's literal required oracle is reduced.
 
+## R19 Query and Reply pressure
+
+The selected Counter sends Queries and receives Replies. The Client
+selects native Drop congestion policy and Network sets its refill wait
+to zero. The Export and Client callbacks transfer originals through
+bounded, nonwaiting ingress. The owning async task verifies, admits
+and receives the actor result.
+
+The live Query case holds two verifiers while three excess Queries reach
+EOF and leave typed capacity diagnostics. A separate completed health
+query precedes release. The next valid request produces the expected
+Ledger state and native result. The Reply case holds verification of
+the first valid response while four valid copies arrive. Health on the
+same Session completes before release. The held request and the next
+request acquire one original reply each. The first callback refusal
+retains its exact original, and later overflow is discharged. The real
+two-process Full case checks recovery with the same original message.
+Those observations distinguish a reply or processing receipt from EOF.
+
+The original Query threshold control admitted the third verifier. The
+original Client response threshold increase admitted a second copy of
+the held response. Both failed at the intended native-effect or original
+custody assertion in debug and optimized builds. Restoring each owner
+restored its controls. See reviews
+`34807f9fb3bbdf7c80a8d046b9b03102f85e020e91a73844469466e513185e06`
+and `aef93e5719305a565f54586096fc4c659fdcc49a0bf7f5202ae96ae013daa064`.
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the selected pressure cases in both profiles on the tree delivered
+as `a68b89c6`. R14 retains the aggregate SDK and deployment byte limits.
+
 ## R20 mutual TLS and peer refusal
 
 The selected Runtime 0.6.1 configuration uses SDK 1.10.15, TLS link
@@ -340,8 +371,9 @@ static hosting. Dynamic discovery and recovery history remain deferred.
 The selected diagnostic route inspects the original request and its
 configured authority after joining the Node. Client pressure, provider
 unavailability, missing completion and cleanup have distinct typed
-outcomes. The Counter allows four request rows, one active operation and one
-charged response. Presentation uses the operation, sequence and
+outcomes. The Counter allows four request rows and one active operation.
+Each query allows one charged response plus its separately retained first
+refusal. Presentation uses the operation, sequence and
 configured authority scope. Private payload and proof bytes remain with
 their owners. The record is available while those owners live. After
 disposal the record is unavailable and the operation remains uncertain
