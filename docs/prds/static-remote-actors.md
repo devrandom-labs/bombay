@@ -2965,18 +2965,18 @@ Counter's compiler metadata on Linux and optimized deallocation sites on
 Apple Silicon agree at these two allocation boundaries. See
 `deployment-current/client-row-layout-e66b1f23/transmit-batch-layout/acceptance.json`.
 
-The Apple Silicon allowance includes **26,368 bytes** for temporary
+The allowance on both hosts includes **26,368 bytes** for temporary
 arrays while draining transmit queues. One writer drains each TLS
 pipeline. It takes up to 17 batch references per priority, moves them
 to a common array and releases the priority array before the next one.
 The common array grows from 128 to 256 slots at its peak. The allowance
 counts the old and new arrays during growth and both drain lock arrays.
-Linux uses the same slot limits. The byte allowance for its drain
-arrays remains open. See
-`deployment-current/client-row-layout-e66b1f23/transmit-drain-layout/acceptance.json`.
+Both optimized executables confirm the element sizes. See
+`deployment-current/client-row-layout-e66b1f23/transmit-drain-layout/acceptance.json`
+and its `linux/acceptance.json`.
 
 The counted partial subtotal is **172,831,907 bytes** on Apple Silicon
-and **172,804,651 bytes** on x86-64 Linux. PR #502 changed tests and
+and **172,831,019 bytes** on x86-64 Linux. PR #502 changed tests and
 records only, preserving the production sources and lock used to count
 these allocations. The figures apply to the selected Counter profile.
 The candidate SDK matching allocations remain pending adoption.
