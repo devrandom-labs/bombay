@@ -4,6 +4,7 @@ The dated prerequisite checkpoints below are historical evidence at their
 stated revisions. The [current feature status](../static-remote-actors.md#current-delivery--2026-11-11)
 owns current dependency, implementation and verification facts. R05 is
 satisfied for the [configured compatibility matrix](#r05-configured-version-and-feature-compatibility).
+R09 is satisfied for the [bounded verification profiles](#r09-verification-capacity-and-delegation).
 R10's selected semantic witness is locally satisfied by the
 [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
 R15 is satisfied for the [approved request ordering rules](#r15-request-ordering-and-reconnect).
@@ -111,6 +112,42 @@ is `63d8dcf878ff74c4f15c3ed724e0aac68a5101f3cf05c3048ba2773555726b7e`.
 This satisfies R05 for the declared Counter deployment. Release of the
 tested 0.6.1 tree, other platforms and broader NET1 acceptance have their
 own delivery requirements.
+
+## R09 verification capacity and delegation
+
+The live Export test configures four queued queries, four retained native
+queries and two request rows. Two invalid inputs hold real verifier futures.
+Each of three excess queries reaches native end-of-stream and leaves a typed
+capacity diagnostic on the Export without entering a third verifier. A
+separate native health query completes while the two verifiers remain held. After release the
+verifier count returns to zero. The next valid request admits the original
+payload, returns its protected reply and produces the expected Ledger state.
+
+Recovery uses `RefusalRetention::Discharge`. Its extent is the existing open
+export and authorized principal, under fair scheduling with finite verifier
+work and completed refusals discharged. `Retain` keeps each refused original
+until owner handoff. Filling that history can intentionally keep later
+requests out even after traffic stops.
+
+The selected deterministic profiles retain zero verification-cache entries.
+The protected boundary limits inputs to 8,192 bytes and proofs to 64 bytes.
+The finite delegation fixture has 26 configured evidence records, three
+current authority entries and an exact two-grant chain. Recorded and
+Scheduled each verify the two delegation edges across tenant, protocol,
+actor and operation. Both also check depth, anchors, current revocation and
+generation. These are input, count and lookup bounds. Replay and result
+retention have separate owners.
+
+The original request-row inverse admitted a third verifier, and the original
+delegation inverse allowed the forbidden effects through both providers.
+Each intended assertion failed in debug and optimized builds, then passed
+with the original owner restored. The source-specific review
+`465654d19af5c98e8d42ec830eea7a1434edb398294ca38258b9c18e6eb0eddd`
+links those executions and separates observed counts from structural bounds.
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the live capacity and both delegation cases in both profiles on
+the tree delivered as `a68b89c6`. This satisfies R09 for the declared
+finite providers and refusal policies.
 
 ## R15 request ordering and reconnect
 
