@@ -15,6 +15,7 @@ R19 is satisfied for [Query and Reply pressure](#r19-query-and-reply-pressure).
 R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
 R21 is satisfied for [configured export availability and isolation](#r21-configured-availability-and-deployment-isolation).
 R22 is satisfied for [single-target commands and final results](#r22-single-target-commands-and-final-results).
+R23 is satisfied for the [separate-process Counter](#r23-separate-process-counter).
 R25 is satisfied for [bounded post-join inspection](#r25-bounded-post-join-inspection).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
@@ -389,6 +390,32 @@ passes the two-receiver Export test and the separate public Client result
 tests in both profiles on the tree delivered as `a68b89c6`. This covers
 the declared static targeting and consolidation contract. General
 fan-out and streaming milestones remain outside that selected contract.
+
+## R23 separate-process Counter
+
+The ordinary caller and receiver are separate OS processes. Their actual
+bindings have distinct runtime identities, and each creates its own
+Application. The success path uses the protected request encoding and
+native TLS exchange to observe Increment, Read 1 and joined Stop.
+
+The [owning scenario map](../static-remote-actors.md#process-outcomes-and-controlled-scenarios--r23)
+relates ordinary success, Full and retry of the same original, both Stop
+decisions, missing reply and exit after assignment EOF to their independent
+controlled observations. The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes those separate-process witnesses in both profiles on the tree
+delivered as `a68b89c6`.
+
+The earlier native-Get omission failed the checked process result in both
+profiles. On `a68b89c6`, replacing the protected envelope with the
+serialized operation alone independently produces `Uncertain(Increment)`
+in both profiles. The original process test fails at the expected result
+after both bindings, reaps and directory cleanup. The unchanged finite
+protector requires the original envelope. The same controller passes
+with the original program bytes restored. Review and restoration are
+bound to the control receipt
+`12c9a3de24b1601d71518d2b4e8bc25e19090326a0497ca938e63247add3c07f`.
+This satisfies the selected R23 process and scenario witness. Broader
+network-fault simulation has its own R24 acceptance.
 
 ## R25 bounded post-join inspection
 
