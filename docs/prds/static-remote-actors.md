@@ -2903,6 +2903,44 @@ Locked archive, source and CI evidence is in
 `deployment-current/setup-accounting-009ff54c.json`, SHA256
 `3ca59f3fdf001ff5b848d9c10974418422190655ff623c372d69ed07e3bf264f`.
 
+###### Separate-process Counter pressure at the deployed limits
+
+Reuse the existing pressure parent, both Nodes, finite assignment and
+Counter actor. Current `e66b1f23` selects Behavior and Actors 0.31.0,
+Address 0.3.0, Communication 0.1.7, Timers 0.2.0, local Observe, Tokio
+1.53.3 and SDK 1.10.15. The current root and fixture locks have no patches.
+Use the deployed 1/4/1 Client limits and three Export slots. Preserve
+the original Increment, Read and borrowed Node wait. Hold the first real
+verified reply at the caller. While the caller Node future is paused, an
+independent test source fills its 1,024 slots and polls one real send to
+Pending. Resume the same Node while verification is held. Its existing
+Client takes two more rows and closes new admission. Record the acquired
+sender still pending and the next exact closed refusal before releasing
+the reply. Finish the same acquired send alongside the original Source
+drain. The first actual trace falsified immediate completion: two pops
+were enough for closure but did not wake the parked sender. Locked
+Communication wakes on every eighth pop or before parking an empty
+consumer. Check both original wire pairs, the two genuine origin
+refusals, ordered unread custody and joined shutdown. No provider or production edit.
+Omitting only the quota close must change the fresh send outcome after
+cleanup. The native reply overflow and three native Get observations
+retain their independent witnesses, because this Counter Export emits
+one reply per operation. The total deployment memory bound stays open.
+
+The exact two-process parent passed in debug and optimized builds. The
+caller held the verified Increment reply beside the parked original,
+closed the fresh Read, then recovered 1,023 unread originals including
+the same parked Increment during drain. Its four acquired rows retain
+both original business operations and both typed origin refusals. Both
+children join cleanup. The quota-close control admitted the late Read
+and failed after cleanup in both builds. The exact owner was restored
+and both original executables passed. The existing actor-mailbox
+pressure parent also passed in both profiles. Two source reviews accepted
+the change. Test delta +142/-24, net +118, with zero production or public
+type changes. Receipt
+`deployment-current/counter-process-capacity-e66b1f23/acceptance.json`,
+SHA256 `5cee4e4bd8b8368f6d25db0f9da7026415991a982036cbccb04cde8f28b311a0`.
+
 ###### Native Get and Export admission at the deployed limit
 
 Use the existing Export test owner and the locked SDK 1.10.15 callback,
