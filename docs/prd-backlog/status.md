@@ -49,7 +49,9 @@ Remote Actors capacity tests merged as `a68b89c6` on November 29. All
 eight hosted checks passed. The Linux debug and optimized Counter
 programs both passed the two-process pressure cases. The exact Apple
 Silicon and Linux builds account for the selected Client, Export and Node
-allocations. The aggregate deployment memory bound and NET1 remain open.
+allocations. Post-merge main CI passed both pressure cases again and matched
+the 1,075 workspace and coverage test outcomes per profile. The aggregate
+deployment memory bound and NET1 remain open.
 [PR #502](https://github.com/devrandom-labs/bombay/pull/502)
 
 SDK [PR #21](https://github.com/devrandom-labs/bombay-zenoh/pull/21) limits

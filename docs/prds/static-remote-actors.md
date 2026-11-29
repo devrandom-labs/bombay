@@ -3089,6 +3089,13 @@ with seven controlled child registrations. Both Counter pressure
 parents passed in debug and optimized builds. The delivery is
 recorded in `native-final/merge/delivery.json`, SHA256
 `73662adec51877d48a8d0c7c59a7ea392246866b5b6beb6e4641801f3cbd1bf3`.
+The post-merge Linux run on exact main passed the flake, both Counter
+pressure parents in both profiles, and the same 1,075 named cases per
+workspace and coverage profile. All four coverage floors passed. The
+Driver and Observe campaigns kept their existing scope. See
+`native-final/main-a68b89c6/acceptance.json`, SHA256
+`76f1f8a6ae123c9a7339bbb4d5da85c9f984419e450ffd20d0ae591d03eec090`.
+[Passing main CI](https://github.com/devrandom-labs/bombay/actions/runs/46257276472)
 The complete deployment limit remains open.
 
 ###### Native Get and Export admission at the deployed limit
