@@ -7,6 +7,7 @@ satisfied for the [configured compatibility matrix](#r05-configured-version-and-
 R10's selected semantic witness is locally satisfied by the
 [current evidence](#r10--explicit-test-identity-and-production-refusal-2026-10-23).
 R17 is locally satisfied for its [recorded fixed TLS profile](#current-r17-support-record--fixed-tls-profile-2026-10-24).
+R20 is satisfied for the [selected mutual TLS checks](#r20-mutual-tls-and-peer-refusal).
 Other rows retain their independent states. Semantic acceptance, exact-head
 CI, record delivery and full feature completion remain separate; historical
 failures and passing runs keep their original source scope.
@@ -139,6 +140,37 @@ Durable original CI evidence is `/Users/joel/Code/devrandom/bombay/.git/session-
 ### Completion boundary
 
 This populates the literal R17 record: exact versions/features, explicit tested topologies, real processes using the declared profile, and typed failure when required configuration is absent. No further implementation or mandatory every-layout public application was identified for that scoped witness. The selected PRD explicitly defers broader ZEN-04 container/Kubernetes deployment certification; that backlog debt remains. Neither this table nor Peer success closes authenticated metadata/availability/deployment isolation in R21, R23 pressure/exit/scenario mapping, security, production identity, full AUTH1/NET1 or the full PRD. No existing row's literal required oracle is reduced.
+
+## R20 mutual TLS and peer refusal
+
+The selected Runtime 0.6.1 configuration uses SDK 1.10.15, TLS link
+1.10.8, rustls 0.23.46 and rustls-webpki 0.103.16. The owning Network
+test reads back the native configuration and verifies TLS-only endpoints,
+mutual authentication, server name verification and disabled public PKI.
+
+In `foreign_client_is_refused_while_the_listener_remains_usable`, the
+same live listener accepts a configured peer before and after the two
+handshake failures. The good requests return protected Read values 0
+and 1. A foreign client certificate and key are tested independently of
+an unchanged client configured with the wrong server trust root. Both
+bad connections fail at native open, acquire no Session and issue no
+protected request. The test checks exact good requests and replies,
+the independent actor result and joined cleanup. The bad inputs cannot
+switch to another transport through this configuration.
+
+The [required Linux run for PR #502](https://github.com/devrandom-labs/bombay/actions/runs/46244660941/job/141288960168)
+passes the two owning tests in both profiles on the tree delivered as
+`a68b89c6`. The owning trust-root omission on the earlier Runtime 0.5
+source allowed the wrong-root caller to acquire a Session. The test
+closed that Session and failed the intended assertion in both profiles.
+The restored owner passed. The original review retains that source and
+the separate current passing executions.
+See receipt `4eda962cdefd46369d938b97ef5139687ac38338ceb466feb887ef76439e2c12`.
+
+TLS protects each connection. A router that terminates a TLS hop can
+read the relayed application content. The finite provider's proof
+does not encrypt the content end to end. Gateway authority and
+production identity remain separate requirements.
 
 ## Historical source checkpoints
 
