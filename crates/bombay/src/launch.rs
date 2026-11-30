@@ -14,9 +14,9 @@ use std::sync::Weak;
 use std::task::Poll;
 
 use crate::address::MailAddr;
-use crate::local::effects::ActionSettlementOf;
-use crate::local::effects::observation::TerminationObservations;
-use crate::local::effects::timers::LocalTimers;
+use crate::local::observation::TerminationObservations;
+use crate::local::settlement::ActionSettlementOf;
+use crate::local::timers::LocalTimers;
 use crate::observe;
 use crate::terminal::{
     ActorCustody, ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, LocalOutcome,
@@ -35,7 +35,7 @@ use behavior::{
 };
 #[cfg(test)]
 use behavior_actors::ShutdownRequested;
-use bombay_address::{AddressSpace, ClaimError};
+use bombay_address::ClaimError;
 use bombay_engine::Driver;
 use bombay_engine::{ActionsOf, Completion, DriverError};
 use communication::Config;
@@ -43,16 +43,17 @@ use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle};
 
 #[cfg(test)]
-use crate::local::effects::InterpretedActionSettlement;
+use crate::local::settlement::InterpretedActionSettlement;
 
 use super::ActorExecution;
 use super::termination::TerminationPublication;
-#[cfg(test)]
-use crate::local::effects::CapabilityRetirement;
-use crate::local::effects::{CommitActions, LocalTerminalReports};
 use crate::local::environment::{LocalEnvironment, LocalResidual};
 use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
 use crate::local::ingress::{EntityIngress, IngressMode, StandardIngress};
+use crate::local::reports::LocalTerminalReports;
+#[cfg(test)]
+use crate::local::settlement::CapabilityRetirement;
+use crate::local::settlement::CommitActions;
 use crate::local::{ActorRef, LocalActivationRejection};
 use crate::termination::Termination;
 
@@ -1075,7 +1076,7 @@ where
 
 /// The exact Address-owned endpoint table for one concrete Behavior protocol.
 #[doc(hidden)]
-pub type ActorSpace<P> = AddressSpace<<P as Protocol>::Addr, ActorRef<P>>;
+pub use crate::local::endpoint::ActorSpace;
 
 #[expect(
     clippy::result_large_err,
@@ -1104,7 +1105,7 @@ where
     B::SourceCustody: Send + 'static,
     <B::Birth as BirthMode>::Child: Send + 'static,
     I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
+    crate::local::settlement::ActionSettlementOf<B>: ClassifySettlement + Send,
     I::Retired: Send + 'static,
 {
     spawn_owned_with_mode::<B, I, StandardIngress>(
@@ -1150,7 +1151,7 @@ where
     B::SourceCustody: Send + 'static,
     <B::Birth as BirthMode>::Child: Send + 'static,
     I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
+    crate::local::settlement::ActionSettlementOf<B>: ClassifySettlement + Send,
     I::Retired: Send + 'static,
 {
     let (cancellation, startup, control, task, termination_notification) =
@@ -1210,7 +1211,7 @@ where
     B::SourceCustody: Send + 'static,
     <B::Birth as BirthMode>::Child: Send + 'static,
     I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
+    crate::local::settlement::ActionSettlementOf<B>: ClassifySettlement + Send,
     I::Retired: Send + 'static,
 {
     let (actor, shutdown_control, task) = spawn_local_with::<B, I, StandardIngress, _, _, _>(
@@ -1265,7 +1266,7 @@ where
     B::SourceCustody: Send + 'static,
     <B::Birth as BirthMode>::Child: Send + 'static,
     I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
+    crate::local::settlement::ActionSettlementOf<B>: ClassifySettlement + Send,
     I::Retired: Send + 'static,
 {
     spawn_owned_with_mode::<B, I, EntityIngress>(
@@ -1284,49 +1285,50 @@ where
     clippy::result_large_err,
     reason = "Return the complete original actor rejection by value without adding allocation."
 )]
-async fn spawn_owned_with_mode<B, I, M>(
-    addresses: ActorSpace<B::Protocol>,
+async fn spawn_owned_with_mode<Actor, Interpreter, Ingress>(
+    addresses: ActorSpace<Actor::Protocol>,
     config: Config,
     address: MailAddr,
-    behavior: B,
+    behavior: Actor,
     #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
-        communication::ControlSender<B::Event>,
+        communication::ControlSender<Actor::Event>,
         LocalTerminalReports,
-        LocalTimers<B::Event>,
-        TerminationObservations<MailAddr, B::Event>,
-    ) -> I,
-) -> Result<OwnedActor<B, I::Retired>, SpawnError<B, I::Retired>>
+        LocalTimers<Actor::Event>,
+        TerminationObservations<MailAddr, Actor::Event>,
+    ) -> Interpreter,
+) -> Result<OwnedActor<Actor, Interpreter::Retired>, SpawnError<Actor, Interpreter::Retired>>
 where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
-    M: IngressMode<B, Retired = User<MailAddr, BehaviorMessage<B>>> + 'static,
-    B::Event: Send + 'static,
-    BehaviorMessage<B>: Send + 'static,
-    B::Sends: Send + 'static,
-    B::Error: Send + 'static,
-    B::InterpretationCustody: Send + 'static,
-    B::SourceCustody: Send + 'static,
-    <B::Birth as BirthMode>::Child: Send + 'static,
-    I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
-    I::Retired: Send + 'static,
+    Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
+    Ingress: IngressMode<Actor, Retired = User<MailAddr, BehaviorMessage<Actor>>> + 'static,
+    Actor::Event: Send + 'static,
+    BehaviorMessage<Actor>: Send + 'static,
+    Actor::Sends: Send + 'static,
+    Actor::Error: Send + 'static,
+    Actor::InterpretationCustody: Send + 'static,
+    Actor::SourceCustody: Send + 'static,
+    <Actor::Birth as BirthMode>::Child: Send + 'static,
+    Interpreter: CommitActions<Actor> + Send + 'static,
+    ActionSettlementOf<Actor>: ClassifySettlement + Send,
+    Interpreter::Retired: Send + 'static,
 {
-    let ((actor, binding), control, task) = spawn_local_with::<B, I, M, _, _, _>(
-        addresses,
-        config,
-        address,
-        behavior,
-        #[cfg(feature = "remote")]
-        application,
-        make_interpreter,
-        |environment| {
-            let (commitment, committed) = oneshot::channel();
-            let control = environment.control();
-            let environment = environment.with_private_commitment(commitment);
-            (environment, committed, control)
-        },
-    )
-    .await?;
+    let ((actor, binding), control, task) =
+        spawn_local_with::<Actor, Interpreter, Ingress, _, _, _>(
+            addresses,
+            config,
+            address,
+            behavior,
+            #[cfg(feature = "remote")]
+            application,
+            make_interpreter,
+            |environment| {
+                let (commitment, committed) = oneshot::channel();
+                let control = environment.control();
+                let environment = environment.with_private_commitment(commitment);
+                (environment, committed, control)
+            },
+        )
+        .await?;
     Ok(OwnedActor {
         actor,
         control,
@@ -1339,40 +1341,43 @@ where
     clippy::result_large_err,
     reason = "Return the complete original actor rejection by value without adding allocation."
 )]
-async fn spawn_local_with<B, I, M, P, Start, Control>(
-    addresses: ActorSpace<B::Protocol>,
+async fn spawn_local_with<Actor, Interpreter, Ingress, Publication, Start, Control>(
+    addresses: ActorSpace<Actor::Protocol>,
     config: Config,
     address: MailAddr,
-    behavior: B,
+    behavior: Actor,
     #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
-        communication::ControlSender<B::Event>,
+        communication::ControlSender<Actor::Event>,
         LocalTerminalReports,
-        LocalTimers<B::Event>,
-        TerminationObservations<MailAddr, B::Event>,
-    ) -> I,
+        LocalTimers<Actor::Event>,
+        TerminationObservations<MailAddr, Actor::Event>,
+    ) -> Interpreter,
     publish: impl FnOnce(
-        LocalEnvironment<B, I, M>,
+        LocalEnvironment<Actor, Interpreter, Ingress>,
     ) -> (
-        LocalEnvironment<B, I, M, P>,
+        LocalEnvironment<Actor, Interpreter, Ingress, Publication>,
         oneshot::Receiver<Start>,
         Control,
     ),
-) -> Result<(Start, Control, OwnedTask<B, I::Retired>), SpawnError<B, I::Retired>>
+) -> Result<
+    (Start, Control, OwnedTask<Actor, Interpreter::Retired>),
+    SpawnError<Actor, Interpreter::Retired>,
+>
 where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
-    M: IngressMode<B, Retired = User<MailAddr, BehaviorMessage<B>>> + 'static,
-    P: FnOnce(ActorRef<B::Protocol>) + Send + 'static,
-    B::Event: Send + 'static,
-    BehaviorMessage<B>: Send + 'static,
-    B::Sends: Send + 'static,
-    B::Error: Send + 'static,
-    B::InterpretationCustody: Send + 'static,
-    B::SourceCustody: Send + 'static,
-    <B::Birth as BirthMode>::Child: Send + 'static,
-    I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
-    I::Retired: Send + 'static,
+    Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
+    Ingress: IngressMode<Actor, Retired = User<MailAddr, BehaviorMessage<Actor>>> + 'static,
+    Publication: FnOnce(ActorRef<Actor::Protocol>) + Send + 'static,
+    Actor::Event: Send + 'static,
+    BehaviorMessage<Actor>: Send + 'static,
+    Actor::Sends: Send + 'static,
+    Actor::Error: Send + 'static,
+    Actor::InterpretationCustody: Send + 'static,
+    Actor::SourceCustody: Send + 'static,
+    <Actor::Birth as BirthMode>::Child: Send + 'static,
+    Interpreter: CommitActions<Actor> + Send + 'static,
+    ActionSettlementOf<Actor>: ClassifySettlement + Send,
+    Interpreter::Retired: Send + 'static,
     Start: Send,
     Control: Send,
 {
@@ -1407,22 +1412,22 @@ where
     clippy::type_complexity,
     reason = "five independently owned actor startup values"
 )]
-pub(crate) fn spawn_local_execution<B, I, M, P, Start, Control>(
-    addresses: ActorSpace<B::Protocol>,
+pub(crate) fn spawn_local_execution<Actor, Interpreter, Ingress, Publication, Start, Control>(
+    addresses: ActorSpace<Actor::Protocol>,
     config: Config,
     address: MailAddr,
-    behavior: B,
+    behavior: Actor,
     #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
-        communication::ControlSender<B::Event>,
+        communication::ControlSender<Actor::Event>,
         LocalTerminalReports,
-        LocalTimers<B::Event>,
-        TerminationObservations<MailAddr, B::Event>,
-    ) -> I,
+        LocalTimers<Actor::Event>,
+        TerminationObservations<MailAddr, Actor::Event>,
+    ) -> Interpreter,
     publish: impl FnOnce(
-        LocalEnvironment<B, I, M>,
+        LocalEnvironment<Actor, Interpreter, Ingress>,
     ) -> (
-        LocalEnvironment<B, I, M, P>,
+        LocalEnvironment<Actor, Interpreter, Ingress, Publication>,
         oneshot::Receiver<Start>,
         Control,
     ),
@@ -1430,29 +1435,29 @@ pub(crate) fn spawn_local_execution<B, I, M, P, Start, Control>(
     OwnerCancellationAuthority,
     oneshot::Receiver<Start>,
     Control,
-    JoinHandle<LocalOutcome<B, I::Retired>>,
+    JoinHandle<LocalOutcome<Actor, Interpreter::Retired>>,
     oneshot::Receiver<Result<(), RetirementNotificationError>>,
 )
 where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
-    M: IngressMode<B, Retired = User<MailAddr, BehaviorMessage<B>>> + 'static,
-    P: FnOnce(ActorRef<B::Protocol>) + Send + 'static,
-    B::Event: Send + 'static,
-    BehaviorMessage<B>: Send + 'static,
-    B::Sends: Send + 'static,
-    B::Error: Send + 'static,
-    B::InterpretationCustody: Send + 'static,
-    B::SourceCustody: Send + 'static,
-    <B::Birth as BirthMode>::Child: Send + 'static,
-    I: CommitActions<B> + Send + 'static,
-    crate::local::effects::ActionSettlementOf<B>: ClassifySettlement + Send,
-    I::Retired: Send + 'static,
+    Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
+    Ingress: IngressMode<Actor, Retired = User<MailAddr, BehaviorMessage<Actor>>> + 'static,
+    Publication: FnOnce(ActorRef<Actor::Protocol>) + Send + 'static,
+    Actor::Event: Send + 'static,
+    BehaviorMessage<Actor>: Send + 'static,
+    Actor::Sends: Send + 'static,
+    Actor::Error: Send + 'static,
+    Actor::InterpretationCustody: Send + 'static,
+    Actor::SourceCustody: Send + 'static,
+    <Actor::Birth as BirthMode>::Child: Send + 'static,
+    Interpreter: CommitActions<Actor> + Send + 'static,
+    ActionSettlementOf<Actor>: ClassifySettlement + Send,
+    Interpreter::Retired: Send + 'static,
 {
     let (termination_publisher, termination) = observe::pair();
     let (report_sender, selected_report) = oneshot::channel();
     let (cancellation, cancellation_request) = oneshot::channel();
     let cancellation = OwnerCancellationAuthority::new(cancellation);
-    let environment = LocalEnvironment::<B, I, M>::prepare(
+    let environment = LocalEnvironment::<Actor, Interpreter, Ingress>::prepare(
         address,
         addresses,
         config,
@@ -1471,7 +1476,7 @@ where
     );
     let (environment, startup, control) = publish(environment);
     let (notification_publication, termination_notification) = oneshot::channel();
-    let retirement = LocalRetirement::<B>::new(
+    let retirement = LocalRetirement::<Actor>::new(
         TerminationPublication::new(termination_publisher, selected_report),
         notification_publication,
     );
@@ -2758,7 +2763,7 @@ mod tests {
 mod ordinary_owner_retirement {
     use super::ObserveInertActions;
     use crate::MailAddr;
-    use crate::launch::ActorSpace;
+    use crate::local::endpoint::ActorSpace;
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
@@ -2918,16 +2923,17 @@ mod transitive_source_cancellation {
     use crate::ActorExecutionOutcome;
     use crate::MailAddr;
     use crate::address::ApplicationAddresses;
-    use crate::launch::ActorSpace;
+    use crate::capabilities::ActionInterpreter;
+    use crate::capabilities::children::NoChildBindings;
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
     use crate::launch::LocalRetirement;
-    use crate::local::children::NoChildBindings;
-    use crate::local::effects::LocalTerminalReports;
-    use crate::local::effects::{ActionInterpreter, ActionSettlementOf};
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs};
-    use crate::local::effects::{CapabilityRetirement, CommitActions};
+    use crate::local::endpoint::ActorSpace;
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::settlement::ActionSettlementOf;
+    use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::observe;
     use crate::terminal::{ActorRetirement, LocalOutcome};
     use crate::termination::TerminationPublication;
@@ -3540,10 +3546,7 @@ mod transitive_source_cancellation {
 }
 
 #[cfg(all(test, tokio_unstable))]
-mod independent_actor_execution {
-    use crate::ActorCustody;
-    use crate::RetirementOutcome;
-
+pub(crate) mod independent_actor_execution {
     use crate::actor_execution::tests::{
         allocations_during, begin_allocations, current_allocations, finish_allocations,
     };
@@ -3558,33 +3561,29 @@ mod independent_actor_execution {
     use crate::actors::ActorExt;
     use behavior::{
         ActionItem, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase,
-        BehaviorSettlements, ChildCreationOutcome, ChildDelivery, ChildHead, CreateChild,
-        CreationId, CreationKind, CreationSequence, CreationSettlement, Creations, Here,
-        InitializationTurn, Inside, InterpretItem, InterpretationProgress, InterpreterRequest,
-        InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirthProtocols, NoBirths,
-        NoReturnToEmitter, NoSends, Own, RetirementBirths, SendEffects, SettledItem, SourceCustody,
-        SourceProgress, SourceSettlementCustody, Step, User, finish_item, prepare_item,
+        BehaviorSettlements, Here, InitializationTurn, Inside, InterpretItem,
+        InterpretationProgress, InterpreterRequest, InterpreterRequests, ItemSettlement,
+        MessageProtocol, Never, NoBirthProtocols, NoBirths, NoReturnToEmitter, NoSends, Own,
+        SendEffects, SettledItem, SourceCustody, SourceProgress, SourceSettlementCustody, Step,
+        User, finish_item, prepare_item,
     };
-    use behavior_actors::{Exit, StopOnShutdown};
+    use behavior_actors::StopOnShutdown;
     use bombay_address::AddressSpace;
     use bombay_engine::{ActionsOf, Completion};
     use communication::Config;
     use tokio::runtime::Builder;
     use tokio::sync::oneshot;
     use tokio::sync::{Barrier as WorkBarrier, Mutex as WorkMutex};
-    use tokio::task::{Id, JoinError, id, try_id};
+    use tokio::task::{Id, JoinError};
 
     use super::spawn_root_with;
-    use crate::local::effects::ActionSettlementOf;
-    use crate::local::effects::{CapabilityRetirement, CommitActions};
     use crate::local::environment::LocalResidual;
+    use crate::local::settlement::ActionSettlementOf;
+    use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::terminal::{
         ActorFailureAssessment, ActorRetirementReport, LocalOutcome, RetirementAssessment,
     };
-    use crate::{
-        ActorExecutionOutcome, ActorRetirement, Application, ChildOrigin, MailAddr,
-        ProjectTerminal, WorkOutcome, actor,
-    };
+    use crate::{ActorExecutionOutcome, MailAddr};
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     enum WorkOwner {
@@ -3593,7 +3592,7 @@ mod independent_actor_execution {
     }
 
     #[derive(Debug)]
-    enum WorkCommand {
+    pub(crate) enum WorkCommand {
         Compute(Vec<u64>),
         Finish,
     }
@@ -4061,8 +4060,18 @@ mod independent_actor_execution {
                 },
             ))
             .unwrap();
-        let oak_task = oak.task.task.id();
-        let ash_task = ash.task.task.id();
+        let oak_task = oak
+            .task
+            .task
+            .as_ref()
+            .expect("the launched actor owns its join handle")
+            .id();
+        let ash_task = ash
+            .task
+            .task
+            .as_ref()
+            .expect("the launched actor owns its join handle")
+            .id();
         let mut observations = vec![];
         // Startup has already offered the complete initialization. Observe
         // the actual pending next port and its enclosing poll return too.
@@ -4574,9 +4583,9 @@ mod independent_actor_execution {
     }
 
     #[derive(Default)]
-    struct TaskMeasurements {
-        spawned: Vec<Id>,
-        polls: HashMap<Id, (usize, usize)>,
+    pub(crate) struct TaskMeasurements {
+        pub(crate) spawned: Vec<Id>,
+        pub(crate) polls: HashMap<Id, (usize, usize)>,
     }
 
     #[expect(
@@ -4638,7 +4647,17 @@ mod independent_actor_execution {
                 actors.push(actor);
             }
         });
-        let ids: Vec<_> = actors.iter().map(|actor| actor.task.task.id()).collect();
+        let ids: Vec<_> = actors
+            .iter()
+            .map(|actor| {
+                actor
+                    .task
+                    .task
+                    .as_ref()
+                    .expect("the launched actor owns its join handle")
+                    .id()
+            })
+            .collect();
         assert_ne!(ids[0], ids[1]);
         let mut originals = Vec::with_capacity(requests * 2);
         let mut submissions = Vec::with_capacity(requests * 2);
@@ -4810,522 +4829,6 @@ mod independent_actor_execution {
         (work_allocations, actor_allocations)
     }
 
-    #[derive(Debug)]
-    enum ParentWorkCommand {
-        Compute { parent: Vec<u64>, child: Vec<u64> },
-        FinishChild,
-        Finish,
-    }
-
-    struct ExecutionChild {
-        computed: Vec<(Vec<u64>, u64)>,
-    }
-
-    #[actor]
-    impl ExecutionChild {
-        fn receive(&mut self, command: WorkCommand) -> BehaviorActed<Self> {
-            match command {
-                WorkCommand::Compute(values) => {
-                    self.computed.push(compute_execution_batch(values));
-                    Ok(Actions::cont())
-                }
-                WorkCommand::Finish => Ok(Actions::stop()),
-            }
-        }
-    }
-
-    fn compute_execution_batch(values: Vec<u64>) -> (Vec<u64>, u64) {
-        let sum = values.iter().sum();
-        for _ in 0..256 {
-            let repeated: u64 = black_box(&values).iter().sum();
-            black_box(repeated);
-        }
-        (values, sum)
-    }
-
-    struct ExecutionParent {
-        child: Option<ExecutionChild>,
-        creation: Option<CreationId>,
-        computed: Vec<(Vec<u64>, u64)>,
-    }
-
-    #[actor(
-        sends = {
-            computations: Vec<ChildDelivery<ExecutionChild, ChildHead>>,
-        },
-        births = RetirementBirths<StopOnShutdown<ExecutionChild>>,
-        creation_settlements = retain_for_retirement,
-    )]
-    impl ExecutionParent {
-        #[expect(
-            clippy::unnecessary_wraps,
-            reason = "the owning actor expansion requires the exact fallible BehaviorActed fold signature"
-        )]
-        fn init(&mut self) -> BehaviorActed<Self> {
-            let mut creations = CreationSequence::new();
-            let creation = creations.issue().expect("one actual worker birth");
-            self.creation = Some(creation);
-            let child = self.child.take().expect("one original worker definition");
-            Ok(Actions::create(Creations::one(CreateChild::birth(
-                creation,
-                child.stop_on_shutdown(),
-            ))))
-        }
-
-        fn receive(&mut self, command: ParentWorkCommand) -> BehaviorActed<Self> {
-            let creation = self
-                .creation
-                .expect("the issued worker birth remains owned");
-            match command {
-                ParentWorkCommand::Compute { parent, child } => {
-                    self.computed.push(compute_execution_batch(parent));
-                    Ok(Actions::cont().send_computations(ChildDelivery::after(
-                        creation,
-                        WorkCommand::Compute(child),
-                    )))
-                }
-                ParentWorkCommand::FinishChild => Ok(Actions::cont()
-                    .send_computations(ChildDelivery::after(creation, WorkCommand::Finish))),
-                ParentWorkCommand::Finish => Ok(Actions::stop()),
-            }
-        }
-    }
-
-    impl crate::RetirementSchema for CompletedExecutionChild {
-        type Failure = crate::ChildFailure<
-            ChildOrigin<ExecutionParent, ChildHead>,
-            StopOnShutdown<ExecutionChild>,
-        >;
-    }
-    struct CompletedExecutionChild {
-        origin: ChildOrigin<ExecutionParent, ChildHead>,
-        terminal: ActorRetirement<StopOnShutdown<ExecutionChild>, Never, Vec<Never>>,
-    }
-
-    impl crate::ApplicationTopology<StopOnShutdown<ExecutionParent>, ()>
-        for crate::ActorSpace<ExecutionParent>
-    {
-        type Descendants = CompletedExecutionChild;
-    }
-
-    #[expect(
-        clippy::type_complexity,
-        reason = "one existing sender retains coexisting actual projector ID and original typed origin; an alias would add no owner"
-    )]
-    static CHILD_EXECUTION_COMPLETION: Mutex<
-        Option<oneshot::Sender<(Id, ChildOrigin<ExecutionParent, ChildHead>)>>,
-    > = Mutex::new(None);
-
-    impl ProjectTerminal<ChildOrigin<ExecutionParent, ChildHead>, StopOnShutdown<ExecutionChild>>
-        for CompletedExecutionChild
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<ExecutionParent, ChildHead>,
-            terminal: ActorRetirement<StopOnShutdown<ExecutionChild>, Never, Vec<Never>>,
-        ) -> Self {
-            let publication = CHILD_EXECUTION_COMPLETION
-                .lock()
-                .unwrap()
-                .take()
-                .expect("the runtime projector owns one original completion publication");
-            let sent = publication.send((id(), origin));
-            sent.expect("the caller retains its actual child completion receiver");
-            Self { origin, terminal }
-        }
-    }
-
-    impl
-        crate::NativeChild<
-            StopOnShutdown<ExecutionParent>,
-            ChildHead,
-            StopOnShutdown<ExecutionChild>,
-            CompletedExecutionChild,
-            Never,
-        > for crate::ActorSpace<ExecutionParent>
-    {
-        fn registration(
-            &self,
-        ) -> crate::ActorSpace<<StopOnShutdown<ExecutionChild> as behavior::Behavior>::Protocol>
-        {
-            crate::ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: crate::PendingChild<
-                '_,
-                StopOnShutdown<ExecutionParent>,
-                Self,
-                ChildHead,
-                StopOnShutdown<ExecutionChild>,
-                CompletedExecutionChild,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl core::future::Future<
-            Output = behavior::ItemSettlement<
-                behavior::RoutedCreation<crate::MailAddr, StopOnShutdown<ExecutionChild>>,
-                behavior::ChildCreationOutcome<StopOnShutdown<ExecutionChild>, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            CompletedExecutionChild: crate::ProjectTerminal<Origin, StopOnShutdown<ExecutionChild>, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(crate::MailAddr, u64, behavior::CreationId, behavior::CreationKind) -> Origin
-                + Send,
-        {
-            <Self as crate::EstablishNativeChild<
-                StopOnShutdown<ExecutionParent>,
-                StopOnShutdown<ExecutionChild>,
-                Never,
-            >>::establish_native_child::<ChildHead, CompletedExecutionChild, Origin, OriginFn>(
-                pending,
-            )
-        }
-    }
-
-    #[test]
-    #[ignore = "Explicit whole parent/child workload timing and scoped allocation measurement."]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep exact measured regions, native task provenance and complete joined parent/child custody visible together"
-    )]
-    fn measure_declared_parent_child_throughput_and_scoped_allocations() {
-        let requests = 128;
-        let measurements = Arc::new(Mutex::new(TaskMeasurements {
-            spawned: Vec::with_capacity(8),
-            polls: HashMap::with_capacity(8),
-        }));
-        let spawning_contexts = Arc::new(Mutex::new(Vec::with_capacity(8)));
-        let spawned = Arc::clone(&measurements);
-        let spawning = Arc::clone(&spawning_contexts);
-        let returned = Arc::clone(&measurements);
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .on_task_spawn(move |task| {
-                spawned.lock().unwrap().spawned.push(task.id());
-                spawning.lock().unwrap().push((task.id(), try_id()));
-            })
-            .on_before_task_poll(|_| begin_allocations())
-            .on_after_task_poll(move |task| {
-                let count = finish_allocations().expect("finite task-poll allocation count");
-                let mut measurements = returned.lock().unwrap();
-                let totals = measurements.polls.entry(task.id()).or_default();
-                totals.0 = totals
-                    .0
-                    .checked_add(count)
-                    .expect("finite task allocation total");
-                totals.1 = totals.1.checked_add(1).expect("finite task poll total");
-            })
-            .build()
-            .unwrap();
-        let mut originals = Vec::with_capacity(requests);
-        let mut submissions = Vec::with_capacity(requests);
-        for ordinal in 0..requests {
-            let parent: Vec<_> = (0..1024).map(|value| value + ordinal as u64).collect();
-            let child: Vec<_> = (0..1024).map(|value| value + ordinal as u64 + 17).collect();
-            originals.push((
-                parent.as_ptr() as usize,
-                child.as_ptr() as usize,
-                parent.iter().sum::<u64>(),
-                child.iter().sum::<u64>(),
-            ));
-            submissions.push(ParentWorkCommand::Compute { parent, child });
-        }
-        let (publication, completed_child) = oneshot::channel();
-        let prior = CHILD_EXECUTION_COMPLETION
-            .lock()
-            .unwrap()
-            .replace(publication);
-        drop(prior);
-        let application = Application::new(
-            ExecutionParent {
-                child: Some(ExecutionChild {
-                    computed: Vec::with_capacity(requests),
-                }),
-                creation: None,
-                computed: Vec::with_capacity(requests),
-            }
-            .stop_on_shutdown(),
-        );
-        let mut formed = None;
-        let formation = allocations_during(|| {
-            let entered = runtime.enter();
-            formed = Some(
-                application
-                    .execute_with(move |application| async move {
-                        for command in submissions {
-                            let sent = application.root().send_from(MailAddr(1031), command).await;
-                            sent.expect("each original parent computation is admitted");
-                        }
-                        let sent = application
-                            .root()
-                            .send_from(MailAddr(1031), ParentWorkCommand::FinishChild)
-                            .await;
-                        sent.expect("the child finish follows all original computations");
-                        let (projector, projected_origin) = completed_child
-                            .await
-                            .expect("actual eager child projection");
-                        let sent = application
-                            .root()
-                            .send_from(MailAddr(1031), ParentWorkCommand::Finish)
-                            .await;
-                        sent.expect("parent finish is explicit after original child completion");
-                        (
-                            projector,
-                            projected_origin,
-                            application.lifecycle().termination().await,
-                        )
-                    })
-                    .unwrap_or_else(|_| panic!("the explicit measured host is entered")),
-            );
-            drop(entered);
-        });
-        let (execution, result) = formed.expect("one original cold paired execution");
-        let mut joined = None;
-        let started = Instant::now();
-        let controller = allocations_during(|| {
-            joined = Some(runtime.block_on(async {
-                tokio::join!(execution, async { result.await.into_parts() }).1
-            }));
-        });
-        let elapsed = started.elapsed();
-        drop(runtime);
-        let stale = CHILD_EXECUTION_COMPLETION.lock().unwrap().take();
-        assert!(stale.is_none());
-        let (application_outcome, _root_report, root_retirement, notifications, ()) = joined
-            .expect("whole original application result remains")
-            .into_parts();
-        if matches!(
-            &root_retirement,
-            Ok((_, ActorRetirement::ActorTaskFailed(_)))
-        ) {
-            panic!("the measured application owns completed work and both native joins");
-        }
-        let WorkOutcome::Completed {
-            output: (projector, projected_origin, termination),
-            cleanup: Ok(()),
-        } = application_outcome
-        else {
-            panic!("the measured application owns completed work and both native joins");
-        };
-        let (origin, retirement) =
-            root_retirement.expect("the original root retirement transferred");
-        let notifications = notifications.expect("both original notification results transferred");
-        notifications
-            .termination
-            .expect("the first actual termination notification succeeded");
-        notifications
-            .retirement
-            .expect("the actual joined retirement notification succeeded");
-        assert_eq!(termination, Ok(Exit::Normal));
-        assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                    additional_failures,
-                    terminal_report,
-                    retirement_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    unread_owner_cancellation,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation,
-                    source,
-                    settlements,
-                    completion,
-                },
-        } = retirement
-        else {
-            panic!("the parent stopped after its complete workload");
-        };
-        assert!(interpretation.is_none() && source.is_none());
-        assert!(received_interpretation.is_none() && received_source.is_none());
-        assert!(source_index.is_none() && acquired_ingress.is_none());
-        assert!(unread_owner_cancellation.is_none() && terminal_report.is_none());
-        assert!(control.is_empty() && user.is_empty());
-        assert!(additional_failures.is_empty() && capability_failures.is_empty());
-        assert!(retirement_failures.is_empty() && child_failures.is_empty());
-        assert!(matches!(completion, Completion::Stopped));
-        let parent = behavior.base();
-        assert!(parent.child.is_none());
-        let creation = parent
-            .creation
-            .expect("the original issued worker creation survives");
-        assert_eq!(parent.computed.len(), requests);
-        for (ordinal, (values, sum)) in parent.computed.iter().enumerate() {
-            assert_eq!(values.as_ptr() as usize, originals[ordinal].0);
-            assert_eq!(*sum, originals[ordinal].2);
-            assert_eq!(
-                values,
-                &(0..1024).map(|v| v + ordinal as u64).collect::<Vec<_>>()
-            );
-        }
-        // ChildDelivery owns unit acceptance; selected ActionItem::retain_accepted
-        // discharges it. Actual child vectors/sums below prove the full delivery trace.
-        assert_eq!(settlements.len(), 2);
-        for (turn, settlement) in settlements.into_iter().enumerate() {
-            assert_eq!(settlement.sends.owned, NoSends);
-            assert!(settlement.sends.inner.computations.is_empty());
-            let CreationSettlement::Settled(creations) = settlement.creations.into_settlement()
-            else {
-                panic!("every parent creation lane retains its complete settlement");
-            };
-            let creations: Vec<_> = creations.into_iter().collect();
-            if turn == 0 {
-                assert!(matches!(settlement.become_, Step::Stop(_)));
-                assert!(creations.is_empty());
-            } else {
-                assert_eq!(settlement.become_, Step::Continue);
-                let [created] = creations
-                    .try_into()
-                    .unwrap_or_else(|_| panic!("one whole birth"));
-                let SettledItem::Attempted(ItemSettlement::Accepted(
-                    ChildCreationOutcome::Established(committed),
-                )) = created
-                else {
-                    panic!("the original child actually committed");
-                };
-                assert_eq!(committed.id(), creation);
-                assert_eq!(committed.kind(), CreationKind::Birth);
-                drop(committed);
-            }
-        }
-        drop(behavior);
-        let [
-            CompletedExecutionChild {
-                origin: child_origin,
-                terminal,
-            },
-        ] = descendants
-            .try_into()
-            .unwrap_or_else(|_| panic!("one whole projected child remains"));
-        assert_eq!(child_origin, projected_origin);
-        assert_ne!(child_origin.address(), origin.address());
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                    additional_failures,
-                    terminal_report,
-                    retirement_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    unread_owner_cancellation,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation,
-                    source,
-                    settlements,
-                    completion,
-                },
-        } = terminal
-        else {
-            panic!("the actual child completed its original computation batch");
-        };
-        assert!(interpretation.is_none() && source.is_none());
-        assert!(received_interpretation.is_none() && received_source.is_none());
-        assert!(source_index.is_none() && acquired_ingress.is_none());
-        assert!(unread_owner_cancellation.is_none() && terminal_report.is_none());
-        assert!(control.is_empty() && user.is_empty() && descendants.is_empty());
-        assert_eq!(child_failures.as_slice(), []);
-        assert!(additional_failures.is_empty() && capability_failures.is_empty());
-        assert!(retirement_failures.is_empty());
-        assert!(matches!(completion, Completion::Stopped));
-        assert_eq!(behavior.base().computed.len(), requests);
-        for (ordinal, (values, sum)) in behavior.base().computed.iter().enumerate() {
-            assert_eq!(values.as_ptr() as usize, originals[ordinal].1);
-            assert_eq!(*sum, originals[ordinal].3);
-            assert_eq!(
-                values,
-                &(0..1024)
-                    .map(|v| v + ordinal as u64 + 17)
-                    .collect::<Vec<_>>()
-            );
-        }
-        let [stopped] = settlements
-            .try_into()
-            .unwrap_or_else(|_| panic!("one full child Stop row"));
-        assert_eq!(stopped.sends.owned, NoSends);
-        assert_eq!(stopped.sends.inner, NoSends);
-        assert!(stopped.creations.is_empty());
-        assert!(matches!(stopped.become_, Step::Stop(_)));
-        let measurements = measurements.lock().unwrap();
-        let contexts = spawning_contexts.lock().unwrap();
-        assert_eq!(measurements.spawned.len(), 4);
-        assert_eq!(contexts.len(), 4);
-        let child_spawns: Vec<_> = contexts
-            .iter()
-            .filter_map(|(id, parent)| parent.map(|p| (*id, p)))
-            .collect();
-        assert_eq!(child_spawns.len(), 2);
-        let root = child_spawns[0].1;
-        assert_eq!(child_spawns[1].1, root);
-        assert!(child_spawns.iter().any(|(id, _)| *id == projector));
-        let child = child_spawns
-            .iter()
-            .find_map(|(id, _)| (*id != projector).then_some(*id))
-            .expect("the original child actor is distinct from its projector");
-        let root_join = contexts
-            .iter()
-            .find_map(|(id, parent)| (parent.is_none() && *id != root).then_some(*id))
-            .expect("actual root join task");
-        let roles = [
-            ("parent", root),
-            ("child", child),
-            ("projection", projector),
-            ("root_join", root_join),
-        ];
-        for (position, (_, id)) in roles.iter().enumerate() {
-            assert_eq!(
-                measurements
-                    .spawned
-                    .iter()
-                    .filter(|native| *native == id)
-                    .count(),
-                1
-            );
-            assert!(roles[..position].iter().all(|(_, prior)| prior != id));
-            assert!(measurements.polls.contains_key(id));
-        }
-        assert!(
-            contexts
-                .iter()
-                .any(|(id, parent)| *id == root && parent.is_none())
-        );
-        let task_allocations: usize = roles.iter().map(|(_, id)| measurements.polls[id].0).sum();
-        println!(
-            "parent_child requests={} elapsed={elapsed:?} computations_per_second={} native_roles={roles:?} spawning_contexts={contexts:?} cold_pair_formation_allocations={formation} controller_execution_and_join_allocations={controller} all_four_task_poll_allocations={task_allocations} task_poll_totals={:?}; payload setup/runtime construction/off-poll worker allocations/host reporting excluded; no whole-runtime heap total; eager_child_tasks=2, deferred_one_task_equation_is_unexecuted",
-            requests * 2,
-            f64::from(u32::try_from(requests * 2).expect("finite measured workload"))
-                / elapsed.as_secs_f64(),
-            measurements.polls
-        );
-        drop((measurements, contexts, behavior, child_origin));
-    }
-
     #[test]
     fn interpreted_allocations_belong_to_actual_actor_polls() {
         let original = measure_actor_work(WorkAllocation::Original, 4);
@@ -5376,11 +4879,11 @@ mod root_join_custody {
         OwnedTask, ProjectedTask, SpawnError, spawn_local_execution, spawn_owned_with,
         spawn_root_with,
     };
-    use crate::local::effects::ActionSettlementOf;
-    use crate::local::effects::{CapabilityRetirement, CommitActions};
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
+    use crate::local::settlement::ActionSettlementOf;
+    use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::terminal::{
         ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement,
         ActorRetirementReport, LocalOutcome, ProjectTerminal, RetirementAssessment,

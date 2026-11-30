@@ -6,7 +6,7 @@ use super::export::Exports;
 use super::verification::provide;
 use super::{Attempt, ExportError, IngressError, json, try_retain};
 use crate::MailAddr;
-use crate::application::{ApplicationHandle, ExternalActor};
+use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
 use behavior::{EstablishedRecipient, Protocol, User};
 use communication::TrySendError;

@@ -2,7 +2,7 @@ use super::declaration::{Commands, Delivery, Reception, Target as ActorTarget};
 use super::request::{Identity, Request, discard_query};
 use super::{Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
-use crate::application::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
+use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::observe;
 use crate::remote::verification::{poll_verification, provide};

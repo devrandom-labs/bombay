@@ -4,7 +4,7 @@ error[E0624]: associated function `new` is private
 2 |       let _forged = bombay::ActorRetirementReport::new(
   |                                                    ^^^ private associated function
   |
- ::: src/terminal.rs
+ ::: src/termination.rs
   |
   | /     pub(crate) const fn new(
   | |         retirement: RetirementAssessment,

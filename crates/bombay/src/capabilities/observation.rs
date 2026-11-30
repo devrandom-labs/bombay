@@ -1,16 +1,14 @@
 use crate::address::MailAddr;
-use crate::launch::ActorSpace;
-use crate::local::children::{ChildAuthority, ChildBindingAt};
-use crate::local::effects::ApplicationCapabilities;
-use crate::local::endpoint::{ActorRef, InstalledActor, request_actor_shutdown};
-use crate::observe::{Observation, ObservationFuture};
-use crate::termination::Termination;
+
+use crate::capabilities::ApplicationCapabilities;
+use crate::capabilities::children::{ChildAuthority, ChildBindingAt};
+use crate::local::endpoint::{ActorRef, ActorSpace, InstalledActor, request_actor_shutdown};
+use crate::local::observation::TerminationObservations;
 use crate::topology::Hosts;
 use behavior::{
-    ActionItem, Address, Behavior, BehaviorMessage, CommittedChild, CreationCorrelation,
-    CreationId, EstablishedActor, EstablishedCreation, Here, InjectEvent, InterpretItem,
-    InterpreterFault, ItemSettlement, Protocol, ResolveChildOccurrence, ResolvedChild,
-    ResolvedChildPosition,
+    ActionItem, Behavior, BehaviorMessage, CommittedChild, CreationCorrelation, EstablishedActor,
+    EstablishedCreation, Here, InjectEvent, InterpretItem, InterpreterFault, ItemSettlement,
+    Protocol, ResolveChildOccurrence, ResolvedChild, ResolvedChildPosition,
 };
 use behavior_actors::{
     CancelObservation, ChildShutdownRejection, ChildStopped, CreationResolved,
@@ -20,10 +18,9 @@ use behavior_actors::{
     PeerObservationRejection, PeerStopped, ShutdownChild, ShutdownEstablished, ShutdownId,
     ShutdownRejection, ShutdownRequested,
 };
-use communication::{ControlClosed, ControlSender};
+use communication::ControlClosed;
 use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
-use core::pin::Pin;
 use core::task::Poll;
 use std::hash::Hash;
 use std::sync::{Arc, PoisonError};
@@ -347,7 +344,7 @@ where
 }
 
 impl<'a, Capabilities, Path> EstablishedObservationInterpreter<'a, Capabilities, Path> {
-    pub(in crate::local::effects) fn new(capabilities: &'a mut Capabilities) -> Self {
+    pub(in crate::capabilities) fn new(capabilities: &'a mut Capabilities) -> Self {
         Self {
             capabilities,
             path: PhantomData,
@@ -641,140 +638,9 @@ where
     }
 }
 
-impl<A, E> TerminationObservations<A, E>
-where
-    A: Address,
-{
-    pub(crate) fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-        }
-    }
-
-    pub(crate) fn insert_peer<Path>(&mut self, address: A, observation: Observation<Termination<A>>)
-    where
-        E: InjectEvent<PeerStopped<A>, Path>,
-    {
-        self.insert(
-            observation,
-            TerminationSource::Peer(address),
-            inject_peer::<A, E, Path>,
-        );
-    }
-
-    pub(crate) fn insert_child<Path>(
-        &mut self,
-        creation: CreationId,
-        observation: Observation<Termination<A>>,
-    ) where
-        E: InjectEvent<ChildStopped<A>, Path>,
-    {
-        self.insert(
-            observation,
-            TerminationSource::Child(creation),
-            inject_child::<A, E, Path>,
-        );
-    }
-
-    fn insert(
-        &mut self,
-        observation: Observation<Termination<A>>,
-        source: TerminationSource<A>,
-        inject: InjectTermination<A, E>,
-    ) {
-        self.pending.push(PendingTermination {
-            future: observation.into_future(),
-            source,
-            inject,
-        });
-    }
-
-    pub(super) async fn next(&mut self) -> TerminationEvent<E> {
-        poll_fn(|context| {
-            for index in 0..self.pending.len() {
-                if let Poll::Ready(outcome) =
-                    Pin::new(&mut self.pending[index].future).poll(context)
-                {
-                    let pending = self.pending.remove(index);
-                    let event = (pending.inject)(pending.source, outcome);
-                    let event = match pending.source {
-                        TerminationSource::Peer(_) => TerminationEvent::Peer(event),
-                        TerminationSource::Child(_) => TerminationEvent::Child(event),
-                    };
-                    return Poll::Ready(event);
-                }
-            }
-            Poll::Pending
-        })
-        .await
-    }
-}
-
-pub(in crate::local::effects) struct EstablishedObservationInterpreter<'a, Capabilities, Path> {
+pub(in crate::capabilities) struct EstablishedObservationInterpreter<'a, Capabilities, Path> {
     capabilities: &'a mut Capabilities,
     path: PhantomData<fn() -> Path>,
-}
-
-#[derive(Clone, Copy)]
-enum TerminationSource<A: Address> {
-    Peer(A),
-    Child(CreationId),
-}
-
-/// Child lifecycle facts follow already-admitted parent reports in control FIFO.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum TerminationEvent<E> {
-    Peer(E),
-    Child(E),
-}
-
-impl<E> TerminationEvent<E> {
-    pub(super) fn into_local(self, control: &ControlSender<E>) -> Option<E> {
-        match self {
-            Self::Peer(event) => Some(event),
-            Self::Child(event) => match control.send(event) {
-                Ok(()) => None,
-                // A closed destination cannot erase the authoritative fact.
-                Err(ControlClosed(event)) => Some(event),
-            },
-        }
-    }
-}
-
-type InjectTermination<A, E> = fn(TerminationSource<A>, Termination<A>) -> E;
-
-struct PendingTermination<A: Address, E> {
-    future: ObservationFuture<Termination<A>>,
-    source: TerminationSource<A>,
-    inject: InjectTermination<A, E>,
-}
-
-/// Pending observations owned by one actor's capability interpreter.
-/// Among observations ready at one poll, the earliest registration is delivered first.
-pub(crate) struct TerminationObservations<A: Address, E> {
-    pending: Vec<PendingTermination<A, E>>,
-}
-
-fn inject_peer<A, E, Path>(source: TerminationSource<A>, outcome: Termination<A>) -> E
-where
-    A: Address,
-    E: InjectEvent<PeerStopped<A>, Path>,
-{
-    let TerminationSource::Peer(address) = source else {
-        unreachable!("peer fact mapper receives only peer sources");
-    };
-    E::inject_at(PeerStopped::new(address, outcome))
-}
-
-fn inject_child<A, E, Path>(source: TerminationSource<A>, outcome: Termination<A>) -> E
-where
-    A: Address,
-    E: InjectEvent<ChildStopped<A>, Path>,
-{
-    let TerminationSource::Child(creation) = source else {
-        unreachable!("child fact mapper receives only child sources");
-    };
-    E::inject_at(ChildStopped::new(creation, outcome, Instant::now()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -815,6 +681,8 @@ mod tests {
 
     use super::*;
     use crate::MailAddr;
+    use crate::local::observation::TerminationEvent;
+    use crate::termination::Termination;
 
     struct Peer;
 
@@ -1038,15 +906,15 @@ mod installed_shutdown_contract {
 
     use crate::address::{ApplicationAddresses, MailAddr};
 
-    use crate::local::children::StructuralOrigins;
-    use crate::local::children::{
+    use crate::capabilities::children::StructuralOrigins;
+    use crate::capabilities::children::{
         ChildBinding, ChildBindingsIn, NoChildBindings, RetireChildTasks,
     };
-    use crate::local::effects::observation::TerminationObservations;
-    use crate::local::effects::reports::LocalTerminalReports;
-    use crate::local::effects::timers::LocalTimers;
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
     use crate::local::endpoint::ExtractLocalEndpoint;
+    use crate::local::observation::TerminationObservations;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::timers::LocalTimers;
 
     use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
 

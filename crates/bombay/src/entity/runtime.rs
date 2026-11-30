@@ -28,16 +28,7 @@ pub struct Activated<E, L> {
     pub lease: L,
 }
 
-/// Stage at which an ordered fence operation failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum FenceFailure {
-    /// The fence was not enqueued.
-    #[error("fence was not enqueued")]
-    Enqueue,
-    /// The fence was enqueued but not acknowledged.
-    #[error("fence was enqueued but not acknowledged")]
-    Acknowledgement,
-}
+pub use crate::local::ingress::FenceFailure;
 
 /// Refusal before an exact Entity retirement can be observed.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -1319,7 +1310,6 @@ mod tests {
     use crate::MailboxCapacity;
     use crate::actors::ActorExt;
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::application::ActorInterface;
     use crate::entity::bombay::{BombayEntityRuntime, bombay_entity_runtime};
     use crate::entity::family::EntityMetricState;
     use crate::entity::{
@@ -1327,7 +1317,8 @@ mod tests {
         EntityCapacity, EntityDefinition, EntityId, EntityRetirement, EntityShutdown,
         RetirementMode,
     };
-    use crate::launch::ActorSpace;
+    use crate::interface::ActorInterface;
+    use crate::local::endpoint::ActorSpace;
     use behavior::{Actions, BehaviorActed, MessageProtocol, Never};
     use behavior_actors::StopOnShutdown;
     use core::future::{Future, poll_fn};

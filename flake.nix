@@ -429,7 +429,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings --deny clippy::debug_assert_with_mut_call --deny clippy::let_underscore_must_use";
+              cargoClippyExtraArgs = "--workspace --all-targets --features bombay-runtime/remote -- --deny warnings --deny clippy::debug_assert_with_mut_call --deny clippy::let_underscore_must_use";
             }
           );
           bombay-doc = craneLib.cargoDoc (

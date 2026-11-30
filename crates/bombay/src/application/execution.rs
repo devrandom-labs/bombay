@@ -4,19 +4,18 @@ use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::composition::ComposeApplication;
 use crate::application::{Application, ApplicationHandle, ApplicationOutcome, WorkOutcome};
+use crate::capabilities::children::{
+    ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
+};
+use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction};
+use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
 use crate::entity::{
     DirectoryConfig, EntityApplicationFamilies, EntityCapacity, InstallEntityFamilies,
     InstalledEntityFamilies,
 };
 use crate::launch::spawn_local_execution;
-use crate::local::children::{
-    ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
-};
-use crate::local::effects::services::{NativeCapabilities, NativeConstruction};
-use crate::local::effects::{
-    ActionInterpreter, ApplicationCapabilityInputs, CommitActions, NoParent,
-};
 use crate::local::ingress::StandardIngress;
+use crate::local::settlement::CommitActions;
 use crate::observe;
 use crate::terminal::{
     ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, RetirementNotificationError,
@@ -1904,7 +1903,7 @@ mod startup {
     use crate::ShutdownLedger;
     use crate::actors::ActorExt;
     use crate::behavior::{Behavior, BehaviorBase, Never};
-    use crate::local::children::StructuralOrigins;
+    use crate::capabilities::children::StructuralOrigins;
     use behavior_actors::StopOnShutdown;
     use core::future::{Future, Ready, poll_fn};
     use std::cell::Cell;

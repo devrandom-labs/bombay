@@ -1,7 +1,7 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
 use crate::NativeHost;
-use crate::local::effects::services::{NativeCapabilities, NativeConstruction};
+use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction};
 
 use crate::terminal::RetirementSchema;
 use core::future::Future;
@@ -18,16 +18,17 @@ use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::MailboxCapacity;
-use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
-use crate::local::children::StructuralOrigins;
-use crate::local::children::{
+use crate::capabilities::ActionInterpreter;
+use crate::capabilities::NoParent;
+use crate::capabilities::children::StructuralOrigins;
+use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
-use crate::local::effects::CommitActions;
-use crate::local::effects::NoParent;
-use crate::local::effects::{ActionInterpreter, ActionSettlementOf};
+use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
 use crate::local::endpoint::{ActorRef, request_actor_shutdown};
+use crate::local::mailbox::MailboxCapacity;
+use crate::local::settlement::ActionSettlementOf;
+use crate::local::settlement::CommitActions;
 use crate::topology::Hosts;
 use crate::{ActorRetirement, ActorRetirementReport};
 
@@ -129,7 +130,7 @@ where
                     StructuralOrigins<<B as BehaviorBase>::Base>,
                 >::new_in(&self);
                 ActionInterpreter::new(<N::Runtime as NativeConstruction>::capabilities(
-                    crate::local::effects::ApplicationCapabilityInputs {
+                    crate::capabilities::ApplicationCapabilityInputs {
                         address,
                         actor_spaces: Arc::new(self),
                         allocations,
@@ -451,12 +452,11 @@ mod tests {
     use tokio::task::spawn_blocking;
 
     use crate::actors::ActorExt;
-    use crate::application::ApplicationScope;
     use crate::entity::family::assert_activation_metrics;
     use crate::entity::{
         AdmissionFailure, DrainFailure, DrainStage, EntityMetrics, EntityRetirement,
     };
-    use crate::launch::ActorSpace;
+    use crate::local::endpoint::ActorSpace;
 
     #[derive(Default)]
     struct DeliveryLedger {
@@ -812,9 +812,10 @@ mod tests {
         }
     }
 
+    #[cfg(all(test, not(bombay_layer_check)))]
     #[tokio::test]
     async fn fresh_native_endpoints_distinguish_equal_addresses_and_mailbox_kinds() {
-        let scope = ApplicationScope::new();
+        let scope = crate::application::ApplicationScope::new();
         let standard = scope
             .external::<DeliveryLedger>()
             .expect("real standard endpoint");

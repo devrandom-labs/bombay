@@ -2,7 +2,7 @@ use super::query::Retirement;
 use super::{Attempt, ExportError};
 use crate::TrySendError;
 use crate::address::MailAddr;
-use crate::application::{
+use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
     ExternalActorError,
 };

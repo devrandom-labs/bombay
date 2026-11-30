@@ -1,5 +1,5 @@
-use super::observation::TerminationEvent;
 use super::*;
+use crate::local::observation::TerminationEvent;
 use crate::observe;
 use behavior::{
     Actions, ActiveTurn, BehaviorActed, CreationSequence, Here, MessageProtocol, NoBirths, NoSends,

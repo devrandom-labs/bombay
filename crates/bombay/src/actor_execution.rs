@@ -133,7 +133,6 @@ pub(crate) mod tests {
     use std::future::{Future, pending};
     use std::hint::black_box;
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::path::PathBuf;
     use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -148,7 +147,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::MailAddr;
-    use crate::local::effects::ActionSettlementOf;
+    use crate::local::settlement::ActionSettlementOf;
 
     struct CountingAllocator;
 
@@ -1196,7 +1195,7 @@ pub(crate) mod tests {
             assert!(!source.contains(disconnected));
         }
 
-        let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let crate_root = crate::testing::bombay_source();
         let evidence = fs::read_to_string(crate_root.join("tests/actor-execution-law-evidence.sh"))
             .expect("ActorExecution mutation evidence must be executable repository source");
         for production_source in [

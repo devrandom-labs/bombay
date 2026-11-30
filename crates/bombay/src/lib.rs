@@ -21,7 +21,6 @@ compile_error!(
 );
 
 pub use crate::address::MailAddr;
-pub use crate::application::{ActorInterface, ExternalActor, ExternalActorError, ExternalTarget};
 pub use ::behavior;
 pub use ::behavior_actors::{
     composition, diagnostic, discovery, lifecycle, operations, persistence, pool, proxy, routing,
@@ -29,12 +28,13 @@ pub use ::behavior_actors::{
 };
 pub mod actors;
 pub use crate::application::{
-    Application, ApplicationScope, MailboxCapacity, MailboxCapacityError,
+    ActorInterface, ApplicationBehavior, ApplicationCleanupError, ApplicationClient,
+    ApplicationDefinitionError, ApplicationHandle, ApplicationLifecycle, ApplicationOutcome,
+    ApplicationRetirement, ApplicationSender, ApplicationStagingError, ExternalActor,
+    ExternalActorError, ExternalTarget, RunError, WorkOutcome,
 };
 pub use crate::application::{
-    ApplicationBehavior, ApplicationCleanupError, ApplicationClient, ApplicationDefinitionError,
-    ApplicationHandle, ApplicationLifecycle, ApplicationOutcome, ApplicationRetirement,
-    ApplicationSender, ApplicationStagingError, RunError, WorkOutcome,
+    Application, ApplicationScope, MailboxCapacity, MailboxCapacityError,
 };
 pub use bombay_engine::{Completion, SettlementFailure};
 pub use bombay_macros::{ActorSpaces, TerminalProjection, actor, topology};
@@ -43,11 +43,13 @@ mod actor_execution;
 mod actor_outcome;
 mod address;
 mod application;
+mod capabilities;
 pub(crate) mod domain;
 pub mod entity;
+mod interface;
 mod launch;
 mod local;
-pub use local::effects::services::{ExternalRequest, InterpreterFactory, NativeHost, Runtime};
+pub use capabilities::interpreters::{ExternalRequest, InterpreterFactory, NativeHost, Runtime};
 #[allow(
     dead_code,
     reason = "Bombay uses pair publication while this same private source retains the separately verified keyed Observe API"
@@ -69,10 +71,10 @@ pub use crate::local::endpoint::{ActorRef, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
 pub(crate) use crate::retirement::Retirement;
 pub use crate::terminal::{
-    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement,
-    ActorRetirementReport, ChildFailure, ChildOrigin, ProjectTerminal, RetirementAssessment,
-    RetirementNotificationError, RetirementOutcome, RetirementSchema, RootOrigin,
+    ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
+    ProjectTerminal, RetirementNotificationError, RetirementOutcome, RetirementSchema, RootOrigin,
 };
+pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
 pub use crate::worker_preparation::{
     WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
@@ -104,22 +106,6 @@ pub mod prelude {
 }
 
 #[cfg(test)]
-use behavior::{Actions, BehaviorActed, User};
+use crate::testing::{LedgerProtocol, ShutdownLedger};
 
-#[cfg(test)]
-struct ShutdownLedger {
-    entries: Vec<u64>,
-    received: Vec<User<MailAddr, Vec<u64>>>,
-}
-#[cfg(test)]
-#[actor]
-impl ShutdownLedger {
-    fn receive(&mut self, from: MailAddr, entries: Vec<u64>) -> BehaviorActed<Self> {
-        self.received.push(User::new(from, entries));
-        Ok(Actions::cont())
-    }
-}
-#[cfg(test)]
-type LedgerProtocol = ShutdownLedger;
-
-pub use crate::local::effects::{EstablishNativeChild, NativeChild, PendingChild};
+pub use crate::capabilities::{EstablishNativeChild, NativeChild, PendingChild};

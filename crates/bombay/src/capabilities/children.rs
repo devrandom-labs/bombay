@@ -1,6 +1,7 @@
 use crate::address::MailAddr;
-use crate::launch::{ActorSpace, OwnedTask, ProjectedTask};
-use crate::local::effects::NativeChild;
+use crate::capabilities::NativeChild;
+use crate::launch::{OwnedTask, ProjectedTask};
+use crate::local::endpoint::ActorSpace;
 use crate::local::endpoint::{ActorRef, InstalledActor};
 use crate::local::environment::LocalActivationRejection;
 use crate::observe::Observation;
@@ -1021,8 +1022,8 @@ mod tests {
     use behavior::{ChildHead, ChildTail, CreationSequence, Never};
 
     use crate::actor;
-    use crate::local::children::StructuralOrigins;
-    use crate::local::children::{
+    use crate::capabilities::children::StructuralOrigins;
+    use crate::capabilities::children::{
         ChildAuthority, ChildBinding, ChildBindingAt, ChildCreationAt, CreationBinding,
         NoChildBindings, record_child_creation,
     };

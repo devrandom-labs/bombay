@@ -5,9 +5,9 @@ pub(crate) use query::Exports;
 mod request;
 
 use crate::address::MailAddr;
-use crate::application::ExternalActorError;
+use crate::interface::{ApplicationClient, ApplicationHandle, ExternalActorError};
 use crate::observe::{Observation, Publisher};
-use behavior::Protocol;
+use behavior::{EstablishedRecipient, Protocol};
 use core::fmt;
 use core::marker::PhantomData;
 pub use declaration::{Reply, Stop, Submission, reply, stop, submission};
@@ -55,6 +55,61 @@ pub enum ExportError {
     IngressFull,
     /// Query disposal discharged an actual closed ingress transfer.
     IngressClosed,
+}
+
+impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
+    /// Read an actor's address after checking its association with this Application.
+    ///
+    /// Association survives actor retirement. This returns the address used in
+    /// metadata; operation permission remains the provider's separate policy.
+    ///
+    /// # Errors
+    /// Returns [`ExportError::UnownedTarget`] for a foreign actor or an external
+    /// reply endpoint, without allocating a new endpoint.
+    pub fn actor_address<TargetProtocol>(
+        &self,
+        target: &EstablishedRecipient<TargetProtocol>,
+    ) -> Result<MailAddr, ExportError>
+    where
+        TargetProtocol: Protocol<Addr = MailAddr>,
+    {
+        self.owned_actor_address(target)
+            .ok_or(ExportError::UnownedTarget)
+    }
+
+    /// Construct a reply client only for an actor owned by this Application.
+    ///
+    /// The exact root and any owned child use the same operation. Foreign actor
+    /// recipients and external reply endpoints are refused before allocation.
+    /// Known ownership survives target closure; a later send retains its actual
+    /// native closure result and original message.
+    ///
+    /// This checks association only. It does not publish a network endpoint,
+    /// establish readiness, authenticate a caller or grant operation permission.
+    /// Sending retains the existing awaited or nonwaiting mailbox contract.
+    ///
+    /// # Errors
+    /// Returns the complete original recipient with its association refusal or
+    /// the actual error establishing the existing native reply endpoint.
+    pub fn export_client<TargetProtocol, Replies>(
+        &self,
+        target: EstablishedRecipient<TargetProtocol>,
+    ) -> Result<
+        ApplicationClient<EstablishedRecipient<TargetProtocol>, Replies>,
+        (EstablishedRecipient<TargetProtocol>, ExportError),
+    >
+    where
+        TargetProtocol: Protocol<Addr = MailAddr>,
+        TargetProtocol::Msg: Send + 'static,
+        Replies: Protocol<Addr = MailAddr>,
+        Replies::Msg: Send,
+    {
+        if let Err(cause) = self.actor_address(&target) {
+            return Err((target, cause));
+        }
+        self.client_to(target)
+            .map_err(|(target, cause)| (target, ExportError::Endpoint { cause }))
+    }
 }
 
 impl fmt::Display for ExportError {

@@ -1,5 +1,5 @@
 use crate::address::MailAddr;
-use crate::local::children::{ChildOriginAt, StructuralOrigins};
+use crate::capabilities::children::{ChildOriginAt, StructuralOrigins};
 use crate::terminal::ChildOrigin;
 use behavior::{
     Actions, Behavior, BehaviorBase, BirthMode, BirthNodeAppend, Births, ChildCons, ChildHead,

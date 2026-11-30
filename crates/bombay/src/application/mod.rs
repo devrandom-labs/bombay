@@ -1,30 +1,37 @@
+#[cfg(test)]
+#[path = "../../tests/application_whitebox/child_rejection.rs"]
+mod child_rejection_custody;
 mod composition;
 mod execution;
 #[cfg(feature = "axum")]
 mod http;
-mod interface;
-mod mailbox;
+#[cfg(test)]
+#[path = "../../tests/interface_whitebox/invocation.rs"]
+mod invocation;
+#[cfg(all(test, tokio_unstable))]
+#[path = "../../tests/application_whitebox/measure.rs"]
+mod measure;
 #[cfg(feature = "remote")]
 pub(crate) mod node;
 mod outcome;
 mod scope;
 mod work;
 
-pub use mailbox::{MailboxCapacity, MailboxCapacityError};
+pub use crate::local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use scope::ApplicationScope;
 
-pub use composition::{ApplicationBehavior, ApplicationDefinitionError, ApplicationStagingError};
-pub use execution::{ApplicationCleanupError, RunError};
-pub use interface::{
+pub use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
     ExternalActor, ExternalActorError, ExternalTarget,
 };
+pub use composition::{ApplicationBehavior, ApplicationDefinitionError, ApplicationStagingError};
+pub use execution::{ApplicationCleanupError, RunError};
 pub use outcome::{ApplicationOutcome, ApplicationRetirement};
 pub use work::WorkOutcome;
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::EntityDefinition;
-use crate::launch::ActorSpace;
+use crate::local::endpoint::ActorSpace;
 use crate::{InterpreterFactory, Runtime};
 use behavior::{Behavior, Never, Protocol};
 

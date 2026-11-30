@@ -1,22 +1,22 @@
-use super::services::{NativeCapabilities, NativeConstruction};
+use super::interpreters::{NativeCapabilities, NativeConstruction};
 use crate::ActorExecutionOutcome;
 use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::MailboxCapacity;
-use crate::launch::{
-    ActorSpace, OwnedActor, OwnedTask, ProjectedTask, SpawnError, spawn_owned_execution,
-};
-use crate::local::children::{
+use crate::capabilities::children::{
     ChildBindingsIn, ChildCreationAt, ChildOriginAt, CreationBinding, NestedBindings,
     RetireChildTasks, StartupRetirementCustody, StructuralOrigins, record_child_creation,
 };
-use crate::local::effects::reports::LocalParentReports;
-use crate::local::effects::{
+use crate::capabilities::reports::LocalParentReports;
+use crate::capabilities::{
     ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs, BindingTerminal,
-    CommitActions,
+};
+use crate::launch::{
+    ActorSpace, OwnedActor, OwnedTask, ProjectedTask, SpawnError, spawn_owned_execution,
 };
 use crate::local::endpoint::InstalledActor;
 use crate::local::environment::{LocalActivationRejection, LocalResidual};
+use crate::local::mailbox::MailboxCapacity;
+use crate::local::settlement::CommitActions;
 use crate::observe;
 use crate::terminal::{ActorRetirementReport, ProjectTerminal, RetirementSchema};
 use crate::worker_preparation::{WorkerPreparationSource, settle_worker_preparation};
@@ -335,7 +335,7 @@ where
     N: NativeHost + Send + Sync + 'static,
     N::Runtime: NativeConstruction,
     <Child::Birth as BirthMode>::Child: behavior::ChildOccurrenceProduct<
-            crate::local::children::RuntimeChildBindings<
+            crate::capabilities::children::RuntimeChildBindings<
                 Descendants,
                 StructuralOrigins<Child::Base>,
             >,
@@ -1097,20 +1097,20 @@ mod child_projection_panic {
     use crate::actor;
     use crate::actors::ActorExt;
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::launch::{OwnedTask, spawn_root_with};
-    use crate::local::children::StructuralOrigins;
-    use crate::local::children::{
+    use crate::capabilities::ActionInterpreter;
+    use crate::capabilities::children::StructuralOrigins;
+    use crate::capabilities::children::{
         ChildBinding, ChildBindings, ChildBindingsIn, ChildCreationAt, CreationBinding,
         StartupRetirementCustody,
     };
-    use crate::local::effects::ActionInterpreter;
-    use crate::local::effects::observation::TerminationObservations;
-    use crate::local::effects::reports::LocalTerminalReports;
-    use crate::local::effects::timers::LocalTimers;
-    use crate::local::effects::{
+    use crate::capabilities::{
         ApplicationCapabilities, ApplicationCapabilityInputs, NoParent, RetireCapabilities,
     };
+    use crate::launch::{OwnedTask, spawn_root_with};
     use crate::local::endpoint::ExtractLocalEndpoint;
+    use crate::local::observation::TerminationObservations;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::timers::LocalTimers;
     use crate::terminal::{
         ActorRetirement, ChildFailure, ChildOrigin, ProjectTerminal, RetirementNotificationError,
         RetirementSchema,
@@ -1585,8 +1585,8 @@ mailbox_capacity: MailboxCapacity::default(),
             <_ as InterpretItem<ChildDelivery<LedgerProtocol, ChildHead>, (), Here>>::interpret_item(&mut capabilities, &mut delivery, &mut delivery_reply).await;
             assert!(matches!(delivery_reply, Some(ItemSettlement::Accepted(()))));
             for _ in 0..8 { tokio::task::yield_now().await; }
-            let authority = <_ as crate::local::children::ChildBindingAt<ChildHead>>::creation(capabilities.child_bindings.as_ref().expect("same creator row"), committed);
-            let Some(crate::local::children::ChildAuthority::Established { control, .. }) = authority else { panic!("only genuine commit grants shutdown capability"); };
+            let authority = <_ as crate::capabilities::children::ChildBindingAt<ChildHead>>::creation(capabilities.child_bindings.as_ref().expect("same creator row"), committed);
+            let Some(crate::capabilities::children::ChildAuthority::Established { control, .. }) = authority else { panic!("only genuine commit grants shutdown capability"); };
             control.send(EventLayer::Owned(ShutdownRequested)).unwrap_or_else(|_| panic!("live ledger admits its explicit shutdown"));
             let termination = endpoint.termination().await;
             assert!(termination.is_ok());
@@ -1716,12 +1716,12 @@ mailbox_capacity: MailboxCapacity::default(),
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
             };
-            let authority = <_ as crate::local::children::ChildBindingAt<ChildHead>>::creation(
+            let authority = <_ as crate::capabilities::children::ChildBindingAt<ChildHead>>::creation(
                 capabilities.child_bindings.as_ref().expect("original binding owner remains installed"), creation_id);
-            assert!(matches!(authority, Some(crate::local::children::ChildAuthority::Unavailable(id)) if id == creation_id));
-            let binding = <_ as crate::local::children::ChildCreationAt<ChildHead>>::creation_namespace(capabilities.child_bindings.as_mut().expect("actual pending binding owner remains")).0.get_mut(&creation_id)
+            assert!(matches!(authority, Some(crate::capabilities::children::ChildAuthority::Unavailable(id)) if id == creation_id));
+            let binding = <_ as crate::capabilities::children::ChildCreationAt<ChildHead>>::creation_namespace(capabilities.child_bindings.as_mut().expect("actual pending binding owner remains")).0.get_mut(&creation_id)
                 .expect("the actual pending child has its reserved row");
-            let crate::local::children::CreationBinding::Starting { address, startup, .. } = binding else {
+            let crate::capabilities::children::CreationBinding::Starting { address, startup, .. } = binding else {
                 panic!("the pending child retains its actual raw startup allocation");
             };
             let allocated_address = *address;
@@ -2784,14 +2784,14 @@ mailbox_capacity: MailboxCapacity::default(),
                 .actor()
                 .recipient()
                 .interpret(&mut ExtractLocalEndpoint);
-            let authority = <_ as crate::local::children::ChildBindingAt<ChildHead>>::creation(
+            let authority = <_ as crate::capabilities::children::ChildBindingAt<ChildHead>>::creation(
                 capabilities
                     .child_bindings
                     .as_ref()
                     .expect("same registry retains later committed authority"),
                 later,
             );
-            let Some(crate::local::children::ChildAuthority::Established {
+            let Some(crate::capabilities::children::ChildAuthority::Established {
                 endpoint, kind, ..
             }) = authority
             else {
@@ -2819,7 +2819,7 @@ mailbox_capacity: MailboxCapacity::default(),
                     .as_mut()
                     .expect("the original parent survives receiving disposal");
                 let row =
-                    <_ as crate::local::children::ChildCreationAt<ChildHead>>::creation_namespace(
+                    <_ as crate::capabilities::children::ChildCreationAt<ChildHead>>::creation_namespace(
                         owner
                             .child_bindings
                             .as_mut()
@@ -2829,9 +2829,9 @@ mailbox_capacity: MailboxCapacity::default(),
                     .get_mut(&first)
                     .expect("original pending row remains owned");
                 match row {
-                    crate::local::children::CreationBinding::RetiringStartup {
+                    crate::capabilities::children::CreationBinding::RetiringStartup {
                         custody:
-                            crate::local::children::StartupRetirementCustody::Projection {
+                            crate::capabilities::children::StartupRetirementCustody::Projection {
                                 task: Some(_),
                                 received: None,
                                 retirement_report,
@@ -2843,8 +2843,8 @@ mailbox_capacity: MailboxCapacity::default(),
                         report_before_projection = *retirement_report;
                         break;
                     }
-                    crate::local::children::CreationBinding::RetiringStartup {
-                        custody: crate::local::children::StartupRetirementCustody::Raw { .. },
+                    crate::capabilities::children::CreationBinding::RetiringStartup {
+                        custody: crate::capabilities::children::StartupRetirementCustody::Raw { .. },
                         ..
                     } => {
                         assert!(matches!(polled, Poll::Pending));
@@ -3060,18 +3060,19 @@ mailbox_capacity: MailboxCapacity::default(),
             }))
         };
         assert_eq!(original_owner.strong_count(), 0);
-        let row = <_ as crate::local::children::ChildCreationAt<ChildHead>>::creation_namespace(
-            capabilities
-                .child_bindings
-                .as_mut()
-                .expect("original parent binding scope remains owned"),
-        )
-        .0
-        .get_mut(&id);
-        let Some(crate::local::children::CreationBinding::RetiringStartup {
+        let row =
+            <_ as crate::capabilities::children::ChildCreationAt<ChildHead>>::creation_namespace(
+                capabilities
+                    .child_bindings
+                    .as_mut()
+                    .expect("original parent binding scope remains owned"),
+            )
+            .0
+            .get_mut(&id);
+        let Some(crate::capabilities::children::CreationBinding::RetiringStartup {
             address,
             custody:
-                crate::local::children::StartupRetirementCustody::Raw {
+                crate::capabilities::children::StartupRetirementCustody::Raw {
                     task: None,
                     received: Some(Err(error)),
                     termination_notification: Some(_),
@@ -3167,7 +3168,7 @@ mailbox_capacity: MailboxCapacity::default(),
             core::mem::size_of::<StartupChildRetirement>(),
             core::mem::align_of::<StartupChildRetirement>(),
             core::mem::size_of::<
-                crate::local::children::CreationBinding<
+                crate::capabilities::children::CreationBinding<
                     StopOnShutdown<ProjectionChild>,
                     StartupChildRetirement,
                     Never,
@@ -3175,7 +3176,7 @@ mailbox_capacity: MailboxCapacity::default(),
                 >,
             >(),
             core::mem::align_of::<
-                crate::local::children::CreationBinding<
+                crate::capabilities::children::CreationBinding<
                     StopOnShutdown<ProjectionChild>,
                     StartupChildRetirement,
                     Never,
@@ -3187,154 +3188,6 @@ mailbox_capacity: MailboxCapacity::default(),
             core::mem::align_of::<
                 ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
             >()
-        );
-    }
-}
-
-#[cfg(test)]
-mod child_rejection_custody {
-    use crate::RetirementOutcome;
-    use crate::actors::ActorExt;
-    use crate::behavior::{
-        Actions, BehaviorActed, BehaviorBase, CreateChild, CreationKind, CreationSequence,
-        Creations, Never,
-    };
-    use crate::lifecycle::StopOnShutdown;
-    use crate::{ActorCustody, ActorRetirement, Application};
-
-    struct RefusedWorker {
-        payload: Box<[u8]>,
-    }
-    #[derive(Debug, PartialEq)]
-    enum WorkerError {
-        InitializationRefused,
-    }
-    #[crate::actor(message = Never, error = WorkerError)]
-    impl RefusedWorker {
-        #[expect(
-            clippy::unused_self,
-            reason = "the actor initialization contract borrows the original definition even when its policy always refuses"
-        )]
-        fn init(&mut self) -> BehaviorActed<Self> {
-            Err(WorkerError::InitializationRefused)
-        }
-    }
-    struct Parent {
-        child: Option<CreateChild<crate::MailAddr, StopOnShutdown<RefusedWorker>>>,
-    }
-    #[derive(Debug)]
-    enum ParentError {
-        ChildAlreadyTransferred,
-    }
-    #[crate::actor(message = Never, error = ParentError, births = { worker: StopOnShutdown<RefusedWorker> }, creation_settlements = retain_for_retirement)]
-    impl Parent {
-        fn init(&mut self) -> BehaviorActed<Self> {
-            let child = self
-                .child
-                .take()
-                .ok_or(ParentError::ChildAlreadyTransferred)?;
-            Ok(Actions::create(Creations::one(child)))
-        }
-    }
-
-    crate::topology! { worker_application {
-        root: Parent { Worker(ParentChildrenWorker) => worker; }
-        worker: StopOnShutdown<RefusedWorker> {}
-    } }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn refused_initialization_preserves_original_child_work_identity_and_provenance() {
-        let payload: Box<[u8]> = Box::from([7, 13]);
-        let allocation = payload.as_ptr();
-        let mut sequence = CreationSequence::new();
-        let previous = sequence
-            .issue()
-            .expect("prior incarnation correlation fits");
-        let id = sequence
-            .issue()
-            .expect("one child fits the creator namespace");
-        let work = Box::new(String::from("caller work survived"));
-        let work_allocation = work.as_ptr();
-        let root = Parent {
-            child: Some(CreateChild::replacement(
-                id,
-                previous,
-                RefusedWorker { payload }.stop_on_shutdown(),
-            )),
-        }
-        .stop_on_shutdown();
-        let (outcome, _root_report, native, notifications, ()) =
-            Application::with_topology(root, worker_application::Topology::new())
-                .run_with(move |application| async move {
-                    application
-                        .lifecycle()
-                        .shutdown()
-                        .expect("shutdown admitted");
-                    work
-                })
-                .await
-                .unwrap_or_else(|original| {
-                    drop(original);
-                    panic!("entered host");
-                })
-                .into_parts();
-        let (work, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
-            drop(original);
-            panic!("work returned independently of cleanup");
-        });
-        assert_eq!(work.as_ptr(), work_allocation);
-        assert_eq!(&*work, "caller work survived");
-        cleanup.expect("parent cleanup completed");
-        let (_, retirement) = native.expect("parent retirement joined");
-        let notifications = notifications.expect("parent original notifications transferred");
-        assert!(notifications.termination.is_ok());
-        assert!(notifications.retirement.is_ok());
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    descendants,
-                    child_failures: failures,
-                    ..
-                },
-            outcome: RetirementOutcome::Completed { settlements, .. },
-        } = retirement
-        else {
-            panic!("parent completed");
-        };
-        assert!(descendants.is_empty());
-        let mut returned = Vec::new();
-        for action in settlements {
-            let crate::behavior::CreationSettlement::Settled(creations) =
-                action.creations.into_settlement()
-            else {
-                panic!("routed creation batch");
-            };
-            for creation in creations {
-                let crate::behavior::SettledItem::Attempted(
-                    crate::behavior::ItemSettlement::Accepted(
-                        crate::behavior::ChildCreationOutcome::InitializationRejected {
-                            creation,
-                            error,
-                        },
-                    ),
-                ) = creation
-                else {
-                    panic!("exact child initialization refusal");
-                };
-                assert_eq!(error, WorkerError::InitializationRefused);
-                let (creation, route) = creation.into_parts();
-                let (returned_id, child, kind) = creation.into_parts();
-                assert_eq!(returned_id, id);
-                assert_eq!(kind, CreationKind::Replacement { previous });
-                assert_eq!(child.base().payload.as_ptr(), allocation);
-                assert_eq!(&*child.base().payload, &[7, 13]);
-                returned.push((returned_id, kind, route));
-            }
-        }
-        assert_eq!(returned.len(), 1);
-        assert!(
-            failures.is_empty(),
-            "no independent startup failure exists after the complete refusal returned"
         );
     }
 }

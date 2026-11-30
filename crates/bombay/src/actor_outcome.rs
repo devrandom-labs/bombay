@@ -209,4 +209,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "actor_outcome/failure_projection.rs"]
 mod failure_projection;

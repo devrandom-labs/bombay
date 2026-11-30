@@ -1,7 +1,7 @@
 //! Genuine absent Work uses the existing family installer and native retirement.
+#[path = "invocation/refusal.rs"]
 mod refusal;
 
-use super::{AccountReport, Accounts, AccountsRole};
 use crate::RetirementOutcome;
 use crate::actors::ActorExt;
 use crate::application::execution::ApplicationWorkPresence;
@@ -9,6 +9,7 @@ use crate::behavior::{
     Behavior, BehaviorBase, ClassifySettlement, EventLayer, Never, SettlementStatus, User,
 };
 use crate::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
+use crate::interface::tests::{AccountReport, Accounts, AccountsRole};
 use crate::{
     ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement, Application,
     ApplicationHandle, Completion, MailAddr, RetirementAssessment, ShutdownLedger, WorkOutcome,

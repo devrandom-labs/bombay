@@ -14,17 +14,18 @@ use tokio::task::JoinError;
 
 use behavior::{
     ActionItem, AllocationRejection, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements,
-    BirthMode, ClassifySettlement, Here, InjectEvent, Inside, InterpretationProgress,
-    InterpreterRequest, ItemSettlement, Never, NoBirthProtocols, NoReturnToEmitter, Protocol,
-    finish_item, prepare_item,
+    BirthMode, ClassifySettlement, Here, InjectEvent, Inside, InterpretItem,
+    InterpretationProgress, InterpreterRequest, ItemSettlement, Never, NoBirthProtocols,
+    NoReturnToEmitter, Protocol, finish_item, prepare_item,
 };
 use behavior_actors::ShutdownRequested;
 use tokio::runtime::Handle;
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::MailboxCapacity;
+use crate::capabilities::ApplicationCapabilities;
 use crate::launch::SpawnError;
 use crate::local::endpoint::ActorRef;
+use crate::local::mailbox::MailboxCapacity;
 use crate::topology::Hosts as LocalHosts;
 use crate::{ActorRetirement, ActorRetirementReport, RetirementNotificationError};
 
@@ -330,6 +331,40 @@ impl EntityMetricState {
             forced_retirements: self.forced_retirements.load(Ordering::Relaxed),
             peak_hydrations: self.peak_hydrations.load(Ordering::Relaxed),
             residents: self.residents.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl<C, N, P, Bindings, Origins, D, Path, Services>
+    InterpretItem<EntityAdmission<D>, C::Event, Path>
+    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+where
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    D: EntityDefinition,
+    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the original receiving-loan opaque future; an async function captures unused route tags and would require new lifetime bounds"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <EntityAdmission<D> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<EntityAdmission<D> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        EntityAdmission<D>: 'a,
+    {
+        async move {
+            if received.is_some() {
+                return;
+            }
+            if input.is_none() {
+                return;
+            }
+            EntityAdmission::interpret(input, self.address()).await;
+            *received = Some(ItemSettlement::Accepted(()));
         }
     }
 }

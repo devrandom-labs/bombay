@@ -1,6 +1,6 @@
 use crate::address::MailAddr;
-use crate::local::effects::ApplicationCapabilities;
-use crate::termination::{TerminalReportDisposition, Termination, TerminationSelection};
+use crate::capabilities::ApplicationCapabilities;
+use crate::termination::TerminalReportDisposition;
 use behavior::{
     ActionItem, Behavior, ChildReport, CreationId, EventIngress, Here, InterpretItem,
     ItemSettlement, ParentReportReason, Protocol, ReportToParent,
@@ -8,8 +8,6 @@ use behavior::{
 use behavior_actors::{InstallShutdownPlan, ReportShutdownPlan, ReportTerminalOutcome};
 use communication::{ControlClosed, ControlSender};
 use core::future::Future;
-use core::mem;
-use tokio::sync::oneshot;
 
 impl<C, N, P, Bindings, Origins, Services> TerminalReportTransaction
     for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
@@ -141,60 +139,6 @@ pub(crate) trait TerminalReportTransaction {
     fn finish_terminal_reports(&mut self, disposition: TerminalReportDisposition);
 }
 
-impl LocalTerminalReports {
-    pub(crate) const fn new(report: oneshot::Sender<Termination<MailAddr>>) -> Self {
-        Self {
-            selection: TerminationSelection::new(),
-            report: Some(report),
-        }
-    }
-
-    pub(crate) fn finish(&mut self, disposition: TerminalReportDisposition) {
-        self.selection.finish(disposition);
-    }
-
-    pub(crate) fn report_outcome(&mut self, report: ReportTerminalOutcome<MailAddr>) {
-        let outcome: Termination<MailAddr> = report.outcome;
-        self.selection.select(outcome);
-    }
-
-    /// Acquire the original one-shot result outside terminal-report disposal.
-    /// A refused outcome does not recreate the consumed sender.
-    pub(crate) fn receive_retirement(
-        &mut self,
-        publication: &mut Option<Result<(), Termination<MailAddr>>>,
-    ) {
-        if publication.is_some() {
-            return;
-        }
-        if matches!(self.selection, TerminationSelection::Selected(_)) && self.report.is_none() {
-            return;
-        }
-        let outcome = match mem::replace(&mut self.selection, TerminationSelection::new()) {
-            TerminationSelection::Selected(outcome) => outcome,
-            unselected @ TerminationSelection::Unselected => {
-                self.selection = unselected;
-                drop(self.report.take());
-                return;
-            }
-        };
-        let report = self
-            .report
-            .take()
-            .expect("the original selected report owns its sender");
-        *publication = Some(report.send(outcome));
-        if matches!(publication, Some(Err(_))) {
-            unreachable!("the incarnation retirement owns the report receiver");
-        }
-    }
-
-    /// Retirement is complete when the original selection and sender are gone.
-    /// An acquired refusal remains in the outside publication result.
-    pub(crate) fn retirement_complete(&self) -> bool {
-        self.report.is_none() && !matches!(self.selection, TerminationSelection::Selected(_))
-    }
-}
-
 pub(crate) trait ParentReporting<Report> {
     fn report(&self, report: Report) -> Result<(), Report>;
 }
@@ -232,11 +176,6 @@ where
     }
 }
 
-pub(crate) struct LocalTerminalReports {
-    selection: TerminationSelection<MailAddr>,
-    report: Option<oneshot::Sender<Termination<MailAddr>>>,
-}
-
 pub(crate) struct LocalParentReports<Event, Child, Position> {
     child: CreationId,
     parent: ControlSender<Event>,
@@ -269,11 +208,11 @@ mod parent_conversion_custody {
     use tokio::sync::oneshot;
 
     use crate::address::{ApplicationAddresses, MailAddr};
+    use crate::capabilities::ActionInterpreter;
+    use crate::capabilities::children::StructuralOrigins;
+    use crate::capabilities::children::{ChildBindings, ChildBindingsIn};
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
     use crate::launch::spawn_local_execution;
-    use crate::local::children::StructuralOrigins;
-    use crate::local::children::{ChildBindings, ChildBindingsIn};
-    use crate::local::effects::ActionInterpreter;
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
     use crate::local::endpoint::ActorRef;
     use crate::local::endpoint::ExtractLocalEndpoint;
     use crate::local::environment::LocalResidual;
@@ -1361,14 +1300,15 @@ mod parent_report_custody {
     use crate::actor;
     use crate::actors::ActorExt;
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::local::children::{NoChildBindings, StructuralOrigins};
-    use crate::local::effects::observation::TerminationObservations;
-    use crate::local::effects::reports::{LocalParentReports, LocalTerminalReports};
-    use crate::local::effects::timers::LocalTimers;
-    use crate::local::effects::{
-        ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs, CommitActions,
-        NoParent,
+    use crate::capabilities::children::{NoChildBindings, StructuralOrigins};
+    use crate::capabilities::reports::LocalParentReports;
+    use crate::capabilities::{
+        ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs, NoParent,
     };
+    use crate::local::observation::TerminationObservations;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::settlement::CommitActions;
+    use crate::local::timers::LocalTimers;
     use behavior::{
         Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Births, ChildReport,
         ClassifySettlement, CreationSequence, EventIngress, Here, InterpretItem, InterpretSends,

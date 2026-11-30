@@ -1,7 +1,7 @@
 //! Actor-local service construction beside the standard native capabilities.
 use super::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
 use crate::address::MailAddr;
-use crate::launch::ActorSpace;
+use crate::local::endpoint::ActorSpace;
 use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
 use behavior::{ActionItem, Behavior, BirthMode, InterpretItem, Never, Protocol};
 use core::future::Future;
@@ -217,17 +217,17 @@ where
 mod tests {
     use super::{NativeConstruction, Runtime};
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::application::MailboxCapacity;
-    use crate::launch::ActorSpace;
-    use crate::local::children::{NoChildBindings, StructuralOrigins};
-    use crate::local::effects::{
-        ActionInterpreter, ApplicationCapabilityInputs, LocalTerminalReports,
-    };
+    use crate::capabilities::children::{NoChildBindings, StructuralOrigins};
+    use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs};
+    use crate::interface::ExternalActor;
+    use crate::local::endpoint::ActorSpace;
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
+    use crate::local::mailbox::MailboxCapacity;
+    use crate::local::reports::LocalTerminalReports;
     use crate::observe;
-    use crate::{ActorFailureAssessment, ApplicationScope, RetirementAssessment};
+    use crate::{ActorFailureAssessment, RetirementAssessment};
     use behavior::{
         Actions, Behavior, BehaviorActed, EstablishedDelivery, EstablishedRecipient,
         Interpretation, ItemSettlement, MessageProtocol, Never, SettledItem, Step,
@@ -289,11 +289,11 @@ mod tests {
     )]
     async fn recreated_activation_waiters_keep_the_original_interpreter_until_retirement() {
         let address = MailAddr(227);
-        let scope = ApplicationScope::new()
-            .client_capacity(MailboxCapacity::new(2).expect("one affine notice fits"));
-        let mut replies = scope
-            .external::<DocumentNotice>()
-            .expect("the exact known reply recipient");
+        let mut replies = ExternalActor::<DocumentNotice>::establish(
+            &ApplicationAddresses::new(),
+            MailboxCapacity::new(2).expect("one affine notice fits"),
+        )
+        .expect("the exact known reply recipient");
         assert_ne!(replies.address(), address);
         let original = Box::<[u8]>::from([233, 239]);
         let original_pointer = original.as_ptr();
@@ -314,7 +314,7 @@ mod tests {
             Runtime::with_interpreter(move || {
                 constructions.fetch_add(1, Ordering::SeqCst);
                 DocumentReader {
-                    file: File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+                    file: File::open(crate::testing::bombay_source().join("Cargo.toml"))
                         .expect("the constructor opens one real actor-local File"),
                     retirements: Arc::clone(&retirements),
                 }

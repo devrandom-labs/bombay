@@ -7,7 +7,7 @@ error[E0308]: mismatched types
   |                             arguments to this method are incorrect
   |
 note: method defined here
- --> src/application/interface.rs
+ --> src/interface.rs
   |
   |     pub fn send(
   |            ^^^^

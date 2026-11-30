@@ -15,7 +15,7 @@ error[E0277]: the trait bound `(): InjectEvent<behavior_actors::protocol::Shutdo
              `proxy::protocol::ProxyEvent<W, P>` implements `InjectEvent<CreationsSettled<<<W as bombay::behavior::Behavior>::Protocol as bombay::prelude::Protocol>::Addr, StopOnShutdown<W>>, Here>`
            and $N others
 note: required by a bound in `bombay::ApplicationHandle::<P, Event, Families>::shutdown`
-  --> src/application/interface.rs
+  --> src/interface.rs
    |
    |     pub fn shutdown<ShutdownPath>(&self) -> Result<(), ShutdownRejection>
    |            -------- required by a bound in this associated function
