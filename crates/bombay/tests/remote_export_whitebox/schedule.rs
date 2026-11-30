@@ -324,6 +324,21 @@ async fn every_legal_six_label_order_preserves_native_admission() {
     println!("completed incoming delivery orders: {completed}");
 }
 
+fn incoming_campaign_config() -> Config {
+    let mut configuration = Config {
+        failure_persistence: Some(Box::new(
+            proptest::test_runner::FileFailurePersistence::Direct(
+                "tests/remote_export_whitebox/schedule.proptest-regressions",
+            ),
+        )),
+        ..Config::with_source_file(file!())
+    };
+    if let RngSeed::Random = configuration.rng_seed {
+        configuration.rng_seed = RngSeed::Fixed(20_261_112);
+    }
+    configuration
+}
+
 #[test]
 fn generated_delivery_orders_preserve_native_admission() {
     let orders = (
@@ -349,17 +364,7 @@ fn generated_delivery_orders_preserve_native_admission() {
             }
             deliveries
         });
-    let mut configuration = Config {
-        failure_persistence: Some(Box::new(
-            proptest::test_runner::FileFailurePersistence::Direct(
-                "tests/remote_export_whitebox/schedule.proptest-regressions",
-            ),
-        )),
-        ..Config::with_source_file(file!())
-    };
-    if let RngSeed::Random = configuration.rng_seed {
-        configuration.rng_seed = RngSeed::Fixed(20_261_112);
-    }
+    let configuration = incoming_campaign_config();
     let cases = configuration.cases;
     let shrink_iterations = configuration.max_shrink_iters();
     println!(
