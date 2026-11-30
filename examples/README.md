@@ -81,7 +81,7 @@ Protected Counter fault and transport regressions live under
 `crates/bombay/tests/protected_counter`, built by the isolated transport-custody
 test package. They use explicit finite test providers and are verification
 fixtures. Their commands and evidence belong in the
-[remote PRD](../docs/prds/static-remote-actors.md), rather than application setup.
+[architecture guide](../docs/arch/architecture.md), rather than application setup.
 
 ## `entity`
 
@@ -119,7 +119,7 @@ recovery policy, stops the first worker, observes its replacement, requests
 supervisor shutdown, and checks exact root, proxy, and both worker terminals.
 Its focused pure initialization test separately checks creation/observation
 correlation before the runtime interprets either action.
-See [supervision requirements](../docs/prd-backlog/local-runtime.md#sup--live-supervisors-and-stable-proxies).
+See [user-facing API guide](../docs/user-facing-api.md).
 
 ```text
 src/main.rs  worker policy, live replacement, shutdown, and terminal custody
@@ -131,7 +131,7 @@ An executable FIFO pool example. The worker computes a typed search result;
 the binary admits one job, checks its correlated customer outcomes, sends the
 pool's own shutdown command, and verifies exact root and worker retirement.
 Queue saturation, interruption, failure, and keyed-pool obligations remain in the
-[pool requirements](../docs/prd-backlog/local-runtime.md#pool--live-worker-pools).
+[user-facing API guide](../docs/user-facing-api.md).
 
 ```text
 src/main.rs  FIFO policy, live submission, customer outcome, and ordered shutdown

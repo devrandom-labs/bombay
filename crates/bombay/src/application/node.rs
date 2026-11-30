@@ -1046,5 +1046,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "node/tests/mod.rs"]
+#[path = "../../tests/node_whitebox/mod.rs"]
 mod tests;

@@ -81,15 +81,15 @@
               ) ./.)
               ./.cargo/mutants.toml
               ./.config/nextest.toml
-              ./docs/prds/static-remote-actors/transport-custody/certificates
-              (pkgs.lib.fileset.maybeMissing ./crates/bombay/proptest-regressions/remote/export/schedule.txt)
+              ./tests/transport-custody/certificates
+              (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/application_clients/outbound/overlap.proptest-regressions)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay-engine/tests/driver-law-evidence.sh)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/actor-execution-law-evidence.sh)
               ./nix/references.sh
               ./tools/references.sh
               ./flake.nix
-              (pkgs.lib.fileset.maybeMissing ./mutants-baseline.json)
+              (pkgs.lib.fileset.maybeMissing ./.cargo/mutants-baseline.json)
             ];
             buildOutputs = pkgs.lib.fileset.unions [
               (pkgs.lib.fileset.maybeMissing ./.direnv)
@@ -214,7 +214,7 @@
         );
         protectedCounterVendor = craneLib.vendorCargoDeps {
           src = cargoSrc;
-          cargoLock = ./docs/prds/static-remote-actors/transport-custody/Cargo.lock;
+          cargoLock = ./tests/transport-custody/Cargo.lock;
         };
 
         # Miri and fuzzing stay opt-in so the default shell remains stable.
@@ -623,32 +623,32 @@
               cargoArtifacts = null;
               cargoVendorDir = protectedCounterVendor;
               buildPhaseCargoCommand = ''
-                cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --test protected_counter -- --nocapture
-                cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --release --test protected_counter -- --nocapture
-                cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter public_node_
-                cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter public_node_
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --test protected_counter -- --nocapture
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --release --test protected_counter -- --nocapture
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter public_node_
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter public_node_
                 for profile in debug release; do
                   profile_arguments=()
                   if [[ "$profile" == release ]]; then profile_arguments+=(--release); fi
-                  cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" public_node::hosting::same_address_foreign_child_keeps_its_owning_application -- --exact > "hosting-$profile.log" 2>&1
+                  cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" public_node::hosting::same_address_foreign_child_keeps_its_owning_application -- --exact > "hosting-$profile.log" 2>&1
                   cat "hosting-$profile.log"
                   grep -F 'test public_node::hosting::same_address_foreign_child_keeps_its_owning_application ... ok' "hosting-$profile.log"
                   grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "hosting-$profile.log"
-                  cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" public_node::hosting::unhosted_export_clients_preserve_exact_application_ownership -- --exact > "unhosted-$profile.log" 2>&1
+                  cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" public_node::hosting::unhosted_export_clients_preserve_exact_application_ownership -- --exact > "unhosted-$profile.log" 2>&1
                   cat "unhosted-$profile.log"
                   grep -F 'test public_node::hosting::unhosted_export_clients_preserve_exact_application_ownership ... ok' "unhosted-$profile.log"
                   grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "unhosted-$profile.log"
-                  cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" sharing:: > "sharing-$profile.log" 2>&1
+                  cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" sharing:: > "sharing-$profile.log" 2>&1
                   cat "sharing-$profile.log"
                   grep -Fx 'test sharing::recorded_receipt_sharing_preserves_originals ... ok' "sharing-$profile.log"
                   grep -Fx 'test sharing::scheduled_receipt_sharing_preserves_originals ... ok' "sharing-$profile.log"
                   grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' "sharing-$profile.log"
                 done
-                cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter remote_counter::native_ -- --test-threads=1
-                cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter remote_counter::native_ -- --test-threads=1
-                cargo fmt --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --all -- --check
-                cargo clippy --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --test protected_counter -- --deny warnings
-                cargo clippy --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter -- --deny warnings
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter remote_counter::native_ -- --test-threads=1
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter remote_counter::native_ -- --test-threads=1
+                cargo fmt --manifest-path tests/transport-custody/Cargo.toml --all -- --check
+                cargo clippy --manifest-path tests/transport-custody/Cargo.toml --locked --test protected_counter -- --deny warnings
+                cargo clippy --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter -- --deny warnings
               '';
             }
           );
@@ -744,7 +744,7 @@
                   --minimum-test-timeout 180 \
                   --output "$out" -- --profile mutants || true
                 cargo run --release -p mutants-gate -- \
-                  check "$out/mutants.out" "$PWD/mutants-baseline.json" \
+                  check "$out/mutants.out" "$PWD/.cargo/mutants-baseline.json" \
                   | tee "$out/mutants-gate-report.txt"
               '';
               doInstallCargoArtifacts = false;
@@ -773,7 +773,7 @@
                   --minimum-test-timeout 180 \
                   --output "$out" -- --profile mutants || true
                 cargo run --release -p mutants-gate -- \
-                  emit-baseline "$out/mutants.out" "$PWD/mutants-baseline.json" \
+                  emit-baseline "$out/mutants.out" "$PWD/.cargo/mutants-baseline.json" \
                   > "$out/mutants-baseline.json"
                 cp -f "$out/mutants.out/missed.txt" "$out/missed.txt" 2>/dev/null || true
                 cp -f "$out/mutants.out/timeout.txt" "$out/timeout.txt" 2>/dev/null || true
@@ -879,8 +879,8 @@
           );
           shellHook = ''
             echo "bombay fuzz shell — nightly, on-demand only."
-            echo "  cd crates/bombay-engine/fuzz && cargo fuzz run causal_turns"
-            echo "  cd crates/observe-fuzz && cargo fuzz run ops"
+            echo "  cd tests/engine-fuzz && cargo fuzz run causal_turns"
+            echo "  cd tests/observe-fuzz && cargo fuzz run ops"
           '';
         };
       }

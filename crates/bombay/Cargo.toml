@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../docs/user-facing-api.md"
+exclude = [
+    "benches/**",
+    "tests/**",
+]
 
 [lib]
 name = "bombay"
@@ -51,14 +55,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 trybuild = "1"
 dhat = "0.3"
-loom = "0.7.2"
+loom = { version = "0.7.2", features = ["futures"] }
 proptest = { workspace = true }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
 loom = "0.7.2"
 
 [target.'cfg(loom)'.dependencies]
-loom = "0.7.2"
+loom = { version = "0.7.2", features = ["futures"] }
 
 [[bench]]
 name = "entity_directory"

@@ -1003,8 +1003,8 @@ async fn queued_requests_resume_after_held_reply_and_borrowed_wait() {
         .tempdir()
         .expect("this trace owns a private bounded assignment directory");
     let socket = directory.path().join("p.sock");
-    let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let certificates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates");
     let trace = tokio::time::timeout(Duration::from_secs(40), async {
         let listener = UnixListener::bind(&socket)?;
         let port = {
@@ -1629,7 +1629,7 @@ fn actor_mailbox_pressure_recovers_across_real_counter_programs() {
             eprintln!("counter mailbox trace: {}", directory.path().display());
             let socket = directory.path().join("mailbox.sock");
             let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+                .join("../../tests/transport-custody/certificates");
             let trace = tokio::time::timeout(Duration::from_secs(40), async {
                 let listener = UnixListener::bind(&socket)?;
                 let port = {

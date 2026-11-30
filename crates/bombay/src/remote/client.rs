@@ -1418,4 +1418,5 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../tests/remote_client_whitebox/mod.rs"]
 mod tests;

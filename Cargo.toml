@@ -14,13 +14,13 @@ members = [
     "crates/bombay",
     "crates/bombay-macros",
     "crates/bombay-engine",
-    "crates/observe-tests",
-    "crates/observe-perf",
-    "crates/mutants-gate",
+    "tests/observe-tests",
+    "tests/observe-perf",
+    "tools/mutants-gate",
 ]
 exclude = [
-    "crates/bombay-engine/fuzz",
-    "crates/observe-fuzz",
+    "tests/engine-fuzz",
+    "tests/observe-fuzz",
 ]
 [workspace.package]
 edition = "2024"

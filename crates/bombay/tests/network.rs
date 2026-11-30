@@ -21,7 +21,7 @@ use tokio::time::timeout;
 
 fn listening_network() -> Network {
     let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+        .join("../../tests/transport-custody/certificates");
     Network {
         layout: NetworkLayout::Peer {
             connect: None,

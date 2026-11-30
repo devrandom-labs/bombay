@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 pub(crate) fn configuration(address: &str, role: &EndpointRole) -> Network {
     let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+        .join("../../tests/transport-custody/certificates");
     let (certificate, private_key) = match role {
         EndpointRole::Receiver => ("recipient-certificate.pem", "recipient-private-key.pem"),
         EndpointRole::Caller => ("caller-certificate.pem", "caller-private-key.pem"),

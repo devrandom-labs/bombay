@@ -18,8 +18,8 @@ fixture_copy architecture/harness.sh
 fixture_copy architecture/lane.sh
 mv "$checkout/architecture/lane.sh" "$checkout/architecture/lane-real.sh"
 
-mkdir -p "$checkout/.claude/agents"
-touch "$checkout/.claude/agents/harness-owner.md" "$checkout/architecture/owner/settings.json"
+mkdir -p "$checkout/.agents/agents"
+touch "$checkout/.agents/agents/harness-owner.md" "$checkout/.agents/hooks.json" "$checkout/architecture/owner/agy-settings.json"
 cat > "$checkout/architecture/run.sh" <<'STUB'
 # started again with the supervisor of main
 FIXTURE=${HOME%/home}
@@ -90,7 +90,7 @@ mkdir "$fixture/probe"
 for name in git bash mkdir dirname awk cat; do
   ln -s "$(command -v "$name")" "$fixture/probe/$name"
 done
-for name in codex claude oxigraph nix just ast-grep; do
+for name in codex agy oxigraph nix just ast-grep; do
   fixture_stub "$name" <<'STUB'
 exit 98 # Doctor checks availability without starting the program.
 STUB
@@ -118,7 +118,7 @@ fixture_stub df <<'STUB'
 [ "${DF_UNAVAILABLE:-0}" = 0 ] || exit 98
 printf 'Filesystem 1024-blocks Used Available\nfixture 99999999 100 %s\n' "$((${DF_GIB:-15} * 1048576))"
 STUB
-for name in gh jq ast-grep nix just oxigraph codex claude df ps; do
+for name in gh jq ast-grep nix just oxigraph codex agy df ps; do
   ln -s "$fixture/bin/$name" "$fixture/probe/$name"
 done
 
@@ -153,7 +153,7 @@ ok       tools nix: $fixture/probe/nix
 ok       tools just: $fixture/probe/just
 ok       tools oxigraph: $fixture/probe/oxigraph
 ok       tools codex: $fixture/probe/codex
-ok       tools claude: $fixture/probe/claude
+ok       tools agy: $fixture/probe/agy
 ok       github: example/harness
 ok       board: fixture-org/12 (Fixture Board)
 ok       lead: bash fixture lead (from STEP_LEAD)
@@ -188,10 +188,10 @@ missing() {
 }
 
 # Assign the substitutions first so Bash 3.2 also respects the replacement quotes.
-for name in git gh jq ast-grep nix just oxigraph codex claude; do
+for name in git gh jq ast-grep nix just oxigraph codex agy; do
   mv "$fixture/probe/$name" "$fixture/removed"
   hint=$nix_hint
-  case "$name" in codex|claude) hint='install the program and sign in' ;; esac
+  case "$name" in codex|agy) hint='install the program and sign in' ;; esac
   line=$(grep -F "ok       tools $name: " <<< "$ready")
   replacement="MISSING  tools $name: not on PATH -> $hint"
   expected=${ready/$line/"$replacement"}
@@ -231,38 +231,19 @@ expected=${ready/$lead_ok/"$lead_missing"}
 STEP_LEAD='unknown-lead --option' missing 1 "$expected" probe doctor
 export STEP_LEAD='bash fixture lead'
 agent_ok='ok       agent: harness-owner and owner settings exist'
-agent_missing='MISSING  agent: harness-owner or owner settings missing -> git restore -- .claude/agents/harness-owner.md architecture/owner/settings.json'
-for file in .claude/agents/harness-owner.md architecture/owner/settings.json; do
+agy_ok="ok       tools agy: $fixture/probe/agy"
+agy_agent_missing='MISSING  agent: harness-owner or owner settings missing -> git restore -- .agents/agents/harness-owner.md .agents/hooks.json architecture/owner/agy-settings.json'
+for file in .agents/agents/harness-owner.md .agents/hooks.json architecture/owner/agy-settings.json; do
   mv "$checkout/$file" "$fixture/removed"
-  expected=${ready/$agent_ok/"$agent_missing"}
+  expected=${ready/$agent_ok/"$agy_agent_missing"}
   missing 1 "$expected" probe doctor
   mv "$fixture/removed" "$checkout/$file"
 done
-
-mkdir -p "$checkout/.agents/agents"
-touch "$checkout/.agents/agents/harness-owner.md" "$checkout/.agents/hooks.json" "$checkout/architecture/owner/agy-settings.json"
-claude_ok="ok       tools claude: $fixture/probe/claude"
-agy_ok="ok       tools agy: $fixture/probe/agy"
-agy_tools=$claude_ok$'\n'$agy_ok
-agy_ready=${ready/$claude_ok/"$agy_tools"}
-agy_missing='MISSING  tools agy: not on PATH -> install the program and sign in'
-expected=${agy_ready/$agy_ok/"$agy_missing"}
-HARNESS_OWNER_CLI=agy missing 1 "$expected" probe doctor
-ln -s "$fixture/bin/agy" "$fixture/probe/agy"
-HARNESS_OWNER_CLI=agy invoke 0 probe doctor
-expect "$agy_ready" "$actual"
-agy_agent_missing='MISSING  agent: harness-owner or owner settings missing -> git restore -- .claude/agents/harness-owner.md .agents/agents/harness-owner.md .agents/hooks.json architecture/owner/settings.json architecture/owner/agy-settings.json'
-for file in .claude/agents/harness-owner.md .agents/agents/harness-owner.md .agents/hooks.json \
-  architecture/owner/settings.json architecture/owner/agy-settings.json; do
-  mv "$checkout/$file" "$fixture/removed"
-  expected=${agy_ready/$agent_ok/"$agy_agent_missing"}
-  HARNESS_OWNER_CLI=agy missing 1 "$expected" probe doctor
-  mv "$fixture/removed" "$checkout/$file"
+for rejected in unknown claude; do
+  bad_owner="MISSING  owner: HARNESS_OWNER_CLI must be agy (got $rejected) -> export HARNESS_OWNER_CLI=agy"
+  expected=${ready/$agy_ok/"$bad_owner"}
+  HARNESS_OWNER_CLI=$rejected missing 1 "$expected" probe doctor
 done
-bad_owner='MISSING  owner: HARNESS_OWNER_CLI must be agy or claude (got unknown) -> export HARNESS_OWNER_CLI=agy'
-bad_tools=$claude_ok$'\n'$bad_owner
-expected=${ready/$claude_ok/"$bad_tools"}
-HARNESS_OWNER_CLI=unknown missing 1 "$expected" probe doctor
 
 state_ok="ok       state: $HARNESS_STATE (15 GiB free)"
 state_missing="MISSING  state: $HARNESS_STATE (14 GiB free) -> make space; a session needs 15 GiB"

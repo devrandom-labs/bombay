@@ -678,7 +678,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
 
 /// The key table plus the recycled-slot pool, guarded by one mutex so the
 /// pool needs no lock of its own (a single `&mut` through the guard).
-struct Entries<K, O> {
+struct RetainedSubjects<K, O> {
     map: SmallMap<K, O>,
     // Recycled slots without live observers, with bounded pool retention.
     // A retiring subject's Arc can remain until its fields finish dropping;
@@ -692,10 +692,16 @@ struct Inner<K, O> {
     // is only compared under the `entries` mutex, whose acquire/release
     // orders the entry's publication. Relaxed is therefore sufficient.
     next_generation: AtomicUsize,
-    entries: RwLock<Entries<K, O>>,
+    entries: RwLock<RetainedSubjects<K, O>>,
 }
 
 /// Shared completion namespace.
+///
+/// # Security Note
+///
+/// Subject keys are indexed with the deterministic, non-cryptographic `RetainedKeyHasher`
+/// rather than a randomized DoS-resistant hasher; pass only trusted runtime-owned identifiers,
+/// never raw adversary-controlled wire inputs.
 pub struct ObservationSpace<K, O> {
     inner: Arc<Inner<K, O>>,
 }
@@ -721,7 +727,7 @@ impl<K, O> ObservationSpace<K, O> {
         Self {
             inner: Arc::new(Inner {
                 next_generation: AtomicUsize::new(1),
-                entries: RwLock::new(Entries {
+                entries: RwLock::new(RetainedSubjects {
                     map: SmallMap::default(),
                     pool: Vec::new(),
                 }),
@@ -1235,6 +1241,7 @@ impl<O> Future for AffineObservation<O> {
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/observe-tests/src/external_tests/mod.rs"]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::doc_markdown,
@@ -1251,8 +1258,11 @@ impl<O> Future for AffineObservation<O> {
 )]
 mod external_tests;
 #[cfg(all(test, loom))]
+#[path = "../../../../tests/observe-tests/src/loom_tests.rs"]
 mod loom_tests;
 #[cfg(all(test, not(loom)))]
+#[path = "../../../../tests/observe-tests/src/test_support/mod.rs"]
 mod test_support;
 #[cfg(all(test, not(loom)))]
+#[path = "../../../../tests/observe-tests/src/tests.rs"]
 mod tests;

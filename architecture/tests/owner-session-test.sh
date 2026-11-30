@@ -77,7 +77,7 @@ case "$*" in
   *) exec "$FIXTURE_DATE" "$@" ;;
 esac
 STUB
-fixture_stub claude <<'STUB'
+fixture_stub agy <<'STUB'
 set -eu
 if [ "$#" = 0 ]; then
   printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
@@ -92,12 +92,15 @@ if IFS= read -r value; then input=$value; fi
 {
   printf 'cwd=<%s> stdin=<%s>\n' "$PWD" "$input"
   printf 'arg=<%s>\n' "$@"
-} > "$FIXTURE/claude-args"
-printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/claude-env"
+} > "$FIXTURE/agy-args"
+cp "$FIXTURE/agy-args" "$FIXTURE/claude-args"
+printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/agy-env"
+cp "$FIXTURE/agy-env" "$FIXTURE/claude-env"
 echo "$$" > "$FIXTURE/claude-pid"
 printf '%s\n' "$1" >> "$FIXTURE/claude-runs"
 cat "$FIXTURE_STATE/owner.lock/kind" >> "$FIXTURE/claude-lock-kinds"
-case "${CLAUDE_TEST_MODE:-ok}" in
+case "${CLAUDE_TEST_MODE:-agy}" in
+  agy) echo 'Antigravity check output' ;;
   ok) printf 'first output\nlast output\n\n' ;;
   fail) printf 'fixture failure\n' >&2; exit 7 ;;
   code124) echo 'ordinary exit 124'; exit 124 ;;
@@ -124,25 +127,6 @@ case "${CLAUDE_TEST_MODE:-ok}" in
   *) exit 2 ;;
 esac
 STUB
-fixture_stub agy <<'STUB'
-set -eu
-if [ "$#" = 0 ]; then
-  printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
-  printf '%s\n' "$0" > "$FIXTURE/plain-command"
-  exec 6<> "$FIXTURE/hold"
-  printf '%s\n' "$$" > "$FIXTURE/plain-ready"
-  read -r unused <&6
-  exit
-fi
-input=EOF
-if IFS= read -r value; then input=$value; fi
-{
-  printf 'cwd=<%s> stdin=<%s>\n' "$PWD" "$input"
-  printf 'arg=<%s>\n' "$@"
-} > "$FIXTURE/agy-args"
-printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/agy-env"
-echo 'Antigravity check output'
-STUB
 fixture_commit
 git -C "$checkout" worktree add -q --detach "$worktrees/another" HEAD
 other_session=$worktrees/another/architecture/owner/session.sh
@@ -154,18 +138,20 @@ invoke 1 "$BASH" "$session" loop status
 expect 'owner loop is not running' "$actual"
 [ ! -e "$state" ]
 
-settings=$checkout/architecture/owner/settings.json
+agy_settings=$checkout/architecture/owner/agy-settings.json
 talk_args() {
   local input=$1
   shift
   printf 'cwd=<%s> stdin=<%s>\n' "$checkout" "$input"
-  printf 'arg=<%s>\n' --agent harness-owner --settings "$settings" "$@"
+  printf 'arg=<%s>\n' --agent harness-owner --settings "$agy_settings" --dangerously-skip-permissions "$@"
 }
 
 check_args() {
+  local perm=(--dangerously-skip-permissions)
+  if [ "$1" != auto ]; then perm=(--mode "$1"); fi
   printf 'cwd=<%s> stdin=<EOF>\n' "$checkout"
-  printf 'arg=<%s>\n' -p --agent harness-owner --settings "$settings" \
-    --permission-mode "$1" 'Run one harness check and stop.'
+  printf 'arg=<%s>\n' --agent harness-owner --model gemini-4-carbon-high --settings "$agy_settings" \
+    "${perm[@]}" -p 'Run one harness check and stop.'
 }
 
 history_line() {
@@ -236,7 +222,7 @@ export CLAUDE_TEST_MODE=fail
 invoke 7 "$BASH" "$session" talk </dev/null
 expect 'fixture failure' "$actual"
 [ ! -e "$state/owner.lock" ]
-unset CLAUDE_TEST_MODE
+export CLAUDE_TEST_MODE=ok
 invoke 0 "$BASH" "$session" talk </dev/null
 expect $'first output\nlast output' "$actual"
 [ ! -e "$state/owner.lock" ]
@@ -523,19 +509,18 @@ expect_history failed "$actual"
 expect "$saved_args" "$(cat "$fixture/agy-args")"
 expect "$saved_logs" "$(printf '%s\n' "$state"/owner-checks/*.log)"
 
-invoke 0 "$BASH" "$session" talk </dev/null
-expect "$expected_env" "$(cat "$fixture/claude-env")"
-rm "$fixture/claude-env"
-OWNER_PERMISSION_MODE='' invoke 0 "$BASH" "$session" check
-expect "$expected_env" "$(cat "$fixture/claude-env")"
-expect "$(check_args auto)" "$(cat "$fixture/claude-args")"
-
 for action in talk check; do
-  HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" "$action" </dev/null
-  expect 'owner: HARNESS_OWNER_CLI must be agy or claude' "$actual"
+  for rejected in unknown claude; do
+    HARNESS_OWNER_CLI=$rejected invoke 2 "$BASH" "$session" "$action" </dev/null
+    expect 'owner: HARNESS_OWNER_CLI must be agy' "$actual"
+  done
   HARNESS_OWNER_CLI=agy FIXTURE_NO_AGY=1 invoke 127 "$BASH" "$session" "$action" </dev/null
   expect 'owner: agy is not on PATH' "$actual"
   [ ! -e "$state/owner.lock" ]
+done
+for rejected in unknown claude; do
+  HARNESS_OWNER_CLI=$rejected invoke 2 "$BASH" "$session" loop start
+  expect 'owner: HARNESS_OWNER_CLI must be agy' "$actual"
 done
 HARNESS_OWNER_CLI=agy HARNESS_OWNER_MODEL=$' \t' invoke 2 "$BASH" "$session" check
 expect 'owner: HARNESS_OWNER_MODEL must be non-empty' "$actual"
@@ -577,21 +562,16 @@ expect_history failed "$missing_files"
 expect "$saved_args" "$(cat "$fixture/agy-args")"
 mv "$fixture/removed" "$checkout/.agents/hooks.json"
 
-for runner in claude agy; do
-  (cd "$checkout" && exec "$runner") </dev/null &
-  plain=$!
-  echo "$plain" > "$fixture/plain.parent"
-  await test -s "$fixture/plain-ready"
-  HARNESS_OWNER_CLI=$runner invoke 0 "$BASH" "$session" check
-  case "$runner" in
-    claude) expect_history ok 'last output' ;;
-    agy) expect_history ok 'Antigravity check output' ;;
-  esac
-  fixture_alive "$plain"
-  printf 'close\n' > "$fixture/hold"
-  wait "$plain"
-  rm "$fixture/plain.parent" "$fixture/plain-ready"
-done
+(cd "$checkout" && exec agy) </dev/null &
+plain=$!
+echo "$plain" > "$fixture/plain.parent"
+await test -s "$fixture/plain-ready"
+HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" check
+expect_history ok 'Antigravity check output'
+fixture_alive "$plain"
+printf 'close\n' > "$fixture/hold"
+wait "$plain"
+rm "$fixture/plain.parent" "$fixture/plain-ready"
 
 start_count=$(awk 'END { print NR }' "$state/owner.history")
 HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" loop start

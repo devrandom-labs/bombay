@@ -1,0 +1,22 @@
+[package]
+name = "bombay-engine-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+behavior = { package = "bombay-behavior", version = "0.31.0" }
+bombay-engine = { path = "../../crates/bombay-engine" }
+
+[[bin]]
+name = "causal_turns"
+path = "fuzz_targets/causal_turns.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

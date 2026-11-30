@@ -186,34 +186,34 @@ jobs:
 
       - name: Bounded Driver fuzz campaign
         id: driver_fuzz
-        run: nix develop .#fuzz -c bash crates/bombay-engine/fuzz/verify-causal-turns.sh
+        run: nix develop .#fuzz -c bash tests/engine-fuzz/verify-causal-turns.sh
 
       - name: Retain Driver fuzz corpus and crashes
         if: always() && (steps.driver_fuzz.outcome == 'success' || steps.driver_fuzz.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: driver-fuzz-${{ github.run_id }}
-          path: crates/bombay-engine/fuzz/artifacts/causal_turns/
+          path: tests/engine-fuzz/artifacts/causal_turns/
           if-no-files-found: error
           retention-days: 14
 
       - name: Bounded Observe fuzz campaign
         id: observe_fuzz
-        run: nix develop .#fuzz -c bash crates/observe-fuzz/verify-observation-operations.sh
+        run: nix develop .#fuzz -c bash tests/observe-fuzz/verify-observation-operations.sh
 
       - name: Retain Observe fuzz corpus and crashes
         if: always() && (steps.observe_fuzz.outcome == 'success' || steps.observe_fuzz.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: observe-fuzz-${{ github.run_id }}
-          path: crates/observe-fuzz/artifacts/run.*/
+          path: tests/observe-fuzz/artifacts/run.*/
           if-no-files-found: error
           retention-days: 14
 
       - name: Bounded Observe Miri campaign
         id: observe_miri
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: nix develop .#miri -c bash crates/observe-tests/verify-miri.sh
+        run: nix develop .#miri -c bash tests/observe-tests/verify-miri.sh
 
       - name: Retain Observe Miri result
         if: always() && (steps.observe_miri.outcome == 'success' || steps.observe_miri.outcome == 'failure')
@@ -432,17 +432,17 @@ jobs:
             Cargo.toml Cargo.lock flake.lock examples/counter/Cargo.toml \
             crates/bombay/Cargo.toml crates/bombay/src/remote/mod.rs \
             crates/bombay/src/remote/ingress.rs crates/bombay/src/remote/verification.rs \
-            docs/prds/static-remote-actors/transport-custody/Cargo.toml \
-            docs/prds/static-remote-actors/transport-custody/Cargo.lock \
+            tests/transport-custody/Cargo.toml \
+            tests/transport-custody/Cargo.lock \
             examples/counter/src/counter.rs crates/bombay/tests/protected_counter/mod.rs \
             crates/bombay/tests/protected_counter/transport.rs \
             crates/bombay/tests/protected_counter/retirement.rs \
             crates/bombay/tests/protected_counter/protected/mod.rs \
             crates/bombay/tests/protected_counter/protected/tests.rs \
             > "$evidence/protected-counter-sources.sha256"
-          sha256sum docs/prds/static-remote-actors/transport-custody/certificates/*.pem \
+          sha256sum tests/transport-custody/certificates/*.pem \
             > "$evidence/protected-counter-certificates.sha256"
-          cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml \
+          cargo test --manifest-path tests/transport-custody/Cargo.toml \
             --locked --jobs 2 --test protected_counter --features protected-transport --no-run --message-format=json \
             "${profile_args[@]}" > "$evidence/protected-counter-build.jsonl" \
             2> "$evidence/protected-counter-build.stderr"
@@ -473,7 +473,7 @@ jobs:
           [[ "$native_source" -ef "$PWD/crates/bombay/tests/protected_counter/mod.rs" ]]
           sha256sum "$executable" > "$evidence/protected-counter-executable.sha256"
           controller=remote_counter::campaigns::all_release_and_evidence_cases_cross_actual_native_roles
-          if cargo test --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml \
+          if cargo test --manifest-path tests/transport-custody/Cargo.toml \
             --locked --jobs 2 --test protected_counter --features protected-transport \
             "${profile_args[@]}" "$controller" -- --exact --nocapture \
             > "$evidence/protected-counter-matrix.log" 2>&1; then

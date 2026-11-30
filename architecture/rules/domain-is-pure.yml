@@ -6,7 +6,7 @@ note: |-
   Source: docs/adr/0001-layer-bombay-crates.md; Evans, DDD ch. 10; Sharvit, DOP ch. 4 & 6.
   Fix: Accept time and external observations as values and return #[must_use] transition decisions to the Layer 2b runtime shell.
 files:
-  - crates/bombay-domain-*/src/**/*.rs
+  - crates/bombay/src/domain/**/*.rs
 rule:
   any:
     - pattern: tokio::$$$

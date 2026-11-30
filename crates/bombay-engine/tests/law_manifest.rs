@@ -426,7 +426,7 @@ fn production_driver_mutation_evidence_has_one_owner() {
         disconnected_evidence.push("mutation derivations lack the declared Nextest profile");
     }
 
-    let baseline = std::fs::read_to_string(root.join("mutants-baseline.json"))
+    let baseline = std::fs::read_to_string(root.join(".cargo/mutants-baseline.json"))
         .expect("read mutation baseline");
     if !baseline.contains("crates/bombay-engine/src/driver.rs::") {
         disconnected_evidence.push("reviewed mutation baseline omits the production Driver");

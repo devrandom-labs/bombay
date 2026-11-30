@@ -43,6 +43,7 @@ mod actor_execution;
 mod actor_outcome;
 mod address;
 mod application;
+pub(crate) mod domain;
 pub mod entity;
 mod launch;
 mod local;

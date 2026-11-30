@@ -147,8 +147,8 @@ async fn server_refuses_each_oversized_credential_before_listening() {
         "root-ca.pem",
     ];
     let maximum = 64 * 1024;
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates");
     let trace = tokio::time::timeout(Duration::from_secs(10), async {
         for name in credentials {
             let mut pem = fs::read(fixtures.join(name))?;

@@ -8,11 +8,8 @@ note: |-
 files:
   - crates/bombay-engine/src/**/*.rs
   - crates/bombay-macros/src/**/*.rs
-  - crates/bombay-observe/src/**/*.rs
-  - crates/bombay-domain-*/src/**/*.rs
-  - crates/bombay-runtime/src/**/*.rs
-  - crates/bombay-zenoh/src/**/*.rs
-  - crates/bombay-axum/src/**/*.rs
+  - crates/bombay/src/observe/**/*.rs
+  - crates/bombay/src/domain/**/*.rs
 rule:
   kind: use_declaration
   inside:

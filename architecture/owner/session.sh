@@ -11,9 +11,8 @@ architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 . "$architecture/start-common.sh"
 
 script=$architecture/owner/session.sh
-settings=$harness_main/architecture/owner/settings.json
 agy_settings=$harness_main/architecture/owner/agy-settings.json
-owner_cli=${HARNESS_OWNER_CLI:-claude}
+owner_cli=${HARNESS_OWNER_CLI:-agy}
 owner_model=${HARNESS_OWNER_MODEL:-gemini-4-carbon-high}
 lock=$harness_state/owner.lock
 history=$harness_state/owner.history
@@ -169,8 +168,8 @@ take_session() {
 
 valid_runner() {
   case "$owner_cli" in
-    agy|claude) return 0 ;;
-    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be agy or claude' ;;
+    agy) return 0 ;;
+    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be agy' ;;
   esac
 }
 
@@ -215,9 +214,6 @@ talk() {
     HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
       agy --agent harness-owner ${model[@]+"${model[@]}"} --settings "$agy_settings" \
       ${permission[@]+"${permission[@]}"} "$@" <&3 3<&- &
-  else
-    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-      claude --agent harness-owner --settings "$settings" "$@" <&3 3<&- &
   fi
   child=$!
   wait "$child" || code=$?
@@ -276,17 +272,10 @@ check() {
   timeout_note=$log.timeout
   # As in tools.sh, job control gives each tree a separate process group.
   set -m
-  if [ "$owner_cli" = agy ]; then
-    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-      agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-      "${permission[@]}" -p 'Run one harness check and stop.' \
-      </dev/null > "$log" 2>&1 &
-  else
-    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-      claude -p --agent harness-owner --settings "$settings" \
-      --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
-      </dev/null > "$log" 2>&1 &
-  fi
+  HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+    agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+    "${permission[@]}" -p 'Run one harness check and stop.' \
+    </dev/null > "$log" 2>&1 &
   child=$!
   (
     sleep "$seconds" || exit 1
@@ -472,6 +461,10 @@ case "${1:-}" in
     fi
     case "$2" in
       start|run)
+        if [ "$owner_cli" != agy ]; then
+          echo 'owner: HARNESS_OWNER_CLI must be agy' >&2
+          exit 2
+        fi
         hours=${OWNER_CHECK_HOURS:-2}
         poll=${OWNER_POLL_SECONDS:-30}
         if ! [[ $hours =~ ^[1-9][0-9]*$ ]]; then

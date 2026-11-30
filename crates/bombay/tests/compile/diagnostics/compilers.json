@@ -11,7 +11,7 @@
       "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)"
     }
   },
-  "patch_sha256": "09acf9c0e31b244ec42dc20c56e043372166b9f3749d8e98c5c0f1f42d4426bf",
+  "patch_sha256": "a90ee01c39ce26a0320fe4e51bfd12b2ac66e891ef545cc0a658c5007d7a9985",
   "snapshots": {
     "crates/bombay/tests/compile/fail/axum_wrong_root_protocol.stderr": {
       "canonical_sha256": "887ca7cfa0e44842be8429b65f9a58f82e967ffe3aafe5282d11751b69013b01",
@@ -123,11 +123,6 @@
       "minimum_sha256": "8f09ad15065e5066995faec3764afb17679ea24e9e67672b680b74503e05244f",
       "fixture_sha256": "793af39ec966dad4c60aad946abf656ba02158f343f76ac62a56325d5bd6895b"
     },
-    "crates/observe-tests/tests/compile/fail/publisher_cannot_complete_twice.stderr": {
-      "canonical_sha256": "c891428356c8b2abeece24572d6603bc2962a9a613f16038ad8d6918d5a35434",
-      "minimum_sha256": "73de2e1ddd861fd34504be4135ea40571d42b6c1b0de1d8e640eb47b56ca5bbc",
-      "fixture_sha256": "c24a16578db568fbc7be86dbba069d83fa479b6f044db4ac42c423142c8c8cc8"
-    },
     "crates/bombay/tests/compile/fail/remote_client_requires_verification.stderr": {
       "canonical_sha256": "7c0bcb79869de9081c9f0b310083ba4d85f85de2374204479b591d8239fcaf6d",
       "minimum_sha256": "f70e51d843fa4610fe49639770e73263a67f94b55c353bf3034f619a69cb4aea",
@@ -142,6 +137,11 @@
       "canonical_sha256": "c7e6d14f312f0cbe6514fa7d5aa0191561eea0402a819e8dab0b1c9e44c13ea7",
       "minimum_sha256": "c1653cbebbf60fc29741ed2900c756a595741d28c065f058e597d795aaa88e88",
       "fixture_sha256": "3076cb1473e123f518d7a092a49a9eb299c5dfa645ba7d339e07a61cb7f28d8a"
+    },
+    "tests/observe-tests/tests/compile/fail/publisher_cannot_complete_twice.stderr": {
+      "canonical_sha256": "5e04623926f6da0ae39a03d0bf417991ecf29046b0082547bf26fc654ef57c06",
+      "minimum_sha256": "a4deb102ea043460488e995345dea0d07b1364b05273345fd610d2a747dc7c42",
+      "fixture_sha256": "c24a16578db568fbc7be86dbba069d83fa479b6f044db4ac42c423142c8c8cc8"
     }
   },
   "cases": [

@@ -707,18 +707,6 @@ fixture_call=$(jq -cn --arg cwd "$P" '{tool_name:"Bash",cwd:$cwd,tool_input:{com
 output=$(PATH="$fixture/bin" expect_success "$BASH" "$guard" <<< "$fixture_call")
 input_error "$output" 'ast-grep is missing'
 
-jq -es '
-  . == [{
-    hooks: {PreToolUse: [{
-      matcher:"Bash|Edit|Write|NotebookEdit",
-      hooks:[{type:"command",command:"bash \"${CLAUDE_PROJECT_DIR}/architecture/owner/guard.sh\""}]
-    }]},
-    permissions: {deny:[
-      "Bash(sudo:*)", "Bash(gh auth switch:*)", "Bash(gh auth logout:*)",
-      "Bash(terraform apply:*)", "Bash(terraform destroy:*)"
-    ]}
-  }]
-' "$architecture/owner/settings.json" >/dev/null
 printf 'owner-guard-test: %s allowed and %s denied cases, input errors and the settings file pass\n' "$allowed" "$denied"
 
 agy_payload() {

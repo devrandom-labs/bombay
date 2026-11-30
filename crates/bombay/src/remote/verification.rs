@@ -126,4 +126,5 @@ pub(super) async fn provide<Production: Future>(
 }
 
 #[cfg(test)]
+#[path = "../../tests/remote_verification_whitebox/mod.rs"]
 mod tests;

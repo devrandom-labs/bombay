@@ -346,8 +346,8 @@ async fn exchange(caller_executable: &Path, receiver_executable: &Path, length: 
         .tempdir()
         .expect("create this test's private assignment directory");
     let socket = directory.path().join("a.sock");
-    let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let certificates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates");
     let trace = tokio::time::timeout(Duration::from_secs(40), async {
         let listener = UnixListener::bind(&socket)?;
         let address = "localhost:0".to_owned();
@@ -539,8 +539,8 @@ async fn wrong_caller_reply_proof_reports_uncertain_read_without_stopping_server
         .tempdir()
         .expect("the proof controller owns a private directory");
     let socket = directory.path().join("a.sock");
-    let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let certificates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates");
     let trace = tokio::time::timeout(Duration::from_secs(15), async {
         let listener = UnixListener::bind(&socket)?;
         let address = "localhost:0".to_owned();
@@ -653,7 +653,7 @@ fn assignment_eof_returns_failure_after_the_actual_serve_binding() {
                 .expect("a private assignment directory");
             let socket = directory.path().join("assignment.sock");
             let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+                .join("../../tests/transport-custody/certificates");
             let trace = tokio::time::timeout(Duration::from_secs(40), async {
                 let listener = UnixListener::bind(&socket)?;
                 let mut receiver = Program::start(
