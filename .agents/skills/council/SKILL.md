@@ -5,7 +5,7 @@ description: R3 council. Two fresh sessions judge independently, check each othe
 
 # Council
 
-Use two reviewers. For Labcast, use the models and commands in [Models](../../project.md#models). The default elsewhere is one reviewer from the Opus family and one from the Sol family. Each reviewer can use several sessions with a narrow scope. Use executed checks to prove behavior.
+Use two independent cross-family read-only reviewers as configured in [Models](../../project.md#models) (OpenAI Codex `gpt-6.2-sol` via `codex exec` + Google Gemini `gemini-4-neon-high` via `agy`; never invoke `claude`). Each reviewer can use several sessions with a narrow scope. Use executed checks to prove behavior.
 
 **Context.** Under a Patstack lead this is the R3 level of [review](../review/SKILL.md) for the task's exact candidate. Invoked directly on a plan or technical decision, run it within the user's request; it creates no ticket. Choices only Joel can make go to [grilling](../grilling/SKILL.md), not to a council vote.
 

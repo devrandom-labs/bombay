@@ -1,16 +1,15 @@
 id: domain-depends-inward
-language: rust
+language: Rust
 severity: error
-message: The domain layer (models) must not depend on HTTP, routing or startup code.
-note: |
-  Source: Clean Architecture dependency rule (Martin, 2017, ch. 22); Evans, DDD (2003),
-  "Layered Architecture"; AGENTS.md "Models own business rules".
-  Fix: move the type into models, or pass plain values from the caller.
+message: Layer 2a domain modules (`src/domain/`) must not import runtime, entity, adapter, or application layers.
+note: |-
+  Source: docs/adr/0001-layer-bombay-crates.md; Evans, DDD (2003), Layered Architecture.
+  Fix: Keep `src/domain/` pure over Layer 0/1 primitives and pass plain values from Layer 2b/3 callers.
 files:
-  - apps/server/src/models/**/*.rs
+  - crates/bombay/src/domain/**/*.rs
 rule:
   any:
     - kind: scoped_identifier
-      regex: ^crate::(views|controllers|initializers|app|tasks)(::|$)
+      regex: ^crate::(local|entity|interface|ports|sim|remote|http|application|launch|terminal|topology|capabilities)(::|$)
     - kind: use_declaration
-      regex: \bcrate::\{[^;]*\b(views|controllers|initializers|app|tasks)\b
+      regex: \bcrate::(\{[^;]*\b)?(local|entity|interface|ports|sim|remote|http|application|launch|terminal|topology|capabilities)\b

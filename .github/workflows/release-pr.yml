@@ -11,8 +11,10 @@ on:
       - "Cargo.lock"
       - "release-plz.toml"
       - ".github/workflows/release-pr.yml"
-      - "docs/prds/static-remote-actors/transport-custody/Cargo.toml"
-      - "docs/prds/static-remote-actors/transport-custody/Cargo.lock"
+      - "tests/transport-custody/Cargo.toml"
+      - "tests/transport-custody/Cargo.lock"
+      - "tests/engine-fuzz/Cargo.toml"
+      - "tests/engine-fuzz/Cargo.lock"
 
 permissions: {}
 
@@ -97,8 +99,8 @@ jobs:
           nix develop .#release --no-update-lock-file -c bash -euo pipefail <<'BASH'
           release_head=$(git rev-parse HEAD)
           printf '%s\n' "$release_head" > "$RUNNER_TEMP/consumer-revision.txt"
-          cargo update --workspace --manifest-path docs/prds/static-remote-actors/transport-custody/Cargo.toml
-          cargo update --workspace --manifest-path crates/bombay-engine/fuzz/Cargo.toml
+          cargo update --workspace --manifest-path tests/transport-custody/Cargo.toml
+          cargo update --workspace --manifest-path tests/engine-fuzz/Cargo.toml
           git diff --name-only -z -- '*/Cargo.lock' > "$RUNNER_TEMP/consumer-locks.paths"
           while IFS= read -r -d '' lockfile; do
             jq -Rs --arg path "$lockfile" '{path: $path, contents: @base64}' "$lockfile"
@@ -131,7 +133,7 @@ jobs:
             ${{ runner.temp }}/consumer-revision.txt
             ${{ runner.temp }}/consumer-locks.paths
             ${{ runner.temp }}/consumer-commit.json
-            docs/prds/static-remote-actors/transport-custody/Cargo.lock
-            crates/bombay-engine/fuzz/Cargo.lock
+            tests/transport-custody/Cargo.lock
+            tests/engine-fuzz/Cargo.lock
           if-no-files-found: error
           retention-days: 14

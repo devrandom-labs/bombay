@@ -127,7 +127,7 @@ impl Peer {
 
     pub(super) async fn open_to(addresses: &[&str]) -> Self {
         let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+            .join("../../tests/transport-custody/certificates");
         let config = Config::from_json5(&serde_json::json!({
             "mode":"peer", "connect":{"endpoints":addresses},
             "scouting":{"multicast":{"enabled":false,"listen":false},"gossip":{"enabled":false}},

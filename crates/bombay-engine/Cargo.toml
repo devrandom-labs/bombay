@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+exclude = [
+    "benches/**",
+    "tests/**",
+]
 
 [lints]
 workspace = true

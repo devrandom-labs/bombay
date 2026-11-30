@@ -293,8 +293,8 @@ async fn processed_increment_without_publication_is_uncertain() {
         .tempdir()
         .expect("a private assignment directory");
     let socket = directory.path().join("a.sock");
-    let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let certificates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates");
     let trace = tokio::time::timeout(Duration::from_secs(40), async {
         let listener = UnixListener::bind(&socket)?;
         let port = {
@@ -751,8 +751,8 @@ async fn observe_counter_stop(proof: StopProof) {
         .tempdir()
         .expect("private test directory");
     let socket = directory.path().join("a.sock");
-    let certificates = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/prds/static-remote-actors/transport-custody/certificates");
+    let certificates =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/transport-custody/certificates");
     let trace = tokio::time::timeout(Duration::from_secs(40), async {
         let listener = UnixListener::bind(&socket)?;
         let port = {

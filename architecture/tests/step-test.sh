@@ -26,9 +26,9 @@ RUST
 health=apps/server/tests/requests/health.rs
 snapshot=apps/server/tests/requests/snapshots/application__requests__health__openapi.snap
 other=apps/server/tests/requests/other.rs
-domain_src=crates/bombay-domain-wire/src/lib.rs
-zenoh_src=crates/bombay-zenoh/src/lib.rs
-axum_src=crates/bombay-axum/src/lib.rs
+domain_src=crates/bombay/src/domain/placement/mod.rs
+zenoh_src=crates/bombay/src/remote/mod.rs
+axum_src=crates/bombay/src/http/mod.rs
 contract=crates/contracts/src/lib.rs
 bombay_skill=.agents/skills/rust-best-practices/references/bombay.md
 adr_doc=docs/adr/0001-layer-bombay-crates.md
@@ -122,8 +122,8 @@ expect 1 "a shared change also needs security skill for zenoh" "^error\\[skills-
 git commit --quiet --allow-empty --message 'Name all three paths' --trailer "Skills: $bombay_skill, $adr_doc, $sec_skill"
 expect 0 "one commit with all three Skills paths admits a shared change" '^step: '
 
-branch; mkdir -p crates/bombay-runtime/src .agents
-lines 5 runtime >> crates/bombay-runtime/src/lib.rs; echo "changed rule" >> AGENTS.md
+branch; mkdir -p crates/bombay/src/local .agents
+lines 5 runtime >> crates/bombay/src/local/mod.rs; echo "changed rule" >> AGENTS.md
 git add . && git commit --quiet --message rules --trailer "Skills: $bombay_skill"
 expect 1 "a step that changes rule files and code fails" 'error\[rules-alone\]'
 git commit --quiet --allow-empty --message $'pair\n\nRules: the complexity rule and its last offender change together'

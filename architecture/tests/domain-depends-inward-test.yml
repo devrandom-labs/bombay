@@ -1,0 +1,8 @@
+id: domain-depends-inward
+valid:
+  - 'use crate::domain::wire::Metadata;'
+  - 'use behavior::Protocol;'
+invalid:
+  - 'use crate::local::endpoint::ActorSpace;'
+  - 'use crate::{entity::EntityId, remote::Network};'
+  - 'fn leak() { let _ = crate::application::Application::new(); }'

@@ -9,14 +9,8 @@ note: |
 files:
   - crates/bombay-engine/src/**/*.rs
   - crates/bombay-macros/src/**/*.rs
-  - crates/bombay-observe/src/**/*.rs
-  - crates/bombay-domain-*/src/**/*.rs
-  - crates/bombay-runtime/src/**/*.rs
-  - crates/bombay-zenoh/src/**/*.rs
-  - crates/bombay-axum/src/**/*.rs
-  - apps/server/src/**/*.rs
-ignores:
-  - apps/server/src/models/_entities/**
+  - crates/bombay/src/observe/**/*.rs
+  - crates/bombay/src/domain/**/*.rs
 rule:
   any:
     - kind: struct_item

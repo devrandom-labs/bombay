@@ -26,11 +26,11 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use zenoh::{Session, Wait};
 
 #[cfg(test)]
-#[path = "custody.rs"]
+#[path = "../../../tests/remote_export_whitebox/custody.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "schedule.rs"]
+#[path = "../../../tests/remote_export_whitebox/schedule.rs"]
 mod schedule;
 
 pub(crate) trait Exports<Root: Protocol<Addr = MailAddr>, Event, Families, Targets> {

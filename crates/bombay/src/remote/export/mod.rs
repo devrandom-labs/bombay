@@ -357,4 +357,5 @@ impl<Inputs, Declarations, Entry> fmt::Debug for Export<Inputs, Declarations, En
 }
 
 #[cfg(test)]
+#[path = "../../../tests/remote_export_whitebox/tests.rs"]
 mod tests;

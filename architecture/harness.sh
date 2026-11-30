@@ -27,7 +27,7 @@ missing_part() {
 check_tool() {
   local name=$1 path hint version
   case "$name" in
-    codex|claude|agy) hint='install the program and sign in' ;;
+    codex|agy) hint='install the program and sign in' ;;
     *) hint='run this from the Nix shell of the repository (nix develop, or direnv allow)' ;;
   esac
   if ! path=$(command -v "$name"); then
@@ -107,21 +107,15 @@ doctor() {
   local missing=0 name stopped lanes
   role_line
   [ "$harness_role" = owner ] || return 0
-  for name in git gh jq ast-grep nix just oxigraph codex claude; do check_tool "$name"; done
+  for name in git gh jq ast-grep nix just oxigraph codex; do check_tool "$name"; done
   case "$HARNESS_OWNER_CLI" in
-    claude) ;;
     agy) check_tool agy ;;
-    *) missing_part owner "HARNESS_OWNER_CLI must be agy or claude (got $HARNESS_OWNER_CLI)" \
+    *) missing_part owner "HARNESS_OWNER_CLI must be agy (got $HARNESS_OWNER_CLI)" \
          'export HARNESS_OWNER_CLI=agy' ;;
   esac
   check_github
   check_lead
-  if [ "$HARNESS_OWNER_CLI" = agy ]; then
-    check_owner_files .claude/agents/harness-owner.md .agents/agents/harness-owner.md .agents/hooks.json \
-      architecture/owner/settings.json architecture/owner/agy-settings.json
-  else
-    check_owner_files .claude/agents/harness-owner.md architecture/owner/settings.json
-  fi
+  check_owner_files .agents/agents/harness-owner.md .agents/hooks.json architecture/owner/agy-settings.json
   IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
   for name in "${lanes[@]}"; do
     if stopped=$(stopped_on "$name"); then

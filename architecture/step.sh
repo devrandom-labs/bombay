@@ -22,18 +22,24 @@ column=added added=$(count ':(glob)**/src/**/*.rs')
 
 lanes=$(git diff --name-only "$base...HEAD" | awk -F/ '
   $1 == "apps" && ($2 == "server" || $2 == "studio") && !seen[$2]++ { count++ }
-  $1 == "crates" && ($2 ~ /^bombay-(observe|domain-)/) && !seen["domain"]++ { count++ }
-  $1 == "crates" && ($2 ~ /^bombay-(zenoh|axum)$/) && !seen["adapters"]++ { count++ }
-  $1 == "crates" && ($2 ~ /^bombay-(runtime|engine|macros)$/) && !seen["runtime"]++ { count++ }
-  ($1 == "examples" && $2 == "remote-counter") && !seen["adapters"]++ { count++ }
-  ($1 == "crates" && $2 == "bombay" && $3 == "src" && $4 == "remote") && !seen["adapters"]++ { count++ }
-  ($1 == "crates" && $2 == "bombay" && $3 == "src" && ($4 == "local" || $4 == "entity" || $4 == "actors")) && !seen["runtime"]++ { count++ }
+  ($1 == "crates" && ($2 == "bombay-engine" || $2 == "bombay-macros")) && !seen["runtime"]++ { count++ }
+  ($1 == "tests" && ($2 ~ /^observe-(tests|fuzz)$/ || ($2 == "layers" && $3 ~ /^domain-/))) && !seen["domain"]++ { count++ }
+  ($1 == "tests" && ($2 == "transport-custody" || ($2 == "layers" && $3 ~ /^(axum|remote)$/))) && !seen["adapters"]++ { count++ }
+  ($1 == "tests" && ($2 ~ /^(engine-fuzz|observe-perf|renamed-downstream)$/ || ($2 == "layers" && $3 == "runtime"))) && !seen["runtime"]++ { count++ }
+  ($1 == "examples" && ($2 == "remote-counter" || $2 == "axum")) && !seen["adapters"]++ { count++ }
+  ($1 == "examples" && $2 != "" && $2 != "remote-counter" && $2 != "axum" && $2 != "README.md") && !seen["runtime"]++ { count++ }
+  ($1 == "crates" && $2 == "bombay" && $3 == "src" && ($4 ~ /^(observe|domain)(\.rs)?$/)) && !seen["domain"]++ { count++ }
+  ($1 == "crates" && $2 == "bombay" && $3 == "src" && ($4 ~ /^(remote|http)(\.rs)?$/ || ($4 == "application" && $5 ~ /^(node|http)/))) && !seen["adapters"]++ { count++ }
+  ($1 == "crates" && $2 == "bombay" && $3 == "src" && $4 != "lib.rs" && $4 !~ /^(observe|domain|remote|http)(\.rs)?$/ && !($4 == "application" && $5 ~ /^(node|http)/)) && !seen["runtime"]++ { count++ }
+  ($1 == "crates" && $2 == "bombay" && $3 == "tests" && ($4 ~ /^(remote|node|axum|network|protected_counter|application_clients)/)) && !seen["adapters"]++ { count++ }
+  ($1 == "crates" && $2 == "bombay" && ($3 == "benches" || ($3 == "tests" && $4 !~ /^(compile|remote|node|axum|network|protected_counter|application_clients)/))) && !seen["runtime"]++ { count++ }
+  ($1 ~ /^(flake\.nix|flake\.lock|justfile)$/ || $1 ~ /^(nix|tools|\.githooks|\.github|\.cargo|\.config|ops)$/) && !seen["nix"]++ { count++ }
   END { print count + 0 }')
 
 # Rule files and code change in separate steps, so no feature step rewrites the rules.
 mixed=$(git diff --name-only "$base...HEAD" | awk '
   /^(AGENTS\.md|CLAUDE\.md|\.agents\/|\.claude\/|\.githooks\/|architecture\/)/ { rules = 1 }
-  /^(apps|crates|examples)\// { code = 1 } END { print (rules && code) + 0 }')
+  /^(apps|crates|examples|tests|tools)\// { code = 1 } END { print (rules && code) + 0 }')
 trailers=$(git log --format=%B "$base..HEAD")
 failed=0
 
@@ -62,7 +68,7 @@ if [ "$added" -gt "$note" ] && ! grep -qE '^Reuse: .+' <<< "$trailers"; then
   failed=1
 fi
 
-rust_paths=(':(glob)apps/**/*.rs' ':(glob)crates/**/*.rs' ':(glob)examples/**/*.rs')
+rust_paths=(':(glob)apps/**/*.rs' ':(glob)crates/**/*.rs' ':(glob)examples/**/*.rs' ':(glob)tests/**/*.rs' ':(glob)tools/**/*.rs')
 # Keep edits that later commits restore, without counting clean imports from main.
 rust_files=$(
   git diff --no-renames --name-only "$base...HEAD" -- "${rust_paths[@]}" &&
@@ -70,13 +76,13 @@ rust_files=$(
 )
 if [ -n "$rust_files" ]; then
   required_skills=(.agents/skills/rust-best-practices/references/bombay.md)
-  if grep -Eq '^"?crates/bombay-(observe|domain-[^/]+)/' <<< "$rust_files"; then
+  if grep -Eq '^"?(crates/bombay/src/(observe|domain)/|tests/(observe-tests|layers/domain-[^/]+)/)' <<< "$rust_files"; then
     required_skills+=(docs/adr/0001-layer-bombay-crates.md)
   fi
-  if grep -Eq '^"?(crates/bombay-zenoh/|crates/bombay/src/remote/|examples/remote-counter/)' <<< "$rust_files"; then
+  if grep -Eq '^"?(crates/bombay/src/(remote|domain/auth|domain/wire)/|crates/bombay/tests/(remote|node|protected_counter)|tests/(transport-custody|layers/remote)/|examples/remote-counter/)' <<< "$rust_files"; then
     required_skills+=(.agents/skills/security-threat-model/SKILL.md)
   fi
-  if grep -Eq '^"?(crates/bombay-axum/|crates/bombay/src/application/http|examples/axum/)' <<< "$rust_files"; then
+  if grep -Eq '^"?(crates/bombay/src/(http|application/http)|crates/bombay/tests/axum|tests/layers/axum/|examples/axum/)' <<< "$rust_files"; then
     required_skills+=(.agents/skills/axum/SKILL.md)
   fi
   skills_routed=0
@@ -105,7 +111,7 @@ hook_source() {
 }
 
 test_path() {
-  [[ $1 =~ ^(apps|crates)/(.*/)?tests/.*[.]rs$ ]]
+  [[ $1 =~ ^(apps|crates)/(.*/)?(external_)?tests/.*[.]rs$ || $1 =~ ^(apps|crates)/(.*/)?tests[.]rs$ || ($1 =~ ^tests/.*[.]rs$ && ! $1 =~ ^tests/[^/]*-fuzz/) ]]
 }
 
 production_path() {

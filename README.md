@@ -191,44 +191,23 @@ embedded execution, or another executor.
 
 ## Current status
 
-The [source-backed completion inventory](docs/prd-backlog/README.md) separates
-implemented local behavior, missing integration and unverified claims. The
-[failure contracts](docs/prd-backlog/failure-contracts.md) define proposed
-distributed acceptance properties, not guarantees already supplied by this
-release. Zenoh is the selected production networking direction; Mnesis-backed
-durability and downstream Selo identity integration remain planned work.
+Local actors, supervision, worker pools, HTTP (`axum`), `Entity` directories,
+and mutual-TLS Zenoh remote actor exports/clients (`remote`) compose through one
+statically typed `Application` owner over the direct `Driver`, `Address`,
+`Communication`, `Observe`, and actor-owned `Timers` primitives. Active roadmap
+execution is tracked on [Bombay Project #6](https://github.com/orgs/devrandom-labs/projects/6).
 
-The direct Driver and lower lifecycle layers exist. Communication 0.1.6's
-affine mailbox admission owner, Bombay's private affine Observe import, and the
-actor-owned TimerQueue are integrated. The redundant runtime-stop channel,
-activation channels, keyed termination cell, timer task, and timer command
-channel are gone.
-
-The exact selected contracts and any live blockers are recorded in
-[`docs/prd-backlog/status.md`](docs/prd-backlog/status.md). The local
-explicit application path has executable source and controls. Local actors, supervision, pools, HTTP and Entity use the same `Application`
-owner. Declared topology supplies static hosting and actor-indexed descendant
-custody for child graphs. Terminal projection is an optional owned presentation
-of those complete native results.
-Feature acceptance, distillation and merge state remain in the selected PRD
-and backlog; source formation does not establish those states.
-
-The product exposes Behavior's generated user-message form and statically
-typed application composition. Every level is static: generated code reduces to ordinary concrete
-`Behavior`, `Actions`, send, birth, and interpreter types, and application
-communication remains explicit in `Actions`.
+Every level is static: generated code reduces to ordinary concrete `Behavior`,
+`Actions`, send, birth, and interpreter types, and application communication
+remains explicit in `Actions`.
 
 ## Documentation
 
-- [Completion requirements and PRD groups](docs/prd-backlog/README.md)
-- [Stack evidence and documentation status](docs/prd-backlog/evidence.md)
-- [Failure rules and properties](docs/prd-backlog/failure-contracts.md)
-- [User-facing API](docs/user-facing-api.md)
-- [Runtime capability interfaces](docs/runtime-capability-interfaces.md)
-- [Module boundaries](docs/module-boundaries.md)
-- [Driver law](docs/driver-law.md)
-- [Driver verification strategy](docs/driver-test-strategy.md)
-- [Backlog status and dependencies](docs/prd-backlog/status.md)
+- [Documentation Index](docs/README.md)
+- [User-Facing API Guide](docs/user-facing-api.md)
+- [Architecture Overview](docs/arch/architecture.md)
+- [ADR 0001: Segregate Publishable `crates/` and Enforce 5-Layer Boundaries](docs/adr/0001-layer-bombay-crates.md)
+- [Driver Law](docs/driver-law.md)
 
 ## Development
 

@@ -21,11 +21,10 @@ subagent: false
 
 # Harness owner
 
-Read and follow [AGENTS.md](../../AGENTS.md), the
-[harness-owner skill](../skills/harness-owner/SKILL.md), and the shared
-[owner instructions](../../.claude/agents/harness-owner.md). Follow every
-startup step, improvement loop step, and limit in those instructions.
+Read and follow [AGENTS.md](../../AGENTS.md), [.agents/project.md](../project.md), and the
+[harness-owner skill](../skills/harness-owner/SKILL.md). Follow every startup step,
+improvement loop step, and limit in those instructions.
 
 Run `bash architecture/owner/session.sh talk` for a terminal session or
-`bash architecture/owner/session.sh check` for one unattended check. Both use
-`agy` by default. Set `HARNESS_OWNER_CLI=claude` to select Claude Code.
+`bash architecture/owner/session.sh check` for one unattended check. Both run via
+`agy` (`HARNESS_OWNER_CLI=agy`, Gemini models).

@@ -42,7 +42,7 @@ ignore = true
 
 # Exact archive/lock custody also remains required: these ranges guard stable versions.
 # Wave 1 cards ADP-01 and ADP-02 additionally tighten wrappers so only bombay-axum
-# wraps axum and only bombay-zenoh wraps bombay-zenoh*.
+# + bombay-rs wrap axum and only bombay-remote + bombay-rs wrap bombay-zenoh*.
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

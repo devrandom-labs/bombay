@@ -39,7 +39,7 @@ fixture_init() {
   fixture_copy architecture/project.env
   export HARNESS_MAIN=trunk HARNESS_ASSIGNEE=fixture HARNESS_REPO=example/harness
   export HARNESS_LANES='server studio nix'
-  export HARNESS_OWNER_CLI=claude
+  export HARNESS_OWNER_CLI=agy
   export HARNESS_PROJECT_OWNER=fixture-org HARNESS_PROJECT_NUMBER=12
   printf '#!%s\n' "$BASH" > "$fixture/bin/unexpected"
   cat >> "$fixture/bin/unexpected" <<'STUB'

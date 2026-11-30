@@ -41,3 +41,8 @@ autoresearch.sh
 .pi-loop-log.jsonl*
 **/diagnostics/*.stderr.txt
 **/*-current.stderr.txt
+/mutants.out/
+/mutants.out.old/
+/result*
+**/wip/
+/.serena/

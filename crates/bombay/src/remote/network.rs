@@ -348,4 +348,5 @@ impl fmt::Debug for CredentialSource {
 }
 
 #[cfg(test)]
+#[path = "../../tests/remote_network_whitebox/mod.rs"]
 mod tests;
