@@ -96,6 +96,12 @@
               (pkgs.lib.fileset.maybeMissing ./.serena)
               (pkgs.lib.fileset.maybeMissing ./mutants.out)
               (pkgs.lib.fileset.maybeMissing ./mutants.out.old)
+              (pkgs.lib.fileset.maybeMissing ./architecture)
+              (pkgs.lib.fileset.maybeMissing ./.agents)
+              (pkgs.lib.fileset.maybeMissing ./.claude)
+              (pkgs.lib.fileset.maybeMissing ./.githooks)
+              (pkgs.lib.fileset.maybeMissing ./justfile)
+              (pkgs.lib.fileset.maybeMissing ./deny.toml)
             ];
           in
           pkgs.lib.fileset.toSource {
@@ -228,6 +234,66 @@
       in
       {
         checks = {
+          architecture-rules =
+            pkgs.runCommand "bombay-architecture-rules"
+              {
+                nativeBuildInputs = [
+                  pkgs.ast-grep
+                  pkgs.oxigraph
+                  pkgs.rust-code-analysis
+                  pkgs.jq
+                  pkgs.fd
+                ];
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./architecture
+                    ./crates
+                  ];
+                };
+              }
+              ''
+                cd "$src"
+                bash architecture/check.sh rules
+                touch "$out"
+              '';
+          architecture-tests =
+            pkgs.runCommand "bombay-architecture-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.ast-grep
+                  pkgs.oxigraph
+                  pkgs.jq
+                  pkgs.fd
+                  pkgs.git
+                ]
+                ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
+                src = pkgs.lib.fileset.toSource {
+                  root = ./.;
+                  fileset = pkgs.lib.fileset.unions [
+                    ./architecture
+                    ./.agents/agents/harness-owner.md
+                    ./.agents/hooks.json
+                  ];
+                };
+              }
+              ''
+                cd "$src"
+                bash architecture/check.sh tests
+                touch "$out"
+              '';
+          cargo-deny = craneLib.cargoDeny (
+            commonArgs
+            // {
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  (pkgs.lib.fileset.fromSource cargoSrc)
+                  ./deny.toml
+                ];
+              };
+            }
+          );
           bombay-output-references =
             pkgs.runCommand "bombay-output-references"
               (
@@ -639,6 +705,11 @@
 
         packages = rec {
           default = self.checks.${system}.bombay-build;
+          dependencies = pkgs.linkFarm "bombay-dependencies" {
+            default = cargoArtifacts;
+            minimum = minimumCargoArtifacts;
+            minimum-remote = minimumRemoteCargoArtifacts;
+          };
           driver-law-evidence = self.checks.${system}.bombay-driver-law-evidence;
           actor-execution-law-evidence = self.checks.${system}.bombay-actor-execution-law-evidence;
           coverage = craneLib.cargoLlvmCov (
@@ -744,19 +815,27 @@
           packages = with pkgs; [
             toolchain
             fenix.packages.${system}.rust-analyzer
+            ast-grep
             bacon
+            cargo-deny
             cargo-edit
             cargo-expand
             cargo-llvm-cov
             cargo-nextest
             cargo-mutants
             cowsay
+            fd
             figlet
             gh
             jq
+            just
             lolcat
             nixfmt
+            oxigraph
             perl
+            ripgrep
+            rust-code-analysis
+            shellcheck
             taplo
             tree
           ];

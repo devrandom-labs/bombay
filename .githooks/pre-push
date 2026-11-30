@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fast local pre-push gate: AST design/signature/skills non-regression + Bombay AST rules.
+# Full 25-derivation Nix Flake Check, Linux TLS, and fuzz suites run in parallel on free GitHub Linux runners.
+bash architecture/step.sh || exit 1
+exec bash architecture/check.sh rules
