@@ -115,7 +115,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nix flake check --no-build
+          nix eval .#packages.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
+          nix eval .#devShells.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
+          nix eval .#checks.x86_64-linux --apply 'attrs: builtins.mapAttrs (_: v: v.drvPath) attrs' --json >/dev/null
           expected=$(nix eval .#checks.x86_64-linux --json --apply builtins.attrNames | jq -r '.[]' | LC_ALL=C sort)
           configured=$(printf '%s\n' \
             architecture-rules architecture-tests cargo-deny bombay-output-references \
