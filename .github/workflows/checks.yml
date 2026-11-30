@@ -100,7 +100,7 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          primary-key: nix-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tests/**/Cargo.toml', 'tools/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: |
             nix-${{ runner.os }}-${{ matrix.shard }}-
             nix-${{ runner.os }}-
@@ -174,7 +174,7 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-${{ runner.os }}-fuzz-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
+          primary-key: nix-${{ runner.os }}-fuzz-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'tests/**/Cargo.toml', 'tools/*/Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock', 'rust-toolchain.toml') }}
           restore-prefixes-first-match: |
             nix-${{ runner.os }}-fuzz-
             nix-${{ runner.os }}-
@@ -289,8 +289,8 @@ jobs:
           sha256sum Cargo.toml Cargo.lock flake.lock flake.nix \
             crates/bombay/Cargo.toml examples/counter/src/counter.rs \
             crates/bombay/src/remote/export/query.rs \
-            crates/bombay/src/remote/export/schedule.rs \
-            crates/bombay/proptest-regressions/remote/export/schedule.txt \
+            crates/bombay/tests/remote_export_whitebox/schedule.rs \
+            crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions \
             .github/workflows/checks.yml > "$evidence/inputs.sha256"
           campaign=(cargo test --locked "${profile_args[@]}" -p bombay-rs
             --all-features --lib remote::export::query::schedule
@@ -315,7 +315,7 @@ jobs:
           fi
           printf '%s\n' "$qualification_status" > "$evidence/exit.txt"
           cat "$evidence/campaign.log"
-          cp crates/bombay/proptest-regressions/remote/export/schedule.txt "$evidence/schedule.txt"
+          cp crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions "$evidence/schedule.proptest-regressions"
           exit "$qualification_status"
           INCOMING_ORDERS
           )"
