@@ -173,14 +173,16 @@ impl<U> Admission<U> {
     }
 
     pub(crate) fn close(&self) -> AdmissionClosure {
-        self.owner
+        // Native close can wake waiters synchronously.
+        let owner = self
+            .owner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .map_or(AdmissionClosure::AlreadyClosed, |owner| {
-                owner.close_admission();
-                AdmissionClosure::Closed
-            })
+            .take();
+        owner.map_or(AdmissionClosure::AlreadyClosed, |owner| {
+            owner.close_admission();
+            AdmissionClosure::Closed
+        })
     }
 }
 
@@ -242,4 +244,63 @@ where
 {
     consumer: Option<Consumer<B::Event, M::Item>>,
     mode: PhantomData<fn() -> M>,
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    use communication::{Capacity, Config, mailbox_channel};
+
+    use super::{Admission, AdmissionClosure};
+
+    struct AdmissionWake {
+        admission: Arc<Admission<()>>,
+        unlocked_wakes: AtomicUsize,
+    }
+
+    impl Wake for AdmissionWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if let Ok(_guard) = self.admission.owner.try_lock() {
+                self.unlocked_wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn closing_admission_wakes_capacity_waiter_with_mutex_released() {
+        let (_control, owner, mailbox, _consumer) = mailbox_channel::<(), ()>(Config::new(2));
+        mailbox.try_send(()).unwrap();
+        mailbox.try_send(()).unwrap();
+        let admission = Arc::new(Admission::new(owner));
+        let notification = Arc::new(AdmissionWake {
+            admission: Arc::clone(&admission),
+            unlocked_wakes: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(Arc::clone(&notification));
+        let mut context = Context::from_waker(&waker);
+        let mut capacity = pin!(mailbox.wait_for_capacity());
+        let waiting = capacity.as_mut().poll(&mut context);
+        assert!(matches!(waiting, Poll::Pending));
+        assert_eq!(notification.unlocked_wakes.load(Ordering::Relaxed), 0);
+
+        let closed = admission.close();
+
+        assert!(matches!(closed, AdmissionClosure::Closed));
+        assert_eq!(
+            notification.unlocked_wakes.load(Ordering::Relaxed),
+            1,
+            "native close must wake the capacity waiter with the admission mutex free"
+        );
+        let capacity = capacity.as_mut().poll(&mut context);
+        assert!(matches!(capacity, Poll::Ready(Capacity::Closed)));
+    }
 }
