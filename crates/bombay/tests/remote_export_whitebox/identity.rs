@@ -60,6 +60,9 @@ const KEY: &str = "bombay/identity/typed-export";
 const MAILBOX_SLOTS: usize = 2;
 const VERIFY_DISPOSAL: u64 = 14;
 const PROTECT_DISPOSAL: u64 = 15;
+const RETRY_PERMITTED: u64 = 16;
+const VERIFY_ROTATION: u64 = 17;
+const ROTATION_ISSUER: &str = "rotation-delegate";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 enum Action {
@@ -94,6 +97,10 @@ impl Envelope {
         let mut binding = template.clone();
         binding.sequence = self.sequence;
         binding.scope.operation = self.claimed.operation();
+        if self.sequence == VERIFY_ROTATION {
+            binding.grant_issuer =
+                PrincipalAid::try_from(Box::<str>::from(ROTATION_ISSUER)).unwrap();
+        }
         binding
     }
 }
@@ -283,6 +290,18 @@ impl IdentityPort for Provider<'_> {
                 Err(VerificationFailure::Invalid(InvalidEvidence::Purpose))
             }
         };
+        if matches!(&result, Ok(claims) if claims.binding.sequence == VERIFY_ROTATION) {
+            return Either::Right(async move {
+                tokio::task::yield_now().await;
+                let mut authority = self
+                    .authority
+                    .try_lock()
+                    .expect("verification holds no authority loan");
+                assert_eq!(authority.epoch, VerificationEpoch(2));
+                authority.epoch = VerificationEpoch(3);
+                result
+            });
+        }
         let disposal = self
             .disposals
             .filter(|_| matches!(&result, Ok(claims) if claims.binding.sequence == VERIFY_DISPOSAL))
@@ -292,10 +311,10 @@ impl IdentityPort for Provider<'_> {
         } else {
             result
         };
-        ProviderReturns {
+        Either::Left(ProviderReturns {
             ready: Some(ready),
             disposal,
-        }
+        })
     }
 
     fn protect<'a>(
@@ -454,6 +473,10 @@ fn policy(request: &RequestBinding, scopes: BTreeSet<RequestScope>) -> Authority
                 request.grant_issuer.clone(),
                 IssuerAuthority::Active { revision: 1 },
             ),
+            (
+                PrincipalAid::try_from(Box::<str>::from(ROTATION_ISSUER)).unwrap(),
+                IssuerAuthority::Active { revision: 1 },
+            ),
         ]),
         local_delegation: None,
     }
@@ -480,12 +503,20 @@ async fn deliver_to(session: &Session, key: &str, record: &Record) -> Vec<Reply>
     responses
 }
 
+#[derive(Clone, Copy)]
+enum Retry {
+    Revoke,
+    Permit,
+}
+
 async fn deliver_while_full(
     session: &Session,
     record: &Record,
     application: &ApplicationHandle<Counter, super::Event>,
     constructed: &Cell<usize>,
     authority: &Mutex<AuthoritySnapshot>,
+    node: &NodeIdentity,
+    retry: Retry,
 ) -> Vec<Reply> {
     // The test runs on the caller and parks its sole worker, keeping the
     // actual actor mailbox full until we release the worker.
@@ -518,15 +549,24 @@ async fn deliver_while_full(
         } => {}
         _ = request.as_mut() => panic!("the full actor cannot receive before capacity opens"),
     }
+    let request_binding = &record.claims.binding;
+    let reservation = node
+        .replay()
+        .lock()
+        .unwrap()
+        .inspect(&request_binding.caller, request_binding.sequence);
+    assert_eq!(reservation, Err(ReplayRefusal::Replayed));
     {
         // The mailbox stays full throughout this change. A loan held by the
         // producer across its wait would refuse this actual lock acquisition.
         let mut current = authority
             .try_lock()
             .expect("capacity wait releases authority");
-        current
-            .issuers
-            .insert(GrantRoute::Retry.issuer(), IssuerAuthority::Revoked);
+        if matches!(retry, Retry::Revoke) {
+            current
+                .issuers
+                .insert(GrantRoute::Retry.issuer(), IssuerAuthority::Revoked);
+        }
     }
     release.send(()).expect("the actor worker resumes");
     let replies = request.await;
@@ -542,9 +582,13 @@ async fn deliver_while_full(
         .receive()
         .await
         .expect("the actor returns its value");
-    // Two earlier exported increments and two fillers. The retried Export's
-    // increment was refused before a further native mailbox entry.
-    assert_eq!(observed.message, 2 + u64::try_from(MAILBOX_SLOTS).unwrap());
+    let slots = u64::try_from(MAILBOX_SLOTS).unwrap();
+    match retry {
+        // Only the two earlier exports and that first set of fillers entered.
+        Retry::Revoke => assert_eq!(observed.message, 2 + slots),
+        // The second set of fillers and exactly one retried export also entered.
+        Retry::Permit => assert_eq!(observed.message, 3 + 2 * slots),
+    }
     replies
 }
 
@@ -576,7 +620,7 @@ async fn retained_typed_attempts_distinguish_duplicates_conflicts_and_revocation
 )]
 async fn typed_attempts() {
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
-    let maximum = NonZeroUsize::new(12).unwrap();
+    let maximum = NonZeroUsize::new(14).unwrap();
     network.max_retained_queries = maximum;
     let session = zenoh::open(network.to_configuration().unwrap())
         .await
@@ -655,9 +699,23 @@ async fn typed_attempts() {
                     0,
                     GrantRoute::Primary,
                 ),
+                (
+                    RETRY_PERMITTED,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
+                (
+                    VERIFY_ROTATION,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
             ]
             .map(|(sequence, claimed, selected, marker, route)| {
-                Record::new(
+                let mut record = Record::new(
                     &Envelope {
                         sequence,
                         claimed,
@@ -667,7 +725,14 @@ async fn typed_attempts() {
                     &template,
                     &scopes,
                     route,
-                )
+                );
+                if sequence == VERIFY_ROTATION {
+                    // The existing denial-protection case advances to this epoch first.
+                    Arc::get_mut(&mut record.claims)
+                        .expect("the record is still unshared")
+                        .epoch = VerificationEpoch(2);
+                }
+                record
             });
             let constructed = &Cell::new(0);
             let decoded = &Cell::new(0);
@@ -819,9 +884,22 @@ async fn typed_attempts() {
                         &application,
                         constructed,
                         &authority,
+                        &node,
+                        Retry::Revoke,
                     )
                     .await;
                     assert_reply(refused_retry, FORBIDDEN, DENIAL_PROOF);
+                    let permitted_retry = deliver_while_full(
+                        session,
+                        &records[10],
+                        &application,
+                        constructed,
+                        &authority,
+                        &node,
+                        Retry::Permit,
+                    )
+                    .await;
+                    assert_reply(permitted_retry, SUBMITTED, REPLY_PROOF);
                     let verification_fault = deliver(session, &records[8]).await;
                     assert!(verification_fault.is_empty());
                     let protection_fault = deliver(session, &records[9]).await;
@@ -835,6 +913,24 @@ async fn typed_attempts() {
                     assert_reply(deliver(session, &records[0]).await, FORBIDDEN, DENIAL_PROOF);
                     let suppressed = deliver(session, &records[5]).await;
                     assert!(suppressed.is_empty());
+                    let before_rotation = constructed.get();
+                    let rotated = deliver(session, &records[11]).await;
+                    assert!(rotated.is_empty());
+                    assert_eq!(
+                        constructed.get(),
+                        before_rotation,
+                        "stale verification must not construct a command"
+                    );
+                    let reservation = node
+                        .replay()
+                        .lock()
+                        .unwrap()
+                        .inspect(&template.caller, VERIFY_ROTATION);
+                    assert_eq!(
+                        reservation,
+                        Ok(()),
+                        "stale verification must leave its sequence available"
+                    );
                 };
                 tokio::select! {
                     () = exchange => {}
@@ -850,7 +946,7 @@ async fn typed_attempts() {
             assert!(matches!(startup, Some(Ok(()))));
             assert!(matches!(withdrawal, Some(Ok(()))));
             assert!(diagnostics.is_empty());
-            let entries = entries
+            let mut entries = entries
                 .into_iter()
                 .map(|request| {
                     request
@@ -859,6 +955,30 @@ async fn typed_attempts() {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(entries.len(), maximum.get());
+            let rotated = entries
+                .pop()
+                .expect("the in-flight epoch rotation was the final arrival");
+            let permitted = entries.remove(8);
+            assert!(permitted.0.is_some());
+            assert!(permitted.8.0.is_none());
+            assert!(matches!(
+                &permitted.4,
+                Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
+            ));
+            assert!(matches!(&permitted.7[..], [Ok(())]));
+            assert!(rotated.0.is_none());
+            assert!(
+                matches!(&rotated.2, Some(Ok(evidence)) if evidence.epoch() == VerificationEpoch(2))
+            );
+            assert!(matches!(rotated.8.0, Some(AuthorizationRefusal::Stale)));
+            assert!(matches!(
+                rotated.4,
+                Some(Either::Left((
+                    _,
+                    Attempt::Unattempted,
+                    Attempt::Unattempted
+                )))
+            ));
             assert!(matches!(
                 &entries[0].4,
                 Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
@@ -944,12 +1064,13 @@ async fn typed_attempts() {
                     (10, ProofPurpose::Reply),
                     (11, ProofPurpose::Reply),
                     (13, ProofPurpose::Denial),
+                    (RETRY_PERMITTED, ProofPurpose::Reply),
                     (9, ProofPurpose::Denial),
                     (12, ProofPurpose::Denial)
                 ]
             );
-            assert_eq!(decoded.get(), 7);
-            assert_eq!(constructed.get(), 5);
+            assert_eq!(decoded.get(), 9);
+            assert_eq!(constructed.get(), 6);
             let shutdown = application.shutdown();
             assert!(shutdown.is_ok());
         })
