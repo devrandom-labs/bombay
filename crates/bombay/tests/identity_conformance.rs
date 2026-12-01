@@ -1,0 +1,324 @@
+#![cfg(feature = "conformance")]
+
+use bombay::testing::conformance::identity::{FakeIdentityFixture, run_identity_conformance};
+
+use bombay::ports::identity::{
+    AuthoritySnapshot, AuthorityTime, AuthorizationPolicy, AuthorizationRefusal, DelegationChain,
+    DelegationGrant, DelegationLimits, EvidenceClaims, GrantId, GrantParent, GrantRefusal,
+    IdentityAssurance, IdentityPort, InvalidEvidence, ProofEvidence, ProofPurpose, ProtectionInput,
+    RequestBinding, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+};
+use bombay::testing::conformance::identity::{
+    AuthorityChange, GrantScenario, IdentityConformanceFailure, IdentityEndpoint, IdentityFixture,
+    IdentityRole, IdentityTranscript, VerificationChange,
+};
+use std::cell::RefCell;
+use std::future::{Future, ready};
+use std::num::NonZeroUsize;
+use std::rc::Rc;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn finite_simulator_passes_the_public_identity_suite() {
+    let fixture = FakeIdentityFixture::default();
+    let result = run_identity_conformance(&fixture).await;
+    result.expect("finite simulator satisfies the identity contract");
+}
+
+#[tokio::test]
+async fn independent_provider_passes_using_only_the_public_feature() {
+    let fixture = TestFixture::new(RequestBytes::Exact);
+    let result = run_identity_conformance(&fixture).await;
+    result.expect("independent provider satisfies the identity contract");
+}
+
+#[tokio::test]
+async fn conformance_reports_the_exact_case_when_a_provider_skips_the_bytes() {
+    let fixture = TestFixture::new(RequestBytes::Unchecked);
+    let result = run_identity_conformance(&fixture).await;
+    let failure = result.expect_err("proof must authenticate the original bytes");
+    assert_eq!(failure.case, "ID-05");
+    assert!(matches!(
+        failure.failure,
+        IdentityConformanceFailure::UnexpectedDecision {
+            expected: "verification refusal",
+            observed: "verified evidence",
+        }
+    ));
+}
+
+type Policy = <FakeIdentityFixture as IdentityFixture>::Policy;
+type SetupError = <FakeIdentityFixture as IdentityFixture>::Error;
+
+struct TestFixture {
+    authority: Rc<FakeIdentityFixture>,
+    verification: Rc<RefCell<VerificationChange>>,
+    request_bytes: RequestBytes,
+}
+
+#[derive(Clone, Copy)]
+enum RequestBytes {
+    Exact,
+    Unchecked,
+}
+
+impl TestFixture {
+    fn new(request_bytes: RequestBytes) -> Self {
+        Self {
+            authority: Rc::new(FakeIdentityFixture::default()),
+            verification: Rc::new(RefCell::new(VerificationChange::Restore)),
+            request_bytes,
+        }
+    }
+}
+
+impl IdentityFixture for TestFixture {
+    type Provider = TranscriptProvider;
+    type Policy = Policy;
+    type Error = SetupError;
+
+    fn transcript(&self, scenario: GrantScenario) -> Result<IdentityTranscript, Self::Error> {
+        self.authority.transcript(scenario)
+    }
+
+    fn open(
+        &self,
+        role: IdentityRole,
+    ) -> Result<IdentityEndpoint<Self::Provider, Self::Policy>, Self::Error> {
+        let policy = self.authority.open(role)?.policy;
+        Ok(IdentityEndpoint {
+            policy,
+            provider: TranscriptProvider {
+                authority: Rc::clone(&self.authority),
+                verification: Rc::clone(&self.verification),
+                role,
+                request_bytes: self.request_bytes,
+            },
+        })
+    }
+
+    fn authority(&self, change: AuthorityChange) -> Result<(), Self::Error> {
+        self.authority.authority(change)
+    }
+
+    fn verification(&self, change: VerificationChange) -> Result<(), Self::Error> {
+        *self.verification.borrow_mut() = change;
+        Ok(())
+    }
+}
+
+struct TranscriptProvider {
+    authority: Rc<FakeIdentityFixture>,
+    verification: Rc<RefCell<VerificationChange>>,
+    role: IdentityRole,
+    request_bytes: RequestBytes,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error("unknown signed transcript")]
+    Transcript,
+    #[error("test authority unavailable: {0:?}")]
+    Authority(AuthorizationRefusal<SetupError>),
+    #[error("test transcript setup failed: {0}")]
+    Setup(#[source] SetupError),
+    #[error("test delegation rejected: {0:?}")]
+    Delegation(GrantRefusal),
+}
+
+const CASES: [GrantScenario; 6] = [
+    GrantScenario::Permitted,
+    GrantScenario::OperationExcluded,
+    GrantScenario::SendCannotStop,
+    GrantScenario::SendCannotAdminister,
+    GrantScenario::WrongDepth,
+    GrantScenario::FreshSession,
+];
+
+fn purpose_kind(purpose: ProofPurpose) -> u8 {
+    match purpose {
+        ProofPurpose::Request => 0x1a,
+        ProofPurpose::Reply => 0x2b,
+        ProofPurpose::Denial => 0x3c,
+    }
+}
+
+fn expected_payload(purpose: ProofPurpose, transcript: &IdentityTranscript) -> &[u8] {
+    match purpose {
+        ProofPurpose::Request => &transcript.request,
+        ProofPurpose::Reply => &transcript.reply,
+        ProofPurpose::Denial => b"forbidden",
+    }
+}
+
+impl IdentityPort for TranscriptProvider {
+    type Error = TestError;
+
+    fn assurance(&self) -> IdentityAssurance {
+        IdentityAssurance::SimulatedTestOnly
+    }
+
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a {
+        ready(self.sign(input))
+    }
+
+    fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + 'a
+    {
+        ready(self.check(input))
+    }
+}
+
+impl TranscriptProvider {
+    fn sign(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, TestError> {
+        let purpose = input.binding.purpose;
+        if self.role != signer(purpose) {
+            return Err(TestError::Transcript);
+        }
+        for (index, case) in (0_u8..).zip(CASES) {
+            let transcript = self.authority.transcript(case).map_err(TestError::Setup)?;
+            if &transcript.binding == input.binding.request
+                && expected_payload(purpose, &transcript) == input.protected
+            {
+                let policy = self
+                    .authority
+                    .open(self.role)
+                    .map_err(TestError::Setup)?
+                    .policy;
+                let view = policy
+                    .current(&transcript.binding)
+                    .map_err(TestError::Authority)?;
+                let mut proof = Vec::from([index, purpose_kind(purpose)]);
+                proof.extend(view.epoch.0.to_be_bytes());
+                return Ok(proof.into_boxed_slice());
+            }
+        }
+        Err(TestError::Transcript)
+    }
+
+    fn check(
+        &self,
+        input: VerificationInput<'_>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<TestError>> {
+        match *self.verification.borrow() {
+            VerificationChange::Stale => return Err(VerificationFailure::Stale(None)),
+            VerificationChange::Unavailable => return Err(VerificationFailure::Unavailable(None)),
+            VerificationChange::Restore => {}
+        }
+        let invalid = || VerificationFailure::Invalid(InvalidEvidence::Proof(None));
+        let &[index, kind, ref epoch @ ..] = input.proof else {
+            return Err(invalid());
+        };
+        let epoch = <[u8; 8]>::try_from(epoch).map_err(|_wrong_length| invalid())?;
+        let epoch = VerificationEpoch(u64::from_be_bytes(epoch));
+        let scenario = CASES.get(usize::from(index)).ok_or_else(invalid)?;
+        let transcript = self
+            .authority
+            .transcript(*scenario)
+            .map_err(|cause| VerificationFailure::Unavailable(Some(TestError::Setup(cause))))?;
+        let purpose = match input.context {
+            VerificationContext::InboundRequest { deployment }
+                if deployment == &transcript.binding.deployment =>
+            {
+                ProofPurpose::Request
+            }
+            VerificationContext::Expected(expected) if expected.request == &transcript.binding => {
+                expected.purpose
+            }
+            _ => return Err(VerificationFailure::Invalid(InvalidEvidence::Binding)),
+        };
+        if self.role == signer(purpose) || kind != purpose_kind(purpose) {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
+        }
+        let bytes = match (self.request_bytes, purpose) {
+            (RequestBytes::Unchecked, ProofPurpose::Request) => input.protected,
+            _ => expected_payload(purpose, &transcript),
+        };
+        if input.protected != bytes {
+            return Err(invalid());
+        }
+        let policy = self
+            .authority
+            .open(self.role)
+            .map_err(|cause| VerificationFailure::Unavailable(Some(TestError::Setup(cause))))?
+            .policy;
+        let view = policy
+            .current(&transcript.binding)
+            .map_err(|cause| VerificationFailure::Unavailable(Some(TestError::Authority(cause))))?;
+        if epoch != view.epoch {
+            return Err(VerificationFailure::Stale(None));
+        }
+        let proof = match purpose {
+            ProofPurpose::Request => {
+                ProofEvidence::Request(delegation(&transcript.binding, &view).map_err(|cause| {
+                    VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                        TestError::Delegation(cause),
+                    )))
+                })?)
+            }
+            ProofPurpose::Reply => ProofEvidence::Reply,
+            ProofPurpose::Denial => ProofEvidence::Denial,
+        };
+        Ok(Arc::new(EvidenceClaims {
+            binding: transcript.binding,
+            epoch,
+            expires_at: AuthorityTime(40),
+            proof,
+        }))
+    }
+}
+
+fn signer(purpose: ProofPurpose) -> IdentityRole {
+    if purpose == ProofPurpose::Request {
+        IdentityRole::Caller
+    } else {
+        IdentityRole::Host
+    }
+}
+
+fn delegation(
+    binding: &RequestBinding,
+    view: &AuthoritySnapshot,
+) -> Result<DelegationChain, GrantRefusal> {
+    let id = GrantId::try_from(Box::from("downstream-root")).expect("valid grant ID");
+    let direct = binding.grant_issuer == view.root.issuer;
+    let first = DelegationGrant {
+        id: id.clone(),
+        deployment: binding.deployment.clone(),
+        parent: GrantParent::Root,
+        issuer: view.root.issuer.clone(),
+        subject: if direct {
+            binding.caller.principal.clone()
+        } else {
+            binding.grant_issuer.clone()
+        },
+        issuer_revision: view.hosting.controller_revision,
+        expires_at: view.root.expires_at,
+        scopes: view.root.scopes.clone(),
+    };
+    let mut grants = vec![first];
+    if !direct {
+        grants.push(DelegationGrant {
+            id: GrantId::try_from(Box::from("downstream-leaf")).expect("valid grant ID"),
+            deployment: binding.deployment.clone(),
+            parent: GrantParent::Delegated(id),
+            issuer: binding.grant_issuer.clone(),
+            subject: binding.caller.principal.clone(),
+            issuer_revision: binding.authority_revision,
+            expires_at: view.root.expires_at,
+            scopes: view.root.scopes.clone(),
+        });
+    }
+    DelegationChain::new(
+        grants,
+        DelegationLimits {
+            depth: NonZeroUsize::new(2).expect("valid delegation depth"),
+            scopes_per_grant: NonZeroUsize::MIN,
+        },
+    )
+}
