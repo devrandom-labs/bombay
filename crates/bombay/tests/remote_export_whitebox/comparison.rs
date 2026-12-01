@@ -9,6 +9,7 @@ use super::super::request::Identity;
 use super::super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, submission};
 use super::counter::{Counter, CounterMessage, CounterValue};
 use crate::actors::ActorExt;
+use crate::remote::identity::IdentityPreflight;
 use crate::{
     ActorFailureAssessment, ApplicationScope, MailAddr, RetirementAssessment, TrySendError,
 };
@@ -201,7 +202,7 @@ queued_queries: maximum,
                         );
                 let target = application.root().established_recipient();
                 let controls = export
-                    .preflight(&application, &target, &mut Vec::new())
+                    .preflight(&application, &target, &mut Vec::new(), &mut IdentityPreflight::new(None))
                     .unwrap();
                 <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(
                     &mut export,

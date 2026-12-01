@@ -1,8 +1,9 @@
 use super::{ExportError, RequestKey};
 use crate::address::MailAddr;
+use crate::ports::identity::AuthorizationDenial;
 use behavior::Protocol;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
 use tokio::sync::OwnedSemaphorePermit;
@@ -68,6 +69,7 @@ pub(super) struct Custody<
     pub verified: RefCell<Option<Result<Receipt, VerificationError>>>,
     pub decoded: RefCell<Option<Result<Input, DecodingError>>>,
     pub native: RefCell<Option<Native>>,
+    pub denial: Cell<Option<AuthorizationDenial>>,
     pub encoding: RefCell<Option<Result<Box<[u8]>, EncodingError>>>,
     pub protection: RefCell<Option<Result<Box<[u8]>, ProtectionError>>>,
     pub publications: RefCell<Vec<Result<(), Box<dyn Error + Send + Sync>>>>,
@@ -121,6 +123,7 @@ impl<
                 verified: RefCell::new(None),
                 decoded: RefCell::new(None),
                 native: RefCell::new(None),
+                denial: Cell::new(None),
                 encoding: RefCell::new(None),
                 protection: RefCell::new(None),
                 publications: RefCell::new(Vec::new()),

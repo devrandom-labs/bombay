@@ -8,6 +8,7 @@ use super::query::Exports;
 use super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
+use crate::remote::identity::IdentityPreflight;
 use crate::remote::{Network, json};
 use crate::{
     ActorFailureAssessment, Application, ApplicationHandle, Completion, MailAddr, MailboxCapacity,
@@ -122,7 +123,12 @@ where
 {
     let target = application.root().established_recipient();
     let controls = export
-        .preflight(application, &target, &mut Vec::new())
+        .preflight(
+            application,
+            &target,
+            &mut Vec::new(),
+            &mut IdentityPreflight::new(None),
+        )
         .unwrap_or_else(|()| panic!("the exact live Counter owns this declaration"));
     export
         .declare(session)
@@ -1669,7 +1675,7 @@ queued_queries: maximum, retained_queries: maximum,
                     |left, right| recorded::identity(left) == recorded::identity(right),
                     &current, &current,
                 );
-                let controls = export.preflight(&application, &target, &mut Vec::new())
+                let controls = export.preflight(&application, &target, &mut Vec::new(), &mut IdentityPreflight::new(None))
                     .unwrap_or_else(|()| panic!("the real Counter owns the export"));
                 <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(&mut export, session).await
                     .unwrap_or_else(|()| panic!("the real native declaration opens"));

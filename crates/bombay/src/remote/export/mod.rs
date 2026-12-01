@@ -1,16 +1,22 @@
 //! Cold actor declarations and their bounded original request ownership.
 mod declaration;
+mod identity;
+mod inputs;
 mod query;
 pub(crate) use query::Exports;
 mod request;
 
 use crate::address::MailAddr;
 use crate::interface::{ApplicationClient, ApplicationHandle, ExternalActorError};
-use crate::observe::{Observation, Publisher};
+use crate::observe::{self, Observation, Publisher};
+use crate::remote::json;
 use behavior::{EstablishedRecipient, Protocol};
 use core::fmt;
 use core::marker::PhantomData;
-pub use declaration::{Reply, Stop, Submission, reply, stop, submission};
+pub use declaration::{
+    OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
+};
+pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
 pub use request::ExportRequest;
 use std::cell::{Cell, RefCell};
 use std::collections::TryReserveError;
@@ -312,6 +318,24 @@ pub struct Export<Inputs, Declarations, Entry> {
     )>,
 }
 impl<Inputs, Declarations, Entry> Export<Inputs, Declarations, Entry> {
+    fn cold(inputs: Inputs, declarations: Declarations) -> Self {
+        let (withdrawal_authority, withdrawal_intent) = observe::pair();
+        let (withdrawal_publication, withdrawal) = observe::pair();
+        Self {
+            inputs,
+            declarations,
+            startup: None,
+            withdrawal,
+            withdrawal_publication: Some(withdrawal_publication),
+            withdrawal_receipt: Cell::new(None),
+            withdrawal_authority: Some(withdrawal_authority),
+            withdrawal_intent,
+            ingress: Arc::new(Mutex::new(Vec::new())),
+            entries: RefCell::new(Vec::new()),
+            active: None,
+            declaration: Cell::new(None),
+        }
+    }
     /// Take the unique authority to withdraw this exact export during Node execution.
     ///
     /// A second take returns `None`. Calling the returned operation creates a
