@@ -6,10 +6,11 @@ use super::super::{
     DelegationChain, DelegationGrant, DelegationLimits, EvidenceIssuer, GrantId, GrantParent,
 };
 use super::{
-    ActorHost, ActorName, AuthorityTime, AuthorizationDenial, CallerSession, DeploymentId,
-    EvidenceClaims, EvidenceOriginError, IdentityAssurance, IdentityNameError, NodeAid, Operation,
-    OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtocolName,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationEpoch,
+    ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
+    DeploymentId, EvidenceClaims, EvidenceOriginError, IdentityAssurance, IdentityNameError,
+    InvalidEvidence, NodeAid, Operation, OperationName, OperationPermission, PrincipalAid,
+    ProofEvidence, ProofPurpose, ProtocolName, RequestBinding, RequestScope, RuntimeSessionId,
+    ScopedActorId, TenantId, VerificationEpoch, VerificationFailure,
 };
 
 fn binding() -> RequestBinding {
@@ -126,4 +127,45 @@ fn evidence_retains_purpose_exact_claims_and_its_receiving_identity() {
 fn public_denial_formats_only_the_bounded_code() {
     assert_eq!(AuthorizationDenial::Forbidden.to_string(), "forbidden");
     assert_eq!(format!("{:?}", AuthorizationDenial::Forbidden), "Forbidden");
+}
+
+#[test]
+fn verification_diagnostics_redact_provider_causes_and_keep_the_originals() {
+    let private = "private-provider-marker";
+    for (failure, expected) in [
+        (
+            VerificationFailure::Invalid(InvalidEvidence::Proof(Some(private.to_owned()))),
+            r#"Invalid(Proof(Some("<redacted>")))"#,
+        ),
+        (
+            VerificationFailure::Stale(Some(private.to_owned())),
+            r#"Stale(Some("<redacted>"))"#,
+        ),
+        (
+            VerificationFailure::Unavailable(Some(private.to_owned())),
+            r#"Unavailable(Some("<redacted>"))"#,
+        ),
+    ] {
+        assert_eq!(format!("{failure:?}"), expected);
+        let cause = match failure {
+            VerificationFailure::Invalid(InvalidEvidence::Proof(cause))
+            | VerificationFailure::Stale(cause)
+            | VerificationFailure::Unavailable(cause) => cause,
+            VerificationFailure::Invalid(unexpected) => {
+                panic!("unexpected verification failure {unexpected:?}")
+            }
+        };
+        assert_eq!(cause.as_deref(), Some(private));
+    }
+}
+
+#[test]
+fn authorization_diagnostics_redact_policy_causes_and_keep_the_original() {
+    let private = "private-policy-marker".to_owned();
+    let refusal = AuthorizationRefusal::Unavailable(Some(private));
+    assert_eq!(format!("{refusal:?}"), r#"Unavailable(Some("<redacted>"))"#);
+    let AuthorizationRefusal::Unavailable(Some(cause)) = refusal else {
+        panic!("expected the original typed policy cause");
+    };
+    assert_eq!(cause, "private-policy-marker");
 }

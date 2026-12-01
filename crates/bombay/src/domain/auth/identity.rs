@@ -168,8 +168,7 @@ pub struct VerificationEpoch(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AuthorityTime(pub u64);
 
-/// Why evidence failed verification.
-#[derive(Debug)]
+/// Why evidence failed verification. Debug output redacts the provider cause.
 pub enum InvalidEvidence<Cause> {
     Proof(Option<Cause>),
     Binding,
@@ -178,12 +177,42 @@ pub enum InvalidEvidence<Cause> {
 }
 
 /// A definitive failure, stale evidence, or temporary provider unavailability.
+/// Debug output redacts the provider cause.
 #[must_use]
-#[derive(Debug)]
 pub enum VerificationFailure<Cause = Infallible> {
     Invalid(InvalidEvidence<Cause>),
     Stale(Option<Cause>),
     Unavailable(Option<Cause>),
+}
+
+impl<Cause> fmt::Debug for InvalidEvidence<Cause> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Proof(cause) => formatter
+                .debug_tuple("Proof")
+                .field(&cause.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Binding => formatter.write_str("Binding"),
+            Self::Purpose => formatter.write_str("Purpose"),
+            Self::Assurance => formatter.write_str("Assurance"),
+        }
+    }
+}
+
+impl<Cause> fmt::Debug for VerificationFailure<Cause> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(cause) => formatter.debug_tuple("Invalid").field(cause).finish(),
+            Self::Stale(cause) => formatter
+                .debug_tuple("Stale")
+                .field(&cause.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Unavailable(cause) => formatter
+                .debug_tuple("Unavailable")
+                .field(&cause.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 /// Provider claims specific to the verified purpose. Only requests delegate authority.
@@ -308,9 +337,9 @@ impl fmt::Display for AuthorizationDenial {
     }
 }
 
-/// The local authorization refusal. Provider causes stay in local custody.
+/// The local authorization refusal. Debug output redacts the policy cause.
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub enum AuthorizationRefusal<Cause = Infallible> {
     Binding,
     Origin(EvidenceOriginError),
@@ -323,6 +352,27 @@ pub enum AuthorizationRefusal<Cause = Infallible> {
     Unavailable(Option<Cause>),
     Delegation(GrantRefusal),
     Replay(ReplayRefusal),
+}
+
+impl<Cause> fmt::Debug for AuthorizationRefusal<Cause> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Binding => formatter.write_str("Binding"),
+            Self::Origin(cause) => formatter.debug_tuple("Origin").field(cause).finish(),
+            Self::Purpose => formatter.write_str("Purpose"),
+            Self::Assurance => formatter.write_str("Assurance"),
+            Self::Session => formatter.write_str("Session"),
+            Self::Hosting => formatter.write_str("Hosting"),
+            Self::Expired => formatter.write_str("Expired"),
+            Self::Stale => formatter.write_str("Stale"),
+            Self::Unavailable(cause) => formatter
+                .debug_tuple("Unavailable")
+                .field(&cause.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Delegation(cause) => formatter.debug_tuple("Delegation").field(cause).finish(),
+            Self::Replay(cause) => formatter.debug_tuple("Replay").field(cause).finish(),
+        }
+    }
 }
 
 /// A deployment selected for an inbound request or a locally expected reply or denial.
