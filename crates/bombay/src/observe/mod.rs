@@ -767,23 +767,24 @@ where
     /// Propagates a retained outcome's or waiter's destructor panic during reuse.
     pub fn subject(&self, key: K) -> Result<Subject<K, O>, SubjectExists<K>> {
         let mut entries = write_lock(&self.inner.entries);
-        let pooled = entries.pool.pop();
         if !entries.map.is_vacant(&key) {
-            // Restore the unused pooled slot.
-            if let Some(slot) = pooled {
-                entries.pool.push(slot);
-            }
             return Err(SubjectExists(key));
         }
+        let slot = if let Some(slot) = entries.pool.pop() {
+            drop(entries);
+            slot.reset();
+            entries = write_lock(&self.inner.entries);
+            // A contender can register the key while user destructors run.
+            if !entries.map.is_vacant(&key) {
+                drop(entries);
+                return Err(SubjectExists(key));
+            }
+            slot
+        } else {
+            Arc::new(Slot::new())
+        };
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
         assert_ne!(generation, usize::MAX, "observation generation exhausted");
-        let slot = match pooled {
-            Some(slot) => {
-                slot.reset();
-                slot
-            }
-            None => Arc::new(Slot::new()),
-        };
         entries.map.insert_vacant(
             key.clone(),
             SlotEntry {

@@ -250,6 +250,9 @@ fn poll_affine<O>(
 fn loom_concurrent_subject_one_winner_observable() {
     builder().check(|| {
         let space = Arc::new(ObservationSpace::<u8, u64>::new());
+        let mut retired = space.subject(0).expect("the pool starts empty");
+        retired.complete(0);
+        drop(retired);
 
         let contender_a = {
             let space = Arc::clone(&space);
