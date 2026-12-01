@@ -10,7 +10,7 @@ use crate::interface::ExternalActor;
 use crate::launch::{RootActor, spawn_root_with};
 use crate::local::endpoint::{ActorSpace, request_actor_shutdown};
 use crate::local::environment::LocalResidual;
-use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
+use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
 use crate::local::observation::TerminationObservations;
 use crate::local::reports::LocalTerminalReports;
 use crate::local::timers::LocalTimers;
@@ -500,6 +500,29 @@ async fn provider_task_panic_reports_its_cause_and_joins_the_sibling() {
         .expect("the guarded task panic and sibling join both finish");
 }
 
+async fn fill_admission_slots(tasks: &mut ActivationTasks<RecorderEvent>) -> oneshot::Sender<()> {
+    let (finish_startup, startup_gate) = oneshot::channel();
+    tasks.spawn(async move {
+        startup_gate.await.expect("the test releases startup");
+        Ok(())
+    });
+    let (completed, completion) = oneshot::channel();
+    tasks.spawn_event(async move {
+        completed
+            .send(())
+            .expect("the test observes the completed task");
+        EventLayer::Inner(EventLayer::Inner(User::new(
+            MailAddr(103),
+            Command::Mark(17),
+        )))
+    });
+    // On this single-thread runtime the task returns the event before this waiter can run.
+    completion
+        .await
+        .expect("the task returned without its result being joined");
+    finish_startup
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn startup_and_completed_unreaped_work_both_occupy_admission_slots() {
     let scenario = async {
@@ -532,25 +555,7 @@ async fn startup_and_completed_unreaped_work_both_occupy_admission_slots() {
             .activation_tasks
             .as_mut()
             .expect("the live task set");
-        let (finish_startup, startup_gate) = oneshot::channel();
-        tasks.spawn(async move {
-            startup_gate.await.expect("the test releases startup");
-            Ok(())
-        });
-        let (completed, completion) = oneshot::channel();
-        tasks.spawn_event(async move {
-            completed
-                .send(())
-                .expect("the test observes the completed task");
-            EventLayer::Inner(EventLayer::Inner(User::new(
-                MailAddr(103),
-                Command::Mark(17),
-            )))
-        });
-        // On this single-thread runtime the task returns the event before this waiter can run.
-        completion
-            .await
-            .expect("the task returned without its result being joined");
+        let finish_startup = fill_admission_slots(tasks).await;
 
         let (original, ticket) = operation(9, [13, 17]);
         let mut input = Some(AsyncRequest::new(original));
