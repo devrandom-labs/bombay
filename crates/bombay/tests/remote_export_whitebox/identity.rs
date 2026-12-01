@@ -22,8 +22,10 @@ use crate::remote::identity::{FORBIDDEN, IdentityDeployment, IdentityPreflight, 
 use crate::{ApplicationHandle, ApplicationScope, MailboxCapacity};
 use behavior::{Behavior, EstablishedActor, EstablishedRecipient};
 use behavior_actors::StopOnShutdown;
+use core::future::Future;
 use core::ops::Deref;
-use core::pin::pin;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
 use futures_util::FutureExt;
 use futures_util::future::Either;
 use serde::{Deserialize, Serialize};
@@ -31,6 +33,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
+use std::panic::resume_unwind;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -54,6 +57,8 @@ const DENIAL_PROOF: &[u8] = b"recorded denial";
 const SUBMITTED: &[u8] = br#"{"submitted":true}"#;
 const KEY: &str = "bombay/identity/typed-export";
 const MAILBOX_SLOTS: usize = 2;
+const VERIFY_DISPOSAL: u64 = 14;
+const PROTECT_DISPOSAL: u64 = 15;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 enum Action {
@@ -209,10 +214,42 @@ struct Signature {
     sequence: u64,
 }
 
+struct ProviderReturns<Output> {
+    ready: Option<Output>,
+    disposal: Option<Box<[u8; 2]>>,
+}
+
+impl<Output: Unpin> Future for ProviderReturns<Output> {
+    type Output = Output;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        let original = self
+            .get_mut()
+            .ready
+            .take()
+            .expect("a single provider return");
+        Poll::Ready(original)
+    }
+}
+
+impl<Output> Drop for ProviderReturns<Output> {
+    fn drop(&mut self) {
+        if let Some(original) = self.disposal.take() {
+            resume_unwind(original);
+        }
+    }
+}
+
+struct ProviderDisposals {
+    verification: Cell<Option<Box<[u8; 2]>>>,
+    protection: Cell<Option<ProviderReturns<Result<Box<[u8]>, Infallible>>>>,
+}
+
 struct Provider<'fixture> {
     records: &'fixture [Record],
     signed: &'fixture RefCell<Vec<Signature>>,
     rotate_during: Option<u64>,
+    disposals: Option<&'fixture ProviderDisposals>,
     authority: &'fixture Mutex<AuthoritySnapshot>,
 }
 
@@ -223,45 +260,74 @@ impl IdentityPort for Provider<'_> {
         IdentityAssurance::SimulatedTestOnly
     }
 
-    async fn verify<'a>(
+    fn verify<'a>(
         &'a self,
         input: VerificationInput<'a>,
-    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>> {
-        let VerificationContext::InboundRequest { deployment } = input.context else {
-            return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + 'a
+    {
+        let result = match input.context {
+            VerificationContext::InboundRequest { deployment } => self
+                .records
+                .iter()
+                .find(|record| {
+                    record.proof == input.proof
+                        && record.protected.as_ref() == input.protected
+                        && record.claims.binding.deployment == *deployment
+                })
+                .map(|record| Arc::clone(&record.claims))
+                .ok_or(VerificationFailure::Invalid(InvalidEvidence::Proof(None))),
+            VerificationContext::Expected(_) => {
+                Err(VerificationFailure::Invalid(InvalidEvidence::Purpose))
+            }
         };
-        self.records
-            .iter()
-            .find(|record| {
-                record.proof == input.proof
-                    && record.protected.as_ref() == input.protected
-                    && record.claims.binding.deployment == *deployment
-            })
-            .map(|record| Arc::clone(&record.claims))
-            .ok_or(VerificationFailure::Invalid(InvalidEvidence::Proof(None)))
+        let disposal = self
+            .disposals
+            .filter(|_| matches!(&result, Ok(claims) if claims.binding.sequence == VERIFY_DISPOSAL))
+            .and_then(|disposals| disposals.verification.take());
+        let ready = if disposal.is_some() {
+            Err(VerificationFailure::Stale(None))
+        } else {
+            result
+        };
+        ProviderReturns {
+            ready: Some(ready),
+            disposal,
+        }
     }
 
-    async fn protect<'a>(&'a self, input: ProtectionInput<'a>) -> Result<Box<[u8]>, Self::Error> {
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a {
         let sequence = input.binding.request.sequence;
-        if self.rotate_during == Some(sequence) && input.binding.purpose == ProofPurpose::Denial {
-            tokio::task::yield_now().await;
-            let mut authority = self
-                .authority
-                .try_lock()
-                .expect("no authority loan during protection");
-            authority.epoch = VerificationEpoch(2);
+        if sequence == PROTECT_DISPOSAL
+            && let Some(disposals) = self.disposals
+            && let Some(production) = disposals.protection.take()
+        {
+            return Either::Left(production);
         }
-        self.signed.borrow_mut().push(Signature {
-            sequence,
-            purpose: input.binding.purpose,
-        });
-        Ok(match input.binding.purpose {
-            ProofPurpose::Reply => REPLY_PROOF.into(),
-            ProofPurpose::Denial => {
-                assert_eq!(input.protected, FORBIDDEN);
-                DENIAL_PROOF.into()
+        Either::Right(async move {
+            if self.rotate_during == Some(sequence) && input.binding.purpose == ProofPurpose::Denial
+            {
+                tokio::task::yield_now().await;
+                let mut authority = self
+                    .authority
+                    .try_lock()
+                    .expect("no authority loan during protection");
+                authority.epoch = VerificationEpoch(2);
             }
-            ProofPurpose::Request => panic!("Export never signs the caller's request"),
+            self.signed.borrow_mut().push(Signature {
+                sequence,
+                purpose: input.binding.purpose,
+            });
+            Ok(match input.binding.purpose {
+                ProofPurpose::Reply => REPLY_PROOF.into(),
+                ProofPurpose::Denial => {
+                    assert_eq!(input.protected, FORBIDDEN);
+                    DENIAL_PROOF.into()
+                }
+                ProofPurpose::Request => panic!("Export never signs the caller's request"),
+            })
         })
     }
 }
@@ -509,7 +575,7 @@ async fn retained_typed_attempts_distinguish_duplicates_conflicts_and_revocation
 )]
 async fn typed_attempts() {
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
-    let maximum = NonZeroUsize::new(10).unwrap();
+    let maximum = NonZeroUsize::new(12).unwrap();
     network.max_retained_queries = maximum;
     let session = zenoh::open(network.to_configuration().unwrap())
         .await
@@ -574,6 +640,20 @@ async fn typed_attempts() {
                     0,
                     GrantRoute::Retry,
                 ),
+                (
+                    VERIFY_DISPOSAL,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
+                (
+                    PROTECT_DISPOSAL,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
             ]
             .map(|(sequence, claimed, selected, marker, route)| {
                 Record::new(
@@ -592,6 +672,19 @@ async fn typed_attempts() {
             let decoded = &Cell::new(0);
             let signed = &RefCell::new(Vec::new());
             let revoke_after_loan = &Cell::new(None);
+            let verification_panic = Box::new([97_u8, 101]);
+            let verification_original = verification_panic.as_ptr();
+            let protection_proof = Box::<[u8]>::from([103, 107]);
+            let proof_original = protection_proof.as_ptr();
+            let protection_panic = Box::new([109_u8, 113]);
+            let protection_original = protection_panic.as_ptr();
+            let disposals = ProviderDisposals {
+                verification: Cell::new(Some(verification_panic)),
+                protection: Cell::new(Some(ProviderReturns {
+                    ready: Some(Ok(protection_proof)),
+                    disposal: Some(protection_panic),
+                })),
+            };
             let declaring = Identity::new(
                 DeploymentMode::ExplicitTest,
                 template.deployment.clone(),
@@ -599,6 +692,7 @@ async fn typed_attempts() {
                     records: &records,
                     signed,
                     rotate_during: Some(12),
+                    disposals: Some(&disposals),
                     authority: &authority,
                 },
                 Policy {
@@ -727,6 +821,10 @@ async fn typed_attempts() {
                     )
                     .await;
                     assert_reply(refused_retry, FORBIDDEN, DENIAL_PROOF);
+                    let verification_fault = deliver(session, &records[8]).await;
+                    assert!(verification_fault.is_empty());
+                    let protection_fault = deliver(session, &records[9]).await;
+                    assert!(protection_fault.is_empty());
                     {
                         let mut authority = authority.try_lock().expect("authorization ended");
                         authority
@@ -790,16 +888,49 @@ async fn typed_attempts() {
                 &entries[7].8.0,
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
-            assert!(entries[8].0.is_none());
-            assert!(entries[8].4.is_none());
             assert!(matches!(
-                &entries[8].8.0,
+                &entries[8].2,
+                Some(Err(VerificationFailure::Stale(None)))
+            ));
+            assert!(entries[8].4.is_none());
+            assert!(entries[8].9.1.is_none());
+            let verification_panic = entries[8]
+                .9
+                .2
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<[u8; 2]>()
+                .unwrap();
+            assert_eq!(verification_panic.as_ptr(), verification_original);
+            assert!(matches!(
+                &entries[9].4,
+                Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
+            ));
+            let protection = entries[9].6.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(protection.as_ptr(), proof_original);
+            assert!(entries[9].7.is_empty());
+            assert!(entries[9].9.4.is_none());
+            let protection_panic = entries[9]
+                .9
+                .5
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<[u8; 2]>()
+                .unwrap();
+            assert_eq!(protection_panic.as_ptr(), protection_original);
+            assert!(entries[10].0.is_none());
+            assert!(entries[10].4.is_none());
+            assert!(matches!(
+                &entries[10].8.0,
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
-            assert!(matches!(&entries[8].7[..], [Ok(())]));
-            assert!(matches!(&entries[9].6, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
-            assert!(entries[9].7.is_empty());
-            assert!(matches!(&entries[9].8.1, Some(AuthorizationRefusal::Stale)));
+            assert!(matches!(&entries[10].7[..], [Ok(())]));
+            assert!(matches!(&entries[11].6, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
+            assert!(entries[11].7.is_empty());
+            assert!(matches!(
+                &entries[11].8.1,
+                Some(AuthorizationRefusal::Stale)
+            ));
             let signatures = signed.borrow();
             let purposes = signatures
                 .iter()
@@ -816,8 +947,8 @@ async fn typed_attempts() {
                     (12, ProofPurpose::Denial)
                 ]
             );
-            assert_eq!(decoded.get(), 6);
-            assert_eq!(constructed.get(), 4);
+            assert_eq!(decoded.get(), 7);
+            assert_eq!(constructed.get(), 5);
             let shutdown = application.shutdown();
             assert!(shutdown.is_ok());
         })
@@ -944,6 +1075,7 @@ async fn shared_replay() {
                             records: &records[index],
                             signed,
                             rotate_during: None,
+                            disposals: None,
                             authority,
                         },
                         Policy { authority, revoke_after_loan },
