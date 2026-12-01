@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/devrandom-labs/bombay/compare/bombay-engine-v0.4.0...bombay-engine-v0.4.1) - 2026-12-01
+
+### Other
+
+- Enforce workspace Rust lints and scan all Bombay production code ([#522](https://github.com/devrandom-labs/bombay/pull/522))
+- *(repo)* segregate pure crates/, prune legacy docs, evict inline tests, and harden observe ([#515](https://github.com/devrandom-labs/bombay/pull/515))
+
 ## [0.4.0](https://github.com/devrandom-labs/bombay/compare/bombay-engine-v0.3.0...bombay-engine-v0.4.0) - 2026-11-20
 
 ### Changed

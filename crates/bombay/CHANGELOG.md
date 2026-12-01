@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.1...bombay-rs-v0.6.2) - 2026-12-01
+
+### Added
+
+- *(remote)* configure native transport limits
+
+### Other
+
+- Release the Observe namespace before pooled slot disposal ([#543](https://github.com/devrandom-labs/bombay/pull/543))
+- Route domain mutation baselines and scaffold layer roots ([#530](https://github.com/devrandom-labs/bombay/pull/530))
+- Enforce workspace Rust lints and scan all Bombay production code ([#522](https://github.com/devrandom-labs/bombay/pull/522))
+- *(remote)* isolate Zenoh in the remote adapter ([#521](https://github.com/devrandom-labs/bombay/pull/521))
+- *(domain)* isolate wire validation and replay comparison ([#520](https://github.com/devrandom-labs/bombay/pull/520))
+- *(http)* isolate Layer 3 bombay::http adapter and enforce via Clippy + cargo-deny ([#519](https://github.com/devrandom-labs/bombay/pull/519))
+- *(runtime)* isolate Layer 2b DAG (Stages 0-8) and verify with bombay-runtime ([#517](https://github.com/devrandom-labs/bombay/pull/517))
+- *(repo)* segregate pure crates/, prune legacy docs, evict inline tests, and harden observe ([#515](https://github.com/devrandom-labs/bombay/pull/515))
+- adopt the bounded matching SDK
+- verify TLS query limits at capacity
+- verify source custody at Client capacity
+- bound TLS credential file reads
+- adopt SDK listener retirement
+- keep room for fragmented reply completion
+- adopt SDK transmit retirement lifetime
+- configure TLS connection slots
+- adopt published TLS connection limit SDK
+- bound session receive buffers
+- adopt published SDK receive budget
+- verify TLS session capacity after client close
+- Merge pull request #450 from devrandom-labs/codex/remote-actor-resource-budget
+
 ## [0.6.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.0...bombay-rs-v0.6.1) - 2026-11-26
 
 ### Other

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.2.0...bombay-macros-v0.2.1) - 2026-12-01
+
+### Other
+
+- Enforce workspace Rust lints and scan all Bombay production code ([#522](https://github.com/devrandom-labs/bombay/pull/522))
+- *(remote)* isolate Zenoh in the remote adapter ([#521](https://github.com/devrandom-labs/bombay/pull/521))
+- *(runtime)* isolate Layer 2b DAG (Stages 0-8) and verify with bombay-runtime ([#517](https://github.com/devrandom-labs/bombay/pull/517))
+
 ## [0.2.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.1.3...bombay-macros-v0.2.0) - 2026-11-15
 
 ### Changed
