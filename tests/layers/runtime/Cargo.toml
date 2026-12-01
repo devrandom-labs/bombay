@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
+conformance = []
 # Compile feature-gated runtime code without pulling in any transport.
 remote = ["dep:futures-util"]
 

@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
+conformance = []
 default = ["remote"]
 remote = ["dep:futures-util", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol"]
 

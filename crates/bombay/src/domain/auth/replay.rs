@@ -146,3 +146,11 @@ mod tests {
         assert_eq!(retry_refusal, Err(SequenceExhausted));
     }
 }
+
+#[cfg(test)]
+impl RequestSequence {
+    #[allow(dead_code, reason = "the transport tests force sequence exhaustion")]
+    pub(crate) const fn at(next: u64) -> Self {
+        Self { next }
+    }
+}

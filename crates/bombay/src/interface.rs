@@ -16,6 +16,8 @@ use communication::{Consumer, ControlSender, Received, TrySendError, mailbox_cha
 use core::fmt;
 use core::future::Future;
 #[cfg(feature = "remote")]
+use core::sync::atomic::AtomicU64;
+#[cfg(feature = "remote")]
 use futures_util::future::Shared;
 use std::sync::{Arc, Weak};
 #[cfg(feature = "remote")]
@@ -131,6 +133,14 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         endpoint
             .belongs_to(&self.allocations)
             .then(|| endpoint.address())
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn owns_external<Requests>(&self, source: &ExternalActor<Requests>) -> bool
+    where
+        Requests: Protocol<Addr = MailAddr>,
+    {
+        self.allocations.downgrade().ptr_eq(&source.application)
     }
 
     /// Bind one exact actor recipient or stable Entity reference to a one-way sender.
@@ -691,6 +701,8 @@ where
         let recipient = endpoint.established_recipient();
         Ok(Self {
             address,
+            #[cfg(feature = "remote")]
+            application: allocations.downgrade(),
             recipient,
             admission,
             _control_liveness: control_liveness,
@@ -844,6 +856,8 @@ where
     P: Protocol<Addr = MailAddr>,
 {
     address: MailAddr,
+    #[cfg(feature = "remote")]
+    application: Weak<AtomicU64>,
     recipient: EstablishedRecipient<P>,
     admission: Arc<Admission<User<MailAddr, P::Msg>>>,
     _control_liveness: ControlSender<Never>,

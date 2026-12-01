@@ -1,10 +1,17 @@
 //! Runtime text and checked actor addresses come from their existing owners.
 use super::custody::completed_actor;
-use super::protocol::{EndpointRole, configuration};
-use super::{Counter, counter::CounterValue};
+use super::protocol::{EndpointRole, configuration, limits};
+use super::{Counter, CounterMessage, counter::CounterValue};
 use crate::actors::ActorExt;
-use crate::remote::ExportError;
-use crate::{Application, RetirementAssessment};
+use crate::address::MailAddr;
+use crate::ports::identity::{DeploymentId, DeploymentMode, IdentityStartupError, NodeAid};
+use crate::remote::{
+    Attempt, Export, ExportError, ExportLimits, IdentityDeployment, RefusalRetention, submission,
+};
+use crate::{Application, RetirementAssessment, TrySendError, WorkOutcome};
+use std::cell::Cell;
+use std::convert::Infallible;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -135,4 +142,93 @@ async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     assert_eq!(after_retirement, actual_second);
     assert!(matches!(foreign, Err(ExportError::UnownedTarget)));
     assert!(matches!(reply, Err(ExportError::UnownedTarget)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_node_owns_the_actual_fresh_runtime() {
+    let deployment = IdentityDeployment {
+        mode: DeploymentMode::ExplicitTest,
+        deployment: DeploymentId::try_from("warehouse".into()).unwrap(),
+        host: NodeAid::try_from("listener".into()).unwrap(),
+        replay_sessions: NonZeroUsize::MIN,
+    };
+    let configuration = configuration("tls/localhost:0", &EndpointRole::Receiver);
+    let mut node = Application::new(Counter::new().stop_on_shutdown())
+        .open_identity_node(configuration, deployment)
+        .await
+        .unwrap();
+    assert_eq!(
+        node.identity.as_ref().unwrap().runtime().as_str(),
+        node.session.raw_session().zid().to_string()
+    );
+    let closed = node.close().await;
+    closed.expect("the native session closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let deployment = IdentityDeployment {
+            mode: DeploymentMode::ExplicitTest,
+            deployment: DeploymentId::try_from("warehouse".into()).unwrap(),
+            host: NodeAid::try_from("listener".into()).unwrap(),
+            replay_sessions: NonZeroUsize::MIN,
+        };
+        let node = Application::new(Counter::new().stop_on_shutdown())
+            .open_identity_node(
+                configuration("tls/localhost:0", &EndpointRole::Receiver),
+                deployment,
+            )
+            .await
+            .unwrap();
+        let export = Export::new(
+            "bombay/legacy-startup",
+            ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: NonZeroUsize::MIN,
+                retained_queries: NonZeroUsize::MIN,
+                retained_requests: NonZeroUsize::MIN,
+                diagnostics: NonZeroUsize::MIN,
+            },
+            limits(),
+            |_: &[u8]| Ok::<_, Infallible>(()),
+            submission(
+                |()| Ok::<_, ()>(|| CounterMessage::Increment),
+                |_: &(), _: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
+                    Ok::<_, Infallible>(b"{}".to_vec().into_boxed_slice())
+                },
+            ),
+            async |_: &[u8], _: &[u8]| Ok::<_, Infallible>(()),
+            async |_: &[u8], _: &()| Ok::<_, Infallible>(Box::default()),
+            |(): &(), (): &()| true,
+            |_: &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
+            |_: &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
+        );
+        let mut node = node.exports(export, async |application| {
+            Ok::<_, Infallible>(application.root().established_recipient())
+        });
+        let invocations = Cell::new(0);
+        let outcome = node
+            .run_with(async |_| {
+                invocations.set(invocations.get() + 1);
+            })
+            .await
+            .unwrap();
+        assert_eq!(invocations.get(), 0);
+        assert!(matches!(
+            outcome.into_parts().0,
+            WorkOutcome::NotInvoked { .. }
+        ));
+        assert_eq!(
+            node.identity_startup(),
+            Some(&Err(IdentityStartupError::EndpointMode))
+        );
+        let (export, _, close, ..) = node.into_parts().unwrap();
+        close.expect("the native session closes");
+        let (_, _, declaration, _, _, requests) = export.into_parts();
+        assert!(declaration.is_none());
+        assert!(requests.is_empty());
+    })
+    .await
+    .expect("the refused Node joins normal cleanup");
 }
