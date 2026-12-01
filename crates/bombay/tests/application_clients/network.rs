@@ -35,13 +35,13 @@ pub(crate) fn configuration(address: &str, role: &EndpointRole) -> Network {
     Network {
         layout,
         deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
-        max_retained_queries: NonZeroUsize::new(2).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
+        max_retained_queries: NonZeroUsize::new(2).expect("positive fixture limit"),
+        max_sessions: NonZeroUsize::new(1_000).expect("positive fixture limit"),
+        max_pending_links: NonZeroUsize::new(100).expect("positive fixture limit"),
+        max_tls_connections: NonZeroUsize::new(16).expect("positive fixture limit"),
         batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
+        receive_buffer_bytes: NonZeroU32::new(1 << 20).expect("positive fixture limit"),
+        reassembly_bytes: NonZeroUsize::new(1 << 30).expect("positive fixture limit"),
     }
 }
 pub(crate) enum EndpointRole {

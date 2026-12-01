@@ -1368,6 +1368,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn entity_trace_owns_hydration_waiters_fence_and_runtime_generation() {
         let stale =
             active_after_hydration_failure_and_retry().decide(SlotEvent::ActivationSucceeded {

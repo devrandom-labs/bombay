@@ -15,7 +15,7 @@ use behavior::{
 use behavior_actors::ShutdownRequested;
 use communication::Config;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::ActionInterpreter;
@@ -257,7 +257,12 @@ where
     ) -> Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError> {
         let resident = Arc::clone(&self.residents)
             .try_acquire_owned()
-            .map_err(|_| {
+            .map_err(|cause| {
+                assert_eq!(
+                    cause,
+                    TryAcquireError::NoPermits,
+                    "the resident semaphore remains open"
+                );
                 self.metrics.capacity_refused();
                 EntityActivationError::ResidentCapacity
             })?;
@@ -612,6 +617,10 @@ mod tests {
     #[expect(
         clippy::too_many_lines,
         reason = "Keep original deliveries, full native retirement and independent notification custody in one trace."
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     async fn native_entity_retirement_trace(notification_fault: Option<Arc<Vec<u64>>>) {
         let hosts = Arc::new(ActorSpace::<DeliveryLedger>::new());

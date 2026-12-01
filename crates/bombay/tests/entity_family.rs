@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use core::convert::Infallible;
 use core::future::{Future, poll_fn};
 use core::pin::pin;

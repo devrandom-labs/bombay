@@ -49,6 +49,6 @@ flowchart TD
 ## Non-Negotiable Architectural Invariants
 
 1. **Pure Fold & `sans-IO` Domains (`src/domain/*`):** `Behavior` transitions and Layer 2a state machines take immutable/owned domain values and return `#[must_use]` typed decisions or `Actions`. Standalone Cargo manifests and Clippy configurations under `tests/layers/domain-*/` enforce the domain dependency and I/O restrictions.
-2. **Authoritative-Fact Conservation:** Typed outcomes from `Driver`, `Address`, `Communication`, `Observe`, `Timers`, and narrow `ports::*` traits are never erased (`keep-error-sources.yml`). Disconnect or timeout uncertainty is never reported as proven non-execution.
+2. **Authoritative-Fact Conservation:** Typed outcomes from `Driver`, `Address`, `Communication`, `Observe`, `Timers`, and narrow `ports::*` traits are never erased (workspace `clippy::map_err_ignore`). Disconnect or timeout uncertainty is never reported as proven non-execution.
 3. **Single-Technology Adapter Containment:** `bombay-zenoh*` is confined to `src/remote/` and `axum*` is confined to `src/http/`, enforced mechanically by `deny.toml`, `ast-grep`, and `tests/layers/*`.
 4. **Upstream Standalone Completion:** Bombay defines canonical ports (`IdentityPort`, `DurablePort`, `OutboxPort`, `ReminderPort`, `PlacementPort`, `TransportPort`), deterministic `ClusterSimulator` + reference backends, and `bombay::testing::conformance::{identity,durable,placement}` before downstream `mnesis-bombay` and `selo` integrate against them.

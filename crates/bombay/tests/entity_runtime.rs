@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use std::any::Any;
 use std::convert::Infallible;
 use std::future::Future;
@@ -175,7 +180,8 @@ impl<I: Send + 'static> LocalEntityRuntime<I, u64> for TestRuntime {
             gate.wait().await;
         }
         self.state.fences.fetch_add(1, Ordering::Relaxed);
-        match *self.state.fence_failure.lock().unwrap() {
+        let failure = *self.state.fence_failure.lock().unwrap();
+        match failure {
             Some(failure) => Err(failure),
             None => Ok(()),
         }
@@ -392,8 +398,8 @@ impl ActivationGate {
     }
 
     fn open(&self) {
-        let waker = match mem::replace(&mut *self.phase.lock().unwrap(), ActivationGatePhase::Open)
-        {
+        let previous = mem::replace(&mut *self.phase.lock().unwrap(), ActivationGatePhase::Open);
+        let waker = match previous {
             ActivationGatePhase::Closed(waker) => waker,
             ActivationGatePhase::Open => None,
         };

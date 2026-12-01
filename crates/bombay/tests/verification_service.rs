@@ -1,5 +1,10 @@
 //! Local test evidence only: no cryptography, remote command admission or production provider.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use bombay::RetirementOutcome;
 use bombay::behavior::{
     BehaviorSettlements, EstablishedDelivery, MessageProtocol, NoSends, Step, User,
@@ -640,6 +645,10 @@ fn authorize_startup(
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn joined_native<B>(
     origin: RootOrigin<B>,
     retirement: ActorRetirement<B, Never, Vec<Never>>,
@@ -723,6 +732,10 @@ fn expected_observation(case: EvidenceCase) -> ProcessingObservation {
 #[expect(
     clippy::too_many_lines,
     reason = "actual startup, Actions, service trace and entire native custody remain one temporal witness"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn run_counter(
     mode: DeploymentMode,
@@ -871,6 +884,10 @@ fn record_service_preserves_typed_verification_and_processing() {
 #[expect(
     clippy::too_many_lines,
     reason = "actual startup, Actions, service trace and entire native custody remain one temporal witness"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn run_arithmetic(
     mode: DeploymentMode,

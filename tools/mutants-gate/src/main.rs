@@ -216,7 +216,11 @@ fn check(output: &Path, baseline_path: &Path) -> Result<(), String> {
         .iter()
         .map(|candidate| key(&candidate.file, candidate.function.as_ref()))
         .collect();
-    let known_zero: BTreeSet<_> = baseline.known_zero_viable.iter().collect();
+    let known_zero: BTreeSet<_> = baseline
+        .known_zero_viable
+        .iter()
+        .map(String::as_str)
+        .collect();
     let mut failures = Vec::new();
     if known_zero.len() != baseline.known_zero_viable.len() {
         failures.push("duplicate known-zero-viable entry".to_owned());
@@ -237,28 +241,7 @@ fn check(output: &Path, baseline_path: &Path) -> Result<(), String> {
         }
     }
     for (key, tally) in &tallies {
-        if tally.missed > 0 {
-            failures.push(format!("{key}: {} survivor(s)", tally.missed));
-        }
-        if tally.timeout > 0 {
-            failures.push(format!("{key}: {} timeout(s)", tally.timeout));
-        }
-        if let Some(floor) = baseline.floors.get(key) {
-            if tally.viable < *floor {
-                failures.push(format!(
-                    "{key}: viability collapsed to {} below {floor}",
-                    tally.viable
-                ));
-            }
-        } else if known_zero.contains(key) {
-            if tally.viable > 0 || tally.unviable != tally.total {
-                failures.push(format!(
-                    "{key}: known-zero-viable entry gained viable mutants"
-                ));
-            }
-        } else {
-            failures.push(format!("unaccounted: {key}"));
-        }
+        record_tally_failures(key, tally, &baseline, &known_zero, &mut failures);
     }
     let viable: usize = tallies.values().map(|tally| tally.viable).sum();
     let total: usize = tallies.values().map(|tally| tally.total).sum();
@@ -267,6 +250,37 @@ fn check(output: &Path, baseline_path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(failures.join("\n"))
+    }
+}
+
+fn record_tally_failures(
+    key: &str,
+    tally: &Tally,
+    baseline: &Baseline,
+    known_zero: &BTreeSet<&str>,
+    failures: &mut Vec<String>,
+) {
+    if tally.missed > 0 {
+        failures.push(format!("{key}: {} survivor(s)", tally.missed));
+    }
+    if tally.timeout > 0 {
+        failures.push(format!("{key}: {} timeout(s)", tally.timeout));
+    }
+    if let Some(floor) = baseline.floors.get(key) {
+        if tally.viable < *floor {
+            failures.push(format!(
+                "{key}: viability collapsed to {} below {floor}",
+                tally.viable
+            ));
+        }
+    } else if known_zero.contains(key) {
+        if tally.viable > 0 || tally.unviable != tally.total {
+            failures.push(format!(
+                "{key}: known-zero-viable entry gained viable mutants"
+            ));
+        }
+    } else {
+        failures.push(format!("unaccounted: {key}"));
     }
 }
 

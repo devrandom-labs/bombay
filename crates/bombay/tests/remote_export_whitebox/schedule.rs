@@ -1,5 +1,10 @@
 //! Incoming delivery and authority schedules through the real request interpreter.
-use super::super::request::{Custody, Identity, Request};
+#![allow(
+    clippy::unwrap_used,
+    reason = "shared test fixtures assert successful setup and acquired results"
+)]
+
+use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::tests::counter::{Counter, CounterMessage, CounterValue};
 use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
 use super::Exports;
@@ -460,6 +465,10 @@ async fn minimized_duplicate_and_expiry_order_preserves_native_admission() {
     clippy::too_many_lines,
     reason = "one incoming schedule retains every original provider, native request and independent Counter result through cleanup"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
     println!("incoming Application starting; deliveries: {deliveries:?}");
     let maximum = NonZeroUsize::new(8).unwrap();
@@ -721,7 +730,7 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 let original = (original.0.clone(), original.1.clone());
                 originals.push((delivery, original.0.as_ptr(), original.1.as_ptr()));
                 let row = export.entries.borrow().len();
-                export.entries.borrow_mut().push(Some(Request {
+                export.entries.borrow_mut().push(Some(ExportRequest {
                     custody: Rc::new(Custody {
                         identity: RefCell::new(Identity::Unassigned),
                         original,

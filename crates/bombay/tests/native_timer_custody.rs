@@ -99,6 +99,10 @@ enum ReminderClock {
     clippy::too_many_lines,
     reason = "the native panic must preserve the complete independent retirement and partial action"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn conversion_panic_returns_timer_custody(clock: ReminderClock) {
     let deadline = Instant::now() + Duration::from_hours(24);
     let absolute = [

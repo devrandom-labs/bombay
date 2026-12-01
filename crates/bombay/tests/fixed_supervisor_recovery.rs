@@ -65,7 +65,7 @@ type ManagedWorker = StopOnShutdown<Worker>;
 
 struct ActivationNotice {
     role: WorkerRole,
-    activated: mpsc::UnboundedSender<WorkerRole>,
+    activated: mpsc::Sender<WorkerRole>,
 }
 
 impl StartupPlan for ActivationNotice {
@@ -78,7 +78,7 @@ impl StartupPlan for ActivationNotice {
     )]
     async fn start(self) -> Result<Self::Ready, Self::Rejection> {
         self.activated
-            .send(self.role)
+            .try_send(self.role)
             .unwrap_or_else(|_| panic!("the application observes each activation"));
         Ok(())
     }
@@ -86,7 +86,7 @@ impl StartupPlan for ActivationNotice {
 
 struct Workshop {
     prepared: Arc<Mutex<Vec<WorkerRole>>>,
-    activated: mpsc::UnboundedSender<WorkerRole>,
+    activated: mpsc::Sender<WorkerRole>,
     policy: PreparationPolicy,
     preparation: Option<PreparationRelease>,
 }
@@ -197,7 +197,7 @@ bombay::topology! {
 
 fn prepared_supervisor(
     prepared: Arc<Mutex<Vec<WorkerRole>>>,
-    activated: mpsc::UnboundedSender<WorkerRole>,
+    activated: mpsc::Sender<WorkerRole>,
     policy: PreparationPolicy,
     preparation: Option<PreparationRelease>,
 ) -> Supervisor {
@@ -246,7 +246,7 @@ fn prepared_supervisor(
 )]
 fn coordinated_recovery_prepares_replacement_roles_in_declaration_order() {
     let prepared = Arc::new(Mutex::new(Vec::new()));
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = prepared_supervisor(
         Arc::clone(&prepared),
         activated,
@@ -353,6 +353,10 @@ fn coordinated_recovery_prepares_replacement_roles_in_declaration_order() {
     assert_restarted_workers_retired(origin, terminal);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_restarted_workers_retired(
     origin: RootOrigin<RootSupervisor>,
     terminal: ActorRetirement<RootSupervisor, supervisor_application::RootRetirements<RootSupervisor>, Vec<<supervisor_application::RootRetirements<RootSupervisor> as bombay::RetirementSchema>::Failure>>,
@@ -434,7 +438,7 @@ fn assert_restarted_workers_retired(
 #[test]
 fn coordinated_recovery_rejects_the_second_role_after_preparing_the_first() {
     let prepared = Arc::new(Mutex::new(Vec::new()));
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = prepared_supervisor(
         Arc::clone(&prepared),
         activated,
@@ -536,6 +540,10 @@ fn coordinated_recovery_rejects_the_second_role_after_preparing_the_first() {
 #[allow(
     clippy::too_many_lines,
     reason = "one complete ordered supervisor tree trace checks exact terminal diagnostics and every retained child cause"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn assert_rejected_preparation_retirement(
     origin: RootOrigin<RootSupervisor>,
@@ -678,6 +686,10 @@ fn assert_rejected_preparation_retirement(
     clippy::too_many_lines,
     reason = "one actual held-resource trace keeps two independent Application native products and both notification stages"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn joined_root_retirement_waits_for_owned_preparation_while_another_application_progresses() {
     let prepared = Arc::new(Mutex::new(Vec::new()));
     let original_source = Arc::downgrade(&prepared);
@@ -688,7 +700,7 @@ fn joined_root_retirement_waits_for_owned_preparation_while_another_application_
     let permit = resource
         .try_acquire_owned()
         .expect("one actual resource is held");
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = prepared_supervisor(
         prepared,
         activated,
@@ -740,7 +752,7 @@ fn joined_root_retirement_waits_for_owned_preparation_while_another_application_
                     let initial_permits = resource_observation.available_permits();
                     drop(initial_observer);
                     let mut report = Box::pin(lifecycle.retirement());
-                    let (sibling_activated, mut sibling_activations) = mpsc::unbounded_channel();
+                    let (sibling_activated, mut sibling_activations) = mpsc::channel(2);
                     let sibling_supervisor = prepared_supervisor(
                         Arc::new(Mutex::new(Vec::new())),
                         sibling_activated,
@@ -1094,6 +1106,10 @@ impl InterpretEstablished<<RootSupervisor as Behavior>::Protocol> for Supervisor
     clippy::too_many_lines,
     reason = "keep held child work, useful parent and sibling, and all original native receiving in one temporal trace"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn joined_child_retirement_waits_for_owned_preparation_while_parent_and_sibling_progress() {
     let prepared = Arc::new(Mutex::new(Vec::new()));
     let original_source = Arc::downgrade(&prepared);
@@ -1104,8 +1120,8 @@ fn joined_child_retirement_waits_for_owned_preparation_while_parent_and_sibling_
         .expect("one actual owned resource");
     let (reached, preparation_started) = oneshot::channel();
     let (release, released) = oneshot::channel();
-    let (target_activated, mut target_activations) = mpsc::unbounded_channel();
-    let (sibling_activated, mut sibling_activations) = mpsc::unbounded_channel();
+    let (target_activated, mut target_activations) = mpsc::channel(2);
+    let (sibling_activated, mut sibling_activations) = mpsc::channel(2);
     let target = prepared_supervisor(
         prepared,
         target_activated,
@@ -1446,9 +1462,13 @@ fn joined_child_retirement_waits_for_owned_preparation_while_parent_and_sibling_
     clippy::too_many_lines,
     reason = "retain the actual root, sibling, nested and closed-recipient clients until complete native tree cleanup"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn export_clients_preserve_root_sibling_nested_and_closed_actor_ownership() {
-    let (target_activated, mut target_activations) = mpsc::unbounded_channel();
-    let (sibling_activated, mut sibling_activations) = mpsc::unbounded_channel();
+    let (target_activated, mut target_activations) = mpsc::channel(2);
+    let (sibling_activated, mut sibling_activations) = mpsc::channel(2);
     let target = prepared_supervisor(
         Arc::new(Mutex::new(Vec::new())),
         target_activated,

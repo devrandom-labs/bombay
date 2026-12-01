@@ -241,9 +241,6 @@
                 nativeBuildInputs = [
                   pkgs.ast-grep
                   pkgs.oxigraph
-                  pkgs.rust-code-analysis
-                  pkgs.jq
-                  pkgs.fd
                 ];
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
@@ -432,7 +429,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              cargoClippyExtraArgs = "--workspace --all-targets --features bombay-runtime/remote -- --deny warnings --deny clippy::debug_assert_with_mut_call --deny clippy::let_underscore_must_use";
+              cargoClippyExtraArgs = "--workspace --all-targets --features bombay-runtime/remote -- --deny warnings";
             }
           );
           bombay-doc = craneLib.cargoDoc (
@@ -837,7 +834,6 @@
             oxigraph
             perl
             ripgrep
-            rust-code-analysis
             shellcheck
             taplo
             tree

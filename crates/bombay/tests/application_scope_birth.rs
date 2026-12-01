@@ -71,6 +71,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "Keep the full start, exact rejection reuse, cancellation, stop and joined custody oracle together."
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn dynamic_service_retains_early_lifecycle_and_exact_rejection_and_retirement() {
     let scope = ApplicationScope::new();
     let mut lifecycle = scope

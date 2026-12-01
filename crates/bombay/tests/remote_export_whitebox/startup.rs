@@ -1,4 +1,9 @@
 //! Native declaration rollback before later Node cleanup can repair a prefix.
+#![allow(
+    clippy::unwrap_used,
+    reason = "shared test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::query::Exports;
 use super::counter::{Counter, CounterMessage};
 use super::protocol::{

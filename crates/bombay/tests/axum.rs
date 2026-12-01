@@ -211,6 +211,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "one actual declared HTTP journey retains all cold inputs, native joins and complete root/child retirements"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
     let occupied = TcpListener::bind("127.0.0.1:0").expect("the actual test listener binds");
     let address = occupied
@@ -886,6 +890,10 @@ fn joined_work_owned_retirement_preserves_original_outcome() {
 #[expect(
     clippy::drop_non_drop,
     reason = "explicitly discharge the original retired pure root before the remaining receipt oracles"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn assert_joined_http_root(
     origin: RootOrigin<StopOnShutdown<Root>>,

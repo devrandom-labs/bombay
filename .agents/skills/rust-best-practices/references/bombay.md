@@ -10,6 +10,10 @@ Root [AGENTS.md](../../../../AGENTS.md) owns workflow, lanes, review tiers, and 
 
 ## Signature & Module Integrity
 
+- Cargo enforces the Rust and Clippy rules in `[workspace.lints]`. The root
+  `clippy.toml` and the standalone domain configurations set the complexity
+  ceiling. The architecture scan checks vocabulary and imports across the
+  production source tree.
 - **Holistic Cohesive Types Over Combinator Soup (`architecture/step.sh` `signature-design` — mandatory, zero escape hatch)**:
   - **No tuple-packed parameters (`tuple-parameter-packing`)**: Never destructure tuple parameters `(a, b): (T1, T2)` in function or trait signatures (outside single-argument `From`/`TryFrom` conversions) to evade `clippy.toml` (`too-many-arguments-threshold = 5`). Group cohesive inputs into a named domain struct or move the method onto its owning receiver.
   - **No callback soup (`callback-soup`)**: Never pass 3 or more `FnOnce`/`FnMut`/`Fn`/`AsyncFn*` parameters into a function or trait method. Multi-closure sequencing combinators invert module boundaries and destroy readability; pass concrete domain values, methods on cohesive structs, or narrow ADR 0001 Port traits instead.
@@ -19,7 +23,7 @@ Root [AGENTS.md](../../../../AGENTS.md) owns workflow, lanes, review tiers, and 
 - **Ubiquitous Domain Vocabulary (Evans, *Domain-Driven Design* (2003), ch. 10, pp. 243–266; `bombay-behavior` `AGENTS.md`)**: Never use `Manager`, `Handler`, `Helper`, `Utils`, `Thing`, `Data`, `Process`, `Fold`, `Fact`, `Boundary`, `Installation`, or `Incarnation` in module, type, trait, or variable names (`architecture/rules/bombay-banned-names.yml`).
 - **Standard Traits, Slices & Cost Contracts (Matthews, *Idiomatic Rust* (2024), ch. 2 pp. 19, 27; ch. 4.4 pp. 80–81; ch. 5.7 pp. 124–127; ch. 7.6–7.7 pp. 161–173; ch. 10 pp. 205–224)**:
   - Reuse `From`, `TryFrom`, `AsRef`, `Borrow`, and `IntoIterator` before inventing local traits.
-  - Accept `&[T]` and `&str` over `&Vec<T>`, `&String`, or `&Box<T>` (`slice-aversion`), and expose borrowed view structs (`FooRef<'a>`) rather than cloning or opening invariant-bearing `pub` fields (`pub-field-domain`).
+  - Accept `&[T]` and `&str` over `&Vec<T>`, `&String`, or `&Box<T>` (`clippy::ptr_arg`), and expose borrowed view structs (`FooRef<'a>`) rather than cloning or opening invariant-bearing `pub` fields (`pub-field-domain`).
   - Follow `as_` (free borrow), `to_` (allocates/copies), and `into_` (consumes `self`) naming strictly.
   - Use value-consuming typestates (`fn next(self) -> Result<Next, (Self, Error)>`) so rejected transitions return affine inputs intact.
   - Ban `Deref` struct inheritance (`deref-polymorphism`), redundant `Vec<Box<T>>` / unshared `Arc<T>`, borrow-appeasing `.clone()`, and production `.unwrap()`.
@@ -35,14 +39,14 @@ Root [AGENTS.md](../../../../AGENTS.md) owns workflow, lanes, review tiers, and 
 - **Pure `Behavior` Fold & `sans-IO` Domain Crates (Evans ch. 10; Sharvit, *Data-Oriented Programming* (2022), ch. 4 p. 72, ch. 6 pp. 111–120)**:
   - `Behavior` methods (`init`, `receive`, `transition`) and all `bombay-domain-*` crates compute pure values and return typed `Actions` or decisions. Keep I/O, clock reads, spawned tasks, channels, and locks outside this code. Run the standalone Cargo and Clippy checks under `tests/layers/domain-*/`.
 - **Atomics & Lock Lifetime Hygiene (Bos, *Rust Atomics and Locks* (2023), ch. 1 pp. 20–22; ch. 2–3 pp. 37, 72–73; ch. 5 pp. 94–100)**:
-  - Bind `.lock()` extractions in a standalone `let` statement before `if let`, `match`, or `while let` so temporary `MutexGuard` lifetimes never extend across the block (`temp-lock-guard`).
+  - Bind `.lock()` extractions in a standalone `let` statement before `if let`, `match`, or `while let` so temporary `MutexGuard` lifetimes never extend across the block (`clippy::significant_drop_in_scrutinee` and `tail_expr_drop_order`).
   - Treat `Ordering::SeqCst` (`seqcst-ordering`) as requiring an explicit happens-before proof; prefer `Mutex`/`OnceLock`, `Relaxed` counters, or paired `Release`/`Acquire`, and guard `fetch_add`/`fetch_sub` wraparound.
   - Prefer move-once `!Copy` capability handles over runtime `AtomicBool` `in_use` flags.
 - **Executor vs. Reactor Discipline (Samson, *Asynchronous Programming in Rust* (2024), ch. 8)**:
-  - Never block Tokio worker threads with synchronous I/O, `thread::sleep`, or `std::sync::Mutex` held across `.await` (`sync-lock-in-async`). Bound every queue and ingress channel explicitly (`unbounded-channel`).
+  - Never block Tokio worker threads with synchronous I/O, `thread::sleep`, or `std::sync::Mutex` held across `.await` (`clippy::await_holding_lock`). Bound every queue and ingress channel explicitly (`clippy::disallowed_methods` and `clippy.toml`).
 - **Parse, Don't Validate, Security & Epoch Fencing (Palmieri, *Zero To Production In Rust* (2022), ch. 4 §4.5.13, ch. 6 §§6.1–6.4, ch. 8 §§8.1–8.4; Madden, *API Security in Action* (2020), ch. 2, 6, 8; Kleppmann, *Designing Data-Intensive Applications* (2017), ch. 7–8)**:
   - Parse untrusted wire metadata, AIDs, key expressions, and limits once at the boundary into validated private-field types before allocation (`WIRE-08`).
-  - Never discard error causes with `map_err(|_| ...)` (`keep-error-sources`), and avoid "Ball of Mud" `thiserror` enums (`>= 6 #[from]` variants, `ball-of-mud-error`) when callers only branch on semantic failure classes.
+  - Preserve error causes in conversions (`clippy::map_err_ignore`), and avoid "Ball of Mud" `thiserror` enums (`>= 6 #[from]` variants, `ball-of-mud-error`) when callers only branch on semantic failure classes.
   - Keep auth denials free of key/decryption oracle details (`AUTH-07`), redact credentials in `Debug` / diagnostics (`OBS-05`), preserve disconnect/timeout uncertainty explicitly (`NET-05`, `DUR-07`), and enforce monotonic hosting-epoch fencing tokens at admission (`PLACE-06`) and durable commits (`DUR-13`, `PLACE-07`).
 
 ## Tests

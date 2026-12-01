@@ -59,6 +59,10 @@ async fn exhausted_endpoint_keeps_the_unused_original_append_constructor() {
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn constructor_refusal() {
     let address = "tls/localhost:0".to_owned();
     let scope = ApplicationScope {

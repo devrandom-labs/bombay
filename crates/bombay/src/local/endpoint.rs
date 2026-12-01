@@ -17,7 +17,7 @@ use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use bombay_address::AddressSpace;
 #[cfg(feature = "remote")]
 use communication::Capacity;
-use communication::{ControlSender, MailboxRef, TrySendError, UserClosed};
+use communication::{ControlClosed, ControlSender, MailboxRef, TrySendError, UserClosed};
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -435,7 +435,7 @@ where
     }
     control
         .send(ingress.event(ShutdownRequested))
-        .map_err(|_| recipient.shutdown_rejection())
+        .map_err(|ControlClosed(_shutdown_event)| recipient.shutdown_rejection())
 }
 
 /// Exact user payload rejected because the incarnation is no longer live.

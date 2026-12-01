@@ -46,6 +46,10 @@ fn ledger_claim_allocations(scope: &ProofScope<LedgerOperation>) -> [*const u8; 
     clippy::await_holding_refcell_ref,
     reason = "retain the complete Stash and cancellation trace while verification borrows immutable registered fixtures without any concurrent mutation"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn stashed_ledger_reads<Receipt>(
     profile: ProviderProfile,
     provider: impl AsyncFn(
@@ -117,7 +121,7 @@ async fn stashed_ledger_reads<Receipt>(
     let constructed = Cell::new(0);
     let encoded = RefCell::new(Vec::new());
     let protected = Cell::new(0);
-    let (announced, mut constructions) = mpsc::unbounded_channel();
+    let (announced, mut constructions) = mpsc::channel(3);
     let deadline = Instant::now() + Duration::from_secs(30);
     let current = |receipt: &Receipt, actual_runtime: &str, target: MailAddr| {
         let scope = projection(receipt);
@@ -162,7 +166,7 @@ async fn stashed_ledger_reads<Receipt>(
                 let announced = &announced;
                 Ok::<_, LedgerOperation>(move |reply_to| {
                     constructed.set(constructed.get() + 1);
-                    let announcement = announced.send(());
+                    let announcement = announced.try_send(());
                     announcement.expect("the real Work still awaits construction");
                     LedgerCommand::Read(reply_to)
                 })

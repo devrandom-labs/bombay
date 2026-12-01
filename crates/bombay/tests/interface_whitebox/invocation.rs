@@ -25,6 +25,10 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn ledger_custody(
     native: &ActorRetirement<StopOnShutdown<ShutdownLedger>, Never, Vec<Never>>,
 ) -> &ActorCustody<StopOnShutdown<ShutdownLedger>, Never, Vec<Never>> {

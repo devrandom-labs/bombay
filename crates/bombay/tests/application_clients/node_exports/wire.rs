@@ -1,4 +1,9 @@
 //! Concrete application messages and the two existing, borrowed proof families.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::counter::{
     CounterIncremented, CounterMessage, CounterProcessed, CounterValue,
 };

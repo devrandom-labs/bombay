@@ -1,3 +1,8 @@
+cognitive-complexity-threshold = 15
+max-fn-params-bools = 1
+max-struct-bools = 1
+allow-unwrap-in-tests = true
+
 # Domain decisions take observations as input and leave effects to their callers.
 disallowed-types = [
     "std::time::Instant",
@@ -99,7 +104,7 @@ disallowed-methods = [
 
     "std::net::ToSocketAddrs::to_socket_addrs",
     "std::sync::mpsc::channel",
-    "tokio::sync::mpsc::unbounded_channel",
+    { path = "tokio::sync::mpsc::unbounded_channel", allow-invalid = true },
 ]
 
 disallowed-macros = ["std::thread_local"]

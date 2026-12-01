@@ -210,6 +210,10 @@ fn fixed_supervisor_executes_activation_and_retires_its_proxy_tree() {
     assert_orderly_supervisor_terminal(origin, terminal);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_orderly_supervisor_terminal(
     origin: RootOrigin<RootSupervisor>,
     terminal: ActorRetirement<RootSupervisor, supervisor_application::RootRetirements<RootSupervisor>, Vec<<supervisor_application::RootRetirements<RootSupervisor> as bombay::RetirementSchema>::Failure>>,

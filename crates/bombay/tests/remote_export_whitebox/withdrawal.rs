@@ -67,6 +67,10 @@ impl Drop for WithdrawalRefusal {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn borrowed_withdrawal_wait_keeps_the_original_refusal() {
     let mut export = unbound_export();
     let intent = export.withdrawal_intent.clone();

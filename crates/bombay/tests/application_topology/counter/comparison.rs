@@ -114,6 +114,10 @@ async fn generated_leaf_matches_manual_counter_custody() {
     assert_eq!(values, [1, 1]);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn inspect_counter_retirement(
     origin: RootOrigin<StopOnShutdown<Counter>>,
     retirement: ActorRetirement<StopOnShutdown<Counter>, Never, Vec<Never>>,

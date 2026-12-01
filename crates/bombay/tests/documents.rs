@@ -72,6 +72,10 @@ mod documents {
         assert_terminal_tree(origin, retirement);
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn assert_terminal_tree<R>(
         origin: RootOrigin<R>,
         terminal: ActorRetirement<
@@ -161,6 +165,10 @@ mod documents {
         assert_eq!(journal.as_deref(), Some("topology initialized"));
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn assert_indexer(
         terminal: ActorRetirement<StopOnShutdown<Indexer>, Never, Vec<Never>>,
     ) -> usize {
@@ -214,6 +222,10 @@ mod documents {
         behavior.base().indexed_documents
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn assert_journal(
         terminal: ActorRetirement<StopOnShutdown<Journal>, Never, Vec<Never>>,
     ) -> String {

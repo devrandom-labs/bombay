@@ -457,6 +457,10 @@ mod parent_conversion_custody {
 
     impl ProjectTerminal<ChildOrigin<Parent, ChildHead>, Child> for ChildTerminal {
         type Descendants = Never;
+        #[allow(
+            clippy::cognitive_complexity,
+            reason = "keep the complete test scenario and its assertions together"
+        )]
         fn project(
             origin: ChildOrigin<Parent, ChildHead>,
             retirement: ActorRetirement<Child, Never, Vec<Never>>,
@@ -535,6 +539,10 @@ mod parent_conversion_custody {
     #[expect(
         clippy::too_many_lines,
         reason = "one complete actor cleanup precedes every ownership assertion"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn assert_parent_conversion_preserves_owned_retirement(inspection: Option<ParentCommand>) {
         let _serial = CONVERSION_SERIAL

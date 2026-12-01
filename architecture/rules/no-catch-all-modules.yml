@@ -9,9 +9,7 @@ note: |
 files:
   - crates/bombay-engine/src/**/*.rs
   - crates/bombay-macros/src/**/*.rs
-  - crates/bombay/src/observe/**/*.rs
-  - crates/bombay/src/domain/**/*.rs
-  - crates/bombay/src/http/**/*.rs
+  - crates/bombay/src/**/*.rs
 rule:
   kind: mod_item
   has:

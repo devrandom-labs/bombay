@@ -579,6 +579,10 @@ async fn entity_hydration_keeps_configured_services_and_original_constructor_fai
     clippy::too_many_lines,
     reason = "inspect complete owned Entity and descendant custody against independent sender/original-value observations"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn inspect_ledger(
     retirement: LedgerRetirement,
     ready: &EstablishedRecipient<DocumentReady>,

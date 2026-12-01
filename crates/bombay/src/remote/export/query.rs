@@ -1,5 +1,5 @@
 use super::declaration::{Commands, Delivery, Reception, Target as ActorTarget};
-use super::request::{Identity, Request, discard_query};
+use super::request::{Custody, ExportRequest, Identity, discard_query};
 use super::{Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
@@ -23,7 +23,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use zenoh::query::Query;
 use zenoh::{Session, Wait};
 
 #[cfg(test)]
@@ -89,7 +90,7 @@ impl<
             CurrentReply,
         ),
         Declarations,
-        Request<
+        ExportRequest<
             Target,
             Receipt,
             Input,
@@ -182,7 +183,7 @@ where
                 .expect("an active producer owns its occupied request")
                 .custody,
         );
-        let (key, _, limits, decode, verify, protect, same_request, current_request, current_reply) =
+        let (key, _, limits, _, verify, protect, same_request, current_request, current_reply) =
             &self.inputs;
         if let Err(cause) = json::check(&custody.original.0, &custody.original.1, limits) {
             *custody.refusal.borrow_mut() = Some(ExportError::Json { cause });
@@ -258,21 +259,8 @@ where
             *custody.identity.borrow_mut() = Identity::Duplicate(canonical);
             return;
         }
-        *custody.decoded.borrow_mut() = Some(decode(&custody.original.0));
-        let decoded = custody.decoded.borrow_mut().take();
-        let input = match decoded {
-            Some(Ok(input)) => input,
-            original => {
-                *custody.decoded.borrow_mut() = original;
-                return;
-            }
-        };
-        let native = match self.declarations.select(input) {
-            Ok(native) => native,
-            Err(input) => {
-                *custody.decoded.borrow_mut() = Some(Ok(input));
-                return;
-            }
+        let Some(native) = self.decode_request(&custody) else {
+            return;
         };
         *custody.native.borrow_mut() = Some(native);
         {
@@ -476,6 +464,94 @@ where
             }
         }
     }
+    fn decode_request(
+        &self,
+        custody: &Custody<
+            Target,
+            Receipt,
+            Input,
+            Native,
+            VerificationError,
+            DecodingError,
+            EncodingError,
+            ProtectionError,
+            RequestError,
+            ReplyError,
+        >,
+    ) -> Option<Native> {
+        *custody.decoded.borrow_mut() = Some((self.inputs.3)(&custody.original.0));
+        let decoded = custody.decoded.borrow_mut().take();
+        let input = match decoded {
+            Some(Ok(input)) => input,
+            original => {
+                *custody.decoded.borrow_mut() = original;
+                return None;
+            }
+        };
+        let native = match self.declarations.select(input) {
+            Ok(native) => native,
+            Err(input) => {
+                *custody.decoded.borrow_mut() = Some(Ok(input));
+                return None;
+            }
+        };
+        Some(native)
+    }
+
+    fn retain_query(&self, query: Query, permit: OwnedSemaphorePermit) -> Option<usize> {
+        let vacancy = self.entries.borrow().iter().position(Option::is_none);
+        if vacancy.is_none() && self.entries.borrow().len() == self.inputs.1.retained_requests.get()
+        {
+            discard_query(Some((query, permit)));
+            retain_diagnostic(
+                &self.ingress,
+                self.inputs.1.diagnostics.get(),
+                ExportError::RetentionCapacity,
+            );
+            return None;
+        }
+        let refusal = if query
+            .payload()
+            .is_some_and(|bytes| bytes.len() > self.inputs.2.input_bytes.get())
+        {
+            Some(json::Error::InputBytes)
+        } else if query
+            .attachment()
+            .is_some_and(|bytes| bytes.len() > self.inputs.2.proof_bytes.get())
+        {
+            Some(json::Error::ProofBytes)
+        } else {
+            None
+        };
+        if let Some(cause) = refusal {
+            discard_query(Some((query, permit)));
+            retain_diagnostic(
+                &self.ingress,
+                self.inputs.1.diagnostics.get(),
+                ExportError::Json { cause },
+            );
+            return None;
+        }
+        let raw = query
+            .payload()
+            .map(|bytes| bytes.to_bytes().into_owned().into_boxed_slice())
+            .unwrap_or_default();
+        let proof = query
+            .attachment()
+            .map(|bytes| bytes.to_bytes().into_owned().into_boxed_slice())
+            .unwrap_or_default();
+        let original = Some(ExportRequest::new((raw, proof), (query, permit)));
+        Some(if let Some(row) = vacancy {
+            self.entries.borrow_mut()[row] = original;
+            row
+        } else {
+            let mut entries = self.entries.borrow_mut();
+            let row = entries.len();
+            entries.push(original);
+            row
+        })
+    }
+
     async fn serving<Control, Root: Protocol<Addr = MailAddr>, Event>(
         &mut self,
         interface: ActorInterface<EstablishedRecipient<Target>>,
@@ -513,39 +589,8 @@ where
                 }
                 original = incoming.recv() => {
                     let Some((query, permit)) = original else { break; };
-                    let vacancy = self.entries.borrow().iter().position(Option::is_none);
-                    if vacancy.is_none() && self.entries.borrow().len() == self.inputs.1.retained_requests.get() {
-                        discard_query(Some((query, permit)));
-                        retain_diagnostic(&self.ingress, self.inputs.1.diagnostics.get(), ExportError::RetentionCapacity);
+                    let Some(row) = self.retain_query(query, permit) else {
                         continue;
-                    }
-                    let refusal = if query.payload().is_some_and(|bytes| bytes.len() > self.inputs.2.input_bytes.get()) {
-                        Some(json::Error::InputBytes)
-                    } else if query.attachment().is_some_and(|bytes| bytes.len() > self.inputs.2.proof_bytes.get()) {
-                        Some(json::Error::ProofBytes)
-                    } else {
-                        None
-                    };
-                    if let Some(cause) = refusal {
-                        discard_query(Some((query, permit)));
-                        retain_diagnostic(&self.ingress, self.inputs.1.diagnostics.get(), ExportError::Json { cause });
-                        continue;
-                    }
-                    let raw = query.payload()
-                        .map(|bytes| bytes.to_bytes().into_owned().into_boxed_slice())
-                        .unwrap_or_default();
-                    let proof = query.attachment()
-                        .map(|bytes| bytes.to_bytes().into_owned().into_boxed_slice())
-                        .unwrap_or_default();
-                    let original = Some(Request::new((raw, proof), (query, permit)));
-                    let row = if let Some(row) = vacancy {
-                        self.entries.borrow_mut()[row] = original;
-                        row
-                    } else {
-                        let mut entries = self.entries.borrow_mut();
-                        let row = entries.len();
-                        entries.push(original);
-                        row
                     };
                     let custody = Rc::clone(&self.entries.borrow()[row].as_ref().expect("new requests occupy their selected position").custody);
                     let issuer = issuer.clone();
@@ -653,7 +698,7 @@ impl<
             CurrentReply,
         ),
         Declarations,
-        Request<
+        ExportRequest<
             Target,
             Receipt,
             Input,

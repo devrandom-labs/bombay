@@ -1437,6 +1437,10 @@ impl BlockingRoot {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_blocking_root_retirement(
     origin: RootOrigin<StopOnShutdown<BlockingRoot>>,
     retirement: ActorRetirement<StopOnShutdown<BlockingRoot>, Never, Vec<Never>>,

@@ -249,6 +249,10 @@ fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
     assert_eq!(retired.available_permits(), 2);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_application_stopped<R>(terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>))
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
@@ -311,6 +315,10 @@ where
 #[expect(
     clippy::too_many_lines,
     reason = "one complete fenced-retirement trace preserves both phase-specific custody oracles"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn assert_retirements(
     retirements: &Mutex<Vec<(EntityRetirement<Accounts>, ActorRetirementReport)>>,

@@ -3438,6 +3438,10 @@ mod transitive_source_cancellation {
         drop(control);
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn verify_source_retirement_custody(
         retirement: LocalOutcome<SourceCycleActor, (Vec<Never>, Vec<Never>)>,
         observer: &ActorSpace<<SourceCycleActor as Behavior>::Protocol>,
@@ -3546,6 +3550,10 @@ mod transitive_source_cancellation {
 }
 
 #[cfg(all(test, tokio_unstable))]
+#[allow(
+    clippy::unwrap_used,
+    reason = "poll instrumentation fixtures assert successful setup and acquired results"
+)]
 pub(crate) mod independent_actor_execution {
     use crate::actor_execution::tests::{
         allocations_during, begin_allocations, current_allocations, finish_allocations,
@@ -3739,7 +3747,7 @@ pub(crate) mod independent_actor_execution {
     struct ActorPolls {
         tasks: HashMap<Id, PollOwnership>,
         admission: Option<PollAdmission>,
-        observations: mpsc::Sender<ExecutionObservation>,
+        observations: mpsc::SyncSender<ExecutionObservation>,
     }
 
     impl ActorPolls {
@@ -3749,20 +3757,21 @@ pub(crate) mod independent_actor_execution {
                 None => 0,
                 Some(PollOwnership::Returned { next }) => next,
                 Some(PollOwnership::Running { .. }) => {
-                    drop(
-                        self.observations
-                            .send(ExecutionObservation::PollViolation(task)),
-                    );
+                    self.observations
+                        .try_send(ExecutionObservation::PollViolation(task))
+                        .expect("observation channel has sufficient test capacity");
                     0
                 }
             };
             self.tasks
                 .insert(task, PollOwnership::Running { ordinal, worker });
-            drop(self.observations.send(ExecutionObservation::PollStarted {
-                task,
-                ordinal,
-                worker,
-            }));
+            self.observations
+                .try_send(ExecutionObservation::PollStarted {
+                    task,
+                    ordinal,
+                    worker,
+                })
+                .expect("observation channel has sufficient test capacity");
             if self
                 .admission
                 .as_ref()
@@ -3779,28 +3788,29 @@ pub(crate) mod independent_actor_execution {
                 Some(PollOwnership::Running { ordinal, worker }) => {
                     self.tasks
                         .insert(task, PollOwnership::Returned { next: ordinal + 1 });
-                    drop(self.observations.send(ExecutionObservation::PollReturned {
-                        task,
-                        ordinal,
-                        worker,
-                    }));
+                    self.observations
+                        .try_send(ExecutionObservation::PollReturned {
+                            task,
+                            ordinal,
+                            worker,
+                        })
+                        .expect("observation channel has sufficient test capacity");
                 }
                 None | Some(PollOwnership::Returned { .. }) => {
-                    drop(
-                        self.observations
-                            .send(ExecutionObservation::PollViolation(task)),
-                    );
+                    self.observations
+                        .try_send(ExecutionObservation::PollViolation(task))
+                        .expect("observation channel has sufficient test capacity");
                 }
             }
         }
     }
 
-    struct WorkRelease(Vec<mpsc::Sender<()>>);
+    struct WorkRelease(Vec<mpsc::SyncSender<()>>);
 
     impl Drop for WorkRelease {
         fn drop(&mut self) {
             for release in &self.0 {
-                let _gate_release = release.send(());
+                let _gate_release = release.try_send(());
             }
         }
     }
@@ -3809,8 +3819,8 @@ pub(crate) mod independent_actor_execution {
         owner: WorkOwner,
         admission: WorkAdmission,
         work_permit: mpsc::Receiver<()>,
-        observations: mpsc::Sender<ExecutionObservation>,
-        waiting_notice: Option<mpsc::Sender<ExecutionObservation>>,
+        observations: mpsc::SyncSender<ExecutionObservation>,
+        waiting_notice: Option<mpsc::SyncSender<ExecutionObservation>>,
     }
 
     impl InterpretItem<ComputeWork, WorkEvent, Inside<Here>> for WorkInterpreter {
@@ -3981,7 +3991,7 @@ pub(crate) mod independent_actor_execution {
         reason = "Keep the actual actor ownership, source frontier, and deterministic releases in one trace."
     )]
     fn execute_actor_pair(admission: WorkAdmission) -> ActorPairExecution {
-        let (observation_sender, observation_receiver) = mpsc::channel();
+        let (observation_sender, observation_receiver) = mpsc::sync_channel(64);
         let polls = Arc::new(Mutex::new(ActorPolls {
             tasks: HashMap::new(),
             admission: None,
@@ -4000,13 +4010,15 @@ pub(crate) mod independent_actor_execution {
             })
             .on_after_task_poll(move |task| after_polls.lock().unwrap().finish(task.id()))
             .on_task_terminate(move |task| {
-                drop(terminated.send(ExecutionObservation::TaskTerminated(task.id())));
+                terminated
+                    .try_send(ExecutionObservation::TaskTerminated(task.id()))
+                    .expect("observation channel has sufficient test capacity");
             })
             .build()
             .unwrap();
-        let (oak_release, oak_permit) = mpsc::channel();
-        let (ash_release, ash_permit) = mpsc::channel();
-        let (poll_release, poll_permit) = mpsc::channel();
+        let (oak_release, oak_permit) = mpsc::sync_channel(1);
+        let (ash_release, ash_permit) = mpsc::sync_channel(1);
+        let (poll_release, poll_permit) = mpsc::sync_channel(1);
         // This guard is declared after Runtime, so unwinding releases every
         // blocked host/hook before Runtime::drop joins its workers.
         let release = WorkRelease(vec![
@@ -4204,6 +4216,10 @@ pub(crate) mod independent_actor_execution {
         }
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "verify the joined actor and its exact source and notification custody together"
+    )]
     fn verify_retirement(
         outcome: LocalOutcome<HostedComputingActor, ()>,
         allocation: usize,
@@ -4289,6 +4305,10 @@ pub(crate) mod independent_actor_execution {
     #[expect(
         clippy::too_many_lines,
         reason = "Verify the complete independent poll, work, and terminal trace together."
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "verify the complete independent poll, work, and terminal trace together"
     )]
     fn verify_actor_pair(execution: ActorPairExecution) -> usize {
         let ActorPairExecution {
@@ -4591,6 +4611,10 @@ pub(crate) mod independent_actor_execution {
     #[expect(
         clippy::too_many_lines,
         reason = "Keep measured region boundaries and whole joined originals visible together."
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep measured region boundaries and whole joined originals visible together"
     )]
     fn measure_actor_work(allocation: WorkAllocation, requests: usize) -> (usize, usize) {
         let measurements = Arc::new(Mutex::new(TaskMeasurements {
@@ -5082,6 +5106,10 @@ mod root_join_custody {
             });
         }
     }
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn assert_root_retirement(
         outcome: &LocalOutcome<RootState, ()>,
         finish: RootFinish,
@@ -6154,6 +6182,10 @@ mod root_join_custody {
     #[expect(
         clippy::too_many_lines,
         reason = "the exhaustive native child assertion preserves original allocation, completion, all residual fields, and every settlement lane"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn assert_child_retirement(
         retirement: &ChildRetirement,

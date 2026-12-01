@@ -329,6 +329,10 @@ fn run_cold_account_family<Spaces, Descendants>(
     clippy::type_complexity,
     reason = "observe the complete original root and inferred actor retirement without another structural alias"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_application_stopped<R, Descendants>(
     terminal: (
         RootOrigin<StopOnShutdown<Root>>,
@@ -435,6 +439,10 @@ fn assert_application_stopped<R, Descendants>(
 #[expect(
     clippy::too_many_lines,
     reason = "compare all custody fields across the two permitted fenced actor retirements"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn assert_retirements(retirements: &Mutex<Vec<(AccountRetirement, ActorRetirementReport)>>) {
     let retirements = retirements.lock().unwrap_or_else(PoisonError::into_inner);
@@ -564,6 +572,10 @@ fn original_family() -> Accounts {
 #[expect(
     clippy::too_many_lines,
     reason = "keep each complete custody journey observable without hiding caller syntax in another abstraction"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn combined_staging_rejection_returns_original_family_and_work() {
     let definition = original_family();
@@ -712,6 +724,10 @@ fn combined_staging_rejection_returns_original_family_and_work() {
     clippy::too_many_lines,
     reason = "keep each complete custody journey observable without hiding caller syntax in another abstraction"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn unstarted_combined_execution_returns_original_application_and_work() {
     let definition = original_family();
     let retired = Arc::clone(&definition.retirements);
@@ -830,6 +846,10 @@ fn unstarted_combined_execution_returns_original_application_and_work() {
 #[expect(
     clippy::too_many_lines,
     reason = "keep each complete custody journey observable without hiding caller syntax in another abstraction"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn root_refusal_keeps_original_cold_actor_and_family_shutdown() {
     let root_payload: Box<[u8]> = Box::from([113, 127]);

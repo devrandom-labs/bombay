@@ -151,6 +151,10 @@ fn originals(network: &Network) -> Vec<(*const u8, usize)> {
     clippy::too_many_lines,
     reason = "compare every independent native getter with the explicitly supplied connection inputs"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
     for (layout, expected_mode, expected_connect, expected_listen) in [
         (

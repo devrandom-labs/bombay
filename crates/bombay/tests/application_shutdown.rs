@@ -61,6 +61,10 @@ async fn increment_counter<Event>(
     lifecycle
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_counter_retirement<Actor>(retirement: ActorRetirement<Actor, Never, Vec<Never>>)
 where
     Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,

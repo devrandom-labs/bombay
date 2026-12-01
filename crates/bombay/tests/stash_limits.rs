@@ -64,6 +64,10 @@ async fn a_closed_customer_leaves_original_refused_invoices_in_retirement() {
     clippy::too_many_lines,
     reason = "One joined journey accounts for every original input and independent custody lane."
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn invoices(mode: Customer) {
     let capacity = MailboxCapacity::new(2).expect("two effective invoice slots");
     assert_eq!(capacity.get(), 2);

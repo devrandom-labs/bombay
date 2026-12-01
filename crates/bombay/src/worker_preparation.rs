@@ -531,6 +531,10 @@ mod tests {
         clippy::drop_non_drop,
         reason = "Keep the complete pure FIFO initialization trace and explicit unused worker-definition discharge together."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn replacement_request<Source>(
         source: Source,
     ) -> (
@@ -1203,6 +1207,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "One finite transaction observes typed admission, queued/running work, both real joins, complete FIFO effects and final original discharges."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn bounded_index_retirement_joins_after_native_producer_failure() {
         let runtime = Builder::new_current_thread()
             .max_blocking_threads(1)
@@ -1238,7 +1246,7 @@ mod tests {
                 causes.push(Arc::downgrade(&cause));
                 let (started, start) = oneshot::channel();
                 let (submitted, submission) = oneshot::channel();
-                let (release, gate) = mpsc::channel();
+                let (release, gate) = mpsc::sync_channel(1);
                 host.operations.push_back((
                     IndexOperation::Blocking {
                         started,
@@ -1543,6 +1551,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "Keep original admission, complete async return, native retirement and final ownership discharge in one observable trace."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn bounded_index_async_completion_keeps_original_reply_until_retirement() {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -1665,6 +1677,10 @@ mod tests {
     #[expect(
         clippy::too_many_lines,
         reason = "Both actual admission failures preserve the original source reason through all named FIFO lanes and its owning consuming diagnostic."
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn bounded_index_admission_rejection_returns_original_source_through_fifo_policy() {
         for selected in [IndexAdmission::Saturated, IndexAdmission::Closed] {
@@ -1802,6 +1818,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "One existing bounded owner proves actual running/queued saturation, exact third rejection, permit reuse and complete joined custody before assertions."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn bounded_index_saturation_returns_third_original_and_completion_reopens_admission() {
         let runtime = Builder::new_current_thread()
             .max_blocking_threads(1)
@@ -1846,7 +1866,7 @@ mod tests {
             for _ in 0..3 {
                 let (started, start) = oneshot::channel();
                 let (submitted, submission) = oneshot::channel();
-                let (release, gate) = mpsc::channel();
+                let (release, gate) = mpsc::sync_channel(1);
                 host.operations.push_back((
                     IndexOperation::Blocking {
                         started,
@@ -2232,6 +2252,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "One finite normal/destruction comparison retains real blocking joins and all original FIFO outcomes before any assertions."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn index_runtime_destruction_retains_original_blocking_joins() {
         for ending in [IndexRuntimeEnd::Awaited, IndexRuntimeEnd::Destroyed] {
             let runtime = Builder::new_current_thread()
@@ -2265,7 +2289,7 @@ mod tests {
                     .await;
                     let (started, start) = oneshot::channel();
                     let (submitted, submission) = oneshot::channel();
-                    let (release, gate) = mpsc::channel();
+                    let (release, gate) = mpsc::sync_channel(1);
                     host.operations.push_back((
                         IndexOperation::Blocking {
                             started,
@@ -2702,6 +2726,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "One real actor proves saturation, exact rejected input, completion-driven admission and nonpreemptible running/queued shutdown before any custody oracle."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn index_actor_retirement_joins_running_and_queued_original_work() {
         let runtime = Builder::new_current_thread()
             .max_blocking_threads(1)
@@ -2740,7 +2768,7 @@ mod tests {
             for continuation in continuations.drain(..) {
                 let (started, start) = oneshot::channel();
                 let (submitted, submission) = oneshot::channel();
-                let (release, gate) = mpsc::channel();
+                let (release, gate) = mpsc::sync_channel(1);
                 work.operations.push_back((IndexOperation::Blocking { started, submitted, release: gate }, continuation));
                 releases.push(release);
                 starts.push(start);

@@ -15,6 +15,10 @@ use counter_actor::{Counter, CounterMessage, CounterValue};
 bombay::topology! { counter_application { root: Counter {} } }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn inferred_counter_returns_reply_and_complete_retirement() {
     let application_host = Builder::new_current_thread()
         .enable_all()

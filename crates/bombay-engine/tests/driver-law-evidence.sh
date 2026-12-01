@@ -104,41 +104,41 @@ apply_mutation() {
   case "$law:$inversion" in
     D-INIT-1:duplicate-initialization)
       replace_exact "$driver" \
-        '                        behavior::initialize(&mut self.behavior)' \
-        '                        drop(behavior::initialize(&mut self.behavior));
-                        behavior::initialize(&mut self.behavior)'
+        '            behavior::initialize(&mut self.behavior)' \
+        '            drop(behavior::initialize(&mut self.behavior));
+            behavior::initialize(&mut self.behavior)'
       ;;
     D-TURN-1:prefetch-before-apply)
       replace_exact "$driver" \
-        '                    let failures = receive_operation(
-                        || active.apply(&mut self.actions, &mut self.interpretation),' \
-        '                    drop(active.next().await);
-                    let failures = receive_operation(
-                        || active.apply(&mut self.actions, &mut self.interpretation),'
+        '        let failures = receive_operation(
+            || active.apply(&mut self.actions, &mut self.interpretation),' \
+        '        drop(active.next().await);
+        let failures = receive_operation(
+            || active.apply(&mut self.actions, &mut self.interpretation),'
       ;;
     D-SETTLE-1:progress-retained-settlement)
       replace_exact "$driver" \
-        '                            SourceCustody::Retained(settlement) => {
-                                self.settlements
-                                    .insert(index, SettlementTurn::Retained(settlement));' \
-        '                            SourceCustody::Retained(settlement) => {
-                                self.settlements
-                                    .insert(index, SettlementTurn::Offer(settlement));'
+        '            SourceCustody::Retained(settlement) => {
+                self.settlements
+                    .insert(index, SettlementTurn::Retained(settlement));' \
+        '            SourceCustody::Retained(settlement) => {
+                self.settlements
+                    .insert(index, SettlementTurn::Offer(settlement));'
       ;;
     D-TERM-1:corruption-as-stop)
       replace_exact "$driver" \
-        '                            (SettlementStatus::Corrupt, _) => {
-                                self.reject(DriverError::Settlement(SettlementFailure::Corrupt));' \
-        '                            (SettlementStatus::Corrupt, _) => {
-                                self.complete(Completion::Stopped);'
+        '            (SettlementStatus::Corrupt, _) => {
+                self.reject(DriverError::Settlement(SettlementFailure::Corrupt));' \
+        '            (SettlementStatus::Corrupt, _) => {
+                self.complete(Completion::Stopped);'
       ;;
     D-RETIRE-1:erase-retirement-settlements)
       replace_exact "$driver" \
-        '                                .map(SettlementTurn::into_settlement)
-                                .collect(),' \
-        '                                .map(SettlementTurn::into_settlement)
-                                .take(0)
-                                .collect(),'
+        '                    .map(SettlementTurn::into_settlement)
+                    .collect(),' \
+        '                    .map(SettlementTurn::into_settlement)
+                    .take(0)
+                    .collect(),'
       ;;
     D-PORT-1:prepared-environment-next)
       replace_exact "$environment" \

@@ -1,5 +1,5 @@
 //! Actual Source dequeue and joined cancellation preserve one selection outcome.
-use super::super::{Client, ClientError, ClientLimits};
+use super::super::{Client, ClientError, ClientLimits, ClientRoute};
 use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
@@ -157,7 +157,7 @@ async fn acquired_acknowledgment_is_selected_before_joined_cancels_its_operation
         <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
             MessageProtocol<MailAddr, ()>, Never, (),
             EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
-        >>::serve(&mut client, (target_endpoint, target_address),
+        >>::serve(&mut client, ClientRoute { endpoint: target_endpoint, address: target_address },
             "source-prefix".to_owned(), joined.shared()).await;
         <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
             MessageProtocol<MailAddr, ()>, Never, (),

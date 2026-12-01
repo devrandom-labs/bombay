@@ -66,7 +66,7 @@ type ManagedWorker = StopOnShutdown<Worker>;
 
 struct ActivationNotice {
     role: WorkerRole,
-    activated: mpsc::UnboundedSender<WorkerRole>,
+    activated: mpsc::Sender<WorkerRole>,
 }
 
 impl StartupPlan for ActivationNotice {
@@ -79,7 +79,7 @@ impl StartupPlan for ActivationNotice {
     )]
     async fn start(self) -> Result<Self::Ready, Self::Rejection> {
         self.activated
-            .send(self.role)
+            .try_send(self.role)
             .expect("the application observes each worker activation");
         Ok(())
     }
@@ -87,7 +87,7 @@ impl StartupPlan for ActivationNotice {
 
 fn worker_submission(
     role: WorkerRole,
-    activated: &mpsc::UnboundedSender<WorkerRole>,
+    activated: &mpsc::Sender<WorkerRole>,
 ) -> WorkerSubmission<ManagedWorker, ActivationNotice> {
     WorkerSubmission::with_startup(
         Worker {
@@ -116,8 +116,13 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "one complete replacement and drain trace preserves original incarnation and terminal custody"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn fixed_factory_preserves_prepared_prefix_and_exact_refusal() {
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let additional_roles = [WorkerRole::Secondary, WorkerRole::Tertiary];
+    let (activated, mut activations) = mpsc::channel(1 + additional_roles.len());
     let scope = ApplicationScope::new();
     let mut diagnostics = scope
         .external::<MessageProtocol<MailAddr, _>>()
@@ -128,11 +133,8 @@ fn fixed_factory_preserves_prepared_prefix_and_exact_refusal() {
     let prepared_roles = Arc::new(Mutex::new(Vec::new()));
     let source_roles = Arc::clone(&prepared_roles);
     let supervisor = {
-        let roles = OrderedRoles::new(
-            WorkerRole::Primary,
-            [WorkerRole::Secondary, WorkerRole::Tertiary],
-        )
-        .expect("the one-role roster is distinct");
+        let roles = OrderedRoles::new(WorkerRole::Primary, additional_roles)
+            .expect("the one-role roster is distinct");
         let initial_activated = activated.clone();
         roster::new(
             move |role: &WorkerRole| worker_submission(*role, &initial_activated),
@@ -384,8 +386,12 @@ fn fixed_factory_preserves_prepared_prefix_and_exact_refusal() {
     clippy::too_many_lines,
     reason = "one complete replacement and drain trace preserves original incarnation and terminal custody"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn fixed_factory_replaces_workers_with_stash_inside_shutdown() {
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = {
         let roles =
             OrderedRoles::new(WorkerRole::Primary, []).expect("the one-role roster is distinct");
@@ -621,8 +627,12 @@ fn fixed_factory_replaces_workers_with_stash_inside_shutdown() {
     clippy::too_many_lines,
     reason = "one complete replacement and drain trace preserves original incarnation and terminal custody"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn fixed_factory_replaces_workers_with_shutdown_inside_stash() {
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = {
         let roles =
             OrderedRoles::new(WorkerRole::Primary, []).expect("the one-role roster is distinct");

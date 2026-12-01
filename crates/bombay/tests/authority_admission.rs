@@ -592,6 +592,10 @@ fn limits<R>() -> (NonZeroUsize, NonZeroUsize, NonZeroUsize) {
     clippy::too_many_lines,
     reason = "one trace retains pending originals, provider results and processing barriers"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn exercise<R, P, V>(
     case: AdmissionCase,
     timing: VerificationTiming,
@@ -930,6 +934,10 @@ fn assert_authority_progress(
     clippy::too_many_lines,
     reason = "the concrete Application retains Work, native state and both notification receipts"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn record_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
         let host = Builder::new_current_thread()
@@ -1048,6 +1056,10 @@ fn record_provider_consumer_uses_exclusive_admission() {
 #[expect(
     clippy::too_many_lines,
     reason = "the concrete Application retains Work, native state and both notification receipts"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn scheduled_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
@@ -1172,6 +1184,10 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
         assert_completed((origin, terminal), None);
     }
 }
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn bounded_originals<R>(expected_target: Scope) {
     let now = Instant::now();
     let (count, individual, bytes) = limits::<R>();
@@ -1745,6 +1761,10 @@ mod replay {
         clippy::too_many_lines,
         reason = "one custody trace retains the original and provider result through refusal, borrowed cancellation and explicit consumption"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn pending_storage<R>(
         owner: &mut Replay<R>,
         host: &Runtime,
@@ -2055,6 +2075,10 @@ mod replay {
         clippy::too_many_lines,
         reason = "both concrete provider profiles preserve original allocation identities before the independent final accounting oracle"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn retained_storage_includes_notification_and_comparison_allocations() {
         let role = match env::var("BOMBAY_STATIC_STORAGE_PROFILE_ROLE") {
             Err(VarError::NotPresent) => StorageProfileRole::Parent,
@@ -2356,6 +2380,10 @@ mod replay {
     #[expect(
         clippy::too_many_lines,
         reason = "all actual submissions survive until complete native retirement and temporal assertions"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     async fn exercise<R, P, V>(
         case: Case,
@@ -2750,6 +2778,10 @@ mod replay {
     #[expect(
         clippy::too_many_lines,
         reason = "all three actual replay traces conserve original provider refusals and native observations"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn assert_observations<R>(
         case: Case,

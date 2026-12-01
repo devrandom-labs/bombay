@@ -56,6 +56,10 @@ fn ready_refusal_survives_disposal_without_repolling() {
     preserve_ready_result(Outcome::Refusal);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn preserve_ready_result(outcome: Outcome) {
     let scope = String::from("borrowed verifier scope");
     let original: Box<[u8]> = [173, 179].into();

@@ -1,4 +1,9 @@
 //! Actual refusal consumers: original causes, unused Work and acquired native facts coexist.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::counter::{
     CounterIncremented, CounterMessage, CounterProcessed, CounterValue,
 };
@@ -215,6 +220,10 @@ async fn protection_factory_panic_preserves_the_actual_native_reply() {
 #[expect(
     clippy::too_many_lines,
     reason = "one complete refusal trace preserves native, provider, family, Work and cleanup originals"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn refused(stage: RefusalStage) {
     let address = "tls/localhost:0".to_owned();

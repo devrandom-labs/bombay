@@ -59,13 +59,8 @@ count_re() {
   printf '%s\n' "${n:-0}"
 }
 
-printf 'discarded-error-source\t%s\n' "$(count_re 'map_err\(\|[[:space:]]*_[[:space:]]*\|')"
 printf 'seqcst-ordering\t%s\n' "$(count_re 'Ordering::SeqCst')"
-printf 'slice-aversion\t%s\n' "$(count_re '&(mut[[:space:]]+)?(Vec<|String\b|Box<)')"
 printf 'deref-polymorphism\t%s\n' "$(count_re 'impl(<[^>]*>)?[[:space:]]+(std::ops::|core::ops::)?Deref[[:space:]]+for\b')"
-printf 'temp-lock-guard\t%s\n' "$(count_re '(if[[:space:]]+let|while[[:space:]]+let|match)[[:space:]].*\.lock\(')"
-printf 'unbounded-channel\t%s\n' "$(count_re 'mpsc::unbounded_channel\(')"
-printf 'inline-use\t%s\n' "$(count_re '^[[:space:]]{4,}use [a-zA-Z0-9_:]+::')"
 
 # Ball-of-mud error enums (>= 6 #[from] attributes inside a single file).
 bom=$(awk '

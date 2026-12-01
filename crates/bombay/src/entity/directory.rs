@@ -906,6 +906,10 @@ mod tests {
     };
     use crate::entity::DrainStage;
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn retirement_waits_for_queued_removal(mode: RetirementMode) {
         let activation_id = ActivationId::new(NonZeroU64::MIN);
         let dispatch_id = DispatchId::new(NonZeroU64::MIN);

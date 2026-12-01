@@ -55,7 +55,7 @@ type ManagedWorker = StopOnShutdown<Worker>;
 
 struct ActivationNotice {
     role: WorkerRole,
-    activated: mpsc::UnboundedSender<WorkerRole>,
+    activated: mpsc::Sender<WorkerRole>,
 }
 
 impl StartupPlan for ActivationNotice {
@@ -68,14 +68,14 @@ impl StartupPlan for ActivationNotice {
     )]
     async fn start(self) -> Result<Self::Ready, Self::Rejection> {
         self.activated
-            .send(self.role)
+            .try_send(self.role)
             .expect("the application observes each worker activation");
         Ok(())
     }
 }
 
 struct Workshop {
-    activated: mpsc::UnboundedSender<WorkerRole>,
+    activated: mpsc::Sender<WorkerRole>,
 }
 
 impl WorkerSource<WorkerRole, ManagedWorker, ActivationNotice> for Workshop {
@@ -109,7 +109,7 @@ impl WorkerPreparationSource<WorkerRole, ManagedWorker, ActivationNotice> for Wo
 
 fn worker_submission(
     role: WorkerRole,
-    activated: &mpsc::UnboundedSender<WorkerRole>,
+    activated: &mpsc::Sender<WorkerRole>,
 ) -> WorkerSubmission<ManagedWorker, ActivationNotice> {
     WorkerSubmission::with_startup(
         Worker.stop_on_shutdown(),
@@ -134,6 +134,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "one complete replacement and drain trace preserves original incarnation and terminal custody"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn run_supervision<Spaces, RootDescendants, ProxyDescendants>(
     spaces: Spaces,
     primary_proxy: impl FnOnce(RootDescendants) -> (ProxyOrigin, Box<ProxyTerminal<ProxyDescendants>>),
@@ -153,7 +157,7 @@ fn run_supervision<Spaces, RootDescendants, ProxyDescendants>(
         + NativeChild<ManagedSupervisor, ChildHead, NativeProxy, RootDescendants, ProxyDescendants>
         + NativeChild<NativeProxy, ChildHead, NativeWorker, ProxyDescendants, Never>,
 {
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = {
         let roles =
             OrderedRoles::new(WorkerRole::Primary, []).expect("the one-role roster is distinct");
@@ -359,7 +363,7 @@ mod tests {
 
     #[test]
     fn fixed_supervisor_initialization_preserves_role_and_correlation() {
-        let (activated, _) = mpsc::unbounded_channel();
+        let (activated, _) = mpsc::channel(2);
         let supervisor = {
             let roles = OrderedRoles::new(WorkerRole::Primary, [])
                 .expect("the one-role roster is distinct");

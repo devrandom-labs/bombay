@@ -8,6 +8,7 @@ use bombay::remote::{
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirementReport, ApplicationScope, RetirementAssessment,
+    WorkOutcome,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -22,6 +23,7 @@ use thiserror::Error;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::runtime::TryCurrentError;
+use tokio::sync::oneshot::error::RecvError;
 
 #[path = "../../counter/src/counter.rs"]
 #[expect(
@@ -112,8 +114,8 @@ enum Refusal {
         #[source]
         cause: TryCurrentError,
     },
-    #[error("counter joined execution did not return its inputs")]
-    Handoff,
+    #[error("counter joined execution did not return its inputs ({node})")]
+    Handoff { node: String },
     #[error("counter binding result is absent")]
     Binding,
     #[error("counter close failed")]
@@ -135,6 +137,21 @@ enum Refusal {
     },
     #[error("counter customer did not return a domain result")]
     Result,
+    #[error("counter customer work was rejected during staging")]
+    WorkStagingRejected,
+    #[error("counter customer work did not start")]
+    WorkUnstarted,
+    #[error("counter customer work stopped during preparation")]
+    WorkPrepared,
+    #[error("counter customer work was never invoked")]
+    WorkNotInvoked,
+    #[error("counter startup notification failed: {cause}")]
+    StartupNotification {
+        #[source]
+        cause: RecvError,
+    },
+    #[error("counter customer work was interrupted")]
+    WorkInterrupted,
     #[error("counter customer refused an unexpected reply")]
     Reply {
         #[source]
@@ -148,6 +165,24 @@ impl fmt::Debug for Refusal {
             .debug_tuple("Refusal")
             .field(&format_args!("{self}"))
             .finish()
+    }
+}
+
+fn handoff_refusal<Inputs, Work, Output, Staging, Prepared, Cold>(
+    node: &impl fmt::Debug,
+    work: &WorkOutcome<Inputs, Work, Output, (), Staging, Prepared, Cold>,
+) -> Refusal {
+    if let WorkOutcome::NotInvoked {
+        startup_error: Some(cause),
+        ..
+    } = work
+    {
+        return Refusal::StartupNotification {
+            cause: cause.clone(),
+        };
+    }
+    Refusal::Handoff {
+        node: format!("{node:?}"),
     }
 }
 
@@ -220,11 +255,11 @@ impl Command {
 
 fn limits() -> json::Limits {
     json::Limits {
-        input_bytes: NonZeroUsize::new(8192).unwrap(),
-        proof_bytes: NonZeroUsize::new(32).unwrap(),
-        token_bytes: NonZeroUsize::new(1024).unwrap(),
-        nesting: NonZeroUsize::new(8).unwrap(),
-        parser_states: NonZeroUsize::new(32).unwrap(),
+        input_bytes: NonZeroUsize::new(8192).expect("constant capacity is positive"),
+        proof_bytes: NonZeroUsize::new(32).expect("constant capacity is positive"),
+        token_bytes: NonZeroUsize::new(1024).expect("constant capacity is positive"),
+        nesting: NonZeroUsize::new(8).expect("constant capacity is positive"),
+        parser_states: NonZeroUsize::new(32).expect("constant capacity is positive"),
     }
 }
 
@@ -302,7 +337,7 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
             Err(Refusal::Scope)
         }
     };
-    let maximum = NonZeroUsize::new(3).unwrap();
+    let maximum = NonZeroUsize::new(3).expect("constant capacity is positive");
     let export = Export::new(
         protocol::KEY,
         ExportLimits {
@@ -372,8 +407,9 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
         NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
         NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
     })?;
-    let (_export, binding, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) =
-        node.into_parts().map_err(|_| Refusal::Handoff)?;
+    let (_export, binding, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) = node
+        .into_parts()
+        .map_err(|node| handoff_refusal(&node, outcome.work()))?;
     binding.ok_or(Refusal::Binding)??;
     closed.map_err(|cause| Refusal::Close { cause })?;
     if let Some(original) = poll {
@@ -431,9 +467,9 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
         requests,
         protocol::KEY,
         ClientLimits {
-            concurrent_requests: NonZeroUsize::new(1).unwrap(),
-            retained_requests: NonZeroUsize::new(4).unwrap(),
-            retained_responses: NonZeroUsize::new(1).unwrap(),
+            concurrent_requests: NonZeroUsize::new(1).expect("constant capacity is positive"),
+            retained_requests: NonZeroUsize::new(4).expect("constant capacity is positive"),
+            retained_responses: NonZeroUsize::new(1).expect("constant capacity is positive"),
         },
         limits(),
         wait,
@@ -535,8 +571,9 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
             NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
             NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
         })?;
-    let (_client, binding, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) =
-        node.into_parts().map_err(|_| Refusal::Handoff)?;
+    let (_client, binding, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) = node
+        .into_parts()
+        .map_err(|node| handoff_refusal(&node, outcome.work()))?;
     binding.ok_or(Refusal::Binding)??;
     closed.map_err(|cause| Refusal::Close { cause })?;
     if let Some(original) = poll {
@@ -557,12 +594,20 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
     {
         return Err(Refusal::Retirement { report });
     }
-    match outcome
-        .try_into_completed()
-        .map_err(|_| Refusal::Result)?
-        .0
-        .ok_or(Refusal::Result)?
-    {
+    let (work, ..) = outcome.into_parts();
+    let output = match work {
+        WorkOutcome::Completed { output, .. } => output.ok_or(Refusal::Result)?,
+        WorkOutcome::StagingRejected { .. } => return Err(Refusal::WorkStagingRejected),
+        WorkOutcome::Unstarted { .. } => return Err(Refusal::WorkUnstarted),
+        WorkOutcome::Prepared { .. } => return Err(Refusal::WorkPrepared),
+        WorkOutcome::NotInvoked { startup_error, .. } => {
+            return Err(startup_error.map_or(Refusal::WorkNotInvoked, |cause| {
+                Refusal::StartupNotification { cause }
+            }));
+        }
+        WorkOutcome::Interrupted { .. } => return Err(Refusal::WorkInterrupted),
+    };
+    match output {
         protocol::Outcome::Complete(value) => Ok(Outcome::Complete(value)),
         protocol::Outcome::Uncertain(operation) => Ok(Outcome::Uncertain(operation)),
         protocol::Outcome::Failed(cause) => Err(Refusal::Reply { cause }),

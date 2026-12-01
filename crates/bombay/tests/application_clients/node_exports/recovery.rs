@@ -1,4 +1,9 @@
 //! Invalid traffic must not permanently exclude a later valid increment.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::counter::{Counter, CounterIncremented, CounterMessage, CounterValue};
 use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
@@ -88,6 +93,10 @@ async fn valid_increment_recovers_after_request_scope_refusal() {
 #[expect(
     clippy::too_many_lines,
     reason = "one finite trace retains invalid and valid originals, independent processing and all joined cleanup before its progress oracle"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidRequest) {
     let address = "tls/localhost:0".to_owned();

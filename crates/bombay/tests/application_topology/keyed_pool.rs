@@ -41,6 +41,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "one complete affinity, rejection and retirement trace keeps each independent custody oracle"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn keyed_search_preserves_affinity_rejected_payload_and_joined_worker() {
     let roles = OrderedRoles::new(WorkerRole::Primary, []).expect("the roster is distinct");
     let pool = router::new(

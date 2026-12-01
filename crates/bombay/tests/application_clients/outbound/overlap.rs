@@ -1,5 +1,10 @@
 //! The caller consumes a checked processing receipt before acknowledging it.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::counter::CounterIncremented;
 use super::custody::completed_actor;
 use super::requester::{CounterProofPurpose, CounterRequests, CounterServiceInput};
@@ -334,6 +339,10 @@ async fn increments(deliveries: &[Delivery]) {
 #[expect(
     clippy::result_large_err,
     reason = "the owning command selector requires the complete original ReadRequest on rejection"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) {
     println!("Client input: {deliveries:?}");
@@ -798,7 +807,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         let target = application.root().established_recipient();
         let actual = application
             .actor_address(&target)
-            .map_err(|_| VerificationError::Invalid)?;
+            .map_err(|_outside_application| VerificationError::Invalid)?;
         caller_address.set(Some(actual));
         Ok::<_, VerificationError>(target)
     });

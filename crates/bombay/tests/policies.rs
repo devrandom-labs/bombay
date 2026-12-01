@@ -89,6 +89,10 @@ fn reminder<B: BehaviorBase<Base = Worker>>(
     clippy::too_many_lines,
     reason = "one complete ownership trace keeps the original invoices and replay oracle together"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn journey<B>(worker: B)
 where
     B: Behavior<

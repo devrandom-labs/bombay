@@ -1,4 +1,9 @@
 //! A real actor read reaches its checked reply before joined native closure.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
@@ -124,6 +129,10 @@ fn check_compatibility(
     clippy::result_large_err,
     clippy::await_holding_refcell_ref,
     reason = "one real two-Node trace retains caller input, typed incompatibility, protected originals and both native outcomes before independent oracles"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn compatibility(
     wire: u64,
@@ -648,6 +657,10 @@ async fn actor_read_uses_the_node_owned_outgoing_contract() {
     clippy::result_large_err,
     clippy::await_holding_refcell_ref,
     reason = "one causal two-Node trace preserves exact rejected requests and immutable configured claims through the actual borrowed protector"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn read() {
     let address = "tls/localhost:0".to_owned();

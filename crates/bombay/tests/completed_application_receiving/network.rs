@@ -1,4 +1,9 @@
 //! Networked Application work retains live Entity families and complete retirement.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::{
     AccountAdmission, AccountsRole, LiveAccountCommand, LiveAccountNotice, LiveAccountReply,
     LiveAccounts, ReceivingAccount, assert_completed_account, live_application,

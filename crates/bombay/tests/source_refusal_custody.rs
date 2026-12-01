@@ -108,7 +108,7 @@ impl WorkerPreparationSource<WorkerRole, RecoverableWorker, ImmediateStartup> fo
             .admission
             .acquire()
             .await
-            .map_err(|_| WorkerRejection::SourceClosed)?;
+            .map_err(|_closed| WorkerRejection::SourceClosed)?;
         let worker = self.workers.pop_front().ok_or(WorkerRejection::Exhausted)?;
         drop(permit);
         Ok(WorkerSubmission::immediate(worker))

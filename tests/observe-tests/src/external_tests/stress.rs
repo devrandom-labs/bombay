@@ -469,7 +469,7 @@ fn stress_register_waker_racing_completion_no_lost_wake() {
         };
         let observation = space.observe(&key).expect("live generation");
         let barrier = Arc::new(Barrier::new(2));
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (registration_sender, registration_receiver) = mpsc::sync_channel(1);
         let waiter = {
             let barrier = Arc::clone(&barrier);
@@ -993,7 +993,8 @@ fn stress_into_outcome_inside_wake_during_drain_refused() {
         fn wake(self: Arc<Self>) {
             self.fires.fetch_add(1, Ordering::SeqCst);
             // Consume the waker's own observation (into_outcome takes self).
-            if let Some(obs) = self.obs.lock().expect("obs lock").take() {
+            let observation = self.obs.lock().expect("obs lock").take();
+            if let Some(obs) = observation {
                 // The subject still lives (this waker is registered on it),
                 // so the slot is shared: the take must be refused.
                 *self.taken.lock().expect("taken lock") = Some(obs.into_outcome());

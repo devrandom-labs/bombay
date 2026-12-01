@@ -617,6 +617,10 @@ pub(crate) mod tests {
     type ProbeOutcome =
         ActorExecutionOutcome<ProbeBehavior, (), BehaviorFailure, EnvironmentFailure>;
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn assert_probe_outcome(actual: &ProbeOutcome, expected: &ProbeOutcome) {
         match (actual, expected) {
             (

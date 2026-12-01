@@ -476,6 +476,10 @@ fn manifest_matches_selected_owner_packages() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn manifest_exactly_matches_canonical_law_index() {
     let manifest = manifest();
     assert_eq!(manifest.schema, 2);
@@ -563,6 +567,10 @@ fn manifest_gate_kills_stale_renamed_and_unknown_executable_evidence() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn manifest_evidence_is_revision_bound_and_executable() {
     let path = root().join("docs/driver-law-manifest.json");
     let manifest: Value =
@@ -642,6 +650,10 @@ fn manifest_evidence_is_revision_bound_and_executable() {
 #[allow(
     clippy::too_many_lines,
     reason = "the exact locked actor-template catalogue is one boundary contract"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn engine_does_not_mirror_actor_template_laws() {
     let path = root().join("docs/driver-template-manifest.json");
@@ -843,6 +855,10 @@ fn engine_does_not_mirror_actor_template_laws() {
 #[expect(
     clippy::too_many_lines,
     reason = "The complete Driver surface audit keeps the exact intrinsic panic declarations and private transport signatures beside every forbidden erased authority and obsolete path."
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn repository_has_one_direct_driver_path_and_no_obsolete_product_api() {
     let root = root();

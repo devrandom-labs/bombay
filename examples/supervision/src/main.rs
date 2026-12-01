@@ -25,7 +25,7 @@ bombay::topology! {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let (ready, mut startups) = mpsc::unbounded_channel();
+    let (ready, mut startups) = mpsc::channel(2);
     let roles = OrderedRoles::new(WorkerRole::Primary, []).expect("the worker role is unique");
     let initial_ready = ready.clone();
     let supervisor = roster::new(

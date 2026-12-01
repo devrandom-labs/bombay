@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "shared test fixtures assert successful setup and acquired results"
+)]
+
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::VecDeque;

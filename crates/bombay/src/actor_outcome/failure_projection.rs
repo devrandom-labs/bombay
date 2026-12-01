@@ -20,6 +20,10 @@ enum ExecutionFailureOrigin {
     clippy::too_many_lines,
     reason = "one closed native-origin controller observes every owned lane and original opaque payload before explicit discharge"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn failure_projection_preserves_owned_originals(origin: ExecutionFailureOrigin) {
     let mut behavior_original = vec![7_u64, 11];
     let mut residual_original = vec![17_u64, 19];

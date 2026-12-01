@@ -1674,7 +1674,7 @@ mod atomic_interpretation_contract {
             };
             let relationship = authority.relationship().clone();
             let (entered, decision) = oneshot::channel();
-            let (continue_conversion, permission) = mpsc::channel();
+            let (continue_conversion, permission) = mpsc::sync_channel(1);
             *COMPLETION_CONVERSION.lock().unwrap() = Some((entered, permission));
             drop(target);
             // Ready has already removed the exact member, but conversion has
@@ -1837,7 +1837,7 @@ mod atomic_interpretation_contract {
         };
         let relationship = authority.relationship().clone();
         let (entered, decision) = oneshot::channel();
-        let (continue_conversion, permission) = mpsc::channel();
+        let (continue_conversion, permission) = mpsc::sync_channel(1);
         *COMPLETION_CONVERSION.lock().unwrap() = Some((entered, permission));
         drop(target);
         let conversion_entered = decision.await;
@@ -1941,7 +1941,7 @@ mod atomic_interpretation_contract {
         // Started was synchronously queued by the initialization request before
         // publication. Same control FIFO puts that genuine grant before Shutdown.
         let (entered, decision) = oneshot::channel();
-        let (continue_conversion, permission) = mpsc::channel();
+        let (continue_conversion, permission) = mpsc::sync_channel(1);
         *COMPLETION_CONVERSION.lock().unwrap() = Some((entered, permission));
         drop(target);
         let conversion_entered = decision.await;
@@ -3521,6 +3521,10 @@ mod capability_task_retirement {
         clippy::too_many_lines,
         reason = "Keep the original source/role/worker/plan/Event cell and its exhaustive borrowing work, acquired reply, disposal, phase advancement and native handoff in one owning transaction."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn prepare_workers<Source, Role, Worker, Plan, Event, Path>(
         custody: &Arc<TaskCustody<WorkerPreparationCustody<Source, Role, Worker, Plan, Event>>>,
         control: &ControlSender<Event>,
@@ -4631,6 +4635,10 @@ mod capability_task_retirement {
         #[expect(
             clippy::too_many_lines,
             reason = "one complete grouped producer trace retains proxy creation, worker commitment, initialization, activation and preparation receipt ownership"
+        )]
+        #[allow(
+            clippy::cognitive_complexity,
+            reason = "keep the complete test scenario and its assertions together"
         )]
         pub(super) async fn admitted_group(
             source: PreparationSource,

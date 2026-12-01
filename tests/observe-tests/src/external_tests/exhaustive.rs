@@ -291,6 +291,10 @@ fn exhaustive_promotion_boundary() {
 /// in {0, 1, 2}, completion before/after polls, cancellation before/after
 /// completion — every combination checked for exact wake counts.
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn exhaustive_future_poll_cancel_orders() {
     for polls in 0..=2_u8 {
         for completion_order in [CompletionOrder::BeforePolls, CompletionOrder::AfterPolls] {
@@ -389,6 +393,10 @@ fn exhaustive_double_retire_orders() {
 /// completes, and never otherwise — including when the slot dies (pooled
 /// and reset, or consumed) before completing. Observation resolution is
 /// also checked against the model after every op.
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn check_waker_history(history: &[char]) {
     let space = ObservationSpace::<u8, u64>::new();
     let mut subject: Option<Subject<u8, u64>> = None;

@@ -148,6 +148,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "both native wrapper orders receive actual elapsed reports before returning original actors and both independently typed retirements"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_custody() {
     let timer_payload: Box<[u8]> = Box::from([3, 7]);
     let timer_allocation = timer_payload.as_ptr();

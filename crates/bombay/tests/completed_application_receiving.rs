@@ -179,6 +179,10 @@ impl EntityDefinition for Accounts {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_rejected_root(outcome: &AccountConclusion) {
     let AccountConclusion::Root { origin, terminal } = outcome;
     let ActorRetirement::Retained {
@@ -661,6 +665,10 @@ fn paired_account(
     clippy::type_complexity,
     reason = "the oracle reads both independent real join boundaries and the complete concrete actor retirement"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_completed_account(
     root_receipt: &Result<
         (
@@ -736,6 +744,10 @@ fn assert_completed_account(
 #[expect(
     clippy::type_complexity,
     reason = "the oracle reads both independent real join boundaries and the complete concrete actor retirement"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn assert_cancelled_account(
     root_receipt: &Result<
@@ -2023,6 +2035,10 @@ impl EntityDefinition for AccountFamily {
     clippy::too_many_lines,
     reason = "one complete Application consumer retains both original cleanup causes and all independent result lanes through final discharge"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn root_and_family_disposal_preserve_original_results(
     root_cause: Option<Arc<Vec<u8>>>,
     family_cause: Option<Arc<Vec<u8>>>,
@@ -2277,6 +2293,10 @@ impl Drop for DeclaredAccountRole {
 #[expect(
     clippy::too_many_lines,
     reason = "keep the two-role staging fault, actual whole refusal control and original allocation discharge in one independent trace"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn declaration_role_disposal_preserves_original_actors(original_fault: Option<Arc<Vec<u8>>>) {
     let original_fault = original_fault.map(Box::new);
@@ -3112,6 +3132,10 @@ fn admitted_family_disposal_fault_preserves_joined_live_account() {
 #[expect(
     clippy::too_many_lines,
     reason = "one end-to-end admitted-family trace keeps original work, actor join, all callbacks, shutdown, metrics and native disposal in one owning scope"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<Arc<Vec<u8>>>) {
     let original_cause = disposal_cause.as_ref().map(Arc::downgrade);
@@ -4945,6 +4969,10 @@ mod family_cleanup {
         clippy::manual_let_else,
         reason = "qualify the original retirement variant first, then inspect every shared typed field without splitting or weakening the complete root oracle"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn observe_original_root_retirement(
         retirement: &ActorRetirement<StopOnShutdown<ReceivingAccount>, Never, Vec<Never>>,
         original_root: &Weak<Vec<u8>>,
@@ -5095,6 +5123,10 @@ mod family_cleanup {
     #[expect(
         clippy::too_many_lines,
         reason = "keep the complete ordered ownership trace in one observable regression; test length does not justify a new abstraction"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     async fn acquired_family_prefix_survives_host_cancellation(
         original_cause: Option<Box<dyn Any + Send>>,

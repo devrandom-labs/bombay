@@ -28,6 +28,10 @@ use deployment::Operation;
 use protocol::{Caller, Journey, Outcome, Reply, Requests, Results, Unexpected, Value};
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn replies_emit_the_complete_ordered_request_and_terminal_result_actions() {
     let scope = ApplicationScope::new();
     let requests = scope
@@ -178,6 +182,10 @@ fn refused_replies_stop_with_the_exact_original_and_no_further_request() {
 #[expect(
     clippy::too_many_lines,
     reason = "each phase's complete actions and actual timer generation precede replay of that same fact"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn each_active_receive_timeout_reports_only_its_actual_operation_once() {
     for (expected_journey, expected_operation) in [

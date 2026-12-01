@@ -129,6 +129,10 @@ fn ready_verification_keeps_original_receipt_before_producer_disposal() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn scheduled_verification_keeps_originals_across_cancelled_borrowed_wait() {
     for outcome in [ProviderOutcome::Receipt, ProviderOutcome::Unavailable] {
         let request = ProtectedRequest {
