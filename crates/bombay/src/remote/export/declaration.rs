@@ -706,7 +706,9 @@ impl<
 /// Authority required by a submission's configured operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubmissionPermission {
+    /// Submit a message under the actor's send permission.
     Send,
+    /// Submit an administrative command under a distinct permission.
     Administer,
 }
 

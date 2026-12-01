@@ -21,11 +21,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Node preflight supplies the actual runtime and mailbox generation. The
 /// decoded request and its verification receipt must both match this route.
 pub struct IdentityExportConfig {
+    /// The native query key.
     pub key: String,
+    /// The export's concurrent request and retention bounds.
     pub limits: ExportLimits,
+    /// Bounds applied to received JSON and proof bytes.
     pub json: json::Limits,
+    /// The actor that the export is configured to serve.
     pub actor: ScopedActorId,
+    /// The tenant allowed on this route.
     pub tenant: TenantId,
+    /// The application protocol used by this route.
     pub protocol: ProtocolName,
 }
 

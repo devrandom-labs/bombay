@@ -67,9 +67,9 @@ pub type OperationPermission = crate::domain::auth::OperationPermission;
 pub enum IdentityVerificationFailure<Cause> {
     /// The verifier returned its original typed failure.
     Provider(VerificationFailure<Cause>),
-    /// The verifier returned these claims before receipt issuance was refused.
+    /// The verifier returned these claims before receipt issuance failed.
     Unissued {
-        /// The exact verified claims remain available for local custody.
+        /// The exact provider claims remain available for local custody.
         claims: Arc<EvidenceClaims>,
         /// The receipt issuance outcome, independent of provider disposal.
         issuance: EvidenceIssuance<Cause>,
@@ -84,7 +84,7 @@ pub enum EvidenceIssuance<Cause> {
     Panicked(Box<dyn Any + Send>),
 }
 
-impl<Cause: fmt::Debug> fmt::Debug for IdentityVerificationFailure<Cause> {
+impl<Cause> fmt::Debug for IdentityVerificationFailure<Cause> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Provider(cause) => formatter.debug_tuple("Provider").field(cause).finish(),
@@ -96,7 +96,7 @@ impl<Cause: fmt::Debug> fmt::Debug for IdentityVerificationFailure<Cause> {
     }
 }
 
-impl<Cause: fmt::Debug> fmt::Debug for EvidenceIssuance<Cause> {
+impl<Cause> fmt::Debug for EvidenceIssuance<Cause> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(cause) => formatter.debug_tuple("Refused").field(cause).finish(),
@@ -138,6 +138,7 @@ pub enum IdentityStartupError {
 /// original request and purpose. Check both original byte slices, and keep
 /// definitive invalidity, stale verification and unavailability distinct.
 pub trait IdentityPort {
+    /// The provider's original verification or protection cause.
     type Error: Error + 'static;
 
     /// Assurance this provider uses for protection and verification.
@@ -159,15 +160,20 @@ pub trait IdentityPort {
 /// The original bytes and complete context a provider must protect.
 #[derive(Clone, Copy)]
 pub struct ProtectionInput<'a> {
+    /// The exact bytes to protect.
     pub protected: &'a [u8],
+    /// The proof's purpose and the complete request it belongs to.
     pub binding: ProofBinding<'a>,
 }
 
 /// Authority's current recognition of a caller runtime session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallerAuthority {
+    /// The deployment recognizes the session as live.
     Current,
+    /// The deployment has retired the session.
     Retired,
+    /// The deployment has no record of the session.
     Unknown,
 }
 
@@ -177,12 +183,19 @@ pub enum CallerAuthority {
 /// when a grant and the current tick are equal. The local delegation is used
 /// for outgoing requests and the delivery of replies to those requests.
 pub struct AuthoritySnapshot {
+    /// The current provider verification epoch.
     pub epoch: VerificationEpoch,
+    /// The current time on the deployment's monotonic clock.
     pub now: AuthorityTime,
+    /// The authority's view of the requested caller session.
     pub caller: CallerAuthority,
+    /// The live grant for the actor's host and mailbox generation.
     pub hosting: HostingGrant,
+    /// The trusted root for the current delegation chain.
     pub root: DelegationRoot,
+    /// Current issuer revisions and grant revocations.
     pub issuers: BTreeMap<PrincipalAid, IssuerAuthority>,
+    /// The current local caller chain, when one is available.
     pub local_delegation: Option<DelegationChain>,
 }
 

@@ -140,10 +140,7 @@ pub(super) async fn provide_verification<Production: Future, Receipt, Cause>(
     let acquired = RefCell::new(None);
     provide(factory, &acquired, construction, polling, disposal, joined).await;
     if let Some(original) = acquired.into_inner() {
-        match catch_unwind(AssertUnwindSafe(|| issue(original))) {
-            Ok(receipt) => *retained.borrow_mut() = Some(receipt),
-            Err(original) => *polling.borrow_mut() = Some(original),
-        }
+        *retained.borrow_mut() = Some(issue(original));
     }
 }
 

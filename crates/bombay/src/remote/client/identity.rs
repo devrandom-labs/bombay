@@ -104,7 +104,7 @@ pub enum IdentityReplyRefusal<Cause> {
     Local(AuthorizationRefusal<Cause>),
     /// The bound remote host authenticated a refusal of this attempt.
     Remote(AuthorizationDenial),
-    /// The reserved denial member did not use the exact supported frame.
+    /// The reserved denial frame was refused before proof verification.
     MalformedDenial,
 }
 

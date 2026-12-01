@@ -11,12 +11,12 @@ use crate::ports::identity::{
     ActorHost, AuthoritySnapshot, AuthorityTime, AuthorizationDenial, AuthorizationPolicy,
     AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
-    EvidenceClaims, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
-    IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError, InvalidEvidence,
-    IssuerAuthority, Operation, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose,
-    ProtectionInput, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
-    VerifiedEvidence,
+    EvidenceClaims, EvidenceIssuance, GrantParent, GrantRefusal, HostedActor, HostingGrant,
+    Identity, IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError,
+    IdentityVerificationFailure, InvalidEvidence, IssuerAuthority, Operation, OperationPermission,
+    PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput, RequestBinding, RequestScope,
+    RuntimeSessionId, ScopedActorId, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput, VerifiedEvidence,
 };
 use crate::remote::client::tests::routes::configuration;
 use crate::remote::client::{Client, ClientLimits, OutboundRequest};
@@ -593,9 +593,9 @@ async fn identity_denial_requires_exact_frame_proof_and_binding() {
         assert!(matches!(
             mismatched_verification,
             Some(Err(IdentityVerificationFailure::Unissued {
-                issuance: crate::ports::identity::EvidenceIssuance::Refused(
-                    VerificationFailure::Invalid(InvalidEvidence::Binding)
-                ),
+                issuance: EvidenceIssuance::Refused(VerificationFailure::Invalid(
+                    InvalidEvidence::Binding
+                )),
                 ..
             }))
         ));
