@@ -7,6 +7,10 @@ suites=(
   gate
   design-facts
   quality-facts
+  graph-converters
+  graph
+  graph-ready
+  measure
   cards
   gate-times
   watch-parks

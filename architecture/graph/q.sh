@@ -119,7 +119,16 @@ case "$name" in
     } GROUP BY ?card ORDER BY DESC(?waiting) ?card LIMIT ${1:-10}" ;;
   ready)
     # Read the workstreams and phase order from the run's selector.
-    selection=$(sed -n '/^def streams: /p; /^def phases: /p' "$here/../backlog.jq")
+    selection=$(awk '
+      /^def (streams|phases):/ { definition = 1 }
+      definition {
+        print
+        code = $0
+        gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
+        sub(/#.*/, "", code)
+        if (code ~ /;[[:space:]]*$/) definition = 0
+      }
+    ' "$here/../backlog.jq")
     phases=$(jq -ner --arg stream "$1" "$selection"'
       if (streams | [.[][]] | index($stream)) == null then ""
       else phases | to_entries | map("(\(.value | tojson) \(.key))") | join(" ") end')

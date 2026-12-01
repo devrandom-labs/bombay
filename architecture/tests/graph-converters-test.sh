@@ -10,7 +10,7 @@ graph=${1:-architecture/graph}
 jq -r --arg project fixture -f "$graph/board.jq" <<'INPUT' | diff -u /dev/fd/3 - 3<<'EXPECTED'
 {"items":[
   {"content":{"number":1,"title":"A \"title\" with \\","body":"## Dependencies\n/issues/2 /issues/2 /issues/3 /issues/4 /issues/99\n## Notes\n/issues/5"},
-   "status":"Active","kind":"Task","phase":"Phase 1","workstream":"Server","task ID":"T1","sequence":0.5,
+   "status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","task ID":"T1","sequence":0.5,
    "labels":["tag","other"],"assignees":["one","two"]},
   {"content":{"number":2},"title":"Fallback","task ID":""},
   {"content":{"number":3,"body":"## Dependencies\n/issues/2"},"status":"Merged","labels":["linux-owed"]},
@@ -25,7 +25,7 @@ INPUT
 <urn:harness:fixture:card:1> <urn:harness:v0:status> "Active" <urn:harness:fixture:source:board> .
 <urn:harness:fixture:card:1> <urn:harness:v0:kind> "Task" <urn:harness:fixture:source:board> .
 <urn:harness:fixture:card:1> <urn:harness:v0:phase> "Phase 1" <urn:harness:fixture:source:board> .
-<urn:harness:fixture:card:1> <urn:harness:v0:workstream> "Server" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:1> <urn:harness:v0:workstream> "Runtime" <urn:harness:fixture:source:board> .
 <urn:harness:fixture:card:1> <urn:harness:v0:taskId> "T1" <urn:harness:fixture:source:board> .
 <urn:harness:fixture:card:1> <urn:harness:v0:sequence> "0.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <urn:harness:fixture:source:board> .
 <urn:harness:fixture:card:1> <urn:harness:v0:label> "tag" <urn:harness:fixture:source:board> .
@@ -74,7 +74,7 @@ jq -r --arg project fixture -f "$graph/changes.jq" <<'INPUT' | diff -u /dev/fd/3
 [
   {"number":15,"title":"A \"change\" with \\","mergedAt":"2026-11-20T09:00:00Z",
    "headRefName":"feat/card-007_work.12-done","mergeCommit":{"oid":"0123456789abcdef"},
-   "files":[{"path":"apps/server/a b.rs"},{"path":"crates/editorial/b.rs"},{"path":"architecture/c.sh"},{"path":"Cargo.toml"}]},
+   "files":[{"path":"crates/bombay-engine/a b.rs"},{"path":"crates/bombay/src/domain/b.rs"},{"path":"architecture/c.sh"},{"path":"Cargo.toml"}]},
   {"number":16,"title":"Unowned","mergedAt":"2026-11-20T10:00:00Z","headRefName":"fix/version2"}
 ]
 INPUT
@@ -85,15 +85,15 @@ INPUT
 <urn:harness:fixture:change:15> <urn:harness:v0:commit> "0123456789abcdef" <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:change:15> <urn:harness:v0:commitShort> "0123456789ab" <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:change:15> <urn:harness:v0:implements> <urn:harness:fixture:card:7> <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:change:15> <urn:harness:v0:touches> <urn:harness:fixture:file:apps%2Fserver%2Fa%20b.rs> <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:file:apps%2Fserver%2Fa%20b.rs> <urn:harness:v0:path> "apps/server/a b.rs" <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:file:apps%2Fserver%2Fa%20b.rs> <urn:harness:v0:lane> "server" <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:change:15> <urn:harness:v0:touches> <urn:harness:fixture:file:crates%2Feditorial%2Fb.rs> <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:file:crates%2Feditorial%2Fb.rs> <urn:harness:v0:path> "crates/editorial/b.rs" <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:file:crates%2Feditorial%2Fb.rs> <urn:harness:v0:lane> "studio" <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:change:15> <urn:harness:v0:touches> <urn:harness:fixture:file:crates%2Fbombay-engine%2Fa%20b.rs> <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:file:crates%2Fbombay-engine%2Fa%20b.rs> <urn:harness:v0:path> "crates/bombay-engine/a b.rs" <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:file:crates%2Fbombay-engine%2Fa%20b.rs> <urn:harness:v0:lane> "runtime" <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:change:15> <urn:harness:v0:touches> <urn:harness:fixture:file:crates%2Fbombay%2Fsrc%2Fdomain%2Fb.rs> <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:file:crates%2Fbombay%2Fsrc%2Fdomain%2Fb.rs> <urn:harness:v0:path> "crates/bombay/src/domain/b.rs" <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:file:crates%2Fbombay%2Fsrc%2Fdomain%2Fb.rs> <urn:harness:v0:lane> "domain" <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:change:15> <urn:harness:v0:touches> <urn:harness:fixture:file:architecture%2Fc.sh> <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:file:architecture%2Fc.sh> <urn:harness:v0:path> "architecture/c.sh" <urn:harness:fixture:source:pulls> .
-<urn:harness:fixture:file:architecture%2Fc.sh> <urn:harness:v0:lane> "harness" <urn:harness:fixture:source:pulls> .
+<urn:harness:fixture:file:architecture%2Fc.sh> <urn:harness:v0:lane> "shared" <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:change:15> <urn:harness:v0:touches> <urn:harness:fixture:file:Cargo.toml> <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:file:Cargo.toml> <urn:harness:v0:path> "Cargo.toml" <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:file:Cargo.toml> <urn:harness:v0:lane> "shared" <urn:harness:fixture:source:pulls> .
@@ -102,6 +102,64 @@ INPUT
 <urn:harness:fixture:change:16> <urn:harness:v0:title> "Unowned" <urn:harness:fixture:source:pulls> .
 <urn:harness:fixture:change:16> <urn:harness:v0:mergedAt> "2026-11-20T10:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> <urn:harness:fixture:source:pulls> .
 EXPECTED
+
+cat > "$work/lanes" <<'PATHS'
+runtime crates/bombay-macros/src/lib.rs
+runtime crates/bombay/src/application/local.rs
+runtime crates/bombay/src/application.rs
+runtime crates/bombay/src/domain_extra.rs
+runtime crates/bombay/tests/local.rs
+runtime crates/bombay/tests/compile/fail/active_cannot_initialize_again.rs
+runtime crates/bombay/benches/runtime.rs
+runtime examples/counter/Cargo.toml
+runtime tests/layers/runtime/Cargo.toml
+runtime tests/engine-fuzz/Cargo.toml
+runtime tests/observe-perf/Cargo.toml
+runtime tests/renamed-downstream/Cargo.toml
+domain crates/bombay/src/observe.rs
+domain tests/observe-tests/Cargo.toml
+domain tests/observe-fuzz/Cargo.toml
+domain tests/layers/domain-auth/Cargo.toml
+adapters crates/bombay/src/remote/mod.rs
+adapters crates/bombay/src/http.rs
+adapters crates/bombay/src/application/node/startup.rs
+adapters crates/bombay/src/application/http.rs
+adapters crates/bombay/tests/remote.rs
+adapters crates/bombay/tests/node.rs
+adapters crates/bombay/tests/axum.rs
+adapters crates/bombay/tests/network.rs
+adapters crates/bombay/tests/protected_counter.rs
+adapters crates/bombay/tests/application_clients.rs
+adapters tests/layers/remote/Cargo.toml
+adapters tests/layers/axum/Cargo.toml
+adapters tests/transport-custody/Cargo.toml
+adapters examples/axum/Cargo.toml
+adapters examples/remote-counter/Cargo.toml
+nix flake.nix
+nix flake.lock
+nix justfile
+nix nix/checks.nix
+nix tools/check.rs
+nix .githooks/pre-commit
+nix .github/workflows/checks.yml
+nix .cargo/config.toml
+nix .config/nextest.toml
+nix ops/k8s/service.yaml
+shared crates/bombay/src/lib.rs
+shared crates/bombay/Cargo.toml
+shared examples/README.md
+shared tests/layers/remote-extra/Cargo.toml
+shared docs/arch/architecture.md
+shared .agents/project.md
+shared AGENTS.md
+shared flake.nix.example
+shared apps/server/legacy.rs
+shared apps/studio/legacy.rs
+PATHS
+jq -Rn '[inputs | split(" ") | {path: .[1]}] | [{number: 1, files: ., mergedAt: "2026-11-20T09:00:00Z"}]' "$work/lanes" |
+  jq -r --arg project fixture -f "$graph/changes.jq" |
+  awk '/ <urn:harness:v0:lane> / { print $1, $3 }' |
+  diff -u <(jq -Rr 'split(" ") | "<urn:harness:fixture:file:\(.[1] | @uri)> \(.[0] | tojson)"' "$work/lanes") -
 
 printf '%s\n' $'# comment\tignored\t99' '' $'incomplete\trow' $'invalid\tcount\t-1' \
   $'primitive\tString\t5\tx.rs:7 folder/with space.rs:9 +2' \

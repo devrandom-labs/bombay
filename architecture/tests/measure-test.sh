@@ -9,7 +9,8 @@ fail() { echo "measure-test: $1"; cat "$work/out"; exit 1; }
 expect() { grep -Fx -- "$1" "$work/out" > /dev/null || fail "missing: $1"; }
 reject() { if grep -F -- "$1" "$work/out" > /dev/null; then fail "unexpected: $1"; fi; }
 
-mkdir -p "$work/bin" "$work/lane copies"/{server,studio,nix}/.cache
+unset HARNESS_LANES HARNESS_REPO
+mkdir -p "$work/bin" "$work/lane copies"/{runtime,domain,nix}/.cache
 cat > "$work/bin/date" <<'STUB'
 #!/bin/sh
 case "$*" in
@@ -27,12 +28,12 @@ case "$*" in
   'api graphql --paginate -F query=@'*)
     [ "${BOARD_FAIL:-0}" = 0 ] || exit 1
     cat "$BOARD_PAGES" ;;
-  'pr list -R labcast/labcast-server --state merged --search merged:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
+  'pr list -R devrandom-labs/bombay --state merged --search merged:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
     echo '[{"number":50,"title":"Merged pull request"}]'
     exit "${PR_FAIL:-0}" ;;
-  'issue list -R labcast/labcast-server --state closed --search closed:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
+  'issue list -R devrandom-labs/bombay --state closed --search closed:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
     echo '[{"number":20,"title":"Closed card"}]' ;;
-  'run list -R labcast/labcast-server --workflow checks.yml --branch main --limit 3 --json databaseId,event,status,conclusion,createdAt,headSha')
+  'run list -R devrandom-labs/bombay --workflow checks.yml --branch main --limit 3 --json databaseId,event,status,conclusion,createdAt,headSha')
     echo '[{"databaseId":7,"event":"schedule","status":"completed","conclusion":"success","createdAt":"2025-11-10T09:00:00Z","headSha":"abcd1234abcd"}]' ;;
   *) exit 98 ;;
 esac
@@ -76,14 +77,14 @@ printf '%s\t%s\n' \
   '2025-11-10 13:00' 'full gate for #5 did not end in 30 minutes' \
   '2025-11-10 13:03' '#5 STEP merged 50 (the run)' \
   '2025-11-10 13:04' '#5 STEP merged 50' \
-  '2025-11-10 15:01' 'session on #8' > "$work/lane copies/server/.cache/run.history"
+  '2025-11-10 15:01' 'session on #8' > "$work/lane copies/runtime/.cache/run.history"
 printf '%s\t%s\n' \
   '2025-11-10 12:01' 'session on #6' \
   '2025-11-10 12:02' '#6 STEP later checks GPU proof' \
   '2025-11-10 12:02' 'set aside #6 until the next Checks run: GPU proof' \
   '2025-11-10 12:03' '#7 STEP blocked missing package' \
-  '2025-11-10 15:00' 'parked #7: blocked missing package' > "$work/lane copies/studio/.cache/run.history"
-echo 'full gate for #8' > "$work/lane copies/server/.cache/run.status"
+  '2025-11-10 15:00' 'parked #7: blocked missing package' > "$work/lane copies/domain/.cache/run.history"
+echo 'full gate for #8' > "$work/lane copies/runtime/.cache/run.status"
 
 mkdir -p "$work/elsewhere/lane copies"
 (cd "$work" && CDPATH="$work/elsewhere" bash "$measure" 'lane copies' fixture-owner 04) > "$work/out" || fail 'report failed'
@@ -114,14 +115,28 @@ reject 'Deferred candidate'; reject 'Another owner'; reject 'blocks 3'; reject '
 expect 'pull requests merged: 1'
 expect 'cards closed: 1'
 expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
-expect 'server: session starts 1, merged 1 (by the run 1, without a PR 0), planned 0, gate requests 1, gates 3 = 37 minutes (failed 2), main advanced during a gate 1, merge turn waits 1 = 8 minutes, later/waiting 0, set aside 0, failed/blocked 0, parks 0'
+expect 'runtime: session starts 1, merged 1 (by the run 1, without a PR 0), planned 0, gate requests 1, gates 3 = 37 minutes (failed 2), main advanced during a gate 1, merge turn waits 1 = 8 minutes, later/waiting 0, set aside 0, failed/blocked 0, parks 0'
 expect '  recorded status: full gate for #8'
-expect 'studio: session starts 1, merged 0 (by the run 0, without a PR 0), planned 0, gate requests 0, gates 0 = 0 minutes (failed 0), main advanced during a gate 0, merge turn waits 0 = 0 minutes, later/waiting 1, set aside 1, failed/blocked 1, parks 1'
+expect 'domain: session starts 1, merged 0 (by the run 0, without a PR 0), planned 0, gate requests 0, gates 0 = 0 minutes (failed 0), main advanced during a gate 0, merge turn waits 0 = 0 minutes, later/waiting 1, set aside 1, failed/blocked 1, parks 1'
 expect '    2025-11-10 15:00 parked #7: blocked missing package'
 expect '  last line: 2025-11-10 15:00 parked #7: blocked missing package'
 expect 'nix: no history'
 reject 'nix: session starts'
 reject '15:01'
+
+lanes() { sed -n '/^== lanes /,/^$/s/^\([^ :]*\): .*/\1/p' "$work/out"; }
+diff -u <(printf '%s\n' runtime domain adapters nix) <(lanes) || fail 'wrong default lanes'
+HARNESS_LANES='nix fixture runtime' bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'lane override failed'
+diff -u <(printf '%s\n' nix fixture runtime) <(lanes) || fail 'wrong lane override'
+expect 'fixture: no history'
+
+measure_dir=$(dirname -- "$measure")
+mkdir "$work/architecture"
+cp "$measure" "$work/architecture/measure.sh"
+cp "$measure_dir/"{board.sh,board.graphql,backlog.jq} "$work/architecture/"
+sed 's/^HARNESS_LANES=.*/HARNESS_LANES="domain fixture nix"/' "$measure_dir/project.env" > "$work/architecture/project.env"
+bash "$work/architecture/measure.sh" "$work/lane copies" fixture-owner > "$work/out" || fail 'project lane configuration failed'
+diff -u <(printf '%s\n' domain fixture nix) <(lanes) || fail 'wrong project lanes'
 
 # Two rings joined by #15 and a self-loop. The tails, broken rings and
 # missing dependency must disappear. These cards are outside Phase 1.

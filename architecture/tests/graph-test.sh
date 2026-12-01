@@ -36,7 +36,7 @@ cat >> "$work/bin/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >> "$CALLS"
 case "$*" in
-  "api graphql --paginate -F query=@$TREE/board.graphql -f login=${HARNESS_PROJECT_OWNER:-labcast} -F number=${HARNESS_PROJECT_NUMBER:-2}")
+  "api graphql --paginate -F query=@$TREE/board.graphql -f login=${HARNESS_PROJECT_OWNER:-devrandom-labs} -F number=${HARNESS_PROJECT_NUMBER:-6}")
     [ "${GH_TOKEN:-}" = "$TOKEN" ] || exit 98
     if [ "${BLOCK_BOARD:-0}" = 1 ]; then
       : > "$READY"
@@ -48,7 +48,7 @@ case "$*" in
     fi
     cat "$BOARD"
     [ "${BOARD_FAIL:-0}" = 0 ] || exit 7 ;;
-  "pr list -R ${HARNESS_REPO:-labcast/labcast-server} --state merged --limit ${GRAPH_PULLS:-400} --json number,title,mergedAt,mergeCommit,headRefName,files")
+  "pr list -R ${HARNESS_REPO:-devrandom-labs/bombay} --state merged --limit ${GRAPH_PULLS:-400} --json number,title,mergedAt,mergeCommit,headRefName,files")
     [ "${GH_TOKEN:-}" = "$TOKEN" ] || exit 98
     [ "${PR_FAIL:-0}" = 0 ] || exit 7
     cat "$PULLS" ;;

@@ -59,10 +59,6 @@ and step, in the OpenTelemetry form.
 - The authorized change of `architecture/quality/authorized.tsv` is tied to
   its file and to the added paths, not to the variable that holds the OpenAPI
   document.
-- The tests of the graph (`graph-converters`, `graph`, `graph-ready`) are not in
-  `architecture/tests/suites.sh` yet. `oxigraph` is in the architecture check
-  now, so add the three lines in a small step and run the build of the check
-  before the merge turn.
 - `architecture/backlog.jq`, `architecture/report.sh` and `architecture/run.sh`
   hold the assignee as a literal, and `architecture/board.sh` holds the
   project. They must read `architecture/project.env`, so that a second project

@@ -24,6 +24,7 @@ STUB
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH" TMPDIR="$work/temp" HARNESS_REPO=fixture/owner-fixture
 export HARNESS_OWNER_WORKFLOWS='fixture.yml second.yml'
+unset HARNESS_DESIGN_SCOPES HARNESS_QUALITY_SCOPES
 export ROOT="$root"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -34,11 +35,16 @@ commit() {
   git -C "$root" rev-parse --short=12 HEAD
 }
 first=$(commit first)
+mkdir -p "$root"/{crates,tests,tools,design-one,design-two,quality-one,quality-two}
 
 printf '#!%s\n' "$BASH" > "$tree/design/facts.sh"
 cat >> "$tree/design/facts.sh" <<'STUB'
 set -euo pipefail
-[ "$PWD" = "$ROOT" ] && [ "$*" = 'apps/server/src apps/studio crates' ] || exit 98
+[ "$PWD" = "$ROOT" ] || exit 98
+for scope in "$@"; do
+  [ -d "$scope" ] || { printf 'facts: scope is not a directory: %s\n' "$scope" >&2; exit 2; }
+done
+[ "$*" = "${EXPECTED_DESIGN_SCOPES:-crates}" ] || exit 98
 case "${SNAPSHOT:-first}" in
   first)
     printf '%s\n' '# facts' $'# note\told comment\t999' \
@@ -62,7 +68,11 @@ STUB
 printf '#!%s\n' "$BASH" > "$tree/quality/facts.sh"
 cat >> "$tree/quality/facts.sh" <<'STUB'
 set -euo pipefail
-[ "$PWD" = "$ROOT" ] && [ "$*" = 'apps/server apps/studio crates' ] || exit 98
+[ "$PWD" = "$ROOT" ] || exit 98
+for scope in "$@"; do
+  [ -d "$scope" ] || { printf 'facts: absent scope: %s\n' "$scope" >&2; exit 2; }
+done
+[ "$*" = "${EXPECTED_QUALITY_SCOPES:-crates tests tools}" ] || exit 98
 printf '%s\n' $'oracle-edit\tabc Fix\t1\tremoved=1 added=0'
 STUB
 
@@ -103,6 +113,28 @@ facts=$state/facts
 [ ! -e "$facts/quality-facts-previous.tsv" ]
 cp "$facts/design-facts-latest.tsv" "$work/first.tsv"
 diff -u <(printf '%s\n' "$first") "$facts/design-facts-latest.commit"
+
+(
+  export HARNESS_DESIGN_SCOPES='design-one design-two' HARNESS_QUALITY_SCOPES='quality-one quality-two'
+  export EXPECTED_DESIGN_SCOPES="$HARNESS_DESIGN_SCOPES" EXPECTED_QUALITY_SCOPES="$HARNESS_QUALITY_SCOPES"
+  custom="$work/custom scopes"
+  bash "$snapshot" "$custom" | diff -u "$work/first" -
+  cmp "$state/design-facts.nq" "$custom/design-facts.nq"
+  cmp "$state/quality-facts.nq" "$custom/quality-facts.nq"
+
+  rmdir -- "$root/design-two"
+  expect_error 1 '' bash "$snapshot" "$work/missing design"
+  grep -Fxq 'design-facts: the tool failed: facts: scope is not a directory: design-two ' "$work/out"
+  [ ! -e "$work/missing design/design-facts.nq" ]
+  [ -s "$work/missing design/quality-facts.nq" ]
+
+  mkdir -- "$root/design-two"
+  rmdir -- "$root/quality-two"
+  expect_error 1 '' bash "$snapshot" "$work/missing quality"
+  grep -Fxq 'quality-facts: the tool failed: facts: absent scope: quality-two ' "$work/out"
+  [ -s "$work/missing quality/design-facts.nq" ]
+  [ ! -e "$work/missing quality/quality-facts.nq" ]
+)
 
 second=$(commit second)
 SNAPSHOT=second bash "$snapshot" "$state" > "$work/second"
