@@ -1188,14 +1188,20 @@ async fn verify_issuance_custody(
         },
         runtime,
     );
-    let envelope = Envelope {
-        sequence: 18,
-        claimed: Action::Increment,
-        selected: Action::Increment,
-        marker: 0,
-    };
     let scopes = BTreeSet::from([template.scope.clone()]);
-    let record = Record::new(&envelope, &template, &scopes, GrantRoute::Primary);
+    let [refused, record] = [18, 19].map(|sequence| {
+        Record::new(
+            &Envelope {
+                sequence,
+                claimed: Action::Increment,
+                selected: Action::Increment,
+                marker: 0,
+            },
+            &template,
+            &scopes,
+            GrantRoute::Primary,
+        )
+    });
     let authority = Mutex::new(policy(&template, scopes));
     let signed = RefCell::new(Vec::new());
     let revoke_after_loan = Cell::new(None);
@@ -1281,13 +1287,13 @@ async fn verify_issuance_custody(
         node.runtime().as_str().to_owned(),
         joined.shared(),
     );
-    assert_no_publication(session, &record, serving).await;
+    // An ordinary refusal must free the single retention slot for the panic.
+    assert_no_publication(session, [&refused, &record], serving).await;
     <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::withdraw(&mut export)
         .await;
     drop(unused);
     let (_, _, startup, _, diagnostics, mut retained) = export.into_parts();
     assert!(matches!(startup, Some(Ok(()))));
-    assert!(diagnostics.is_empty());
     assert_eq!(
         retained.len(),
         1,
@@ -1303,8 +1309,9 @@ async fn verify_issuance_custody(
         issuance: EvidenceIssuance::Panicked(original),
     })) = row.2
     else {
-        panic!("an issuance panic retains the provider's successful claims");
+        panic!("only the issuance panic and its claims survive ordinary refusal discharge");
     };
+    assert!(diagnostics.is_empty());
     assert!(Arc::ptr_eq(&claims, &record.claims));
     assert_eq!(
         original.downcast_ref::<[u8; 2]>().unwrap().as_ptr(),
@@ -1320,11 +1327,16 @@ async fn verify_issuance_custody(
 
 async fn assert_no_publication(
     session: &Session,
-    record: &Record,
+    records: [&Record; 2],
     serving: impl Future<Output = ()>,
 ) {
+    let exchange = async {
+        for record in records {
+            assert!(deliver(session, record).await.is_empty());
+        }
+    };
     tokio::select! {
-        replies = deliver(session, record) => assert!(replies.is_empty()),
+        () = exchange => {}
         () = serving => panic!("the declared Export outlives its exchange"),
     }
 }
