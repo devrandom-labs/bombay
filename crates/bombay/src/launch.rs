@@ -364,6 +364,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: None,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -407,6 +408,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: None,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1635,7 +1637,25 @@ where
         Option<RetirementNotificationError>,
     );
 
-    fn retire(self, outcome: LocalOutcome<B, Descendants>) -> Self::Output {
+    fn retire(self, mut outcome: LocalOutcome<B, Descendants>) -> Self::Output {
+        if let ActorExecutionOutcome::ActivationPanicked {
+            residual,
+            additional_failures,
+            ..
+        }
+        | ActorExecutionOutcome::InterpreterContractFailed {
+            residual,
+            additional_failures,
+            ..
+        } = &mut outcome
+            && let LocalResidual::Uncommitted {
+                startup_rejection, ..
+            } = residual
+            && let Some(rejection) = startup_rejection.take()
+        {
+            // The startup rejection was selected before the cleanup attempt.
+            additional_failures.insert(0, DriverError::Activation(rejection));
+        }
         let publication = catch_unwind(AssertUnwindSafe(|| match &outcome {
             ActorExecutionOutcome::Completed {
                 completion:
@@ -2523,6 +2543,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_conflicting_startup_preserves_rejection_and_cleanup_panic() {
+        struct CleanupPanic(Vec<u8>);
+
+        impl Drop for CleanupPanic {
+            fn drop(&mut self) {
+                resume_unwind(Box::new(std::mem::take(&mut self.0)));
+            }
+        }
+
+        let address = MailAddr(52);
+        let addresses = ActorSpace::new();
+        let _reservation = addresses.try_reserve(address).expect("occupy the address");
+        let original = vec![3_u8, 5, 8];
+        let allocation = original.as_ptr();
+        let cleanup = CleanupPanic(original);
+        let (publisher, termination) = observe::pair();
+        let (_owner, cancellation) = oneshot::channel();
+        let environment = LocalEnvironment::<RootProbe, _, StandardIngress>::prepare(
+            address,
+            addresses,
+            Config::new(2),
+            termination,
+            cancellation,
+            #[cfg(feature = "remote")]
+            None,
+            |_, _, _| ObserveActionsWithRetirement {
+                observe: move |_: &ActionsOf<RootProbe>| {
+                    let _cleanup = &cleanup;
+                    panic!("conflicting startup must never interpret initialization");
+                },
+                retirement: (),
+            },
+        );
+        let retirement = Driver::new(RootProbe { terminal_marker: 0 }, environment)
+            .run()
+            .await
+            .unwrap_or_else(|_| panic!("the prepared retirement must complete"));
+        assert!(retirement.additional_failures.is_empty());
+        assert!(
+            matches!(
+                &retirement.residual,
+                LocalResidual::Uncommitted {
+                    startup_rejection: Some(LocalActivationRejection::Address(
+                        ClaimError::AddressInUse(rejected)
+                    )),
+                    ..
+                } if *rejected == address
+            ),
+            "the completed retirement must own the exact startup rejection"
+        );
+
+        let (_report, selected_report) = oneshot::channel();
+        let (receipt, notification) = oneshot::channel();
+        let (outcome, refused_notification) = LocalRetirement::new(
+            TerminationPublication::new(publisher, selected_report),
+            receipt,
+        )
+        .retire(retirement.into());
+        assert!(refused_notification.is_none());
+        notification
+            .await
+            .expect("notification received")
+            .expect("notification succeeded");
+        let ActorExecutionOutcome::ActivationPanicked {
+            payload,
+            residual:
+                LocalResidual::Uncommitted {
+                    startup_rejection: None,
+                    ..
+                },
+            additional_failures,
+            ..
+        } = outcome
+        else {
+            panic!("the Driver must retain the original cleanup panic as the activation failure");
+        };
+        let payload = payload.downcast::<Vec<u8>>().expect("original panic type");
+        assert_eq!(*payload, [3, 5, 8]);
+        assert_eq!(payload.as_ptr(), allocation);
+        assert!(
+            matches!(
+                additional_failures.as_slice(),
+                [DriverError::Activation(LocalActivationRejection::Address(
+                    ClaimError::AddressInUse(rejected)
+                ))] if *rejected == address
+            ),
+            "the exact startup rejection must survive cleanup exactly once"
+        );
+    }
+
+    #[tokio::test]
     async fn abandoned_private_binding_returns_untouched_initialization() {
         let addresses = ActorSpace::new();
         let mut child = spawn_owned_with(
@@ -2552,6 +2663,7 @@ mod tests {
             behavior,
             residual:
                 LocalResidual::Uncommitted {
+                    startup_rejection: None,
                     operation_failures,
                     descendant_report,
                     received_interpretation,

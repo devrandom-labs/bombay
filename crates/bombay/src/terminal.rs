@@ -1316,6 +1316,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1338,6 +1339,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1384,6 +1386,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1430,6 +1433,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1524,6 +1528,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1659,6 +1664,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -1799,6 +1805,7 @@ where
                 behavior,
                 residual:
                     LocalResidual::Uncommitted {
+                        startup_rejection: _,
                         operation_failures: _,
                         descendant_report: _,
                         initialization,
@@ -2344,6 +2351,7 @@ mod capability_retirement_projection {
                     unread_owner_cancellation: Some(()),
                 },
                 RetirementCause::BindingAbandoned => LocalResidual::Uncommitted {
+                    startup_rejection: None,
                     operation_failures: ActorFailureAssessment::Incomplete,
                     descendant_report: ActorRetirementReport::new(
                         RetirementAssessment::NotEstablished,

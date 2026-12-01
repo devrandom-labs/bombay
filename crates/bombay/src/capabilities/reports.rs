@@ -889,6 +889,7 @@ mailbox_capacity: MailboxCapacity::default(),
             descendant_report,
         ) = match residual {
             LocalResidual::Uncommitted {
+                startup_rejection: _,
                 initialization,
                 descendants,
                 ingress,
