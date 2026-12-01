@@ -59,6 +59,8 @@ pub struct ExportPanics {
 }
 
 /// Owned values retained for a remote export request.
+///
+/// Debug output omits retained values.
 pub struct RequestParts<
     Target: Protocol<Addr = MailAddr>,
     Receipt,
@@ -91,6 +93,38 @@ pub struct RequestParts<
     pub refusals: ExportRefusals<RequestError, ReplyError>,
     /// Panic payloads retained by each producer.
     pub panics: ExportPanics,
+}
+
+impl<
+    Target: Protocol<Addr = MailAddr>,
+    Receipt,
+    Input,
+    Native,
+    VerificationError,
+    DecodingError,
+    EncodingError,
+    ProtectionError,
+    RequestError,
+    ReplyError,
+> fmt::Debug
+    for RequestParts<
+        Target,
+        Receipt,
+        Input,
+        Native,
+        VerificationError,
+        DecodingError,
+        EncodingError,
+        ProtectionError,
+        RequestError,
+        ReplyError,
+    >
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RequestParts")
+            .finish_non_exhaustive()
+    }
 }
 
 type RequestExtraction<

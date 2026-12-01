@@ -445,6 +445,10 @@ async fn held_receiver() {
     assert_eq!(rows.len(), 2);
     let mut operations = Vec::new();
     for row in rows {
+        let parts = row
+            .try_into_parts()
+            .unwrap_or_else(|_| panic!("both original request rows surrender joined custody"));
+        assert_eq!(format!("{parts:?}"), "RequestParts { .. }");
         let RequestParts {
             key,
             received: raw,
@@ -456,9 +460,7 @@ async fn held_receiver() {
             publications,
             refusals,
             panics,
-        } = row
-            .try_into_parts()
-            .unwrap_or_else(|_| panic!("both original request rows surrender joined custody"));
+        } = parts;
         let verified = verified
             .expect("actual request verification returned")
             .unwrap_or_else(|_| panic!("the exact configured pair verifies"));
