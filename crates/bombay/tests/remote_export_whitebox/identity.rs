@@ -44,6 +44,7 @@ use zenoh::sample::Locality;
 
 #[path = "../application_clients/node_exports/actors.rs"]
 #[allow(
+    clippy::duplicate_mod,
     dead_code,
     unfulfilled_lint_expectations,
     reason = "reuse the native Counter topology without the separate entity suite or its lint expectations"
@@ -240,9 +241,11 @@ impl<Output> Drop for ProviderReturns<Output> {
     }
 }
 
+type ReturnedProtection = ProviderReturns<Result<Box<[u8]>, Infallible>>;
+
 struct ProviderDisposals {
     verification: Cell<Option<Box<[u8; 2]>>>,
-    protection: Cell<Option<ProviderReturns<Result<Box<[u8]>, Infallible>>>>,
+    protection: Cell<Option<ReturnedProtection>>,
 }
 
 struct Provider<'fixture> {
@@ -497,10 +500,8 @@ async fn deliver_while_full(
     let mut ordinary = application
         .client::<CounterValue>()
         .unwrap_or_else(|_| panic!("an independent actor client allocates"));
-    for _ in 0..MAILBOX_SLOTS {
-        let filler = ordinary.try_send(CounterMessage::Increment);
-        assert!(filler.is_ok());
-    }
+    let filled = (0..MAILBOX_SLOTS).all(|_| ordinary.try_send(CounterMessage::Increment).is_ok());
+    assert!(filled);
     let full = ordinary.try_send(CounterMessage::Increment);
     assert!(matches!(
         full,
@@ -955,7 +956,7 @@ async fn typed_attempts() {
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
     let (work, ..) = outcome.into_parts();
-    let (_, joined) = work
+    let ((), joined) = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work returns"));
     joined.expect("the actual Counter Application cleanup joins");
@@ -1130,7 +1131,7 @@ async fn shared_replay() {
         .await
         .unwrap_or_else(|_| panic!("the actual Creator Application starts"));
     let (work, ..) = outcome.into_parts();
-    let (_, joined) = work
+    let ((), joined) = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work returns"));
     joined.expect("the actual Creator Application cleanup joins");

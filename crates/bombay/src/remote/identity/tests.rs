@@ -4,6 +4,7 @@ use crate::ports::identity::{
     ProtectionInput, ReplayRefusal, RequestBinding, VerificationFailure, VerificationInput,
 };
 use std::convert::Infallible;
+use std::future::{Future, ready};
 
 struct Simulator;
 
@@ -14,15 +15,19 @@ impl IdentityPort for Simulator {
         IdentityAssurance::SimulatedTestOnly
     }
 
-    async fn verify<'a>(
+    fn verify<'a>(
         &'a self,
         _: VerificationInput<'a>,
-    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>> {
-        Err(VerificationFailure::Unavailable(None))
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + 'a
+    {
+        ready(Err(VerificationFailure::Unavailable(None)))
     }
 
-    async fn protect<'a>(&'a self, _: ProtectionInput<'a>) -> Result<Box<[u8]>, Self::Error> {
-        Ok(Box::default())
+    fn protect<'a>(
+        &'a self,
+        _: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a {
+        ready(Ok(Box::default()))
     }
 }
 
@@ -42,11 +47,14 @@ fn node(mode: DeploymentMode, runtime: &str) -> NodeIdentity {
     NodeIdentity::new(
         IdentityDeployment {
             mode,
-            deployment: DeploymentId::try_from(Box::<str>::from("deployment")).unwrap(),
-            host: NodeAid::try_from(Box::<str>::from("host")).unwrap(),
+            deployment: DeploymentId::try_from(Box::<str>::from("deployment"))
+                .expect("the fixture deployment name is valid"),
+            host: NodeAid::try_from(Box::<str>::from("host"))
+                .expect("the fixture host name is valid"),
             replay_sessions: NonZeroUsize::MIN,
         },
-        RuntimeSessionId::try_from(Box::<str>::from(runtime)).unwrap(),
+        RuntimeSessionId::try_from(Box::<str>::from(runtime))
+            .expect("the fixture runtime name is valid"),
     )
 }
 

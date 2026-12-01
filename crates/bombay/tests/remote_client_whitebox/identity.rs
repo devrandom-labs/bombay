@@ -52,11 +52,11 @@ type Replies = MessageProtocol<MailAddr, u64>;
 type BoundClient = IdentityClient<Requests, Provider, Policy, Codec>;
 
 fn bounded(value: usize) -> NonZeroUsize {
-    NonZeroUsize::new(value).unwrap()
+    NonZeroUsize::new(value).expect("positive fixture limit")
 }
 
 fn name<Name: TryFrom<Box<str>, Error = IdentityNameError>>(raw: &str) -> Name {
-    Name::try_from(raw.into()).unwrap()
+    Name::try_from(raw.into()).expect("valid fixture name")
 }
 
 struct Fixture {
@@ -156,7 +156,7 @@ impl Fixture {
                         scopes_per_grant: bounded(1),
                     },
                 )
-                .unwrap(),
+                .expect("the fixture delegation is valid"),
             ),
         };
         Self {
@@ -215,7 +215,11 @@ impl Fixture {
             protocol: self.scope.protocol.clone(),
         };
         let mut client = Client::with_identity(
-            ExternalActor::establish(allocations, MailboxCapacity::new(2).unwrap()).unwrap(),
+            ExternalActor::establish(
+                allocations,
+                MailboxCapacity::new(2).expect("two mailbox slots are valid"),
+            )
+            .expect("the fixture source allocates"),
             config,
             Codec {
                 grant_issuer: self.leaf.clone(),
@@ -243,7 +247,7 @@ impl Fixture {
                 },
                 Policy(Rc::clone(&self.authority)),
             )
-            .unwrap(),
+            .expect("the explicit test deployment accepts the fixture provider"),
         );
         client.inputs.session = Some(ClientSession::register(node, &self.caller));
         client
@@ -292,7 +296,7 @@ impl ClientProtocol<Requests> for Codec {
     ) -> Result<Self::Message, Self::DecodeError> {
         assert_eq!(protected, MESSAGE);
         if let Some(decoded) = self.decoded.borrow_mut().take() {
-            decoded.send(()).unwrap();
+            decoded.send(()).expect("the fixture observes decoding");
         }
         Ok(7)
     }
@@ -400,19 +404,24 @@ impl Trace {
         fixture: &Fixture,
         decoded: Option<oneshot::Sender<()>>,
     ) -> (Self, ExternalActor<Replies>) {
-        let session = zenoh::open(configuration()).await.unwrap();
+        let session = zenoh::open(configuration())
+            .await
+            .expect("the fixture session opens");
         let scopes = ApplicationAddresses::new();
         let node = fixture.node(&session.zid().to_string());
         let mut client = fixture.client(&scopes, &node, decoded);
-        let target =
-            ExternalActor::<Replies>::establish(&scopes, MailboxCapacity::new(2).unwrap()).unwrap();
+        let target = ExternalActor::<Replies>::establish(
+            &scopes,
+            MailboxCapacity::new(2).expect("two mailbox slots are valid"),
+        )
+        .expect("the fixture return endpoint allocates");
         let endpoint = target.recipient().interpret(&mut ExtractLocalEndpoint);
         <BoundClient as Exports<Replies, Never, (), EstablishedRecipient<Replies>>>::declare(
             &mut client,
             &session,
         )
         .await
-        .unwrap();
+        .expect("the fixture Client declares its querier");
         *client.visibility.borrow_mut() = Some(Ok(()));
         (
             Self {
@@ -431,7 +440,10 @@ impl Trace {
         Client::request(
             &self.client.inputs,
             row,
-            self.client.querier.as_ref().unwrap(),
+            self.client
+                .querier
+                .as_ref()
+                .expect("the fixture declared its querier"),
             &self.endpoint,
             self.client.source.address(),
             self.target,
@@ -457,7 +469,10 @@ impl Trace {
 
     async fn close(mut self) {
         self.client.retire().await;
-        self.session.close().await.unwrap();
+        self.session
+            .close()
+            .await
+            .expect("the fixture session closes");
     }
 }
 
@@ -479,9 +494,10 @@ async fn identity_sequence_shares_one_counter_and_preserves_exhaustion() {
     assert_eq!(first.binding.get().unwrap().sequence, 0);
     assert_eq!(second.binding.get().unwrap().sequence, 1);
 
-    let mut sequence = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    *sequence = crate::domain::auth::RequestSequence::at(u64::MAX);
-    drop(sequence);
+    {
+        let mut sequence = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        *sequence = crate::domain::auth::RequestSequence::at(u64::MAX);
+    }
     let exhausted = trace.selected(Selection::Send);
     trace.request(&exhausted).await;
     trace.close().await;
