@@ -1,5 +1,5 @@
 # Bash on macOS can crash after a temporary locale assignment in a subshell.
-# The scans filter disabled rules by severity to avoid an ast-grep 0.50 stdin panic.
+# Tests that scan only one rule extract its document to avoid an ast-grep stdin panic.
 # The ownership test scans command prefixes in architecture and its helper.
 id: temporary-locale
 language: Bash

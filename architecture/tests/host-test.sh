@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the actual Just recipe and workflow shells with disposable commands.
 set -euo pipefail
-bash architecture/tests/commit-test.sh
 root=$PWD
 work=$(mktemp -d)
 . "$PWD/architecture/tests/own-processes.sh"

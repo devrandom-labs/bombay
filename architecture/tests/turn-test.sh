@@ -6,6 +6,7 @@ backlog=$PWD/architecture/backlog.jq
 landing=$PWD/architecture/tests/run-test.sh
 gate_script=${TURN_GATE_SCRIPT:-$PWD/architecture/gate.sh}
 event_limit=${TURN_TEST_LIMIT:-120}
+export HARNESS_REPO=labcast/labcast-server HARNESS_ASSIGNEE=fixture-assignee HARNESS_CACHE_NAME=labcast
 work=$(mktemp -d)
 . "$PWD/architecture/tests/own-processes.sh"
 own_init "$work"
@@ -525,7 +526,7 @@ clone() {
   echo "$1" > "$TEST_ROOT/$1/$1"
   "$real_git" -C "$TEST_ROOT/$1" add -f "$1"
   "$real_git" -C "$TEST_ROOT/$1" commit -qm "$1"
-  printf '{"items":[{"content":{"number":1,"body":""},"title":"turn","task ID":"T1","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":1,"assignees":["joeldsouzax"]}]}' > "$TEST_ROOT/$1/items.json"
+  printf '{"items":[{"content":{"number":1,"body":""},"title":"turn","task ID":"T1","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":1,"assignees":["fixture-assignee"]}]}' > "$TEST_ROOT/$1/items.json"
 }
 start() {
   local id=$1; shift
@@ -1688,13 +1689,17 @@ command_pair_real() {
 run_case 1 'turn command real ps second taker preserves accepted live holder' command_pair_real
 
 scan_locale() {
+  local rules=$1
+  shift
   # The supervisor check applies even when the source has a suppression comment.
   sed 's/ast-grep-ignore/ast-grep-check/g' |
-    ast-grep scan --rule architecture/locale.yml --stdin --min-severity error "$@"
+    ast-grep scan --rule "$rules" --stdin "$@"
 }
 locale_assignments() {
-  local findings status=0 rejected=$TEST_ROOT/locale-fail
-  local -a supervisor_scan=(scan_locale --off=temporary-locale --report-style short)
+  local findings status=0 rejected=$TEST_ROOT/locale-fail rule=$TEST_ROOT/locale-substitution.yml
+  # The pinned ast-grep can still match an off rule on stdin and then panic.
+  sed '1,/^---$/d' architecture/locale.yml > "$rule"
+  local -a supervisor_scan=(scan_locale "$rule" --report-style short)
   "${supervisor_scan[@]}" < "$supervisor" || fail 'supervisor locale assignment check'
 
   "${supervisor_scan[@]}" <<'PASS' || fail 'passing locale fixture was rejected'
@@ -1731,7 +1736,7 @@ FAIL
   "${supervisor_scan[@]}" < "$rejected" > "$TEST_ROOT/locale.log" 2>&1 || status=$?
   [ "$status" -eq 1 ] || fail "expected supervisor locale errors, got exit status $status: $(cat "$TEST_ROOT/locale.log")"
   status=0
-  findings=$(scan_locale --json=stream < "$rejected" 2> "$TEST_ROOT/locale.log") || status=$?
+  findings=$(scan_locale architecture/locale.yml --json=stream < "$rejected" 2> "$TEST_ROOT/locale.log") || status=$?
   [ "$status" -eq 1 ] || fail "expected locale errors, got exit status $status: $(cat "$TEST_ROOT/locale.log")"
   jq -se '
     (map(select(.ruleId == "temporary-locale").text) | sort) ==
@@ -1917,7 +1922,7 @@ held_notice() {
       RUN_NOTIFY="$signal_env --ignore-signal=TERM $BASH $work/notify"
   else
     call="osascript -e on run a -e display notification (item 1 of a) with title (item 2 of a) -e end run $notice Labcast run: studio"
-    start A PENDING=1 RUN_STATE=.cache/saved NOTIFY_HANG=1 RUN_LAND_LIMIT=1 RUN_LAND_KILL=1 RUN_NOTIFY=
+    start A PENDING=1 RUN_STATE=.cache/saved NOTIFY_HANG=1 RUN_LAND_LIMIT=1 RUN_LAND_KILL=1 RUN_NOTIFY= HARNESS_CACHE_NAME=Labcast
   fi
   a=$pid
   await_line "$TEST_ROOT/timeline" ' A timeout.owner .*the supervisor of main does not parse'

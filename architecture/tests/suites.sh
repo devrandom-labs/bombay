@@ -3,6 +3,10 @@
 # shellcheck disable=SC2034 # The runner reads suites.
 suites=(
   step
+  board
+  lookup
+  own-processes
+  report
   space
   gate
   design-facts

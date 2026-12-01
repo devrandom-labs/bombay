@@ -79,6 +79,7 @@ case "$lane" in
   *) echo "run: unknown lane $lane; choose from ${HARNESS_LANES:-runtime domain adapters nix}"; exit 2 ;;
 esac
 repo=${HARNESS_REPO:-devrandom-labs/bombay}
+assignee=${HARNESS_ASSIGNEE:-}
 ready_label=ready-again
 limit=${STEP_LIMIT:-120} gate_limit=${RUN_GATE_LIMIT:-360} free=${STEP_FREE:-15}
 checks_limit=2160
@@ -112,13 +113,17 @@ notify() {
 stop() { say "$1"; note "stopped: $1"; notify "stopped: $1"; summary; exit "${2:-1}"; }
 
 if [ "$lane" != turn ]; then
+  if [ -z "$assignee" ]; then
+    say "HARNESS_ASSIGNEE is not set"
+    exit 2
+  fi
   if [ -z "${STEP_LEAD:-}" ]; then
     say "STEP_LEAD is not set. Set the lead command first, for example:"
     say '  export STEP_LEAD="codex exec -m gpt-6.2-sol -s <your access level>"'
     exit 2
   fi
   if [ -z "${RUN_ITEMS:-}" ]; then
-    export GH_TOKEN=${GH_TOKEN:-$(gh auth token --user joeldsouzax)}
+    export GH_TOKEN=${GH_TOKEN:-$(gh auth token --user "$assignee")}
     export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper GIT_CONFIG_VALUE_0='!gh auth git-credential'
   fi
 fi
@@ -135,12 +140,12 @@ summary() {
 choice() {
   local branch=""
   if open_change; then branch=$(${RUN_BRANCH:-git branch --show-current} 2> /dev/null) || branch=""; fi
-  jq -r --arg lane "$lane" --arg mode next --arg skip "$1" --arg branch "$branch" \
+  jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode next --arg skip "$1" --arg branch "$branch" \
     -f "$root/architecture/backlog.jq" <<< "$items"
 }
 
 card_state() {
-  jq -r --arg lane "$lane" --arg mode state --arg skip "" --arg number "$1" \
+  jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode state --arg skip "" --arg number "$1" \
     -f "$root/architecture/backlog.jq" <<< "$items"
 }
 
@@ -205,7 +210,7 @@ select_card() {
   selection=$(choice "$skip") || return 1
   IFS=$'\t' read -r owner first card <<< "$selection"
   if [ -z "$card" ]; then
-    for_joel=$(jq -r --arg lane "$lane" --arg mode joel --arg skip "$skip" \
+    for_joel=$(jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode joel --arg skip "$skip" \
       -f "$root/architecture/backlog.jq" <<< "$items") || return 1
   fi
   # Commit returns only after every board read for this selection succeeded.
@@ -518,7 +523,7 @@ take_card_turn() {
   else
     # A compatible restart can select a different card from the fresh board.
     leave_turn_queue
-    if ! count=$(jq -r --arg lane "$lane" --arg mode dependents --arg skip "" --arg number "$number" \
+    if ! count=$(jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode dependents --arg skip "" --arg number "$number" \
       -f "$root/architecture/backlog.jq" <<< "$items" 2> /dev/null) \
       || ! [[ $count =~ ^(0|[1-9][0-9]*)$ ]]; then
       note "merge turn for #$number: dependency count unavailable; using zero"

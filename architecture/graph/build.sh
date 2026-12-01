@@ -147,7 +147,7 @@ gh pr list -R "$HARNESS_REPO" --state merged --limit "$limit" \
   --json number,title,mergedAt,mergeCommit,headRefName,files > "$work/pulls.json"
 pulls=$(jq -er 'arrays | length' "$work/pulls.json")
 jq -r --arg project "$project" -f "$here/board.jq" "$work/board.json" > "$work/board.nq"
-jq -r --arg project "$project" -f "$here/changes.jq" "$work/pulls.json" > "$work/changes.nq"
+jq -r -L "$here" --arg project "$project" -f "$here/changes.jq" "$work/pulls.json" > "$work/changes.nq"
 
 files=("$work/board.nq" "$work/changes.nq")
 for facts in "$data/design-facts.nq" "$data/quality-facts.nq"; do

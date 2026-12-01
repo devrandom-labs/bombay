@@ -14,6 +14,8 @@ trap 'own_cleanup; rm -rf "$work"' EXIT
 # Keep the lead and an exec of the supervisor on the shell that runs this test.
 mkdir "$work/bin"
 export RUN_TEST_BASH=$BASH
+export HARNESS_REPO=labcast/labcast-server HARNESS_ASSIGNEE=fixture-assignee
+unset GH_TOKEN
 cat > "$work/bin/bash" << 'STUB'
 #!/bin/sh
 case "${STUB_DIR:+$1}" in
@@ -558,7 +560,7 @@ if [ "$probes" -gt 60 ]; then touch gave-up; echo 100; else cat free; fi
 STUB
 
 # Two ready cards of the Studio lane.
-card() { printf '{"content":{"number":%s,"body":""},"title":"card %s","task ID":"T%s","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":%s,"assignees":["joeldsouzax"]}' "$1" "$1" "$1" "$1"; }
+card() { printf '{"content":{"number":%s,"body":""},"title":"card %s","task ID":"T%s","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":%s,"assignees":["fixture-assignee"]}' "$1" "$1" "$1" "$1"; }
 printf '{"items":[%s,%s]}' "$(card 1)" "$(card 2)" > "$work/items.json"
 
 # Runs one case in a fresh directory. Arguments: name, wanted exit code, the
@@ -982,12 +984,12 @@ expect "$name" 'unknown lane mobile'
 name="the status names each card outside the run of the lane that blocks a card"
 dir=$work/status; mkdir -p "$dir"; cd "$dir"
 waiting=$(card 3 | sed 's|"body":""|"body":"## Dependencies\\n\\n- [O9](https://github.com/labcast/labcast-server/issues/9)\\n- [O11](https://github.com/labcast/labcast-server/issues/11)\\n- [X](https://github.com/labcast/labcast-server/issues/77)\\n"|')
-bare=$(ops_card 11 | sed 's/"kind":"Task",//; s/"assignees":\["joeldsouzax"\]/"assignees":[]/')
+bare=$(ops_card 11 | sed 's/"kind":"Task",//; s/"assignees":\["fixture-assignee"\]/"assignees":[]/')
 own=$(card 4 | sed 's|"body":""|"body":"## Dependencies\\n\\n- [T3](https://github.com/labcast/labcast-server/issues/3)\\n"|')
 printf '{"items":[%s,%s,%s,%s]}' "$waiting" "$(ops_card 9)" "$own" "$bare" > items.json
-jq -r --arg lane studio --arg mode status --arg skip "" -f "$backlog" items.json > out 2>&1 || fail "$name: the status did not run"
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode status --arg skip "" -f "$backlog" items.json > out 2>&1 || fail "$name: the status did not run"
 expect "$name" '^open 2, ready 0,'
-expect "$name" '^  #9 Task DevOps Phase 1 joeldsouzax blocks 1: card 9$'
+expect "$name" '^  #9 Task DevOps Phase 1 fixture-assignee blocks 1: card 9$'
 expect "$name" '^  #11 - DevOps Phase 1 nobody blocks 1: card 11$'
 expect "$name" '^  #77 not in the project blocks 1$'
 grep -q '^  #3 ' out && fail "$name: the lane names its own card as a card outside its run"
@@ -996,7 +998,7 @@ diff -u - out <<'EXPECTED' || fail "$name: legacy status changed"
 open 2, ready 0, waiting for Joel's answer 0
 ready now:
 cards outside the run of this lane that block open cards:
-  #9 Task DevOps Phase 1 joeldsouzax blocks 1: card 9
+  #9 Task DevOps Phase 1 fixture-assignee blocks 1: card 9
   #11 - DevOps Phase 1 nobody blocks 1: card 11
   #77 not in the project blocks 1
 EXPECTED
@@ -1009,13 +1011,13 @@ printf '{"items":[%s,%s,%s,%s]}' "$(card 10)" "$(ops_card 2)" "$(card 1)" "$(car
       | .items[1].content.body="## Dependencies\n/issues/10"
       | .items[2].content.body="## Dependencies\n/issues/1"
       | .items[2].assignees=[]' > items.json
-jq -r --arg lane studio --arg mode status --arg skip '' -f "$backlog" items.json > out 2>&1 || fail "$name: status failed"
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode status --arg skip '' -f "$backlog" items.json > out 2>&1 || fail "$name: status failed"
 diff -u - out <<'EXPECTED' || fail "$name: wrong loop cards or dependencies"
 open 2, ready 1, waiting for Joel's answer 0
 ready now:
   #20	T20	card 20
 cards outside the run of this lane that block open cards:
-  #2 Task DevOps Phase 1 joeldsouzax blocks 2: card 2
+  #2 Task DevOps Phase 1 fixture-assignee blocks 2: card 2
   #77 not in the project blocks 1
 cards of this lane in a dependency loop:
   #1 waits for #1
@@ -1039,7 +1041,7 @@ for scenario in next status unlabelled mixed; do
         | .items[0].content.body += "\nhttps://github.com/labcast/labcast-server/issues/11"' items.json > items.new
       mv items.new items.json ;;
   esac
-  jq -r --arg lane studio --arg mode "$mode" --arg skip '' -f "$backlog" items.json > out 2>&1 || fail "$name: selection failed"
+  jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode "$mode" --arg skip '' -f "$backlog" items.json > out 2>&1 || fail "$name: selection failed"
   case "$scenario" in
     next) [ "$(cat out)" = $'#3\tT3\tcard 3' ] || fail "$name: dependent not selected" ;;
     status)
@@ -1049,10 +1051,10 @@ for scenario in next status unlabelled mixed; do
     *) [ ! -s out ] || fail "$name: unlabelled dependency did not hold the card" ;;
   esac
   # The owed card stays open and selectable, with its own Joel hold intact.
-  jq -r --arg lane nix --arg mode joel --arg skip '' -f "$backlog" items.json > out
+  jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane nix --arg mode joel --arg skip '' -f "$backlog" items.json > out
   [ "$(cat out)" = 1 ] || fail "$name: the owed card lost its Joel hold"
   jq '.items[1].labels=["linux-owed"]' items.json > items.new; mv items.new items.json
-  jq -r --arg lane nix --arg mode next --arg skip '' -f "$backlog" items.json > out
+  jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane nix --arg mode next --arg skip '' -f "$backlog" items.json > out
   [ "$(cat out)" = $'#9\tT9\tcard 9' ] || fail "$name: the owed card is no longer selected"
 done
 
@@ -3770,7 +3772,7 @@ expect "$name" 'STEP_LEAD is not set'
 selection() { # branch, skip, owner, first ready, selected (0 means none)
   local branch=$1 skip=$2 owner=$3 first=$4 selected=$5 got_owner got_first picked
   case_number=$((case_number + 1))
-  jq -r --arg lane studio --arg mode next --arg skip "$skip" --arg branch "$branch" \
+  jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode next --arg skip "$skip" --arg branch "$branch" \
     -f "$backlog" initial.json > out 2>&1 || fail "$name: selection did not run"
   [ "$(wc -l < out)" -eq 1 ] || fail "$name: next returned more than one selection"
   IFS=$'\t' read -r got_owner got_first picked < out
@@ -3853,7 +3855,7 @@ for invalid in other-lane merged missing kind unassigned phase; do
     missing) filter='del(.items[2])' ;;
     kind) filter='(.items[2].kind)="Milestone"' ;;
     unassigned) filter='(.items[2].assignees)=[]' ;;
-    phase) filter='(.items[2].phase)="Phase 3"' ;;
+    phase) filter='(.items[2].phase)="Outside plan"' ;;
   esac
   jq "$filter" initial.json > initial.new; mv initial.new initial.json
   selection studio-369-2-transition '' 0 1 1
@@ -3886,12 +3888,12 @@ selection x/2-1 '' 2 1 1
 
 name="status output is identical with and without the branch argument"
 aside_fixture; case_number=$((case_number + 1))
-jq -r --arg lane studio --arg mode status --arg skip '' -f "$backlog" initial.json > out 2>&1 || fail "$name: status failed"
-jq -r --arg lane studio --arg mode status --arg skip '' --arg branch x/2 -f "$backlog" initial.json > with-branch 2>&1 || fail "$name: branch status failed"
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode status --arg skip '' -f "$backlog" initial.json > out 2>&1 || fail "$name: status failed"
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode status --arg skip '' --arg branch x/2 -f "$backlog" initial.json > with-branch 2>&1 || fail "$name: branch status failed"
 cmp out with-branch || fail "$name: status changed"
 name="next without the new argument preserves the existing card line"
 case_number=$((case_number + 1))
-jq -r --arg lane studio --arg mode next --arg skip '' -f "$backlog" initial.json > out 2>&1 || fail "$name: legacy next failed"
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode next --arg skip '' -f "$backlog" initial.json > out 2>&1 || fail "$name: legacy next failed"
 [ "$(cat out)" = $'#1\tT1\tcard 1' ] || fail "$name: legacy next changed"
 
 name="P3: another owner sets card 1 aside at its own end; 3 sessions and 11 sleeps in 130 minutes"
@@ -3983,6 +3985,7 @@ before 2 'jq '\''(.items[] | select(.content.number == 2) | .status)="Merged"'\'
 run_case "$name" 1 'open:later 0 r|merged pr 2|blocked done' RUN_ITEMS= RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y' \
   RUN_NOW="bash $work/now.sh" STUB_PROJECT=1 PATH="$work/sleep:$PATH"
 sessions "$name" 3; order 1 2 1
+[ "$(grep -c '^auth token --user fixture-assignee$' "$dir/gh.calls")" -eq 1 ] || fail "$name: auth did not use the fixture assignee"
 [ "$(grep -c '^api graphql --paginate ' "$dir/gh.calls")" -eq 4 ] || fail "$name: expected one board read for each of 4 selections"
 name="gate request and next session stay with open card 2 before ready card 1"
 supervisor_repo; git branch -m x/step-2-y
@@ -4218,16 +4221,16 @@ printf '{"items":[%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s]}' \
  "$(card 7)" "$(card 8)" "$(ops_card 9)" "$(card 10)" "$(card 11)" "$(card 12)" \
  | jq '(.items[] | select(.content.number == 2 or .content.number == 4 or .content.number == 5) | .labels)=["needs-joel"]
  | (.items[] | select(.content.number == 3 or .content.number == 4 or .content.number == 6) | .content.body)="## Dependencies\nhttps://github.com/labcast/labcast-server/issues/9"
- | .items[6].phase="Phase 3" | .items[7].assignees=[] | .items[9].status="Merged"
+ | .items[6].phase="Outside plan" | .items[7].assignees=[] | .items[9].status="Merged"
  | .items[10].kind="Idea" | .items[11].workstream="Server"
  | (.items[] | select(.content.number >= 7) | .labels)=["needs-joel"]' > initial.json
 case_number=$((case_number + 1))
-jq -r --arg lane studio --arg mode joel --arg skip '5,6' -f "$backlog" initial.json > out
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode joel --arg skip '5,6' -f "$backlog" initial.json > out
 [ "$(cat out)" = 2 ] || fail "$name: wrong Joel count"
-jq -r --arg lane studio --arg mode next --arg skip '5,6' -f "$backlog" initial.json > out
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode next --arg skip '5,6' -f "$backlog" initial.json > out
 [ "$(cat out)" = $'#1\tT1\tcard 1' ] || fail "$name: legacy next changed"
-jq -r --arg lane studio --arg mode status --arg skip '5,6' -f "$backlog" initial.json > out
-[ "$(cat out)" = "$(printf "open 6, ready 1, waiting for Joel's answer 3\nready now:\n  #1\tT1\tcard 1\ncards outside the run of this lane that block open cards:\n  #9 Task DevOps Phase 1 joeldsouzax blocks 3: card 9")" ] || fail "$name: legacy status changed"
+jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode status --arg skip '5,6' -f "$backlog" initial.json > out
+[ "$(cat out)" = "$(printf "open 6, ready 1, waiting for Joel's answer 3\nready now:\n  #1\tT1\tcard 1\ncards outside the run of this lane that block open cards:\n  #9 Task DevOps Phase 1 fixture-assignee blocks 3: card 9")" ] || fail "$name: legacy status changed"
 [ ! -s "$RUN_TEST_GH_SENTINEL" ] || fail "$name: default gh was reached"
 # Dependencies do not keep an idle run alive. Set-aside deadlines keep their
 # existing priority.
@@ -4252,7 +4255,7 @@ for reason in 'not in the project' 'that is not a Task' 'without an assignee' 'a
     'that is not a Task') change='.items[0].kind="Idea"' ;;
     'without an assignee') change='del(.items[0].assignees)' ;;
     'assigned to someone else') change='.items[0].assignees=["someone-else"]' ;;
-    'outside the selected phases') change='.items[0].phase="Phase 3"' ;;
+    'outside the selected phases') change='.items[0].phase="Outside plan"' ;;
   esac
   jq "$change" initial.json > initial.new; mv initial.new initial.json
   ITEMS="$dir/initial.json" run_case "$name" 0 '' RUN_ITEMS=items.json \
@@ -4261,14 +4264,14 @@ for reason in 'not in the project' 'that is not a Task' 'without an assignee' 'a
   [ "$(cat "$dir/notified")" = 'studio: ended: no ready card' ] || fail "$name: old no-ready notice changed"
   [ ! -e "$dir/sleeps" ] || fail "$name: an ineligible dependency kept polling"
   jq '(.items[] | select(.content.number == 2) | .labels)=["needs-joel"]' initial.json > labelled.json
-  jq -r --arg lane studio --arg mode joel --arg skip '' -f "$backlog" labelled.json > counts
+  jq -r --arg assignee "$HARNESS_ASSIGNEE" --arg lane studio --arg mode joel --arg skip '' -f "$backlog" labelled.json > counts
   [ "$(cat counts)" = 1 ] || fail "$name: missing dependency changed the Joel count"
 done
 
 name="two unmet dependencies without Joel end the idle run"
 aside_fixture
 printf '{"items":[%s,%s,%s]}' "$(ops_card 1)" "$(ops_card 2)" "$(card 3)" \
- | jq '.items[1].phase="Phase 3" | .items[2].content.body="## Dependencies\nhttps://github.com/labcast/labcast-server/issues/1\nhttps://github.com/labcast/labcast-server/issues/2"' > initial.json
+ | jq '.items[1].phase="Outside plan" | .items[2].content.body="## Dependencies\nhttps://github.com/labcast/labcast-server/issues/1\nhttps://github.com/labcast/labcast-server/issues/2"' > initial.json
 ITEMS="$dir/initial.json" run_case "$name" 0 '' RUN_ITEMS=items.json DAY_END=12000 RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
 sessions "$name" 0
 [ "$(cat "$dir/notified")" = 'studio: ended: no ready card' ] || fail "$name: dependency-only cards kept the run alive"
