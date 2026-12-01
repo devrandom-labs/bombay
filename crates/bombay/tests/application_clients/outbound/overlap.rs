@@ -19,6 +19,7 @@ use bombay::remote::{
 use bombay::{
     ActorFailureAssessment, Application, ApplicationScope, MailAddr, RetirementAssessment,
 };
+use futures_util::FutureExt;
 use futures_util::future::Either;
 use proptest::arbitrary::any;
 use proptest::strategy::Strategy;
@@ -345,6 +346,7 @@ async fn increments(deliveries: &[Delivery]) {
     reason = "keep the complete test scenario and its assertions together"
 )]
 async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) {
+    let started = Instant::now();
     println!("Client input: {deliveries:?}");
     if let Some(replies) = lost_replies {
         println!("Client test publication controls: {replies:?}");
@@ -918,10 +920,21 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         println!("Client await Read terminal: {deliveries:?}");
         let read_tail = reader.receive().await;
         let receiver_shutdown = receiver_lifecycle.shutdown();
-        println!("Client await receiver retirement: {deliveries:?}");
+        println!(
+            "Client await receiver retirement: {deliveries:?}; shutdown={receiver_shutdown:?}; elapsed={:?}",
+            started.elapsed()
+        );
         let receiver_report = receiver_lifecycle.retirement().await;
+        println!(
+            "Client observed receiver retirement: {deliveries:?}; report={receiver_report:?}; elapsed={:?}",
+            started.elapsed()
+        );
         let finished = finished.send(());
         let caller_shutdown = application.shutdown();
+        println!(
+            "Client requested caller shutdown: {deliveries:?}; shutdown={caller_shutdown:?}; elapsed={:?}",
+            started.elapsed()
+        );
         (
             first,
             held,
@@ -942,7 +955,20 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             lost_publications,
         )
     });
-    let incoming = receiver.run_with(|_| receiver_finished);
+    let incoming = receiver.run_with(|_| receiver_finished).inspect(|result| {
+        println!(
+            "Receiver Node returned: {deliveries:?}; result={:?}; elapsed={:?}",
+            result.as_ref().map(|_| ()),
+            started.elapsed()
+        );
+    });
+    let outgoing = outgoing.inspect(|result| {
+        println!(
+            "Caller Node returned: {deliveries:?}; result={:?}; elapsed={:?}",
+            result.as_ref().map(|_| ()),
+            started.elapsed()
+        );
+    });
     println!("Client await Node runs: {deliveries:?}");
     let (incoming, outgoing) = tokio::join!(incoming, outgoing);
     println!("Client Node runs returned: {deliveries:?}");
