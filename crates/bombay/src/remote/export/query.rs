@@ -457,10 +457,10 @@ where
             // if any private producer still owns its original facts.
             match original.try_into_parts() {
                 Err(original) => self.entries.borrow_mut()[row] = Some(original),
-                Ok(original) => {
+                Ok(parts) => {
                     // No entries/custody loan survives here. The slot is vacant
                     // before user Drop; only serving's caught poll calls this.
-                    drop(original);
+                    drop(parts);
                 }
             }
         }

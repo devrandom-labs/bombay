@@ -11,7 +11,10 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::composition::{StashRoute, StashStatus, UnlimitedStash};
 use bombay::prelude::{Application, MailAddr};
-use bombay::remote::{Attempt, Export, ExportLimits, RefusalRetention, reply, verify};
+use bombay::remote::{
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
+    reply, verify,
+};
 use core::future::{Future, poll_fn};
 use core::ops::AsyncFn;
 use core::pin::pin;
@@ -420,19 +423,22 @@ async fn stashed_ledger_reads<Receipt>(
     let allocations = allocations.borrow();
     let receipts = receipts.borrow();
     assert_eq!((allocations.len(), receipts.len()), (3, 3));
-    assert!(rows[0].0.is_some() && rows[1].0.is_some());
-    assert_ne!(rows[0].0, rows[1].0);
-    assert_eq!(rows[1].0, rows[2].0);
+    assert!(rows[0].key.is_some() && rows[1].key.is_some());
+    assert_ne!(rows[0].key, rows[1].key);
+    assert_eq!(rows[1].key, rows[2].key);
     let expected = [
         (&requests[0], &claims[0]),
         (&requests[1], &claims[1]),
         (&requests[1], &claims[1]),
     ];
     for (index, (row, (request, claims))) in rows.iter().zip(expected).enumerate() {
-        assert_eq!(row.1.0.as_ref(), request.protected.as_ref());
-        assert_eq!(row.1.1.as_ref(), request.proof.as_ref());
-        assert_eq!((row.1.0.as_ptr(), row.1.1.as_ptr()), allocations[index]);
-        let receipt = row.2.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(row.received.protected.as_ref(), request.protected.as_ref());
+        assert_eq!(row.received.proof.as_ref(), request.proof.as_ref());
+        assert_eq!(
+            (row.received.protected.as_ptr(), row.received.proof.as_ptr()),
+            allocations[index]
+        );
+        let receipt = row.verified.as_ref().unwrap().as_ref().unwrap();
         let scope = projection(receipt);
         assert_eq!(scope.bombay, *claims);
         assert_eq!(
@@ -450,13 +456,34 @@ async fn stashed_ledger_reads<Receipt>(
         if let Some(proof) = proof(receipt) {
             assert_eq!(proof, [7, 11]);
         }
-        assert!(row.3.is_none());
-        assert!(matches!(row.8, (None, None, None)));
-        assert!(matches!(row.9, (None, None, None, None, None, None)));
+        assert!(row.decoded.is_none());
+        assert!(matches!(
+            row.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ));
+        assert!(matches!(
+            row.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
     }
     let mut recipients = Vec::new();
     for row in &rows[..2] {
-        let (constructor, client, admission, _, tail) = row.4.as_ref().unwrap();
+        let (constructor, client, admission, _, tail) = row.native.as_ref().unwrap();
         assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
         let Attempt::Returned(Ok(client)) = client else {
             panic!("the original native client remains");
@@ -468,7 +495,7 @@ async fn stashed_ledger_reads<Receipt>(
     assert_ne!(recipients[0], origin.address());
     assert_ne!(recipients[1], origin.address());
     let received_a = rows[0]
-        .4
+        .native
         .as_ref()
         .unwrap()
         .3
@@ -480,10 +507,13 @@ async fn stashed_ledger_reads<Receipt>(
         (received_a.from, received_a.message.as_slice()),
         (origin.address(), &[sender_origin][..])
     );
-    assert!(matches!(rows[0].4.as_ref().unwrap().4.as_slice(), [None]));
-    assert!(matches!(rows[1].4.as_ref().unwrap().3, Some(None)));
-    assert_eq!(rows[1].4.as_ref().unwrap().4.as_slice(), []);
-    assert!(rows[2].4.is_none() && rows[2].5.is_none() && rows[2].6.is_none());
+    assert!(matches!(
+        rows[0].native.as_ref().unwrap().4.as_slice(),
+        [None]
+    ));
+    assert!(matches!(rows[1].native.as_ref().unwrap().3, Some(None)));
+    assert_eq!(rows[1].native.as_ref().unwrap().4.as_slice(), []);
+    assert!(rows[2].native.is_none() && rows[2].encoding.is_none() && rows[2].protection.is_none());
     assert_eq!(
         (decoded.get(), constructed.get(), protected.get()),
         (2, 2, 1)
@@ -491,11 +521,14 @@ async fn stashed_ledger_reads<Receipt>(
     let encoded = encoded.borrow();
     let expected = [(origin.address(), vec![sender_origin])];
     assert_eq!(encoded.as_slice(), expected);
-    assert!(matches!(rows[0].5, Some(Ok(_))) && matches!(rows[0].6, Some(Ok(_))));
-    assert_eq!(rows[0].7.len(), 1);
-    assert!(rows[0].7.iter().all(Result::is_ok));
+    assert!(matches!(rows[0].encoding, Some(Ok(_))) && matches!(rows[0].protection, Some(Ok(_))));
+    assert_eq!(rows[0].publications.len(), 1);
+    assert!(rows[0].publications.iter().all(Result::is_ok));
     assert!(
-        rows[1].5.is_none() && rows[1].6.is_none() && rows[1].7.is_empty() && rows[2].7.is_empty()
+        rows[1].encoding.is_none()
+            && rows[1].protection.is_none()
+            && rows[1].publications.is_empty()
+            && rows[2].publications.is_empty()
     );
     assert_completed((origin, native), None);
 }

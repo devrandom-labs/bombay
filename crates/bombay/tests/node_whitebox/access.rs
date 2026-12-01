@@ -10,8 +10,8 @@ use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
-    Attempt, CredentialSource, Export, ExportLimits, Metadata, NetworkLayout, RefusalRetention,
-    reply,
+    Attempt, CredentialSource, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
+    ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
 use serde::{Deserialize, Serialize};
@@ -540,22 +540,22 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 (Permission::Allow, grant) => {
                     let [row] = <[_; 1]>::try_from(rows)
                         .unwrap_or_else(|_| panic!("one actual protected Query is retained"));
-                    let (
+                    let RequestParts {
                         key,
-                        raw,
-                        verified_receipt,
-                        decoded_input,
-                        native_reply,
+                        received: raw,
+                        verified: verified_receipt,
+                        decoded: decoded_input,
+                        native: native_reply,
                         encoding,
                         protection,
                         publications,
                         refusals,
                         panics,
-                    ) = row.try_into_parts().unwrap_or_else(|_| {
+                    } = row.try_into_parts().unwrap_or_else(|_| {
                         panic!("the actual request releases all producer loans")
                     });
-                    assert_eq!(raw.0, original.protected);
-                    assert_eq!(raw.1, original.proof);
+                    assert_eq!(raw.protected, original.protected);
+                    assert_eq!(raw.proof, original.proof);
                     let receipt = verified_receipt
                         .expect("actual provider returned")
                         .expect("the original protected pair verifies");
@@ -568,12 +568,26 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                     assert_eq!(recorded::identity(&receipt).0, &BINDING);
                     assert!(
                         decoded_input.is_none()
-                            && matches!(panics, (None, None, None, None, None, None))
+                            && matches!(
+                                panics,
+                                ExportPanics {
+                                    verification: ProducerPanics {
+                                        factory: None,
+                                        poll: None,
+                                        disposal: None,
+                                    },
+                                    protection: ProducerPanics {
+                                        factory: None,
+                                        poll: None,
+                                        disposal: None,
+                                    },
+                                }
+                            )
                     );
-                    assert!(refusals.1.is_none() && refusals.2.is_none());
+                    assert!(refusals.reply.is_none() && refusals.export.is_none());
                     if grant.is_none() {
                         assert!(matches!(
-                            refusals.0,
+                            refusals.request,
                             Some(LocalAuthorityRefusal::GrantRemoved)
                         ));
                         assert!(
@@ -595,7 +609,7 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                             (1, 1, 0, 0, 0, 0)
                         );
                     } else {
-                        assert!(refusals.0.is_none() && key.is_some());
+                        assert!(refusals.request.is_none() && key.is_some());
                         let (constructor, allocated, admission, processed, tail) =
                             native_reply.expect("the native increment custody is retained");
                         assert!(

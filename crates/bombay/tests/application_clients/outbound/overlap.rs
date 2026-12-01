@@ -14,7 +14,8 @@ use bombay::behavior::{Step, User};
 use bombay::composition::MessageAdapter;
 use bombay::prelude::Activate;
 use bombay::remote::{
-    Attempt, Client, ClientLimits, Export, ExportLimits, Metadata, RefusalRetention, reply,
+    Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationScope, MailAddr, RetirementAssessment,
@@ -1121,13 +1122,13 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         })
         .collect::<Vec<_>>();
     assert_eq!(rows.len(), query_count);
-    assert_eq!(rows[0].0, rows[repeat_row].0);
+    assert_eq!(rows[0].key, rows[repeat_row].key);
     for (index, row) in rows.iter().enumerate() {
-        assert!(row.0.is_some());
+        assert!(row.key.is_some());
         if index != repeat_row {
             for (previous, original) in rows[..index].iter().enumerate() {
                 if previous != repeat_row {
-                    assert_ne!(row.0, original.0);
+                    assert_ne!(row.key, original.key);
                 }
             }
         }
@@ -1159,10 +1160,10 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     let mut produced = Vec::new();
     let mut reply_addresses = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
-        let (
+        let RequestParts {
             key,
-            raw,
-            receipt,
+            received: raw,
+            verified: receipt,
             decoded,
             native,
             encoding,
@@ -1170,7 +1171,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             publications,
             refusals,
             panics,
-        ) = row;
+        } = row;
         let receipt = receipt
             .expect("actual verification remains")
             .unwrap_or_else(|_| panic!("finite exact provider accepts"));
@@ -1180,7 +1181,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             .iter()
             .find(|claim| claim.request_sequence == sequence)
             .expect("the actual request retains its configured identity");
-        let declared: ReadRequest<Operation> = serde_json::from_slice(&raw.0).unwrap();
+        let declared: ReadRequest<Operation> = serde_json::from_slice(&raw.protected).unwrap();
         assert_eq!(actual.bombay, *expected);
         assert_eq!(actual.kind, Purpose::Request);
         assert_eq!(actual.operation, Operation::Increment);
@@ -1188,20 +1189,41 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         assert_eq!(declared.bombay, *expected);
         assert_eq!(declared.kind, Purpose::Request);
         assert_eq!(declared.operation, Operation::Increment);
-        assert_eq!(raw.1.as_ref(), [7, 11]);
+        assert_eq!(raw.proof.as_ref(), [7, 11]);
         assert_eq!(
             (
                 sequence,
-                raw.0.as_ptr(),
-                raw.1.as_ptr(),
+                raw.protected.as_ptr(),
+                raw.proof.as_ptr(),
                 actual.bombay.caller.as_ptr(),
                 actual.bombay.runtime_generation.as_ptr()
             ),
             request_origins[index]
         );
         assert!(key.is_some() && decoded.is_none());
-        assert!(matches!(refusals, (None, None, None)));
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(matches!(
+            refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ));
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         if loses_reply(sequence) {
             assert_eq!(publications.len(), 0);
         } else {
@@ -1471,7 +1493,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             protected[index]
         );
         assert_eq!(proof.as_ref(), [7, 11]);
-        assert_eq!(*bytes, incoming_originals[index].0);
-        assert_eq!(*proof, incoming_originals[index].1);
+        assert_eq!(*bytes, incoming_originals[index].protected);
+        assert_eq!(*proof, incoming_originals[index].proof);
     }
 }

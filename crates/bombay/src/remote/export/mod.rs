@@ -11,7 +11,9 @@ use behavior::{EstablishedRecipient, Protocol};
 use core::fmt;
 use core::marker::PhantomData;
 pub use declaration::{Reply, Stop, Submission, reply, stop, submission};
-pub use request::ExportRequest;
+pub use request::{
+    ExportPanics, ExportRefusals, ExportRequest, ProducerPanics, ReceivedPair, RequestParts,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::TryReserveError;
 use std::error::Error;

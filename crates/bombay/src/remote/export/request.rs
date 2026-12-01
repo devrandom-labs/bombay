@@ -4,11 +4,167 @@ use behavior::Protocol;
 use std::any::Any;
 use std::cell::RefCell;
 use std::error::Error;
+use std::fmt;
 use std::rc::Rc;
 use tokio::sync::OwnedSemaphorePermit;
 use zenoh::query::Query;
 
 type Panic = Box<dyn Any + Send>;
+
+/// Original payload and proof attachment as received by the adapter.
+///
+/// Debug output omits both buffers.
+#[derive(PartialEq, Eq)]
+pub struct ReceivedPair {
+    /// Payload bytes, with an empty slice when the payload was absent.
+    pub protected: Box<[u8]>,
+    /// Proof bytes, with an empty slice when the attachment was absent.
+    pub proof: Box<[u8]>,
+}
+
+impl fmt::Debug for ReceivedPair {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReceivedPair")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Refusals retained independently from the request, reply, and export paths.
+pub struct ExportRefusals<RequestError, ReplyError> {
+    /// Refusal reported by the request path, if retained.
+    pub request: Option<RequestError>,
+    /// Refusal reported by the reply path, if retained.
+    pub reply: Option<ReplyError>,
+    /// Refusal reported by the export adapter, if retained.
+    pub export: Option<ExportError>,
+}
+
+/// Original panic payloads retained independently from one producer.
+pub struct ProducerPanics {
+    /// Panic while constructing the producer future, if retained.
+    pub factory: Option<Panic>,
+    /// Panic while polling the producer future, if retained.
+    pub poll: Option<Panic>,
+    /// Panic while dropping the producer future, if retained.
+    pub disposal: Option<Panic>,
+}
+
+/// Panic payloads from the verification and protection producers.
+pub struct ExportPanics {
+    /// Panic payloads from the request verification producer.
+    pub verification: ProducerPanics,
+    /// Panic payloads from the reply protection producer.
+    pub protection: ProducerPanics,
+}
+
+/// Owned values retained for a remote export request.
+///
+/// Debug output omits retained values.
+pub struct RequestParts<
+    Target: Protocol<Addr = MailAddr>,
+    Receipt,
+    Input,
+    Native,
+    VerificationError,
+    DecodingError,
+    EncodingError,
+    ProtectionError,
+    RequestError,
+    ReplyError,
+> {
+    /// Assigned request identity, if available.
+    pub key: Option<RequestKey<Target>>,
+    /// Original payload and proof as received.
+    pub received: ReceivedPair,
+    /// Verification outcome still held by the request, if any.
+    pub verified: Option<Result<Receipt, VerificationError>>,
+    /// Decoding outcome still held by the request. A successful input can move into native selection.
+    pub decoded: Option<Result<Input, DecodingError>>,
+    /// Native operation value still held by the request, if any.
+    pub native: Option<Native>,
+    /// Reply encoding outcome still held by the request, if any.
+    pub encoding: Option<Result<Box<[u8]>, EncodingError>>,
+    /// Reply protection outcome still held by the request, if any.
+    pub protection: Option<Result<Box<[u8]>, ProtectionError>>,
+    /// Recorded publication outcomes in their original order.
+    pub publications: Vec<Result<(), Box<dyn Error + Send + Sync>>>,
+    /// Refusals retained by each path.
+    pub refusals: ExportRefusals<RequestError, ReplyError>,
+    /// Panic payloads retained by each producer.
+    pub panics: ExportPanics,
+}
+
+impl<
+    Target: Protocol<Addr = MailAddr>,
+    Receipt,
+    Input,
+    Native,
+    VerificationError,
+    DecodingError,
+    EncodingError,
+    ProtectionError,
+    RequestError,
+    ReplyError,
+> fmt::Debug
+    for RequestParts<
+        Target,
+        Receipt,
+        Input,
+        Native,
+        VerificationError,
+        DecodingError,
+        EncodingError,
+        ProtectionError,
+        RequestError,
+        ReplyError,
+    >
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RequestParts")
+            .finish_non_exhaustive()
+    }
+}
+
+type RequestExtraction<
+    Target,
+    Receipt,
+    Input,
+    Native,
+    VerificationError,
+    DecodingError,
+    EncodingError,
+    ProtectionError,
+    RequestError,
+    ReplyError,
+> = Result<
+    RequestParts<
+        Target,
+        Receipt,
+        Input,
+        Native,
+        VerificationError,
+        DecodingError,
+        EncodingError,
+        ProtectionError,
+        RequestError,
+        ReplyError,
+    >,
+    ExportRequest<
+        Target,
+        Receipt,
+        Input,
+        Native,
+        VerificationError,
+        DecodingError,
+        EncodingError,
+        ProtectionError,
+        RequestError,
+        ReplyError,
+    >,
+>;
+
 pub(super) enum Identity<Target: Protocol<Addr = MailAddr>> {
     Unassigned,
     Canonical(RequestKey<Target>),
@@ -144,37 +300,19 @@ impl<
     ///
     /// # Errors
     /// Returns the same request while a private producer still owns a custody lease.
-    #[expect(
-        clippy::type_complexity,
-        reason = "consuming extraction retains every original typed value and cause without an aggregate wrapper"
-    )]
     pub fn try_into_parts(
         self,
-    ) -> Result<
-        (
-            Option<RequestKey<Target>>,
-            (Box<[u8]>, Box<[u8]>),
-            Option<Result<Receipt, VerificationError>>,
-            Option<Result<Input, DecodingError>>,
-            Option<Native>,
-            Option<Result<Box<[u8]>, EncodingError>>,
-            Option<Result<Box<[u8]>, ProtectionError>>,
-            Vec<Result<(), Box<dyn Error + Send + Sync>>>,
-            (
-                Option<RequestError>,
-                Option<ReplyError>,
-                Option<ExportError>,
-            ),
-            (
-                Option<Panic>,
-                Option<Panic>,
-                Option<Panic>,
-                Option<Panic>,
-                Option<Panic>,
-                Option<Panic>,
-            ),
-        ),
-        Self,
+    ) -> RequestExtraction<
+        Target,
+        Receipt,
+        Input,
+        Native,
+        VerificationError,
+        DecodingError,
+        EncodingError,
+        ProtectionError,
+        RequestError,
+        ReplyError,
     > {
         let custody = match Rc::try_unwrap(self.custody) {
             Ok(custody) => custody,
@@ -185,29 +323,34 @@ impl<
             Identity::Unassigned => None,
             Identity::Canonical(key) | Identity::Duplicate(key) => Some(key),
         };
-        Ok((
+        let (protected, proof) = custody.original;
+        Ok(RequestParts {
             key,
-            custody.original,
-            custody.verified.into_inner(),
-            custody.decoded.into_inner(),
-            custody.native.into_inner(),
-            custody.encoding.into_inner(),
-            custody.protection.into_inner(),
-            custody.publications.into_inner(),
-            (
-                custody.request_refusal.into_inner(),
-                custody.reply_refusal.into_inner(),
-                custody.refusal.into_inner(),
-            ),
-            (
-                custody.verification_factory.into_inner(),
-                custody.verification_poll.into_inner(),
-                custody.verification_disposal.into_inner(),
-                custody.protection_factory.into_inner(),
-                custody.protection_poll.into_inner(),
-                custody.protection_disposal.into_inner(),
-            ),
-        ))
+            received: ReceivedPair { protected, proof },
+            verified: custody.verified.into_inner(),
+            decoded: custody.decoded.into_inner(),
+            native: custody.native.into_inner(),
+            encoding: custody.encoding.into_inner(),
+            protection: custody.protection.into_inner(),
+            publications: custody.publications.into_inner(),
+            refusals: ExportRefusals {
+                request: custody.request_refusal.into_inner(),
+                reply: custody.reply_refusal.into_inner(),
+                export: custody.refusal.into_inner(),
+            },
+            panics: ExportPanics {
+                verification: ProducerPanics {
+                    factory: custody.verification_factory.into_inner(),
+                    poll: custody.verification_poll.into_inner(),
+                    disposal: custody.verification_disposal.into_inner(),
+                },
+                protection: ProducerPanics {
+                    factory: custody.protection_factory.into_inner(),
+                    poll: custody.protection_poll.into_inner(),
+                    disposal: custody.protection_disposal.into_inner(),
+                },
+            },
+        })
     }
 }
 

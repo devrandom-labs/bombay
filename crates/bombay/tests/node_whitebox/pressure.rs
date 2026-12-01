@@ -8,7 +8,8 @@ use super::{LedgerCommand, MailLedger, Receipts};
 use crate::RetirementOutcome;
 use crate::application::{Application, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, Metadata, RefusalRetention, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
@@ -489,21 +490,24 @@ async fn verifier_capacity() {
                 .map(|sample| sample.payload().to_bytes().into_owned())
         })
         .collect::<Vec<_>>();
-    let admissions = rows
-        .iter()
-        .map(|row| {
-            let admitted =
-                row.4
-                    .as_ref()
-                    .and_then(|(_, sender, admission)| match (sender, admission) {
+    let admissions =
+        rows.iter()
+            .map(|row| {
+                let admitted = row.native.as_ref().and_then(|(_, sender, admission)| {
+                    match (sender, admission) {
                         (Attempt::Returned(Ok(sender)), Attempt::Returned(Ok(()))) => {
                             Some(sender.address())
                         }
                         _ => None,
-                    });
-            (row.1.0.as_ref(), row.1.1.as_ref(), admitted)
-        })
-        .collect::<Vec<_>>();
+                    }
+                });
+                (
+                    row.received.protected.as_ref(),
+                    row.received.proof.as_ref(),
+                    admitted,
+                )
+            })
+            .collect::<Vec<_>>();
     let final_origins = custody
         .behavior
         .entries
@@ -624,15 +628,49 @@ async fn verifier_capacity() {
     assert!(permitted_end.is_err());
     let [request] = <[_; 1]>::try_from(rows)
         .unwrap_or_else(|_| panic!("only the keyed admitted request remains retained"));
-    let (key, raw, verification, input, native, encoded, protected, published, refusals, panics) =
-        request;
+    let RequestParts {
+        key,
+        received: raw,
+        verified: verification,
+        decoded: input,
+        native,
+        encoding: encoded,
+        protection: protected,
+        publications: published,
+        refusals,
+        panics,
+    } = request;
     assert!(key.is_some());
-    assert_eq!(raw.0, originals[3].protected);
-    assert_eq!(raw.1, originals[3].proof);
+    assert_eq!(raw.protected, originals[3].protected);
+    assert_eq!(raw.proof, originals[3].proof);
     let receipt = verification.expect("the actual provider returned").unwrap();
     assert_eq!(recorded::projection(&receipt).bombay, expected.bombay);
-    assert!(input.is_none() && matches!(refusals, (None, None, None)));
-    assert!(matches!(panics, (None, None, None, None, None, None)));
+    assert!(
+        input.is_none()
+            && matches!(
+                refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            )
+    );
+    assert!(matches!(
+        panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     let (unsent, sender, admission) = native.expect("the one actual Append was attempted");
     assert!(unsent.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
     let Attempt::Returned(Ok(sender)) = sender else {
@@ -987,25 +1025,44 @@ async fn append_after_full(next_permission: Permission) {
     };
     let [request] = <[_; 1]>::try_from(rows)
         .unwrap_or_else(|_| panic!("exactly one original request is retained"));
-    let (
-        _,
-        original,
+    let RequestParts {
+        received: original,
         verified,
         decoded,
         native,
-        encoded,
-        protected,
-        published,
-        (refused, reply_refusal, refusal),
+        encoding: encoded,
+        protection: protected,
+        publications: published,
+        refusals:
+            ExportRefusals {
+                request: refused,
+                reply: reply_refusal,
+                export: refusal,
+            },
         panics,
-    ) = request
+        ..
+    } = request
         .try_into_parts()
         .unwrap_or_else(|_| panic!("joined execution released every producer loan"));
     let receipt = verified.expect("verification attempted").unwrap();
-    assert_eq!(original.0, requests.borrow()[0].protected);
-    assert_eq!(original.1, requests.borrow()[0].proof);
+    assert_eq!(original.protected, requests.borrow()[0].protected);
+    assert_eq!(original.proof, requests.borrow()[0].proof);
     assert!(decoded.is_none() && reply_refusal.is_none() && refusal.is_none());
-    assert!(matches!(panics, (None, None, None, None, None, None)));
+    assert!(matches!(
+        panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     let (unsent, sender, attempt) = native.expect("the actual Append was selected");
     assert!(unsent.is_none());
     let Attempt::Returned(Ok(sender)) = sender else {

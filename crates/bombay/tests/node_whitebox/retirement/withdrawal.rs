@@ -10,7 +10,10 @@ use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
 use crate::actors::ActorExt;
 use crate::application::ApplicationScope;
 use crate::behavior::{EstablishedRecipient, Never, User};
-use crate::remote::{Attempt, Export, ExportLimits, RefusalRetention, reply};
+use crate::remote::{
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
+    reply,
+};
 use crate::{
     ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
     RetirementOutcome,
@@ -375,46 +378,74 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         assert_eq!(sibling_requests.len(), 1);
         let first = first_requests.into_iter().next().unwrap().try_into_parts()
             .unwrap_or_else(|_| panic!("cancelled producer loans ended before original extraction"));
-        assert!(first.0.is_some());
-        assert_eq!((first.1.0.as_ref(), first.1.1.as_ref()), (requests[0].0.as_slice(), requests[0].1.as_slice()));
-        let receipt = first.2.as_ref().unwrap().as_ref().unwrap();
+        assert!(first.key.is_some());
+        assert_eq!((first.received.protected.as_ref(), first.received.proof.as_ref()), (requests[0].0.as_slice(), requests[0].1.as_slice()));
+        let receipt = first.verified.as_ref().unwrap().as_ref().unwrap();
         let expected: ReadRequest<Command> = serde_json::from_slice(&requests[0].0).unwrap();
         assert_eq!(&recorded::projection(receipt).bombay, &expected.bombay);
         assert_eq!(recorded::identity(receipt).0, &binding);
         assert_eq!(recorded::projection(receipt).bombay.actor_generation, first_value.from.0);
-        assert!(first.3.is_none());
-        let (construction, client, admission, processed, tail) = first.4.unwrap();
+        assert!(first.decoded.is_none());
+        let (construction, client, admission, processed, tail) = first.native.unwrap();
         assert!(construction.is_none() && matches!(&client, Attempt::Returned(Ok(_))));
         assert!(matches!(&admission, Attempt::Returned(Ok(()))));
         assert_eq!(processed, Some(Some(User::new(first_value.from, CounterIncremented { request_sequence: 421 }))));
         assert_eq!(tail, [None]);
-        let first_encoding = first.5.unwrap().unwrap();
+        let first_encoding = first.encoding.unwrap().unwrap();
         assert_eq!(first_encoding.as_ref(), 421_u64.to_be_bytes());
-        assert!(first.6.is_none() && first.7.is_empty());
-        assert!(matches!(&first.8, (None, None, None)));
-        assert!(matches!(&first.9, (None, None, None, None, None, None)));
+        assert!(first.protection.is_none() && first.publications.is_empty());
+        assert!(matches!(&first.refusals, ExportRefusals { request: None, reply: None, export: None }));
+        assert!(matches!(
+            &first.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None,
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None,
+                },
+            }
+        ));
         let sibling = sibling_requests.into_iter().next().unwrap().try_into_parts()
             .unwrap_or_else(|_| panic!("the completed sibling producer releases original custody"));
-        assert!(sibling.0.is_some() && sibling.2.as_ref().is_some_and(Result::is_ok));
-        let receipt = sibling.2.as_ref().unwrap().as_ref().unwrap();
+        assert!(sibling.key.is_some() && sibling.verified.as_ref().is_some_and(Result::is_ok));
+        let receipt = sibling.verified.as_ref().unwrap().as_ref().unwrap();
         let expected: ReadRequest<Command> = serde_json::from_slice(&requests[1].0).unwrap();
         assert_eq!(&recorded::projection(receipt).bombay, &expected.bombay);
         assert_eq!(recorded::identity(receipt).0, &binding);
-        assert_eq!((sibling.1.0.as_ref(), sibling.1.1.as_ref()), (requests[1].0.as_slice(), requests[1].1.as_slice()));
-        assert!(sibling.3.is_none());
-        let (construction, client, admission, processed, tail) = sibling.4.unwrap();
+        assert_eq!((sibling.received.protected.as_ref(), sibling.received.proof.as_ref()), (requests[1].0.as_slice(), requests[1].1.as_slice()));
+        assert!(sibling.decoded.is_none());
+        let (construction, client, admission, processed, tail) = sibling.native.unwrap();
         assert!(construction.is_none() && matches!(&client, Attempt::Returned(Ok(_))));
         assert!(matches!(&admission, Attempt::Returned(Ok(()))));
         assert_eq!(processed, Some(Some(User::new(sibling_value.from, CounterIncremented { request_sequence: 431 }))));
         assert_eq!(tail, [None]);
-        let sibling_encoding = sibling.5.unwrap().unwrap();
-        let sibling_protection = sibling.6.unwrap().unwrap();
+        let sibling_encoding = sibling.encoding.unwrap().unwrap();
+        let sibling_protection = sibling.protection.unwrap().unwrap();
         assert_eq!(sibling_encoding.as_ref(), 431_u64.to_be_bytes());
         assert_eq!(sibling_protection.as_ref(), [89]);
-        assert_eq!(sibling.7.len(), 1);
-        assert!(sibling.7.iter().all(Result::is_ok));
-        assert!(matches!(&sibling.8, (None, None, None)));
-        assert!(matches!(&sibling.9, (None, None, None, None, None, None)));
+        assert_eq!(sibling.publications.len(), 1);
+        assert!(sibling.publications.iter().all(Result::is_ok));
+        assert!(matches!(&sibling.refusals, ExportRefusals { request: None, reply: None, export: None }));
+        assert!(matches!(
+            &sibling.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None,
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None,
+                },
+            }
+        ));
         // This scope cannot inspect request.completed or callback permits; no such baseline is claimed.
     })).await.expect("watchdog only; native replies, local actor effects and acquired cleanup prove the law");
 }

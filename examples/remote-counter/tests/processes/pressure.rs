@@ -12,8 +12,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::*;
 use bombay::remote::{
-    Attempt, Client, ClientError, ClientLimits, Export, ExportLimits, RefusalRetention, json,
-    reply, stop,
+    Attempt, Client, ClientError, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals,
+    ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
 use bombay::{
     ActorFailureAssessment, ApplicationScope, MailboxCapacity, RetirementAssessment, TrySendError,
@@ -445,20 +445,22 @@ async fn held_receiver() {
     assert_eq!(rows.len(), 2);
     let mut operations = Vec::new();
     for row in rows {
-        let (
+        let parts = row
+            .try_into_parts()
+            .unwrap_or_else(|_| panic!("both original request rows surrender joined custody"));
+        assert_eq!(format!("{parts:?}"), "RequestParts { .. }");
+        let RequestParts {
             key,
-            raw,
+            received: raw,
             verified,
             decoded,
-            native_reply,
+            native: native_reply,
             encoding,
             protection,
             publications,
             refusals,
             panics,
-        ) = row
-            .try_into_parts()
-            .unwrap_or_else(|_| panic!("both original request rows surrender joined custody"));
+        } = parts;
         let verified = verified
             .expect("actual request verification returned")
             .unwrap_or_else(|_| panic!("the exact configured pair verifies"));
@@ -482,12 +484,39 @@ async fn held_receiver() {
             .protect(Purpose::Reply, &encoding)
             .unwrap_or_else(|_| panic!("the actual full reply pair matches"));
         assert!(key.is_some() && decoded.is_none());
-        assert_eq!(raw, (expected_request, expected_proof));
+        assert_eq!(
+            raw,
+            ReceivedPair {
+                protected: expected_request,
+                proof: expected_proof
+            }
+        );
         assert_eq!(verified.metadata(), grant);
         assert_eq!(protection.as_ref(), expected_reply_proof.as_ref());
         assert!(matches!(publications.as_slice(), [Ok(())]));
-        assert!(matches!(refusals, (None, None, None)));
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(matches!(
+            refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ));
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         match native_reply.expect("the complete actual native reply lane") {
             Either::Left((constructor, client, admission, received, tail)) => {
                 let received = received
@@ -1485,9 +1514,9 @@ async fn mailbox_receiver() {
         .as_ref()
         .expect("the exact finite deployment remains");
     let mut operations = Vec::new();
-    for (
+    for RequestParts {
         key,
-        raw,
+        received: raw,
         verified,
         decoded,
         native,
@@ -1496,7 +1525,7 @@ async fn mailbox_receiver() {
         publications,
         refusals,
         panics,
-    ) in rows
+    } in rows
     {
         let verified = verified
             .expect("actual verification returns")
@@ -1511,12 +1540,38 @@ async fn mailbox_receiver() {
         let expected_proof = configured
             .protect(Purpose::Request, &expected_request)
             .unwrap_or_else(|_| panic!("the original request proof remains"));
-        assert_eq!(raw, (expected_request, expected_proof));
+        assert_eq!(
+            raw,
+            ReceivedPair {
+                protected: expected_request,
+                proof: expected_proof
+            }
+        );
         assert_eq!(verified.metadata(), grant);
         assert!(key.is_some() && decoded.is_none());
         assert!(
-            matches!(refusals, (None, None, None))
-                && matches!(panics, (None, None, None, None, None, None))
+            matches!(
+                refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            ) && matches!(
+                panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            )
         );
         let encoding = encoding
             .expect("actual encoding returns")

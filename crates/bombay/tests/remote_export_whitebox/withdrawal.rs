@@ -11,6 +11,7 @@ use super::{
 };
 use crate::actors::ActorExt;
 use crate::observe;
+use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics};
 use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
 use behavior::{EstablishedRecipient, Never, User};
 use core::future::{Future, IntoFuture, poll_fn};
@@ -603,24 +604,38 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
         assert_eq!(requests.len(), 1);
         let request = requests.into_iter().next().unwrap().try_into_parts()
             .unwrap_or_else(|_| panic!("surrendered producers release their original Request loan"));
-        assert!(request.0.is_some());
-        assert_eq!((request.1.0.as_ref(), request.1.1.as_ref()), (record.protected.as_ref(), record.proof.as_ref()));
-        let receipt = request.2.as_ref().unwrap().as_ref().unwrap();
-        let extracted = request_originals(&request.1.0, &request.1.1, receipt);
+        assert!(request.key.is_some());
+        assert_eq!((request.received.protected.as_ref(), request.received.proof.as_ref()), (record.protected.as_ref(), record.proof.as_ref()));
+        let receipt = request.verified.as_ref().unwrap().as_ref().unwrap();
+        let extracted = request_originals(&request.received.protected, &request.received.proof, receipt);
         assert_eq!(extracted, originals);
-        assert!(request.3.is_none());
-        let (construction, client, admission, processed, tail) = request.4.unwrap();
+        assert!(request.decoded.is_none());
+        let (construction, client, admission, processed, tail) = request.native.unwrap();
         assert!(construction.is_none() && matches!(&client, Attempt::Returned(Ok(_))));
         assert!(matches!(&admission, Attempt::Returned(Ok(()))));
         let expected = Some(Some(User::new(origin, CounterIncremented { request_sequence: sequence })));
         assert_eq!(processed, expected);
         assert_eq!(tail, [None]);
-        let encoding = request.5.unwrap().unwrap();
+        let encoding = request.encoding.unwrap().unwrap();
         assert_eq!(encoding.as_ref(), sequence.to_be_bytes());
         assert_eq!(Some(encoding.as_ptr()), encoded);
-        assert!(request.6.is_none() && request.7.is_empty());
-        assert!(matches!(&request.8, (None, None, None)));
-        assert!(matches!(&request.9, (None, None, None, None, None, None)));
+        assert!(request.protection.is_none() && request.publications.is_empty());
+        assert!(matches!(&request.refusals, ExportRefusals { request: None, reply: None, export: None }));
+        assert!(matches!(
+            &request.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None,
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None,
+                },
+            }
+        ));
         assert!(declared_owners > 0);
         assert_eq!(charged, Some(maximum.get() - 1));
         // This measures one original allocation, not all tasks or callback quiescence.
