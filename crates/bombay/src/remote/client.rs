@@ -969,125 +969,17 @@ where
             }
         }
     }
-}
 
-impl<
-    Requests,
-    Inputs,
-    Receipt,
-    Message,
-    EncodingError,
-    ProtectionError,
-    VerificationError,
-    DecodingError,
-    RequestError,
-    ReplyError,
->
-    Client<
-        Requests,
-        Inputs,
-        Receipt,
-        Message,
-        EncodingError,
-        ProtectionError,
-        VerificationError,
-        DecodingError,
-        RequestError,
-        ReplyError,
-    >
-where
-    Requests: Protocol<Addr = MailAddr>,
-    Requests::Msg: Send,
-{
-    // Also called by Node after an escaped/cancelled serving operation. It does
-    // not repeat encoding, verification, protection, decoding or native sends.
-    #[expect(
-        clippy::await_holding_refcell_ref,
-        reason = "after producer disposal, terminal rows and their sole native receivers retain every acquired original through actual EOF"
-    )]
-    async fn retire(&mut self) {
-        self.source.close_admission();
-        // Querier retirement removes its listeners too: preserve this distinct
-        // native result first instead of relying on SDK Drop logging.
-        if let Some(listener) = self.listener.take() {
-            self.listener_withdrawal = Some(listener.undeclare().await);
-        }
-        if let Some(querier) = self.querier.take() {
-            self.withdrawal = Some(querier.undeclare().await);
-        }
-        for request in self.requests.borrow().iter() {
-            if request.callback_eof.borrow().is_some() {
-                continue;
-            }
-            let mut incoming = request.incoming.borrow_mut();
-            let Some(incoming) = incoming.as_mut() else {
-                continue;
-            };
-            while let Some(original) = incoming.recv().await {
-                request
-                    .replies
-                    .borrow_mut()
-                    .push(ClientResponse::new(original));
-            }
-            *request.callback_eof.borrow_mut() = Some(());
-        }
-    }
-}
-
-impl<
-    Root,
-    Event,
-    Families,
-    Target,
-    Requests,
-    Inputs,
-    Receipt,
-    Message,
-    EncodingError,
-    ProtectionError,
-    VerificationError,
-    DecodingError,
-    RequestError,
-    ReplyError,
-> Exports<Root, Event, Families, EstablishedRecipient<Target>>
-    for Client<
-        Requests,
-        Inputs,
-        Receipt,
-        Message,
-        EncodingError,
-        ProtectionError,
-        VerificationError,
-        DecodingError,
-        RequestError,
-        ReplyError,
-    >
-where
-    Root: Protocol<Addr = MailAddr>,
-    Target: Protocol<Addr = MailAddr, Msg = Message>,
-    Requests: Protocol<Addr = MailAddr>,
-    Requests::Msg: Send,
-    Inputs: ClientInputs<
-            Requests,
-            Receipt = Receipt,
-            Message = Message,
-            EncodeError = EncodingError,
-            ProtectError = ProtectionError,
-            VerifyError = VerificationError,
-            DecodeError = DecodingError,
-            RequestError = RequestError,
-            ReplyError = ReplyError,
-        >,
-{
-    type Controls = ClientRoute<Target>;
-
-    fn preflight(
+    fn preflight_route<Root, Event, Families, Target>(
         &mut self,
         application: &ApplicationHandle<Root, Event, Families>,
         target: &EstablishedRecipient<Target>,
-        _addresses: &mut Vec<MailAddr>,
         identity: &mut IdentityPreflight<'_>,
-    ) -> Result<Self::Controls, ()> {
+    ) -> Result<ClientRoute<Target>, ()>
+    where
+        Root: Protocol<Addr = MailAddr>,
+        Target: Protocol<Addr = MailAddr, Msg = Message>,
+    {
         self.inputs.preflight(application, &self.source, identity)?;
         // This is not an incoming declaration: it reserves no incoming actor
         // slot and may return to the same actor as a genuine incoming Export.
@@ -1103,7 +995,7 @@ where
         }
     }
 
-    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+    async fn declare_route(&mut self, session: &Session) -> Result<(), ()> {
         let ClientLimits {
             concurrent_requests: pending,
             retained_requests: retained,
@@ -1158,16 +1050,14 @@ where
         }
     }
 
-    async fn withdraw(&mut self) {
-        self.retire().await;
-    }
-
-    async fn serve(
+    async fn serve_route<Target>(
         &mut self,
-        route: Self::Controls,
+        route: ClientRoute<Target>,
         runtime: String,
         mut joined: Shared<oneshot::Receiver<()>>,
-    ) {
+    ) where
+        Target: Protocol<Addr = MailAddr, Msg = Message>,
+    {
         let ClientRoute {
             endpoint,
             address: target,
@@ -1283,6 +1173,167 @@ where
             }
         }
         self.retire().await;
+    }
+}
+
+impl<
+    Requests,
+    Inputs,
+    Receipt,
+    Message,
+    EncodingError,
+    ProtectionError,
+    VerificationError,
+    DecodingError,
+    RequestError,
+    ReplyError,
+>
+    Client<
+        Requests,
+        Inputs,
+        Receipt,
+        Message,
+        EncodingError,
+        ProtectionError,
+        VerificationError,
+        DecodingError,
+        RequestError,
+        ReplyError,
+    >
+where
+    Requests: Protocol<Addr = MailAddr>,
+    Requests::Msg: Send,
+{
+    // Also called by Node after an escaped/cancelled serving operation. It does
+    // not repeat encoding, verification, protection, decoding or native sends.
+    #[expect(
+        clippy::await_holding_refcell_ref,
+        reason = "after producer disposal, terminal rows and their sole native receivers retain every acquired original through actual EOF"
+    )]
+    async fn retire(&mut self) {
+        self.source.close_admission();
+        // Querier retirement removes its listeners too: preserve this distinct
+        // native result first instead of relying on SDK Drop logging.
+        if let Some(listener) = self.listener.take() {
+            self.listener_withdrawal = Some(listener.undeclare().await);
+        }
+        if let Some(querier) = self.querier.take() {
+            self.withdrawal = Some(querier.undeclare().await);
+        }
+        for request in self.requests.borrow().iter() {
+            if request.callback_eof.borrow().is_some() {
+                continue;
+            }
+            let mut incoming = request.incoming.borrow_mut();
+            let Some(incoming) = incoming.as_mut() else {
+                continue;
+            };
+            while let Some(original) = incoming.recv().await {
+                request
+                    .replies
+                    .borrow_mut()
+                    .push(ClientResponse::new(original));
+            }
+            *request.callback_eof.borrow_mut() = Some(());
+        }
+    }
+}
+
+impl<
+    Root,
+    Event,
+    Families,
+    Target,
+    Requests,
+    Receipt,
+    Message,
+    EncodingError,
+    ProtectionError,
+    VerificationError,
+    DecodingError,
+    RequestError,
+    ReplyError,
+    Encode,
+    Protect,
+    Verify,
+    Decode,
+    CurrentRequest,
+    CurrentReply,
+    RequestGuard,
+    ReplyGuard,
+> Exports<Root, Event, Families, EstablishedRecipient<Target>>
+    for Client<
+        Requests,
+        (
+            String,
+            ClientLimits,
+            json::Limits,
+            Duration,
+            Encode,
+            Protect,
+            Verify,
+            Decode,
+            CurrentRequest,
+            CurrentReply,
+        ),
+        Receipt,
+        Message,
+        EncodingError,
+        ProtectionError,
+        VerificationError,
+        DecodingError,
+        RequestError,
+        ReplyError,
+    >
+where
+    Root: Protocol<Addr = MailAddr>,
+    Target: Protocol<Addr = MailAddr, Msg = Message>,
+    Requests: Protocol<Addr = MailAddr>,
+    Requests::Msg: Send,
+    Encode: Fn(
+        &User<MailAddr, Requests::Msg>,
+        &str,
+        MailAddr,
+    ) -> Result<Option<Box<[u8]>>, EncodingError>,
+    Protect: AsyncFn(&[u8], &User<MailAddr, Requests::Msg>) -> Result<Box<[u8]>, ProtectionError>,
+    Verify: AsyncFn(&[u8], &[u8]) -> Result<Receipt, VerificationError>,
+    Decode: Fn(&Receipt, &[u8], &User<MailAddr, Requests::Msg>) -> Result<Message, DecodingError>,
+    CurrentRequest:
+        Fn(&User<MailAddr, Requests::Msg>, &str, MailAddr) -> Result<RequestGuard, RequestError>,
+    CurrentReply: Fn(
+        &Receipt,
+        &User<MailAddr, Requests::Msg>,
+        &str,
+        MailAddr,
+    ) -> Result<ReplyGuard, ReplyError>,
+{
+    type Controls = ClientRoute<Target>;
+
+    fn preflight(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &EstablishedRecipient<Target>,
+        _addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<Self::Controls, ()> {
+        self.preflight_route(application, target, identity)
+    }
+
+    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+        self.declare_route(session).await
+    }
+
+    async fn withdraw(&mut self) {
+        self.retire().await;
+    }
+
+    async fn serve(
+        &mut self,
+        route: Self::Controls,
+        runtime: String,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) {
+        self.serve_route(route, runtime, joined).await;
     }
 }
 

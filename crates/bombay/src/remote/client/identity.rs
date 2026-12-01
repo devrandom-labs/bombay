@@ -1,6 +1,6 @@
 use super::super::identity::{IdentityPreflight, NodeIdentity, ReplyFrame, denial};
 use super::inputs::{ClientInputs, ClientOrigin, Outgoing, ReplyAuthority, ReplyPayload};
-use super::{Client, ClientLimits, ClientResponse, json};
+use super::{Client, ClientLimits, ClientResponse, ClientRoute, Exports, json};
 use crate::MailAddr;
 use crate::domain::auth::RequestSequence;
 use crate::interface::{ApplicationHandle, ExternalActor};
@@ -11,12 +11,15 @@ use crate::ports::identity::{
     ScopedActorId, SequenceExhausted, TenantId, VerificationContext, VerificationFailure,
     VerificationInput, VerifiedEvidence,
 };
-use behavior::{Protocol, User};
+use behavior::{EstablishedRecipient, Protocol, User};
+use futures_util::future::Shared;
 use std::cell::OnceCell;
 use std::error::Error;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::oneshot;
+use zenoh::Session;
 
 /// Trusted settings of an identity-aware Client on an authenticated Node.
 pub struct IdentityClientConfig {
@@ -426,6 +429,51 @@ where
         request: &User<MailAddr, Requests::Msg>,
     ) -> Result<Self::Message, Self::DecodeError> {
         self.codec.decode(protected, request)
+    }
+}
+
+// The typed constructor reports provider and codec bounds at its own entry point.
+// Keep unrelated Node endpoint errors focused on the ordinary declaration shapes.
+#[diagnostic::do_not_recommend]
+impl<Root, Event, Families, Target, Requests, Provider, Policy, Codec>
+    Exports<Root, Event, Families, EstablishedRecipient<Target>>
+    for IdentityClient<Requests, Provider, Policy, Codec>
+where
+    Root: Protocol<Addr = MailAddr>,
+    Target: Protocol<Addr = MailAddr, Msg = Codec::Message>,
+    Requests: Protocol<Addr = MailAddr>,
+    Requests::Msg: Send,
+    Provider: IdentityPort,
+    Policy: AuthorizationPolicy,
+    Codec: ClientProtocol<Requests>,
+{
+    type Controls = ClientRoute<Target>;
+
+    fn preflight(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &EstablishedRecipient<Target>,
+        _addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<Self::Controls, ()> {
+        self.preflight_route(application, target, identity)
+    }
+
+    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+        self.declare_route(session).await
+    }
+
+    async fn withdraw(&mut self) {
+        self.retire().await;
+    }
+
+    async fn serve(
+        &mut self,
+        route: Self::Controls,
+        runtime: String,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) {
+        self.serve_route(route, runtime, joined).await;
     }
 }
 
