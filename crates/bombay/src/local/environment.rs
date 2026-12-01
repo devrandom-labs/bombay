@@ -254,6 +254,7 @@ where
             ) => {
                 self.residual = Some(match self.initialization.take() {
                     Some(initialization) => LocalResidual::Uncommitted {
+                        startup_rejection: None,
                         received_interpretation: None,
                         received_source: None,
                         source_index: None,
@@ -494,13 +495,24 @@ where
         };
         match owner {
             Self {
-                residual: Some(residual),
+                activation_rejection,
+                residual: Some(mut residual),
                 consumer: None,
                 interpreter: None,
                 retirement: None,
                 retired_ingress: None,
                 ..
-            } => *received = Some(residual),
+            } if activation_rejection.is_none()
+                || matches!(residual, LocalResidual::Uncommitted { .. }) =>
+            {
+                if let LocalResidual::Uncommitted {
+                    startup_rejection, ..
+                } = &mut residual
+                {
+                    *startup_rejection = activation_rejection;
+                }
+                *received = Some(residual);
+            }
             owner => *environment = Some(owner),
         }
     }
@@ -916,6 +928,7 @@ pub(crate) enum LocalResidual<B: BehaviorSettlements, U, Descendants = ()> {
     Uncommitted {
         initialization:
             InterpretationProgress<ActionsOf<B>, B::InterpretationCustody, B::Settlements>,
+        startup_rejection: Option<LocalActivationRejection<BehaviorAddr<B>>>,
         received_interpretation: Option<Interpretation<B::Settlements>>,
         received_source: Option<SourceCustody<B::Settlements>>,
         source_index: Option<usize>,
@@ -4594,6 +4607,7 @@ impl<B: BehaviorSettlements, U, Descendants, Capabilities>
             ),
             Self::Uncommitted {
                 initialization,
+                startup_rejection,
                 ingress,
                 activation_tasks,
                 capability_failures,
@@ -4610,6 +4624,7 @@ impl<B: BehaviorSettlements, U, Descendants, Capabilities>
             } => (
                 LocalResidual::Uncommitted {
                     initialization,
+                    startup_rejection,
                     ingress,
                     activation_tasks,
                     capability_failures,
