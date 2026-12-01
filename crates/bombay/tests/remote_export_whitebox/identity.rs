@@ -1156,8 +1156,12 @@ async fn discharge_keeps_successful_claims_after_issuance_panic() {
         let outcome = Application::new(Counter::new().stop_on_shutdown())
             .run_with(|application| verify_issuance_custody(application, &session))
             .await
-            .unwrap();
-        let ((), cleanup) = outcome.into_parts().0.try_into_completed().unwrap();
+            .unwrap_or_else(|_| panic!("the actual Counter starts"));
+        let ((), cleanup) = outcome
+            .into_parts()
+            .0
+            .try_into_completed()
+            .unwrap_or_else(|_| panic!("the custody check completes"));
         cleanup.expect("the Counter cleanup joins");
         session.close().await.unwrap();
     })
@@ -1295,7 +1299,11 @@ async fn verify_issuance_custody(
         1,
         "discharge must preserve an issuance panic"
     );
-    let row = retained.pop().unwrap().try_into_parts().unwrap();
+    let row = retained
+        .pop()
+        .unwrap()
+        .try_into_parts()
+        .unwrap_or_else(|_| panic!("the exact retained row is ready for handoff"));
     let Some(Err(IdentityVerificationFailure::Unissued {
         claims,
         issuance: EvidenceIssuance::Panicked(original),
