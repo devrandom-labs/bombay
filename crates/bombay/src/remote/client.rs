@@ -2,19 +2,29 @@
 //! Native query resources stay private; consuming handoff explicitly discharges
 //! unused envelopes while preserving original typed results and charged errors.
 
+mod identity;
+mod inputs;
+
 use super::export::Exports;
+use super::identity::IdentityPreflight;
 use super::verification::provide;
 use super::{Attempt, ExportError, IngressError, json, try_retain};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
+use crate::ports::identity::{AuthorizationDenial, RequestBinding};
 use behavior::{EstablishedRecipient, Protocol, User};
 use communication::TrySendError;
 use futures_util::FutureExt;
 use futures_util::future::{Either, Shared};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+pub use identity::{
+    ClientProtocol, IdentityClient, IdentityClientConfig, IdentityClientInputs,
+    IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
+};
+use inputs::{ClientInputs, ClientOrigin, Outgoing, ReplyAuthority, ReplyPayload};
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
@@ -234,6 +244,7 @@ struct OutboundRequest<
     Requests: Protocol<Addr = MailAddr>,
 {
     original: User<MailAddr, Requests::Msg>,
+    binding: OnceCell<Box<RequestBinding>>,
     refusal: RefCell<Option<ClientError>>,
     #[expect(
         clippy::type_complexity,
@@ -293,6 +304,7 @@ where
     fn new(original: User<MailAddr, Requests::Msg>) -> Self {
         Self {
             original,
+            binding: OnceCell::new(),
             refusal: RefCell::new(None),
             encoded: RefCell::new(None),
             protected: RefCell::new(None),
@@ -510,9 +522,9 @@ where
         current_request: CurrentRequest,
         current_reply: CurrentReply,
     ) -> Self {
-        Self {
+        Self::from_inputs(
             source,
-            inputs: (
+            (
                 key.into(),
                 limits,
                 json_limits,
@@ -524,6 +536,53 @@ where
                 current_request,
                 current_reply,
             ),
+        )
+    }
+}
+
+impl<
+    Requests,
+    Inputs,
+    Receipt,
+    Message,
+    EncodingError,
+    ProtectionError,
+    VerificationError,
+    DecodingError,
+    RequestError,
+    ReplyError,
+>
+    Client<
+        Requests,
+        Inputs,
+        Receipt,
+        Message,
+        EncodingError,
+        ProtectionError,
+        VerificationError,
+        DecodingError,
+        RequestError,
+        ReplyError,
+    >
+where
+    Requests: Protocol<Addr = MailAddr>,
+    Requests::Msg: Send,
+    Inputs: ClientInputs<
+            Requests,
+            Receipt = Receipt,
+            Message = Message,
+            EncodeError = EncodingError,
+            ProtectError = ProtectionError,
+            VerifyError = VerificationError,
+            DecodeError = DecodingError,
+            RequestError = RequestError,
+            ReplyError = ReplyError,
+        >,
+{
+    fn from_inputs(source: ExternalActor<Requests>, inputs: Inputs) -> Self {
+        Self {
+            source,
+            inputs,
             requests: RefCell::new(Vec::new()),
             querier: None,
             listener: None,
@@ -540,18 +599,7 @@ where
     // Synchronous selection is also used for the remaining accepted prefix at
     // join. No new provider/Get starts while that prefix is being retired.
     fn select(
-        inputs: &(
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        inputs: &Inputs,
         request: &OutboundRequest<
             Requests,
             Receipt,
@@ -573,15 +621,16 @@ where
             *request.refusal.borrow_mut() = Some(ClientError::Origin { expected: target });
             return;
         }
-        let permission = match (inputs.8)(&request.original, runtime, target) {
-            Ok(permission) => permission,
-            Err(cause) => {
-                *request.permission.borrow_mut() = Some(cause);
-                return;
+        match inputs.select(
+            ClientOrigin::new(&request.original, runtime, target, None),
+            &request.binding,
+        ) {
+            Outgoing::Encoded { result, guard } => {
+                *request.encoded.borrow_mut() = Some(result);
+                drop(guard);
             }
-        };
-        *request.encoded.borrow_mut() = Some((inputs.4)(&request.original, runtime, target));
-        drop(permission);
+            Outgoing::Refused(cause) => *request.permission.borrow_mut() = Some(cause),
+        }
     }
 
     #[expect(
@@ -591,18 +640,7 @@ where
         reason = "immutable original encoding and proof and the sole native receiver stay outside producers; authority guards end before suspending waits, while Get enters and returns synchronously through the selected Ready future"
     )]
     async fn request<'visibility, Target>(
-        inputs: &(
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        inputs: &Inputs,
         request: &OutboundRequest<
             Requests,
             Receipt,
@@ -627,6 +665,12 @@ where
     ) where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
     {
+        let origin = ClientOrigin::new(
+            &request.original,
+            runtime,
+            target,
+            request.binding.get().map(Box::as_ref),
+        );
         let encoding = request.encoded.borrow();
         let Some(Ok(Some(encoded))) = encoding.as_ref() else {
             return;
@@ -639,7 +683,7 @@ where
             }
         };
         provide(
-            || (inputs.5)(encoded, &request.original),
+            || inputs.protect(encoded, &origin),
             &request.protected,
             &request.protection_factory,
             &request.protection_poll,
@@ -657,7 +701,7 @@ where
         let Some(Ok(proof)) = protection.as_ref() else {
             return;
         };
-        if let Err(cause) = json::check(encoded, proof, &inputs.2) {
+        if let Err(cause) = json::check(encoded, proof, &inputs.json_limits()) {
             *request.refusal.borrow_mut() = Some(ClientError::Json { cause });
             return;
         }
@@ -671,7 +715,7 @@ where
         }
         drop(observed);
         // The original provider output is already outside its disposed future.
-        let permission = match (inputs.8)(&request.original, runtime, target) {
+        let permission = match inputs.request_permission(&origin) {
             Ok(permission) => permission,
             Err(cause) => {
                 *request.permission.borrow_mut() = Some(cause);
@@ -681,7 +725,7 @@ where
         // R bounds charged native replies, including retained terminal rows.
         // The explicit first-refusal policy below retains at most one further
         // original: total native reply custody is R + 1 per submitted request.
-        let maximum = inputs.1.retained_responses.get();
+        let maximum = inputs.limits().retained_responses.get();
         let (publication, incoming) = mpsc::channel(maximum);
         *request.incoming.borrow_mut() = Some(incoming);
         let replies = Arc::new(Semaphore::new(maximum));
@@ -750,18 +794,7 @@ where
         reason = "one response operation retains immutable wire and receipt facts beside native returns; fresh authority and mutable message loans end before capacity waits"
     )]
     async fn reply<Target>(
-        inputs: &(
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        inputs: &Inputs,
         request: &OutboundRequest<
             Requests,
             Receipt,
@@ -782,6 +815,12 @@ where
     ) where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
     {
+        let origin = ClientOrigin::new(
+            &request.original,
+            runtime,
+            target,
+            request.binding.get().map(Box::as_ref),
+        );
         // The exact native Err remains in original, not a fake checked message.
         let Ok(sample) = reply.original.0.result() else {
             return;
@@ -790,13 +829,13 @@ where
             *reply.shape.borrow_mut() = Some(Err(ClientError::MissingProof));
             return;
         };
-        if sample.payload().len() > inputs.2.input_bytes.get() {
+        if sample.payload().len() > inputs.json_limits().input_bytes.get() {
             *reply.shape.borrow_mut() = Some(Err(ClientError::Json {
                 cause: json::Error::InputBytes,
             }));
             return;
         }
-        if proof.len() > inputs.2.proof_bytes.get() {
+        if proof.len() > inputs.json_limits().proof_bytes.get() {
             *reply.shape.borrow_mut() = Some(Err(ClientError::Json {
                 cause: json::Error::ProofBytes,
             }));
@@ -806,19 +845,33 @@ where
             sample.payload().to_bytes().into_owned().into_boxed_slice(),
             proof.to_bytes().into_owned().into_boxed_slice(),
         );
-        let shape = json::check(&original.0, &original.1, &inputs.2)
-            .map_err(|cause| ClientError::Json { cause });
+        let frame = json::check(&original.0, &original.1, &inputs.json_limits())
+            .and_then(|()| inputs.reply_payload(&original.0));
         *reply.wire.borrow_mut() = Some(original);
-        *reply.shape.borrow_mut() = Some(shape);
-        if matches!(reply.shape.borrow().as_ref(), Some(Err(_))) {
-            return;
-        }
+        let payload = match frame {
+            Ok(payload) => {
+                *reply.shape.borrow_mut() = Some(Ok(()));
+                payload
+            }
+            Err(cause) => {
+                *reply.shape.borrow_mut() = Some(Err(ClientError::Json { cause }));
+                return;
+            }
+        };
+        let denial = match payload {
+            ReplyPayload::Message => None,
+            ReplyPayload::Denial(denial) => Some(denial),
+            ReplyPayload::Refused(refusal) => {
+                *reply.permission.borrow_mut() = Some(refusal);
+                return;
+            }
+        };
         let wire = reply.wire.borrow();
         let Some(wire) = wire.as_ref() else {
             return;
         };
         provide(
-            || (inputs.6)(&wire.0, &wire.1),
+            || inputs.verify(&wire.0, &wire.1, denial, &origin),
             &reply.verified,
             &reply.verification_factory,
             &reply.verification_poll,
@@ -836,25 +889,22 @@ where
         let Some(Ok(receipt)) = verified.as_ref() else {
             return;
         };
-        let permission = match (inputs.9)(receipt, &request.original, runtime, target) {
-            Ok(permission) => permission,
-            Err(cause) => {
-                *reply.permission.borrow_mut() = Some(cause);
-                return;
-            }
+        let Some(permission) = Self::reply_authority(inputs, receipt, denial, &origin, reply)
+        else {
+            return;
         };
         // Preserve the actual constructed message before ending this loan and
         // requesting fresh authority. A refusal cannot erase the message.
-        *reply.decoded.borrow_mut() =
-            Some((inputs.7)(receipt, &wire.0, &request.original).map(Either::Left));
+        *reply.decoded.borrow_mut() = Some(
+            inputs
+                .decode(receipt, &wire.0, &request.original)
+                .map(Either::Left),
+        );
         drop(permission);
         loop {
-            let permission = match (inputs.9)(receipt, &request.original, runtime, target) {
-                Ok(permission) => permission,
-                Err(cause) => {
-                    *reply.permission.borrow_mut() = Some(cause);
-                    return;
-                }
+            let Some(permission) = Self::reply_authority(inputs, receipt, denial, &origin, reply)
+            else {
+                return;
             };
             {
                 let mut decoded = reply.decoded.borrow_mut();
@@ -891,6 +941,27 @@ where
                 biased;
                 _ = joined.clone() => return,
                 _ = endpoint.wait_for_capacity() => {},
+            }
+        }
+    }
+
+    fn reply_authority<'a>(
+        inputs: &'a Inputs,
+        receipt: &Receipt,
+        denial: Option<AuthorizationDenial>,
+        origin: &ClientOrigin<'_, Requests>,
+        reply: &ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>,
+    ) -> Option<Inputs::ReplyGuard<'a>> {
+        match inputs.reply_permission(receipt, denial, origin) {
+            Ok(ReplyAuthority::Reply(guard)) => Some(guard),
+            Ok(ReplyAuthority::Denial { host, refusal }) => {
+                *reply.permission.borrow_mut() = Some(refusal);
+                drop(host);
+                None
+            }
+            Err(refusal) => {
+                *reply.permission.borrow_mut() = Some(refusal);
+                None
             }
         }
     }
@@ -965,6 +1036,7 @@ impl<
     Families,
     Target,
     Requests,
+    Inputs,
     Receipt,
     Message,
     EncodingError,
@@ -973,29 +1045,10 @@ impl<
     DecodingError,
     RequestError,
     ReplyError,
-    Encode,
-    Protect,
-    Verify,
-    Decode,
-    CurrentRequest,
-    CurrentReply,
-    RequestGuard,
-    ReplyGuard,
 > Exports<Root, Event, Families, EstablishedRecipient<Target>>
     for Client<
         Requests,
-        (
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        Inputs,
         Receipt,
         Message,
         EncodingError,
@@ -1010,22 +1063,17 @@ where
     Target: Protocol<Addr = MailAddr, Msg = Message>,
     Requests: Protocol<Addr = MailAddr>,
     Requests::Msg: Send,
-    Encode: Fn(
-        &User<MailAddr, Requests::Msg>,
-        &str,
-        MailAddr,
-    ) -> Result<Option<Box<[u8]>>, EncodingError>,
-    Protect: AsyncFn(&[u8], &User<MailAddr, Requests::Msg>) -> Result<Box<[u8]>, ProtectionError>,
-    Verify: AsyncFn(&[u8], &[u8]) -> Result<Receipt, VerificationError>,
-    Decode: Fn(&Receipt, &[u8], &User<MailAddr, Requests::Msg>) -> Result<Message, DecodingError>,
-    CurrentRequest:
-        Fn(&User<MailAddr, Requests::Msg>, &str, MailAddr) -> Result<RequestGuard, RequestError>,
-    CurrentReply: Fn(
-        &Receipt,
-        &User<MailAddr, Requests::Msg>,
-        &str,
-        MailAddr,
-    ) -> Result<ReplyGuard, ReplyError>,
+    Inputs: ClientInputs<
+            Requests,
+            Receipt = Receipt,
+            Message = Message,
+            EncodeError = EncodingError,
+            ProtectError = ProtectionError,
+            VerifyError = VerificationError,
+            DecodeError = DecodingError,
+            RequestError = RequestError,
+            ReplyError = ReplyError,
+        >,
 {
     type Controls = ClientRoute<Target>;
 
@@ -1034,7 +1082,9 @@ where
         application: &ApplicationHandle<Root, Event, Families>,
         target: &EstablishedRecipient<Target>,
         _addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
     ) -> Result<Self::Controls, ()> {
+        self.inputs.preflight(application, &self.source, identity)?;
         // This is not an incoming declaration: it reserves no incoming actor
         // slot and may return to the same actor as a genuine incoming Export.
         match application.actor_address(target) {
@@ -1054,7 +1104,7 @@ where
             concurrent_requests: pending,
             retained_requests: retained,
             retained_responses: replies,
-        } = self.inputs.1;
+        } = self.inputs.limits();
         if pending.get() > Semaphore::MAX_PERMITS || replies.get() > Semaphore::MAX_PERMITS {
             self.startup = Some(Err(ExportError::QueryCapacity));
             return Err(());
@@ -1067,12 +1117,12 @@ where
         // The owned String yields an owned KeyExpr/Querier, not a borrow of
         // Node's Session. Native Querier owns a WeakSession internally.
         let declaration = session
-            .declare_querier(self.inputs.0.clone())
+            .declare_querier(self.inputs.key().to_owned())
             .target(QueryTarget::BestMatching)
             .consolidation(ConsolidationMode::None)
             .congestion_control(CongestionControl::Drop)
             .allowed_destination(Locality::Any)
-            .timeout(self.inputs.3)
+            .timeout(self.inputs.timeout())
             .await;
         match declaration {
             Ok(querier) => {
@@ -1151,14 +1201,14 @@ where
                 *visibility.borrow_mut() = Some(observed);
             }
             .shared();
-            let capacity = Arc::new(Semaphore::new(inputs.1.concurrent_requests.get()));
+            let capacity = Arc::new(Semaphore::new(inputs.limits().concurrent_requests.get()));
             let mut requests = FuturesUnordered::new();
             loop {
                 tokio::select! {
                     biased;
                     actual = &mut joined => { self.joined = Some(actual); break; }
                     Some(()) = requests.next(), if !requests.is_empty() => {},
-                    original = source.receive(), if retained.borrow().len() < inputs.1.retained_requests.get() => {
+                    original = source.receive(), if retained.borrow().len() < inputs.limits().retained_requests.get() => {
                         let Some(original) = original else {
                             self.source_eof = Some(());
                             // No repoll after the actual one-shot user EOF.
@@ -1168,7 +1218,7 @@ where
                         };
                         let request = Rc::new(OutboundRequest::new(original));
                         retained.borrow_mut().push(Rc::clone(&request));
-                        if retained.borrow().len() == inputs.1.retained_requests.get() {
+                        if retained.borrow().len() == inputs.limits().retained_requests.get() {
                             // Quota closes admission now, not after an actor's
                             // final send could block forever on this mailbox.
                             source.close_admission();
@@ -1216,7 +1266,7 @@ where
         // Only unused row budget can receive accepted prefix. Exhaustion leaves
         // the closed original Source and remaining prefix in this Client.
         if self.source_eof.is_none() {
-            while self.requests.borrow().len() < self.inputs.1.retained_requests.get() {
+            while self.requests.borrow().len() < self.inputs.limits().retained_requests.get() {
                 let Some(original) = self.source.receive().await else {
                     self.source_eof = Some(());
                     break;
