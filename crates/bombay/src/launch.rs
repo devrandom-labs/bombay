@@ -47,7 +47,7 @@ use crate::local::settlement::InterpretedActionSettlement;
 
 use super::ActorExecution;
 use super::termination::TerminationPublication;
-use crate::local::environment::{LocalEnvironment, LocalResidual};
+use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
 use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
 use crate::local::ingress::{EntityIngress, IngressMode, StandardIngress};
 use crate::local::reports::LocalTerminalReports;
@@ -246,26 +246,17 @@ where
     ) -> Self {
         let tasks = match &outcome {
             ActorExecutionOutcome::BehaviorFailed {
-                residual:
-                    LocalResidual::Prepared {
-                        activation_tasks, ..
-                    },
+                residual: LocalResidual::Prepared { resources },
                 ..
             }
             | ActorExecutionOutcome::InitializationPanicked {
-                residual:
-                    LocalResidual::Prepared {
-                        activation_tasks, ..
-                    },
+                residual: LocalResidual::Prepared { resources },
                 ..
             }
             | ActorExecutionOutcome::ActivationFailed {
-                residual:
-                    LocalResidual::Uncommitted {
-                        activation_tasks, ..
-                    },
+                residual: LocalResidual::Uncommitted { resources, .. },
                 ..
-            } => Some(activation_tasks),
+            } => Some(&resources.activation_tasks),
             _ => None,
         };
         if tasks.is_some_and(|tasks| !tasks.is_empty()) {
@@ -282,19 +273,18 @@ where
                 behavior,
                 residual:
                     LocalResidual::Prepared {
-                        operation_failures: _,
-                        descendant_report: _,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
+                        resources:
+                            RetirementResources {
+                                operation_failures: _,
+                                descendant_report: _,
+                                ingress,
+                                activation_tasks,
+                                descendants,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                terminal_report,
+                                retirement_failures,
+                            },
                     },
                 additional_failures,
                 error,
@@ -313,29 +303,28 @@ where
                     additional_failures,
                     terminal_report,
                     retirement_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
+                    received_interpretation: None,
+                    received_source: None,
+                    source_index: None,
+                    acquired_ingress: None,
                 }
             }
             ActorExecutionOutcome::InitializationPanicked {
                 behavior,
                 residual:
                     LocalResidual::Prepared {
-                        operation_failures: _,
-                        descendant_report: _,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
+                        resources:
+                            RetirementResources {
+                                operation_failures: _,
+                                descendant_report: _,
+                                ingress,
+                                activation_tasks,
+                                descendants,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                terminal_report,
+                                retirement_failures,
+                            },
                     },
                 additional_failures,
                 payload,
@@ -354,10 +343,10 @@ where
                     additional_failures,
                     terminal_report,
                     retirement_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
+                    received_interpretation: None,
+                    received_source: None,
+                    source_index: None,
+                    acquired_ingress: None,
                 }
             }
             ActorExecutionOutcome::ActivationFailed {
@@ -365,20 +354,19 @@ where
                 residual:
                     LocalResidual::Uncommitted {
                         startup_rejection: None,
-                        operation_failures: _,
-                        descendant_report: _,
                         initialization,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
+                        resources:
+                            RetirementResources {
+                                operation_failures: _,
+                                descendant_report: _,
+                                ingress,
+                                activation_tasks,
+                                descendants,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                terminal_report,
+                                retirement_failures,
+                            },
                     },
                 additional_failures,
                 error: LocalActivationRejection::Address(error),
@@ -398,10 +386,10 @@ where
                     additional_failures,
                     terminal_report,
                     retirement_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
+                    received_interpretation: None,
+                    received_source: None,
+                    source_index: None,
+                    acquired_ingress: None,
                 }
             }
             ActorExecutionOutcome::ActivationFailed {
@@ -409,20 +397,19 @@ where
                 residual:
                     LocalResidual::Uncommitted {
                         startup_rejection: None,
-                        operation_failures: _,
-                        descendant_report: _,
                         initialization,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
+                        resources:
+                            RetirementResources {
+                                operation_failures: _,
+                                descendant_report: _,
+                                ingress,
+                                activation_tasks,
+                                descendants,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                terminal_report,
+                                retirement_failures,
+                            },
                     },
                 additional_failures,
                 error: LocalActivationRejection::BindingAbandoned,
@@ -441,10 +428,10 @@ where
                     additional_failures,
                     terminal_report,
                     retirement_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
+                    received_interpretation: None,
+                    received_source: None,
+                    source_index: None,
+                    acquired_ingress: None,
                 }
             }
             ActorExecutionOutcome::Panicked => Self::Panicked {
@@ -2156,11 +2143,6 @@ mod tests {
                     LocalRetirementRequest::CapabilityFailed(failure),
                 ),
                 residual: LocalResidual::Retired {
-                    operation_failures: ActorFailureAssessment::Incomplete,
-                    descendant_report: ActorRetirementReport::new(
-                        RetirementAssessment::NotEstablished,
-                        ActorFailureAssessment::Incomplete,
-                    ),
                     interpretation: None,
                     source: None,
                     settlements: vec![ActionSettlement {
@@ -2172,16 +2154,23 @@ mod tests {
                     received_source: None,
                     source_index: None,
                     acquired_ingress: None,
-                    ingress: Drained {
-                        control: vec![EventLayer::Owned(ShutdownRequested)],
-                        user: Vec::new(),
+                    resources: RetirementResources {
+                        operation_failures: ActorFailureAssessment::Incomplete,
+                        descendant_report: ActorRetirementReport::new(
+                            RetirementAssessment::NotEstablished,
+                            ActorFailureAssessment::Incomplete,
+                        ),
+                        ingress: Drained {
+                            control: vec![EventLayer::Owned(ShutdownRequested)],
+                            user: Vec::new(),
+                        },
+                        activation_tasks: ActivationTasks::new(),
+                        descendants: descendant_values,
+                        capability_failures: vec![later_failure],
+                        terminal_report: Some(Err(Err(Crash::EnvironmentFailed))),
+                        retirement_failures: Vec::new(),
+                        unread_owner_cancellation: None,
                     },
-                    activation_tasks: ActivationTasks::new(),
-                    descendants: descendant_values,
-                    capability_failures: vec![later_failure],
-                    terminal_report: Some(Err(Err(Crash::EnvironmentFailed))),
-                    retirement_failures: Vec::new(),
-                    unread_owner_cancellation: None,
                 },
                 additional_failures: vec![DriverError::Activation(
                     LocalActivationRejection::BindingAbandoned,
@@ -2221,8 +2210,6 @@ mod tests {
                     Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(failure)),
                 residual:
                     LocalResidual::Retired {
-                        operation_failures,
-                        descendant_report,
                         interpretation,
                         source,
                         settlements,
@@ -2230,13 +2217,18 @@ mod tests {
                         received_source,
                         source_index,
                         acquired_ingress,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        mut capability_failures,
-                        terminal_report,
-                        retirement_failures,
-                        unread_owner_cancellation,
+                        resources:
+                            RetirementResources {
+                                operation_failures,
+                                descendant_report,
+                                ingress,
+                                activation_tasks,
+                                descendants,
+                                mut capability_failures,
+                                terminal_report,
+                                retirement_failures,
+                                unread_owner_cancellation,
+                            },
                     },
                 additional_failures,
             } = returned
@@ -2336,23 +2328,26 @@ mod tests {
             behavior,
             residual:
                 LocalResidual::Retired {
-                    operation_failures,
-                    descendant_report,
                     interpretation,
                     source,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-
-                    capability_failures,
-                    unread_owner_cancellation,
                     settlements,
-                    ingress,
-                    activation_tasks,
-                    descendants,
+                    resources:
+                        RetirementResources {
+                            operation_failures,
+                            descendant_report,
+                            terminal_report,
+                            retirement_failures,
+
+                            capability_failures,
+                            unread_owner_cancellation,
+                            ingress,
+                            activation_tasks,
+                            descendants,
+                        },
                 },
             completion,
             additional_failures,
@@ -2488,23 +2483,26 @@ mod tests {
             behavior,
             residual:
                 LocalResidual::Retired {
-                    operation_failures,
-                    descendant_report,
                     interpretation,
                     source,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-
-                    capability_failures,
-                    unread_owner_cancellation,
                     settlements,
-                    ingress,
-                    activation_tasks,
-                    descendants,
+                    resources:
+                        RetirementResources {
+                            operation_failures,
+                            descendant_report,
+                            terminal_report,
+                            retirement_failures,
+
+                            capability_failures,
+                            unread_owner_cancellation,
+                            ingress,
+                            activation_tasks,
+                            descendants,
+                        },
                 },
             completion,
             additional_failures,
@@ -2659,26 +2657,25 @@ mod tests {
         let outcome = outcome
             .0
             .expect("the child actor returns its exact outcome");
+        // This exhaustive phase match also checks that active receipts have no slot.
         let ActorExecutionOutcome::ActivationFailed {
             behavior,
             residual:
                 LocalResidual::Uncommitted {
                     startup_rejection: None,
-                    operation_failures,
-                    descendant_report,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-
-                    capability_failures,
-                    unread_owner_cancellation,
                     initialization,
-                    ingress,
-                    activation_tasks,
-                    descendants,
+                    resources:
+                        RetirementResources {
+                            operation_failures,
+                            descendant_report,
+                            terminal_report,
+                            retirement_failures,
+                            capability_failures,
+                            unread_owner_cancellation,
+                            ingress,
+                            activation_tasks,
+                            descendants,
+                        },
                 },
             error: LocalActivationRejection::BindingAbandoned,
             additional_failures,
@@ -2694,10 +2691,6 @@ mod tests {
                 ActorFailureAssessment::Incomplete
             )
         );
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
         assert!(terminal_report.is_none());
         assert!(retirement_failures.is_empty());
         assert!(additional_failures.is_empty());
@@ -2876,7 +2869,7 @@ mod ordinary_owner_retirement {
     use super::ObserveInertActions;
     use crate::MailAddr;
     use crate::local::endpoint::ActorSpace;
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
     use crate::observe;
@@ -2948,23 +2941,26 @@ mod ordinary_owner_retirement {
             });
         assert!(retirement.additional_failures.is_empty());
         let LocalResidual::Retired {
-            operation_failures,
-            descendant_report,
             interpretation,
             source,
             received_interpretation,
             received_source,
             source_index,
             acquired_ingress,
-            terminal_report,
-            retirement_failures,
-
-            capability_failures,
-            unread_owner_cancellation,
             settlements,
-            ingress,
-            activation_tasks,
-            descendants,
+            resources:
+                RetirementResources {
+                    operation_failures,
+                    descendant_report,
+                    terminal_report,
+                    retirement_failures,
+
+                    capability_failures,
+                    unread_owner_cancellation,
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                },
         } = retirement.residual
         else {
             panic!("the actual local owner request remains an exact typed fact");
@@ -3564,9 +3560,7 @@ mod transitive_source_cancellation {
                 Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
                     OwnerCancellation,
                 )),
-            residual: LocalResidual::Retired {
-                activation_tasks, ..
-            },
+            residual: LocalResidual::Retired { resources, .. },
             ..
         } = &retirement
         else {
@@ -3574,6 +3568,7 @@ mod transitive_source_cancellation {
                 "the single affine request selects retirement while complete retired fields remain owned"
             );
         };
+        let activation_tasks = &resources.activation_tasks;
         assert!(activation_tasks.is_empty());
         let ActorRetirement::Retained {
             custody:
@@ -3697,7 +3692,7 @@ pub(crate) mod independent_actor_execution {
     use tokio::task::{Id, JoinError};
 
     use super::spawn_root_with;
-    use crate::local::environment::LocalResidual;
+    use crate::local::environment::{LocalResidual, RetirementResources};
     use crate::local::settlement::ActionSettlementOf;
     use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::terminal::{
@@ -4342,22 +4337,25 @@ pub(crate) mod independent_actor_execution {
             behavior,
             residual:
                 LocalResidual::Retired {
-                    operation_failures,
-                    descendant_report,
                     interpretation,
                     source,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
                     settlements,
-                    ingress,
-                    activation_tasks,
-                    descendants,
-                    capability_failures,
-                    unread_owner_cancellation,
+                    resources:
+                        RetirementResources {
+                            operation_failures,
+                            descendant_report,
+                            terminal_report,
+                            retirement_failures,
+                            ingress,
+                            activation_tasks,
+                            descendants,
+                            capability_failures,
+                            unread_owner_cancellation,
+                        },
                 },
             completion,
             additional_failures,
@@ -4849,22 +4847,25 @@ pub(crate) mod independent_actor_execution {
                 behavior,
                 residual:
                     LocalResidual::Retired {
-                        operation_failures,
-                        descendant_report,
                         interpretation,
                         source,
                         received_interpretation,
                         received_source,
                         source_index,
                         acquired_ingress,
-                        terminal_report,
-                        retirement_failures,
                         settlements,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        capability_failures,
-                        unread_owner_cancellation,
+                        resources:
+                            RetirementResources {
+                                operation_failures,
+                                descendant_report,
+                                terminal_report,
+                                retirement_failures,
+                                ingress,
+                                activation_tasks,
+                                descendants,
+                                capability_failures,
+                                unread_owner_cancellation,
+                            },
                     },
                 completion,
                 additional_failures,
@@ -5015,7 +5016,7 @@ mod root_join_custody {
         OwnedTask, ProjectedTask, SpawnError, spawn_local_execution, spawn_owned_with,
         spawn_root_with,
     };
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
     use crate::local::settlement::ActionSettlementOf;
@@ -5252,8 +5253,6 @@ mod root_join_custody {
             _ => panic!("the exact root retirement cause must survive"),
         }
         let LocalResidual::Retired {
-            operation_failures,
-            descendant_report,
             interpretation,
             source,
             settlements,
@@ -5261,13 +5260,18 @@ mod root_join_custody {
             received_source,
             source_index,
             acquired_ingress,
-            terminal_report,
-            retirement_failures,
-            ingress,
-            activation_tasks,
-            descendants,
-            capability_failures,
-            unread_owner_cancellation,
+            resources:
+                RetirementResources {
+                    operation_failures,
+                    descendant_report,
+                    terminal_report,
+                    retirement_failures,
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    capability_failures,
+                    unread_owner_cancellation,
+                },
         } = residual
         else {
             panic!("retirement keeps all ambient fields")

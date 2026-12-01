@@ -47,28 +47,17 @@ where
 {
     /// Settle the actual surviving residual without moving its lanes into an attempt.
     pub(crate) async fn receive_activation_tasks(&mut self) {
-        let (ingress, activation_tasks, capability_failures) = match self {
-            Self::Prepared {
-                ingress,
-                activation_tasks,
-                capability_failures,
-                ..
-            }
-            | Self::Uncommitted {
-                ingress,
-                activation_tasks,
-                capability_failures,
-                ..
-            }
-            | Self::Retired {
-                ingress,
-                activation_tasks,
-                capability_failures,
-                ..
-            } => (ingress, activation_tasks, capability_failures),
+        let resources = match self {
+            Self::Prepared { resources }
+            | Self::Uncommitted { resources, .. }
+            | Self::Retired { resources, .. } => resources,
         };
-        activation_tasks
-            .receive_settlement(&mut ingress.control, capability_failures)
+        resources
+            .activation_tasks
+            .receive_settlement(
+                &mut resources.ingress.control,
+                &mut resources.capability_failures,
+            )
             .await;
     }
 
@@ -241,50 +230,19 @@ where
         drop(self.commitment.take());
         drop(self.control_liveness.take());
         match (self.retirement.take(), self.retired_ingress.take()) {
-            (
-                Some(CapabilityRetirement {
-                    activation_tasks,
-                    descendants,
-                    operation_failures,
-                    descendant_report,
-                    terminal_report,
-                    retirement_failures,
-                }),
-                Some(ingress),
-            ) => {
+            (Some(capabilities), Some(ingress)) => {
+                let resources = RetirementResources::new(
+                    ingress,
+                    capabilities,
+                    self.unread_owner_cancellation.take(),
+                );
                 self.residual = Some(match self.initialization.take() {
                     Some(initialization) => LocalResidual::Uncommitted {
                         startup_rejection: None,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
                         initialization,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        operation_failures,
-                        descendant_report,
-                        capability_failures: Vec::new(),
-                        terminal_report,
-                        retirement_failures,
-                        unread_owner_cancellation: self.unread_owner_cancellation.take(),
+                        resources,
                     },
-                    None => LocalResidual::Prepared {
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        ingress,
-                        activation_tasks,
-                        descendants,
-                        operation_failures,
-                        descendant_report,
-                        capability_failures: Vec::new(),
-                        terminal_report,
-                        retirement_failures,
-                        unread_owner_cancellation: self.unread_owner_cancellation.take(),
-                    },
+                    None => LocalResidual::Prepared { resources },
                 });
             }
             (retirement, ingress) => {
@@ -863,15 +821,7 @@ where
         match owner {
             Self {
                 interpreter: None,
-                retirement:
-                    Some(CapabilityRetirement {
-                        activation_tasks,
-                        descendants,
-                        operation_failures,
-                        descendant_report,
-                        terminal_report,
-                        retirement_failures,
-                    }),
+                retirement: Some(capabilities),
                 retired_ingress: Some(ingress),
                 interpretation,
                 source,
@@ -893,15 +843,11 @@ where
                     source_index,
                     acquired_ingress,
                     settlements: original_settlements,
-                    ingress,
-                    activation_tasks,
-                    descendants,
-                    operation_failures,
-                    descendant_report,
-                    capability_failures: Vec::new(),
-                    terminal_report,
-                    retirement_failures,
-                    unread_owner_cancellation,
+                    resources: RetirementResources::new(
+                        ingress,
+                        capabilities,
+                        unread_owner_cancellation,
+                    ),
                 });
             }
             owner => *environment = Some(owner),
@@ -909,39 +855,82 @@ where
     }
 }
 
+// Field order keeps ingress, tasks, descendants, and the original failures in their
+// established drop order when a residual is abandoned.
+pub(crate) struct RetirementResources<Event, User, Descendants> {
+    pub(crate) ingress: Drained<Event, User>,
+    pub(crate) activation_tasks: ActivationTasks<Event>,
+    pub(crate) descendants: Descendants,
+    pub(crate) operation_failures: ActorFailureAssessment,
+    pub(crate) descendant_report: ActorRetirementReport,
+    pub(crate) capability_failures: Vec<JoinError>,
+    pub(crate) terminal_report: Option<Result<(), Termination<MailAddr>>>,
+    pub(crate) retirement_failures: Vec<Box<dyn Any + Send>>,
+    pub(crate) unread_owner_cancellation: Option<()>,
+}
+
+impl<Event, User, Descendants> RetirementResources<Event, User, Descendants> {
+    fn new(
+        ingress: Drained<Event, User>,
+        capabilities: CapabilityRetirement<Event, Descendants>,
+        unread_owner_cancellation: Option<()>,
+    ) -> Self {
+        let CapabilityRetirement {
+            activation_tasks,
+            descendants,
+            operation_failures,
+            descendant_report,
+            terminal_report,
+            retirement_failures,
+        } = capabilities;
+        Self {
+            ingress,
+            activation_tasks,
+            descendants,
+            operation_failures,
+            descendant_report,
+            capability_failures: Vec::new(),
+            terminal_report,
+            retirement_failures,
+            unread_owner_cancellation,
+        }
+    }
+
+    fn retirement_report(&self, progress: ActorFailureAssessment) -> ActorRetirementReport {
+        let retirement = if self.activation_tasks.is_empty() {
+            RetirementAssessment::Established
+        } else {
+            RetirementAssessment::NotEstablished
+        };
+        let native_failures = if !self.capability_failures.is_empty()
+            || !self.retirement_failures.is_empty()
+            || matches!(self.terminal_report, Some(Err(_)))
+        {
+            ActorFailureAssessment::FailuresFound
+        } else if !self.activation_tasks.is_empty() {
+            ActorFailureAssessment::Incomplete
+        } else {
+            ActorFailureAssessment::NoFailuresFound
+        };
+        ActorRetirementReport::new(
+            retirement,
+            self.operation_failures
+                .combine(progress)
+                .combine(native_failures),
+        )
+        .combine(self.descendant_report)
+    }
+}
+
 pub(crate) enum LocalResidual<B: BehaviorSettlements, U, Descendants = ()> {
     Prepared {
-        received_interpretation: Option<Interpretation<B::Settlements>>,
-        received_source: Option<SourceCustody<B::Settlements>>,
-        source_index: Option<usize>,
-        acquired_ingress: Option<ControlFlow<LocalRetirementRequest, Option<B::Event>>>,
-        ingress: Drained<B::Event, U>,
-        activation_tasks: ActivationTasks<B::Event>,
-        descendants: Descendants,
-        operation_failures: ActorFailureAssessment,
-        descendant_report: ActorRetirementReport,
-        capability_failures: Vec<JoinError>,
-        terminal_report: Option<Result<(), Termination<MailAddr>>>,
-        retirement_failures: Vec<Box<dyn Any + Send>>,
-        unread_owner_cancellation: Option<()>,
+        resources: RetirementResources<B::Event, U, Descendants>,
     },
     Uncommitted {
         initialization:
             InterpretationProgress<ActionsOf<B>, B::InterpretationCustody, B::Settlements>,
         startup_rejection: Option<LocalActivationRejection<BehaviorAddr<B>>>,
-        received_interpretation: Option<Interpretation<B::Settlements>>,
-        received_source: Option<SourceCustody<B::Settlements>>,
-        source_index: Option<usize>,
-        acquired_ingress: Option<ControlFlow<LocalRetirementRequest, Option<B::Event>>>,
-        ingress: Drained<B::Event, U>,
-        activation_tasks: ActivationTasks<B::Event>,
-        descendants: Descendants,
-        operation_failures: ActorFailureAssessment,
-        descendant_report: ActorRetirementReport,
-        capability_failures: Vec<JoinError>,
-        terminal_report: Option<Result<(), Termination<MailAddr>>>,
-        retirement_failures: Vec<Box<dyn Any + Send>>,
-        unread_owner_cancellation: Option<()>,
+        resources: RetirementResources<B::Event, U, Descendants>,
     },
     Retired {
         interpretation:
@@ -952,30 +941,22 @@ pub(crate) enum LocalResidual<B: BehaviorSettlements, U, Descendants = ()> {
         received_source: Option<SourceCustody<B::Settlements>>,
         source_index: Option<usize>,
         acquired_ingress: Option<ControlFlow<LocalRetirementRequest, Option<B::Event>>>,
-        ingress: Drained<B::Event, U>,
-        activation_tasks: ActivationTasks<B::Event>,
-        descendants: Descendants,
-        operation_failures: ActorFailureAssessment,
-        descendant_report: ActorRetirementReport,
-        capability_failures: Vec<JoinError>,
-        terminal_report: Option<Result<(), Termination<MailAddr>>>,
-        retirement_failures: Vec<Box<dyn Any + Send>>,
-        unread_owner_cancellation: Option<()>,
+        resources: RetirementResources<B::Event, U, Descendants>,
     },
 }
 
 impl<B: BehaviorSettlements, U, Descendants> LocalResidual<B, U, Descendants> {
     /// These residuals cross the standard interpreter, mailbox and address retirement barrier.
     /// Joined task custody and acquired descendant proof complete the independent resource axis.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one pure projection preserves both assessments across every retained residual phase"
-    )]
     pub(crate) fn retirement_report(&self) -> ActorRetirementReport {
-        let progress =
-            match self {
-                Self::Prepared { .. } => ActorFailureAssessment::NoFailuresFound,
-                Self::Uncommitted { initialization, .. } => match initialization {
+        let (resources, progress) = match self {
+            Self::Prepared { resources } => (resources, ActorFailureAssessment::NoFailuresFound),
+            Self::Uncommitted {
+                initialization,
+                resources,
+                ..
+            } => {
+                let progress = match initialization {
                     InterpretationProgress::Original(_)
                     | InterpretationProgress::Interpreting(_) => ActorFailureAssessment::Incomplete,
                     InterpretationProgress::Completed(Interpretation::Corrupt(_)) => {
@@ -984,134 +965,66 @@ impl<B: BehaviorSettlements, U, Descendants> LocalResidual<B, U, Descendants> {
                     InterpretationProgress::Completed(Interpretation::Complete(_)) => {
                         ActorFailureAssessment::NoFailuresFound
                     }
-                },
-                Self::Retired {
-                    interpretation,
-                    source,
-                    ..
-                } => {
-                    let interpretation = match interpretation {
-                        Some(
-                            InterpretationProgress::Original(_)
-                            | InterpretationProgress::Interpreting(_),
-                        ) => ActorFailureAssessment::Incomplete,
-                        Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => {
-                            ActorFailureAssessment::FailuresFound
+                };
+                (resources, progress)
+            }
+            Self::Retired {
+                interpretation,
+                source,
+                received_interpretation,
+                received_source,
+                acquired_ingress,
+                resources,
+                ..
+            } => {
+                let interpretation = match interpretation {
+                    Some(
+                        InterpretationProgress::Original(_)
+                        | InterpretationProgress::Interpreting(_),
+                    ) => ActorFailureAssessment::Incomplete,
+                    Some(InterpretationProgress::Completed(Interpretation::Corrupt(_))) => {
+                        ActorFailureAssessment::FailuresFound
+                    }
+                    Some(InterpretationProgress::Completed(Interpretation::Complete(_))) | None => {
+                        ActorFailureAssessment::NoFailuresFound
+                    }
+                };
+                let source = match source {
+                    Some(
+                        SourceProgress::Original(_)
+                        | SourceProgress::Offering(_)
+                        | SourceProgress::Completed(SourceCustody::Admitted(_)),
+                    ) => ActorFailureAssessment::Incomplete,
+                    Some(SourceProgress::Completed(SourceCustody::Closed(_))) => {
+                        ActorFailureAssessment::FailuresFound
+                    }
+                    Some(SourceProgress::Completed(
+                        SourceCustody::Exhausted(_) | SourceCustody::Retained(_),
+                    ))
+                    | None => ActorFailureAssessment::NoFailuresFound,
+                };
+                let acquired =
+                    if matches!(received_interpretation, Some(Interpretation::Corrupt(_)))
+                        || matches!(
+                            acquired_ingress,
+                            Some(ControlFlow::Break(
+                                LocalRetirementRequest::CapabilityFailed(_)
+                            ))
+                        )
+                    {
+                        ActorFailureAssessment::FailuresFound
+                    } else {
+                        match received_source {
+                            Some(SourceCustody::Closed(_)) => ActorFailureAssessment::FailuresFound,
+                            Some(SourceCustody::Admitted(_)) => ActorFailureAssessment::Incomplete,
+                            Some(SourceCustody::Exhausted(_) | SourceCustody::Retained(_))
+                            | None => ActorFailureAssessment::NoFailuresFound,
                         }
-                        Some(InterpretationProgress::Completed(Interpretation::Complete(_)))
-                        | None => ActorFailureAssessment::NoFailuresFound,
                     };
-                    let source = match source {
-                        Some(
-                            SourceProgress::Original(_)
-                            | SourceProgress::Offering(_)
-                            | SourceProgress::Completed(SourceCustody::Admitted(_)),
-                        ) => ActorFailureAssessment::Incomplete,
-                        Some(SourceProgress::Completed(SourceCustody::Closed(_))) => {
-                            ActorFailureAssessment::FailuresFound
-                        }
-                        Some(SourceProgress::Completed(
-                            SourceCustody::Exhausted(_) | SourceCustody::Retained(_),
-                        ))
-                        | None => ActorFailureAssessment::NoFailuresFound,
-                    };
-                    interpretation.combine(source)
-                }
-            };
-        let (
-            activation_tasks,
-            operation_failures,
-            descendant_report,
-            capability_failures,
-            terminal_report,
-            retirement_failures,
-            received_interpretation,
-            received_source,
-            acquired_ingress,
-        ) = match self {
-            Self::Prepared {
-                activation_tasks,
-                operation_failures,
-                descendant_report,
-                capability_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                acquired_ingress,
-                ..
-            }
-            | Self::Uncommitted {
-                activation_tasks,
-                operation_failures,
-                descendant_report,
-                capability_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                acquired_ingress,
-                ..
-            }
-            | Self::Retired {
-                activation_tasks,
-                operation_failures,
-                descendant_report,
-                capability_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                acquired_ingress,
-                ..
-            } => (
-                activation_tasks,
-                operation_failures,
-                descendant_report,
-                capability_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                acquired_ingress,
-            ),
-        };
-        let retirement = if activation_tasks.is_empty() {
-            RetirementAssessment::Established
-        } else {
-            RetirementAssessment::NotEstablished
-        };
-        let native_failures = if !capability_failures.is_empty()
-            || !retirement_failures.is_empty()
-            || matches!(terminal_report, Some(Err(_)))
-            || matches!(received_interpretation, Some(Interpretation::Corrupt(_)))
-            || matches!(
-                acquired_ingress,
-                Some(ControlFlow::Break(
-                    LocalRetirementRequest::CapabilityFailed(_)
-                ))
-            ) {
-            ActorFailureAssessment::FailuresFound
-        } else if !activation_tasks.is_empty() {
-            ActorFailureAssessment::Incomplete
-        } else {
-            ActorFailureAssessment::NoFailuresFound
-        };
-        let source_failures = match received_source {
-            Some(SourceCustody::Closed(_)) => ActorFailureAssessment::FailuresFound,
-            Some(SourceCustody::Admitted(_)) => ActorFailureAssessment::Incomplete,
-            Some(SourceCustody::Exhausted(_) | SourceCustody::Retained(_)) | None => {
-                ActorFailureAssessment::NoFailuresFound
+                (resources, interpretation.combine(source).combine(acquired))
             }
         };
-        ActorRetirementReport::new(
-            retirement,
-            operation_failures
-                .combine(progress)
-                .combine(native_failures)
-                .combine(source_failures),
-        )
-        .combine(*descendant_report)
+        resources.retirement_report(progress)
     }
 }
 
@@ -1865,19 +1778,23 @@ mod tests {
             residual:
                 LocalResidual::Retired {
                     settlements,
-                    ingress,
-                    activation_tasks,
-                    descendants,
-                    mut capability_failures,
-                    unread_owner_cancellation,
                     interpretation,
                     source,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            activation_tasks,
+                            descendants,
+                            mut capability_failures,
+                            unread_owner_cancellation,
+                            terminal_report,
+                            retirement_failures,
+                            ..
+                        },
                     ..
                 },
             behavior: ActivationProbe,
@@ -1970,19 +1887,23 @@ mod tests {
             });
         let LocalResidual::Retired {
             settlements,
-            ingress,
-            activation_tasks,
-            descendants,
-            capability_failures,
-            terminal_report,
-            unread_owner_cancellation,
             interpretation,
             source,
             received_interpretation,
             received_source,
             source_index,
             acquired_ingress,
-            retirement_failures,
+            resources:
+                RetirementResources {
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    capability_failures,
+                    terminal_report,
+                    unread_owner_cancellation,
+                    retirement_failures,
+                    ..
+                },
             ..
         } = residual
         else {
@@ -2433,20 +2354,24 @@ mod tests {
         expected_status: SettlementStatus,
     ) {
         let LocalResidual::Retired {
-            capability_failures,
-            terminal_report,
-            unread_owner_cancellation,
             settlements,
-            ingress,
-            activation_tasks,
-            descendants,
             interpretation,
             source,
             received_interpretation,
             received_source,
             source_index,
             acquired_ingress,
-            retirement_failures,
+            resources:
+                RetirementResources {
+                    capability_failures,
+                    terminal_report,
+                    unread_owner_cancellation,
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    retirement_failures,
+                    ..
+                },
             ..
         } = residual
         else {
@@ -3510,14 +3435,18 @@ mod tests {
             received_source,
             source_index,
             acquired_ingress,
-            terminal_report,
-            retirement_failures,
             settlements,
-            ingress,
-            activation_tasks,
-            descendants,
-            capability_failures,
-            unread_owner_cancellation,
+            resources:
+                RetirementResources {
+                    terminal_report,
+                    retirement_failures,
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    capability_failures,
+                    unread_owner_cancellation,
+                    ..
+                },
             ..
         } = retired
         else {
@@ -3569,7 +3498,7 @@ mod tests {
 #[cfg(test)]
 mod source_acquisition_custody {
     use crate::launch::{ActorSpace, InertCapabilities};
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
     use crate::local::settlement::ActionSettlementOf;
@@ -3846,20 +3775,24 @@ mod source_acquisition_custody {
         retained_inputs: &(Weak<Vec<u64>>, Weak<Vec<u64>>),
     ) {
         let LocalResidual::Retired {
-            capability_failures,
-            terminal_report,
-            unread_owner_cancellation,
-            ingress,
             settlements,
-            activation_tasks,
-            descendants,
             interpretation,
             source,
             received_interpretation,
             received_source,
             source_index,
             acquired_ingress,
-            retirement_failures,
+            resources:
+                RetirementResources {
+                    capability_failures,
+                    terminal_report,
+                    unread_owner_cancellation,
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    retirement_failures,
+                    ..
+                },
             ..
         } = settled
         else {
@@ -4020,19 +3953,23 @@ mod source_acquisition_custody {
             let residual = residual.settle_activation_tasks().await;
             let LocalResidual::Retired {
                 settlements,
-                ingress,
-                activation_tasks,
-                descendants,
-                mut capability_failures,
-                unread_owner_cancellation,
                 interpretation,
                 source,
                 received_interpretation,
                 received_source,
                 source_index,
                 acquired_ingress,
-                terminal_report,
-                retirement_failures,
+                resources:
+                    RetirementResources {
+                        ingress,
+                        activation_tasks,
+                        descendants,
+                        mut capability_failures,
+                        unread_owner_cancellation,
+                        terminal_report,
+                        retirement_failures,
+                        ..
+                    },
                 ..
             } = residual
             else {
@@ -4165,19 +4102,23 @@ mod source_acquisition_custody {
             let residual = residual.settle_activation_tasks().await;
             let LocalResidual::Retired {
                 settlements,
-                ingress,
-                activation_tasks,
-                descendants,
-                capability_failures,
-                terminal_report,
-                unread_owner_cancellation,
                 interpretation,
                 source,
                 received_interpretation,
                 received_source,
                 source_index,
                 acquired_ingress,
-                retirement_failures,
+                resources:
+                    RetirementResources {
+                        ingress,
+                        activation_tasks,
+                        descendants,
+                        capability_failures,
+                        terminal_report,
+                        unread_owner_cancellation,
+                        retirement_failures,
+                        ..
+                    },
                 ..
             } = residual
             else {
@@ -4222,7 +4163,7 @@ mod shutdown_admission_contract {
     use crate::address::MailAddr;
     use crate::launch::launch_inert_entity;
     use crate::local::endpoint::{ActorRef, InstalledActor};
-    use crate::local::environment::LocalResidual;
+    use crate::local::environment::{LocalResidual, RetirementResources};
     use crate::local::ingress::Admission;
     use crate::observe::{self, pair};
     use behavior::{
@@ -4393,19 +4334,23 @@ mod shutdown_admission_contract {
             residual:
                 LocalResidual::Retired {
                     settlements,
-                    ingress,
-                    descendants,
-                    activation_tasks,
-                    capability_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
                     interpretation,
                     source,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    retirement_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            descendants,
+                            activation_tasks,
+                            capability_failures,
+                            terminal_report,
+                            unread_owner_cancellation,
+                            retirement_failures,
+                            ..
+                        },
                     ..
                 },
             completion,
@@ -4496,19 +4441,23 @@ mod shutdown_admission_contract {
             residual:
                 LocalResidual::Retired {
                     settlements,
-                    ingress,
-                    descendants,
-                    activation_tasks,
-                    capability_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
                     interpretation,
                     source,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    retirement_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            descendants,
+                            activation_tasks,
+                            capability_failures,
+                            terminal_report,
+                            unread_owner_cancellation,
+                            retirement_failures,
+                            ..
+                        },
                     ..
                 },
             completion,
@@ -4564,121 +4513,90 @@ mod shutdown_admission_contract {
 }
 
 #[cfg(test)]
+impl<Event, User, Descendants, Capabilities>
+    RetirementResources<Event, User, (Descendants, Capabilities)>
+{
+    fn separate_capabilities(
+        self,
+    ) -> (RetirementResources<Event, User, Descendants>, Capabilities) {
+        let Self {
+            ingress,
+            activation_tasks,
+            descendants: (descendants, capabilities),
+            operation_failures,
+            descendant_report,
+            capability_failures,
+            terminal_report,
+            retirement_failures,
+            unread_owner_cancellation,
+        } = self;
+        (
+            RetirementResources {
+                ingress,
+                activation_tasks,
+                descendants,
+                operation_failures,
+                descendant_report,
+                capability_failures,
+                terminal_report,
+                retirement_failures,
+                unread_owner_cancellation,
+            },
+            capabilities,
+        )
+    }
+}
+
+#[cfg(test)]
 impl<B: BehaviorSettlements, U, Descendants, Capabilities>
     LocalResidual<B, U, (Descendants, Capabilities)>
 {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the test-only affine projection preserves every original custody field in all three distinct residual phases without another product or callback"
-    )]
     pub(crate) fn separate_capabilities(self) -> (LocalResidual<B, U, Descendants>, Capabilities) {
         match self {
-            Self::Prepared {
-                ingress,
-                activation_tasks,
-                capability_failures,
-                terminal_report,
-                unread_owner_cancellation,
-                descendants: (descendants, capabilities),
-                operation_failures,
-                descendant_report,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-            } => (
-                LocalResidual::Prepared {
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
-                    descendants,
-                    operation_failures,
-                    descendant_report,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                },
-                capabilities,
-            ),
+            Self::Prepared { resources } => {
+                let (resources, capabilities) = resources.separate_capabilities();
+                (LocalResidual::Prepared { resources }, capabilities)
+            }
             Self::Uncommitted {
                 initialization,
                 startup_rejection,
-                ingress,
-                activation_tasks,
-                capability_failures,
-                terminal_report,
-                unread_owner_cancellation,
-                descendants: (descendants, capabilities),
-                operation_failures,
-                descendant_report,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-            } => (
-                LocalResidual::Uncommitted {
-                    initialization,
-                    startup_rejection,
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
-                    descendants,
-                    operation_failures,
-                    descendant_report,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                },
-                capabilities,
-            ),
+                resources,
+            } => {
+                let (resources, capabilities) = resources.separate_capabilities();
+                (
+                    LocalResidual::Uncommitted {
+                        initialization,
+                        startup_rejection,
+                        resources,
+                    },
+                    capabilities,
+                )
+            }
             Self::Retired {
-                settlements,
-                ingress,
-                activation_tasks,
-                capability_failures,
-                terminal_report,
-                unread_owner_cancellation,
-                descendants: (descendants, capabilities),
-                operation_failures,
-                descendant_report,
                 interpretation,
                 source,
+                settlements,
                 received_interpretation,
                 received_source,
                 source_index,
                 acquired_ingress,
-                retirement_failures,
-            } => (
-                LocalResidual::Retired {
-                    settlements,
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
-                    descendants,
-                    operation_failures,
-                    descendant_report,
-                    interpretation,
-                    source,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                },
-                capabilities,
-            ),
+                resources,
+            } => {
+                let (resources, capabilities) = resources.separate_capabilities();
+                (
+                    LocalResidual::Retired {
+                        interpretation,
+                        source,
+                        settlements,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        resources,
+                    },
+                    capabilities,
+                )
+            }
         }
     }
 }
