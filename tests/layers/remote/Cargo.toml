@@ -19,7 +19,7 @@ behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
-bombay-macros = { version = "0.2.0", path = "../../../crates/bombay-macros" }
+bombay-macros = { version = "0.2.1", path = "../../../crates/bombay-macros" }
 communication = { workspace = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 json-event-parser = { workspace = true, optional = true }
