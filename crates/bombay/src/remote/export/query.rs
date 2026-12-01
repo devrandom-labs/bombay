@@ -697,6 +697,9 @@ where
                     || custody.verification_factory.borrow().is_some()
                     || custody.verification_poll.borrow().is_some()
                     || custody.verification_disposal.borrow().is_some()
+                    || custody.verified.borrow().as_ref().is_some_and(|result| {
+                        matches!(result, Err(refusal) if Inputs::verification_retention(refusal) == RefusalRetention::Retain)
+                    })
                     || custody.protection_factory.borrow().is_some()
                     || custody.protection_poll.borrow().is_some()
                     || custody.protection_disposal.borrow().is_some()

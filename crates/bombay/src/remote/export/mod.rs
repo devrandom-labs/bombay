@@ -173,7 +173,8 @@ impl Error for ExportError {
 }
 
 /// Disposition of completed refusals that issued no request key.
-/// Acquired producer panics and all keyed requests remain retained in either mode.
+/// Acquired producer and receipt issuance panics and all keyed requests remain
+/// retained in either mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalRetention {
     /// Keep original refusal values for later consuming inspection.

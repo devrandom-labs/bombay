@@ -1,5 +1,5 @@
 use super::declaration::Commands;
-use super::{ExportLimits, json};
+use super::{ExportLimits, RefusalRetention, json};
 use crate::address::MailAddr;
 use crate::ports::identity::{AuthorizationDenial, ProofPurpose};
 use crate::remote::identity::IdentityPreflight;
@@ -59,6 +59,9 @@ pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
     ) -> impl Future<Output = Self::Verification> + 'a;
     fn issue(&self, observed: Self::Verification)
     -> Result<Self::Receipt, Self::VerificationError>;
+    fn verification_retention(_: &Self::VerificationError) -> RefusalRetention {
+        RefusalRetention::Discharge
+    }
     fn decode(&self, protected: &[u8]) -> Result<Self::Input, Self::DecodingError>;
     fn select(
         &self,

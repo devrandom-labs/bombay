@@ -8,12 +8,12 @@ use crate::ports::identity::{
     ActorHost, ActorName, AuthoritySnapshot, AuthorityTime, AuthorizationPolicy,
     AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
-    EvidenceClaims, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
-    IdentityAssurance, IdentityPort, IdentityVerificationFailure, InvalidEvidence, IssuerAuthority,
-    NodeAid, Operation, OperationName, OperationPermission, PrincipalAid, ProofEvidence,
-    ProofPurpose, ProtectionInput, ProtocolName, ReplayRefusal, RequestBinding, RequestScope,
-    RuntimeSessionId, ScopedActorId, TenantId, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerifiedEvidence,
+    EvidenceClaims, EvidenceIssuance, GrantId, GrantParent, GrantRefusal, HostedActor,
+    HostingGrant, Identity, IdentityAssurance, IdentityPort, IdentityVerificationFailure,
+    InvalidEvidence, IssuerAuthority, NodeAid, Operation, OperationName, OperationPermission,
+    PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput, ProtocolName, ReplayRefusal,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use crate::remote::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
@@ -1083,6 +1083,223 @@ async fn typed_attempts() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work returns"));
     joined.expect("the actual Counter Application cleanup joins");
+}
+
+#[derive(Clone, Copy)]
+enum VerificationPhase {
+    Startup,
+    Returned,
+}
+
+struct IssuanceProvider<'fixture> {
+    provider: Provider<'fixture>,
+    phase: Cell<VerificationPhase>,
+    panic: Cell<Option<Box<[u8; 2]>>>,
+}
+
+impl IdentityPort for IssuanceProvider<'_> {
+    type Error = Infallible;
+
+    fn assurance(&self) -> IdentityAssurance {
+        if matches!(self.phase.get(), VerificationPhase::Returned)
+            && let Some(original) = self.panic.take()
+        {
+            resume_unwind(original);
+        }
+        self.provider.assurance()
+    }
+
+    async fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>> {
+        let original = self.provider.verify(input).await;
+        if original.is_ok() {
+            self.phase.set(VerificationPhase::Returned);
+        }
+        original
+    }
+
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a {
+        self.provider.protect(input)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the directly owned native session"
+)]
+async fn discharge_keeps_successful_claims_after_issuance_panic() {
+    timeout(Duration::from_secs(10), async {
+        let network = configuration("tls/localhost:0", &EndpointRole::Receiver);
+        let session = zenoh::open(network.to_configuration().unwrap())
+            .await
+            .unwrap();
+        let outcome = Application::new(Counter::new().stop_on_shutdown())
+            .run_with(|application| verify_issuance_custody(application, &session))
+            .await
+            .unwrap();
+        let ((), cleanup) = outcome.into_parts().0.try_into_completed().unwrap();
+        cleanup.expect("the Counter cleanup joins");
+        session.close().await.unwrap();
+    })
+    .await
+    .expect("the Export joins after serving the issuance panic");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "trace one actual native Export through issuance, discharge and consuming handoff"
+)]
+async fn verify_issuance_custody(
+    application: ApplicationHandle<Counter, super::Event>,
+    session: &Session,
+) {
+    let runtime = RuntimeSessionId::try_from(session.zid().to_string().into_boxed_str()).unwrap();
+    let template = request(&runtime, application.root().address());
+    let node = NodeIdentity::new(
+        IdentityDeployment {
+            mode: DeploymentMode::ExplicitTest,
+            deployment: template.deployment.clone(),
+            host: template.target.node.clone(),
+            replay_sessions: NonZeroUsize::MIN,
+        },
+        runtime,
+    );
+    let envelope = Envelope {
+        sequence: 18,
+        claimed: Action::Increment,
+        selected: Action::Increment,
+        marker: 0,
+    };
+    let scopes = BTreeSet::from([template.scope.clone()]);
+    let record = Record::new(&envelope, &template, &scopes, GrantRoute::Primary);
+    let authority = Mutex::new(policy(&template, scopes));
+    let signed = RefCell::new(Vec::new());
+    let revoke_after_loan = Cell::new(None);
+    let original = Box::new([127_u8, 131]);
+    let panic_pointer = original.as_ptr();
+    let issuer = Identity::new(
+        DeploymentMode::ExplicitTest,
+        template.deployment.clone(),
+        IssuanceProvider {
+            provider: Provider {
+                records: std::slice::from_ref(&record),
+                signed: &signed,
+                rotate_during: None,
+                disposals: None,
+                authority: &authority,
+            },
+            phase: Cell::new(VerificationPhase::Startup),
+            panic: Cell::new(Some(original)),
+        },
+        Policy {
+            authority: &authority,
+            revoke_after_loan: &revoke_after_loan,
+        },
+    )
+    .unwrap();
+    let decoded = Cell::new(0);
+    let constructed = Cell::new(0);
+    let mut export = Export::with_identity(
+        IdentityExportConfig {
+            key: KEY.to_owned(),
+            limits: ExportLimits {
+                queued_queries: NonZeroUsize::MIN,
+                retained_queries: NonZeroUsize::MIN,
+                retained_requests: NonZeroUsize::MIN,
+                diagnostics: NonZeroUsize::MIN,
+                refusals: RefusalRetention::Discharge,
+            },
+            json: limits(),
+            actor: template.scope.actor.clone(),
+            tenant: template.scope.tenant.clone(),
+            protocol: template.scope.protocol.clone(),
+        },
+        submission::<_, Counter, _, _>(
+            |_: Envelope| {
+                Ok::<_, Envelope>(|| {
+                    constructed.set(constructed.get() + 1);
+                    CounterMessage::Increment
+                })
+            },
+            |_: &VerifiedEvidence, _: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
+                Ok::<_, Infallible>(Box::from(SUBMITTED))
+            },
+        )
+        .with_operation(
+            Action::Increment.operation().name,
+            SubmissionPermission::Send,
+        ),
+        Codec {
+            template: &template,
+            decoded: &decoded,
+        },
+        issuer,
+    );
+    let target = application.root().established_recipient();
+    let controls = export
+        .preflight(
+            &application,
+            &target,
+            &mut Vec::new(),
+            &mut IdentityPreflight::new(Some(&node)),
+        )
+        .unwrap();
+    <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::declare(
+        &mut export,
+        session,
+    )
+    .await
+    .unwrap();
+    let (unused, joined) = oneshot::channel();
+    {
+        let serving =
+            <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::serve(
+                &mut export,
+                controls,
+                node.runtime().as_str().to_owned(),
+                joined.shared(),
+            );
+        tokio::select! {
+            replies = deliver(session, &record) => assert!(replies.is_empty()),
+            () = serving => panic!("the declared Export outlives its exchange"),
+        }
+    }
+    <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::withdraw(&mut export)
+        .await;
+    drop(unused);
+    let (_, _, startup, _, diagnostics, mut retained) = export.into_parts();
+    assert!(matches!(startup, Some(Ok(()))));
+    assert!(diagnostics.is_empty());
+    assert_eq!(
+        retained.len(),
+        1,
+        "discharge must preserve an issuance panic"
+    );
+    let row = retained.pop().unwrap().try_into_parts().unwrap();
+    let Some(Err(IdentityVerificationFailure::Unissued {
+        claims,
+        issuance: EvidenceIssuance::Panicked(original),
+    })) = row.2
+    else {
+        panic!("an issuance panic retains the provider's successful claims");
+    };
+    assert!(Arc::ptr_eq(&claims, &record.claims));
+    assert_eq!(
+        original.downcast_ref::<[u8; 2]>().unwrap().as_ptr(),
+        panic_pointer
+    );
+    assert!(row.0.is_none());
+    assert!(row.4.is_none());
+    assert!(row.9.1.is_none() && row.9.2.is_none());
+    assert_eq!((decoded.get(), constructed.get()), (0, 0));
+    assert!(signed.borrow().is_empty());
+    application.shutdown().expect("the running root shuts down");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

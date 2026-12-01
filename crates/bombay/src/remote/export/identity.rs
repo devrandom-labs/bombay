@@ -1,14 +1,14 @@
 use super::declaration::{IdentityCommands, Reception};
 use super::inputs::{CanonicalTime, ExportEndpoint, ExportInputs, Selection};
-use super::{Export, ExportLimits, ExportRequest, json};
+use super::{Export, ExportLimits, ExportRequest, RefusalRetention, json};
 use crate::address::MailAddr;
 use crate::domain::auth::ReplayWindow;
 use crate::ports::identity::{
     ActorHost, AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId,
-    EvidenceClaims, GrantRefusal, Identity, IdentityPort, IdentityVerificationFailure,
-    ProofBinding, ProofPurpose, ProtectionInput, ProtocolName, RequestBinding, ScopedActorId,
-    TenantId, VerificationContext, VerificationFailure, VerificationInput, VerifiedEvidence,
-    widen_refusal,
+    EvidenceClaims, EvidenceIssuance, GrantRefusal, Identity, IdentityPort,
+    IdentityVerificationFailure, ProofBinding, ProofPurpose, ProtectionInput, ProtocolName,
+    RequestBinding, ScopedActorId, TenantId, VerificationContext, VerificationFailure,
+    VerificationInput, VerifiedEvidence, widen_refusal,
 };
 use crate::remote::identity::IdentityPreflight;
 use behavior::Protocol;
@@ -231,6 +231,16 @@ where
     ) -> Result<VerifiedEvidence, Self::VerificationError> {
         self.identity
             .record_verification(observed, self.verification_context())
+    }
+
+    fn verification_retention(refusal: &Self::VerificationError) -> RefusalRetention {
+        match refusal {
+            IdentityVerificationFailure::Unissued {
+                issuance: EvidenceIssuance::Panicked(_),
+                ..
+            } => RefusalRetention::Retain,
+            _ => RefusalRetention::Discharge,
+        }
     }
 
     fn decode(&self, protected: &[u8]) -> Result<Codec::Input, Codec::DecodeError> {
