@@ -5,8 +5,8 @@ use crate::address::MailAddr;
 use crate::domain::auth::ReplayWindow;
 use crate::ports::identity::{
     ActorHost, AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId,
-    GrantRefusal, Identity, IdentityPort, ProofBinding, ProofPurpose, ProtectionInput,
-    ProtocolName, RequestBinding, ScopedActorId, TenantId, VerificationContext,
+    EvidenceClaims, GrantRefusal, Identity, IdentityPort, ProofBinding, ProofPurpose,
+    ProtectionInput, ProtocolName, RequestBinding, ScopedActorId, TenantId, VerificationContext,
     VerificationFailure, VerificationInput, VerifiedEvidence, widen_refusal,
 };
 use crate::remote::identity::IdentityPreflight;
@@ -129,6 +129,12 @@ impl<Provider, Policy, Codec> IdentityExportInputs<Provider, Policy, Codec> {
             .expect("serving follows successful identity preflight")
     }
 
+    fn verification_context(&self) -> VerificationContext<'_> {
+        VerificationContext::InboundRequest {
+            deployment: &self.route().deployment,
+        }
+    }
+
     fn matches_route(&self, binding: &RequestBinding) -> bool {
         let route = self.route();
         binding.deployment == route.deployment
@@ -149,6 +155,7 @@ where
     Declarations:
         IdentityCommands<Codec::Input, Target, Native = Native, EncodingError = EncodingError>,
 {
+    type Claims = Arc<EvidenceClaims>;
     type Receipt = VerifiedEvidence;
     type Input = Codec::Input;
     type Native = Native;
@@ -203,14 +210,16 @@ where
         &'a self,
         protected: &'a [u8],
         proof: &'a [u8],
-    ) -> impl Future<Output = Result<VerifiedEvidence, Self::VerificationError>> + 'a {
-        self.identity.verify(VerificationInput {
+    ) -> impl Future<Output = Result<Self::Claims, Self::VerificationError>> + 'a {
+        self.identity.verification(VerificationInput {
             protected,
             proof,
-            context: VerificationContext::InboundRequest {
-                deployment: &self.route().deployment,
-            },
+            context: self.verification_context(),
         })
+    }
+
+    fn issue(&self, claims: Self::Claims) -> Result<VerifiedEvidence, Self::VerificationError> {
+        self.identity.issue(claims, self.verification_context())
     }
 
     fn decode(&self, protected: &[u8]) -> Result<Codec::Input, Codec::DecodeError> {
@@ -296,7 +305,7 @@ where
         receipt: &'a VerifiedEvidence,
         purpose: ProofPurpose,
     ) -> impl Future<Output = Result<Box<[u8]>, Provider::Error>> + 'a {
-        self.identity.protect(ProtectionInput {
+        self.identity.protection(ProtectionInput {
             protected,
             binding: ProofBinding {
                 purpose,

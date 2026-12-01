@@ -11,7 +11,7 @@ use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, IdentityPort, ProofPurpose,
 };
 use crate::remote::identity::{FORBIDDEN, IdentityPreflight};
-use crate::remote::verification::{poll_verification, provide};
+use crate::remote::verification::{poll_verification, provide, provide_verification};
 use crate::remote::{IngressError, json, try_retain};
 use crate::{ActorRetirementReport, InstalledActor};
 use behavior::{EstablishedRecipient, Protocol};
@@ -232,8 +232,9 @@ where
             *custody.refusal.borrow_mut() = Some(ExportError::Json { cause });
             return;
         }
-        provide(
+        provide_verification(
             || self.inputs.verify(&custody.original.0, &custody.original.1),
+            |claims| self.inputs.issue(claims),
             &custody.verified,
             &custody.verification_factory,
             &custody.verification_poll,

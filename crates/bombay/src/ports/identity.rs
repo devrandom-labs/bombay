@@ -212,11 +212,27 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         &self,
         input: VerificationInput<'_>,
     ) -> Result<VerifiedEvidence, VerificationFailure<Provider::Error>> {
-        let claims = self.provider.verify(input).await?;
+        let claims = self.verification(input).await?;
+        self.issue(claims, input.context)
+    }
+
+    pub(crate) fn verification<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Provider::Error>>> + 'a
+    {
+        self.provider.verify(input)
+    }
+
+    pub(crate) fn issue(
+        &self,
+        claims: Arc<EvidenceClaims>,
+        context: VerificationContext<'_>,
+    ) -> Result<VerifiedEvidence, VerificationFailure<Provider::Error>> {
         if !self.has_assurance() {
             return Err(VerificationFailure::Invalid(InvalidEvidence::Assurance));
         }
-        let (deployment, purpose) = match input.context {
+        let (deployment, purpose) = match context {
             VerificationContext::InboundRequest { deployment } => {
                 (deployment, ProofPurpose::Request)
             }
@@ -243,7 +259,14 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
     /// # Errors
     /// Returns the original protection error.
     pub async fn protect(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, Provider::Error> {
-        self.provider.protect(input).await
+        self.protection(input).await
+    }
+
+    pub(crate) fn protection<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Provider::Error>> + 'a {
+        self.provider.protect(input)
     }
 
     /// Authorize a verified request or reply for one nonwaiting operation.

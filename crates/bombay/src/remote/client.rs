@@ -7,7 +7,7 @@ mod inputs;
 
 use super::export::Exports;
 use super::identity::IdentityPreflight;
-use super::verification::provide;
+use super::verification::{provide, provide_verification};
 use super::{Attempt, ExportError, IngressError, json, try_retain};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
@@ -874,8 +874,9 @@ where
         let Some(wire) = wire.as_ref() else {
             return;
         };
-        provide(
+        provide_verification(
             || inputs.verify(&wire.0, &wire.1, denial, &origin),
+            |claims| inputs.issue(claims, denial, &origin),
             &reply.verified,
             &reply.verification_factory,
             &reply.verification_poll,

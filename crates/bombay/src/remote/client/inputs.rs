@@ -50,6 +50,7 @@ pub(super) enum ReplyAuthority<Guard, Refusal> {
 }
 
 pub(super) trait ClientInputs<Requests: Protocol<Addr = MailAddr>> {
+    type Claims;
     type Receipt;
     type Message;
     type EncodeError;
@@ -107,7 +108,14 @@ pub(super) trait ClientInputs<Requests: Protocol<Addr = MailAddr>> {
         proof: &'wire [u8],
         denial: Option<AuthorizationDenial>,
         origin: &ClientOrigin<'wire, Requests>,
-    ) -> impl Future<Output = Result<Self::Receipt, Self::VerifyError>> + 'wire;
+    ) -> impl Future<Output = Result<Self::Claims, Self::VerifyError>> + 'wire;
+
+    fn issue(
+        &self,
+        claims: Self::Claims,
+        denial: Option<AuthorizationDenial>,
+        origin: &ClientOrigin<'_, Requests>,
+    ) -> Result<Self::Receipt, Self::VerifyError>;
 
     fn reply_permission(
         &self,
@@ -174,6 +182,7 @@ where
         MailAddr,
     ) -> Result<ReplyGuard, ReplyError>,
 {
+    type Claims = Receipt;
     type Receipt = Receipt;
     type Message = Message;
     type EncodeError = EncodingError;
@@ -254,6 +263,15 @@ where
         _origin: &ClientOrigin<'wire, Requests>,
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + 'wire {
         (self.6)(protected, proof)
+    }
+
+    fn issue(
+        &self,
+        claims: Receipt,
+        _: Option<AuthorizationDenial>,
+        _: &ClientOrigin<'_, Requests>,
+    ) -> Result<Receipt, VerificationError> {
+        Ok(claims)
     }
 
     fn reply_permission(

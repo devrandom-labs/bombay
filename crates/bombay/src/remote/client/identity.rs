@@ -6,10 +6,10 @@ use crate::domain::auth::RequestSequence;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, CallerSession, DeploymentId,
-    HostedActor, Identity, IdentityPort, IdentityStartupError, Operation, PrincipalAid,
-    ProofBinding, ProofPurpose, ProtectionInput, ProtocolName, RequestBinding, RequestScope,
-    ScopedActorId, SequenceExhausted, TenantId, VerificationContext, VerificationFailure,
-    VerificationInput, VerifiedEvidence,
+    EvidenceClaims, HostedActor, Identity, IdentityPort, IdentityStartupError, Operation,
+    PrincipalAid, ProofBinding, ProofPurpose, ProtectionInput, ProtocolName, RequestBinding,
+    RequestScope, ScopedActorId, SequenceExhausted, TenantId, VerificationContext,
+    VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use behavior::{EstablishedRecipient, Protocol, User};
 use futures_util::future::Shared;
@@ -211,6 +211,18 @@ impl<Message, VerificationError, DecodingError, Cause>
     }
 }
 
+fn reply_context(
+    request: Option<&RequestBinding>,
+    denial: Option<AuthorizationDenial>,
+) -> VerificationContext<'_> {
+    let request = request.expect("the acquired reply retains its Get binding");
+    let purpose = match denial {
+        Some(_) => ProofPurpose::Denial,
+        None => ProofPurpose::Reply,
+    };
+    VerificationContext::Expected(ProofBinding { purpose, request })
+}
+
 impl<Requests, Provider, Policy, Codec> ClientInputs<Requests>
     for IdentityClientInputs<Provider, Policy, Codec>
 where
@@ -219,6 +231,7 @@ where
     Policy: AuthorizationPolicy,
     Codec: ClientProtocol<Requests>,
 {
+    type Claims = Arc<EvidenceClaims>;
     type Receipt = VerifiedEvidence;
     type Message = Codec::Message;
     type EncodeError = Codec::EncodeError;
@@ -336,7 +349,7 @@ where
         let request = origin
             .binding
             .expect("encoding requires the retained request binding");
-        self.identity.protect(ProtectionInput {
+        self.identity.protection(ProtectionInput {
             protected: encoded,
             binding: ProofBinding {
                 purpose: ProofPurpose::Request,
@@ -376,19 +389,22 @@ where
         proof: &'wire [u8],
         denial: Option<AuthorizationDenial>,
         origin: &ClientOrigin<'wire, Requests>,
-    ) -> impl Future<Output = Result<Self::Receipt, Self::VerifyError>> + 'wire {
-        let request = origin
-            .binding
-            .expect("the acquired reply retains its Get binding");
-        let purpose = match denial {
-            Some(_) => ProofPurpose::Denial,
-            None => ProofPurpose::Reply,
-        };
-        self.identity.verify(VerificationInput {
+    ) -> impl Future<Output = Result<Self::Claims, Self::VerifyError>> + 'wire {
+        self.identity.verification(VerificationInput {
             protected,
             proof,
-            context: VerificationContext::Expected(ProofBinding { purpose, request }),
+            context: reply_context(origin.binding, denial),
         })
+    }
+
+    fn issue(
+        &self,
+        claims: Self::Claims,
+        denial: Option<AuthorizationDenial>,
+        origin: &ClientOrigin<'_, Requests>,
+    ) -> Result<VerifiedEvidence, Self::VerifyError> {
+        self.identity
+            .issue(claims, reply_context(origin.binding, denial))
     }
 
     fn reply_permission(

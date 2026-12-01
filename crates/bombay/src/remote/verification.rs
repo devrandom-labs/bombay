@@ -125,6 +125,30 @@ pub(super) async fn provide<Production: Future>(
     }
 }
 
+// Keep the provider's actual Ready result outside its owned future before
+// stamping successful claims. Disposal and receipt issuance have their own
+// unwind paths. A typed provider refusal bypasses issuance unchanged.
+pub(super) async fn provide_verification<Production, Claims, Receipt, Cause>(
+    factory: impl FnOnce() -> Production,
+    issue: impl FnOnce(Claims) -> Result<Receipt, Cause>,
+    retained: &RefCell<Option<Result<Receipt, Cause>>>,
+    construction: &RefCell<Option<Panic>>,
+    polling: &RefCell<Option<Panic>>,
+    disposal: &RefCell<Option<Panic>>,
+    joined: impl Future,
+) where
+    Production: Future<Output = Result<Claims, Cause>>,
+{
+    let acquired = RefCell::new(None);
+    provide(factory, &acquired, construction, polling, disposal, joined).await;
+    if let Some(original) = acquired.into_inner() {
+        match catch_unwind(AssertUnwindSafe(|| original.and_then(issue))) {
+            Ok(receipt) => *retained.borrow_mut() = Some(receipt),
+            Err(original) => *polling.borrow_mut() = Some(original),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/remote_verification_whitebox/mod.rs"]
 mod tests;
