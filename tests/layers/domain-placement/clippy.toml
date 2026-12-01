@@ -1,0 +1,110 @@
+cognitive-complexity-threshold = 15
+max-fn-params-bools = 1
+max-struct-bools = 1
+allow-unwrap-in-tests = true
+
+# Domain decisions take observations as input and leave effects to their callers.
+disallowed-types = [
+    "std::time::Instant",
+    "std::time::SystemTime",
+
+    "std::cell::Cell",
+    "std::cell::RefCell",
+    "std::rc::Rc",
+
+    "std::sync::Mutex",
+    "std::sync::RwLock",
+    "std::sync::Condvar",
+    "std::sync::mpsc::Sender",
+    "std::sync::mpsc::SyncSender",
+
+    "std::sync::atomic::AtomicBool",
+    "std::sync::atomic::AtomicU8",
+    "std::sync::atomic::AtomicU16",
+    "std::sync::atomic::AtomicU32",
+    "std::sync::atomic::AtomicU64",
+    "std::sync::atomic::AtomicUsize",
+    "std::sync::atomic::AtomicI8",
+    "std::sync::atomic::AtomicI16",
+    "std::sync::atomic::AtomicI32",
+    "std::sync::atomic::AtomicI64",
+    "std::sync::atomic::AtomicIsize",
+    "std::sync::atomic::AtomicPtr",
+
+    "std::thread::Builder",
+    "std::thread::JoinHandle",
+    "std::thread::LocalKey",
+    "std::thread::Scope",
+    "std::thread::ScopedJoinHandle",
+    "std::thread::Thread",
+
+    "std::fs::DirBuilder",
+    "std::fs::DirEntry",
+    "std::fs::File",
+    "std::fs::OpenOptions",
+    "std::fs::ReadDir",
+
+    "std::net::TcpListener",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+]
+
+disallowed-methods = [
+    "std::time::Instant::now",
+    "std::time::SystemTime::now",
+
+    "std::thread::available_parallelism",
+    "std::thread::current",
+    "std::thread::panicking",
+    "std::thread::park",
+    "std::thread::park_timeout",
+    "std::thread::scope",
+    "std::thread::sleep",
+    "std::thread::spawn",
+    "std::thread::yield_now",
+
+    "std::env::current_dir",
+    "std::env::set_current_dir",
+    "std::env::var",
+    "std::env::var_os",
+
+    "std::fs::canonicalize",
+    "std::fs::copy",
+    "std::fs::create_dir",
+    "std::fs::create_dir_all",
+    "std::fs::exists",
+    "std::fs::hard_link",
+    "std::fs::metadata",
+    "std::fs::read",
+    "std::fs::read_dir",
+    "std::fs::read_link",
+    "std::fs::read_to_string",
+    "std::fs::remove_dir",
+    "std::fs::remove_dir_all",
+    "std::fs::remove_file",
+    "std::fs::rename",
+    "std::fs::set_permissions",
+    "std::fs::symlink_metadata",
+    "std::fs::write",
+    { path = "std::os::unix::fs::symlink", allow-invalid = true },
+    { path = "std::os::windows::fs::symlink_dir", allow-invalid = true },
+    { path = "std::os::windows::fs::symlink_file", allow-invalid = true },
+
+    "std::path::absolute",
+    "std::path::Path::canonicalize",
+    "std::path::Path::exists",
+    "std::path::Path::is_dir",
+    "std::path::Path::is_file",
+    "std::path::Path::is_symlink",
+    "std::path::Path::metadata",
+    "std::path::Path::read_dir",
+    "std::path::Path::read_link",
+    "std::path::Path::symlink_metadata",
+    "std::path::Path::try_exists",
+
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    "std::sync::mpsc::channel",
+    { path = "tokio::sync::mpsc::unbounded_channel", allow-invalid = true },
+]
+
+disallowed-macros = ["std::thread_local"]

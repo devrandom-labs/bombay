@@ -16,6 +16,8 @@ members = [
     "crates/bombay-engine",
     "tests/layers/axum",
     "tests/layers/domain-auth",
+    "tests/layers/domain-durable",
+    "tests/layers/domain-placement",
     "tests/layers/domain-wire",
     "tests/layers/remote",
     "tests/layers/runtime",

@@ -48,7 +48,7 @@ mod terminal;
 #[path = "../../../../crates/bombay/src/termination.rs"]
 mod termination;
 #[cfg(test)]
-#[path = "../../../../crates/bombay/src/testing.rs"]
+#[path = "../../../../crates/bombay/src/testing/mod.rs"]
 pub mod testing;
 #[path = "../../../../crates/bombay/src/topology.rs"]
 mod topology;

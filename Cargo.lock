@@ -342,6 +342,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-domain-durable"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "bombay-domain-placement"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "bombay-domain-wire"
 version = "0.0.0"
 dependencies = [
