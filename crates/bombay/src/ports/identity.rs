@@ -29,10 +29,10 @@ pub use crate::domain::auth::{
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, EvidenceClaims,
     EvidenceOriginError, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant,
     IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority, NodeAid, OperationName,
-    OperationPermission, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName,
-    ReplayRefusal, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    SequenceExhausted, TenantId, VerificationCache, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence,
+    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName, ReplayRefusal,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, SequenceExhausted, TenantId,
+    VerificationCache, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput, VerificationKey, VerifiedEvidence,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
 use std::collections::BTreeMap;
@@ -44,6 +44,9 @@ use std::sync::Arc;
 
 /// An exact operation name and the local permission it requires.
 pub type Operation = crate::domain::auth::Operation;
+
+/// The native permission required by a selected operation.
+pub type OperationPermission = crate::domain::auth::OperationPermission;
 
 /// Independently selected assurance policy for a deployment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

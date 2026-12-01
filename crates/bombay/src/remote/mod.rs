@@ -22,9 +22,12 @@ pub(crate) use export::Exports;
 pub use export::{
     Attempt, Export, ExportError, ExportLimits, ExportProtocol, ExportRequest as Request,
     IdentityExport, IdentityExportConfig, IdentityExportInputs, OperationDeclaration,
-    RefusalRetention, Reply, RequestKey, Stop, Submission, SubmissionPermission, reply, stop,
-    submission,
+    RefusalRetention, Reply, RequestKey, Stop, Submission, reply, stop, submission,
 };
+
+/// Select Send or Administer for a Submission declaration.
+pub type SubmissionPermission = export::SubmissionPermission;
+
 pub use identity::IdentityDeployment;
 pub use ingress::{IngressError, try_retain};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
