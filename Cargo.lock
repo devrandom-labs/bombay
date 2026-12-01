@@ -335,6 +335,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-domain-auth"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "bombay-domain-wire"
+version = "0.0.0"
+dependencies = [
+ "json-event-parser",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bombay-engine"
 version = "0.4.0"
 dependencies = [

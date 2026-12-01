@@ -33,7 +33,7 @@ Root [AGENTS.md](../../../../AGENTS.md) owns workflow, lanes, review tiers, and 
 ## Runtime and SDKs
 
 - **Pure `Behavior` Fold & `sans-IO` Domain Crates (Evans ch. 10; Sharvit, *Data-Oriented Programming* (2022), ch. 4 p. 72, ch. 6 pp. 111–120)**:
-  - `Behavior` methods (`init`, `receive`, `transition`) and all `bombay-domain-*` crates compute pure values and return typed `Actions` / decisions; they never perform I/O, read clocks, spawn tasks, or touch channels/locks (`domain-is-pure.yml` + `clippy.toml`).
+  - `Behavior` methods (`init`, `receive`, `transition`) and all `bombay-domain-*` crates compute pure values and return typed `Actions` or decisions. Keep I/O, clock reads, spawned tasks, channels, and locks outside this code. Run the standalone Cargo and Clippy checks under `tests/layers/domain-*/`.
 - **Atomics & Lock Lifetime Hygiene (Bos, *Rust Atomics and Locks* (2023), ch. 1 pp. 20–22; ch. 2–3 pp. 37, 72–73; ch. 5 pp. 94–100)**:
   - Bind `.lock()` extractions in a standalone `let` statement before `if let`, `match`, or `while let` so temporary `MutexGuard` lifetimes never extend across the block (`temp-lock-guard`).
   - Treat `Ordering::SeqCst` (`seqcst-ordering`) as requiring an explicit happens-before proof; prefer `Mutex`/`OnceLock`, `Relaxed` counters, or paired `Release`/`Acquire`, and guard `fetch_add`/`fetch_sub` wraparound.

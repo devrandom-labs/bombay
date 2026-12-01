@@ -2,6 +2,7 @@ use super::declaration::{Commands, Delivery, Reception, Target as ActorTarget};
 use super::request::{Identity, Request, discard_query};
 use super::{Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
+use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::observe;
@@ -237,9 +238,12 @@ where
                     .expect("issued keys keep their occupied positions")
                     .custody,
             );
-            if original.original.0 != custody.original.0 {
-                *custody.refusal.borrow_mut() = Some(ExportError::Conflict);
-                return;
+            match compare_protected_bytes(&original.original.0, &custody.original.0) {
+                PayloadMatch::IdenticalBytes => {}
+                PayloadMatch::ConflictingBytes => {
+                    *custody.refusal.borrow_mut() = Some(ExportError::Conflict);
+                    return;
+                }
             }
             // A cached reply has no native attempt. Its reply policy must
             // acquire its own authority loan after request permission ends.
