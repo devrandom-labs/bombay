@@ -164,7 +164,7 @@ case "$name" in
   hot-design)
     run "SELECT ?path (COUNT(DISTINCT ?card) AS ?cards) (COUNT(DISTINCT ?c) AS ?changes)
       (GROUP_CONCAT(DISTINCT ?sig; separator=\",\") AS ?signals) WHERE {
-      ?f h:signal ?sig ; h:inFile ?file . FILTER(?sig IN (\"primitive\",\"condition\",\"mirror-enum\",\"state-literal\",\"same-name\"))
+      ?f h:signal ?sig ; h:inFile ?file . FILTER(?sig IN (\"primitive\",\"condition\",\"mirror-enum\",\"state-literal\",\"same-name\",\"hidden-dto\"))
       ?file h:path ?path . ?c h:touches ?file ; h:implements ?card
     } GROUP BY ?path ORDER BY DESC(?cards) ?path LIMIT ${1:-8}" ;;
   sparql)

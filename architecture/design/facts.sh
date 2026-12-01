@@ -25,6 +25,16 @@
 # unused-module (0): top-level pub mod name; in a library scope with no
 # external Rust path, grouped import or glob under apps/ or crates/. The
 # scan uses source syntax and does not resolve aliases or macro expansions.
+# hidden-dto (1): positional values that stand in for a named domain type.
+# "field": a named struct or variant field, or an unnamed one keyed by its
+# struct or variant, whose type holds a tuple of two or more values. "return":
+# a function returning a tuple of three or more values, or a pub or trait
+# function returning two or more, also inside Result or Option.
+# "suppressed": an allow or expect of clippy::type_complexity or
+# clippy::too_many_arguments, one per lint, "on" the item it decorates or "in"
+# the item or file module that holds an inner attribute. "tuple-index": a field
+# access .2 or higher "in" its function or file module. Tuples in fn and Fn
+# argument lists, () and PhantomData markers do not count.
 # churn (10): file changes in the last 400 commits, including both paths of a
 # rename, after the tree facts. A shallow clone can give different counts.
 set -euo pipefail
@@ -137,6 +147,24 @@ scan_rust() {
     while IFS= read -r -d '' file; do sources+=("$file"); done < <(
       printf '%s\0' "${rust[@]}" ${external[@]+"${external[@]}"} | sort -zu
     )
+    # Inline ast-grep suppressions and comment NULs must not hide design facts.
+    status=0
+    (
+      cd "$work/tree"
+      {
+        git --literal-pathspecs grep --no-index --no-color -alzF \
+          -e ast-grep-ignore -- "${sources[@]}" || {
+          s=$?
+          if (( s > 1 )); then exit "$s"; fi
+        }
+        awk 'BEGIN { RS = "\0" } RT != "" { printf "%s\0", FILENAME; nextfile }' "${sources[@]}"
+      } | sort -zu
+    ) > "$work/ignored" || status=$?
+    if (( status != 0 )); then return "$status"; fi
+    while IFS= read -r -d '' file; do
+      bash "$here/deignore.sh" --normalize-comment-nul "$work/tree/$file" > "$work/clean"
+      mv "$work/clean" "$work/tree/$file"
+    done < "$work/ignored"
     # Mask test bodies in the temporary copy while keeping line numbers.
     if ! scan --filter '^test-module$' --update-all -- "${sources[@]}" > /dev/null 2>"$work/rewrite"; then
       cat "$work/rewrite" >&2
@@ -191,6 +219,7 @@ facts | sort -t $'\t' -k1,1 -k2,2 -k3,3 -k4,4n -k5,5 | awk -F '\t' '
   function report() {
     if (!count || (signal == "primitive" && count < 5) ||
         (signal == "condition" && count < 3) ||
+        (signal == "hidden-dto" && count < 1) ||
         ((signal == "mirror-enum" || signal == "same-name") && files < 2)) return
     if (count > 12) places = places " +" (count - 12)
     print signal, key, count, places

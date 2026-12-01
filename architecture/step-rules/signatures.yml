@@ -379,3 +379,142 @@ rule:
             kind: ERROR
             regex: '^->'
             has: {matches: turbofish}
+---
+# A field marks its whole struct or enum, so any edit of that type must name the
+# tuple. An unnamed field reports its struct or variant. () parses as unit_type;
+# a tuple in a fn(..) or Fn(..) argument list sits in parameters.
+id: tuple-struct-field
+language: Rust
+severity: hint
+message: Group cohesive values in a named struct instead of a positional tuple field.
+utils:
+  phantom-data:
+    kind: generic_type
+    has:
+      field: type
+      any:
+        - {kind: type_identifier, regex: '^(r#)?PhantomData$'}
+        - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?PhantomData$'}}
+  tuple:
+    kind: tuple_type
+    has:
+      nthChild:
+        position: 2
+        ofRule: {not: {kind: 'line_comment, block_comment'}}
+    not:
+      any:
+        - inside:
+            kind: parameters
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside:
+            kind: array_type
+            field: length
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside:
+            kind: block
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside: {matches: phantom-data, stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}}
+  type-boundary:
+    any:
+      - {kind: 'parameters, block, struct_item, enum_item, union_item, function_item, function_signature_item'}
+      - {matches: phantom-data}
+      - {inside: {kind: array_type, field: length}}
+  holds-tuple:
+    any:
+      - {matches: tuple}
+      - {has: {matches: tuple, stopBy: {matches: type-boundary}}}
+rule:
+  all:
+    - any:
+        - kind: field_declaration
+          all:
+            - has: {field: name, pattern: $NAME}
+            - has: {field: type, matches: holds-tuple}
+        - kind: 'tuple_type, generic_type, reference_type, pointer_type, array_type, abstract_type, dynamic_type, bounded_type, function_type, scoped_type_identifier'
+          matches: holds-tuple
+          inside:
+            kind: ordered_field_declaration_list
+            inside: {kind: 'struct_item, enum_variant', field: body, has: {field: name, pattern: $NAME}}
+    - inside: {kind: 'struct_item, enum_item, union_item', stopBy: end, pattern: $ITEM}
+---
+# The whole attribute counts, so an edit of a cfg_attr predicate touches it. An
+# outer attribute spans through the item that it decorates. An inner attribute
+# spans the module, function, impl or trait whose body holds it, or its file.
+id: suppressed-dto-lint
+language: Rust
+severity: hint
+message: Extract a named domain struct or type instead of suppressing clippy::type_complexity or clippy::too_many_arguments.
+utils:
+  non-comment: {not: {kind: 'line_comment, block_comment'}}
+  attribute-prefix: {kind: 'attribute_item, visibility_modifier, line_comment, block_comment'}
+  cfg-attr-tree:
+    kind: token_tree
+    any:
+      - inside: {kind: attribute, field: arguments}
+      - follows:
+          kind: identifier
+          regex: '^(r#)?cfg_attr$'
+          stopBy: {matches: non-comment}
+          follows: {regex: '^,$', stopBy: {matches: non-comment}}
+  allow-tree:
+    kind: token_tree
+    follows:
+      kind: identifier
+      regex: '^(r#)?(allow|expect)$'
+      stopBy: {matches: non-comment}
+      follows: {regex: '^,$', stopBy: {matches: non-comment}}
+  lint:
+    kind: identifier
+    regex: '^(r#)?(type_complexity|too_many_arguments)$'
+    pattern: $NAME
+    all:
+      - follows:
+          regex: '^::$'
+          stopBy: {matches: non-comment}
+          follows:
+            kind: identifier
+            regex: '^(r#)?clippy$'
+            stopBy: {matches: non-comment}
+            follows: {regex: '^(\(|,)$', stopBy: {matches: non-comment}}
+      - any:
+          - inside:
+              kind: token_tree
+              inside:
+                kind: attribute
+                field: arguments
+                all:
+                  - has: {kind: identifier, regex: '^(r#)?(allow|expect)$'}
+                  - not: {has: {kind: scoped_identifier}}
+          - all:
+              - inside:
+                  matches: allow-tree
+                  inside: {matches: cfg-attr-tree}
+              - inside:
+                  kind: attribute
+                  stopBy: end
+                  all:
+                    - has: {kind: identifier, regex: '^(r#)?cfg_attr$'}
+                    - not: {has: {kind: scoped_identifier}}
+              - not:
+                  inside:
+                    kind: token_tree
+                    stopBy: {kind: attribute}
+                    not: {any: [{matches: cfg-attr-tree}, {matches: allow-tree}]}
+rule:
+  kind: 'attribute_item, inner_attribute_item'
+  has: {matches: lint, stopBy: end}
+  any:
+    - kind: attribute_item
+      precedes:
+        pattern: $ITEM
+        not: {matches: attribute-prefix}
+        stopBy: {not: {matches: attribute-prefix}}
+    - kind: inner_attribute_item
+      inside:
+        kind: 'declaration_list, block'
+        inside: {kind: 'mod_item, function_item, impl_item, trait_item', field: body, pattern: $ITEM}
+    - kind: inner_attribute_item
+      inside: {kind: source_file, pattern: $FILE}
+    - kind: inner_attribute_item
+      inside: {kind: 'declaration_list, block', pattern: $ITEM}
+    - kind: attribute_item

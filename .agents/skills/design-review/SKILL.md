@@ -233,8 +233,12 @@ review of that scope. One session reviews one scope; it changes no code.
    primitive type across signatures and fields; the same filter or condition
    written in several places; an enum that copies the variants of another
    enum; a state compared with a string; a rule of the database (a check, a
-   trigger, a function) whose name no application code holds; and the files
-   that the most work items changed. A finding starts from a row of that
+   trigger, a function) whose name no application code holds; each hidden
+   DTO (`hidden-dto`: a tuple field, a tuple return, a `.2` or higher tuple
+   index, a suppressed `clippy::type_complexity` or
+   `clippy::too_many_arguments`); and the files that the most work items
+   changed. A `hidden-dto` row proposes the named struct that replaces the
+   tuple. A finding starts from a row of that
    file. A thing that you see and that no row holds is a gap of the tool:
    name it under "Signals" in the record, so that the tool gets the signal.
 2. **Read before you judge.** Open the places of a row. Report a finding only
