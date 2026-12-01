@@ -46,6 +46,16 @@ use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+impl AuthorizationDenial {
+    /// Exact bytes a host protects and a caller verifies for this denial.
+    #[must_use]
+    pub const fn protected_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Forbidden => br#"{"bombay_denial":{"version":1,"code":"forbidden"}}"#,
+        }
+    }
+}
+
 /// An exact operation name and the local permission it requires.
 pub type Operation = crate::domain::auth::Operation;
 

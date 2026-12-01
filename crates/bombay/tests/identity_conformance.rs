@@ -3,10 +3,11 @@
 use bombay::testing::conformance::identity::{FakeIdentityFixture, run_identity_conformance};
 
 use bombay::ports::identity::{
-    AuthoritySnapshot, AuthorityTime, AuthorizationPolicy, AuthorizationRefusal, DelegationChain,
-    DelegationGrant, DelegationLimits, EvidenceClaims, GrantId, GrantParent, GrantRefusal,
-    IdentityAssurance, IdentityPort, InvalidEvidence, ProofEvidence, ProofPurpose, ProtectionInput,
-    RequestBinding, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    AuthoritySnapshot, AuthorityTime, AuthorizationDenial, AuthorizationPolicy,
+    AuthorizationRefusal, DelegationChain, DelegationGrant, DelegationLimits, EvidenceClaims,
+    GrantId, GrantParent, GrantRefusal, IdentityAssurance, IdentityPort, InvalidEvidence,
+    ProofEvidence, ProofPurpose, ProtectionInput, RequestBinding, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use bombay::testing::conformance::identity::{
     AuthorityChange, GrantScenario, IdentityConformanceFailure, IdentityEndpoint, IdentityFixture,
@@ -17,6 +18,14 @@ use std::future::{Future, ready};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
+
+const EXPECTED_DENIAL: &[u8] = br#"{"bombay_denial":{"version":1,"code":"forbidden"}}"#;
+
+#[test]
+fn forbidden_protects_the_fixed_denial_frame() {
+    let protected = AuthorizationDenial::Forbidden.protected_bytes();
+    assert_eq!(protected, EXPECTED_DENIAL);
+}
 
 #[tokio::test]
 async fn finite_simulator_passes_the_public_identity_suite() {
@@ -147,7 +156,7 @@ fn expected_payload(purpose: ProofPurpose, transcript: &IdentityTranscript) -> &
     match purpose {
         ProofPurpose::Request => &transcript.request,
         ProofPurpose::Reply => &transcript.reply,
-        ProofPurpose::Denial => b"forbidden",
+        ProofPurpose::Denial => EXPECTED_DENIAL,
     }
 }
 

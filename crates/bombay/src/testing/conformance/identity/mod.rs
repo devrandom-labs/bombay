@@ -98,9 +98,9 @@ pub enum VerificationChange {
 /// authenticate successfully before authorization refuses them. The permitted
 /// request uses a grant issuer other than the hosting controller and an
 /// advanceable verification epoch. All transcripts use one test deployment.
-/// The Denial signer must be able to protect the suite's bounded `forbidden`
-/// code. Use test-only
-/// keys and data. A conformance run deliberately retires a session and advances
+/// The Denial signer must be able to protect the canonical frame returned by
+/// [`AuthorizationDenial::protected_bytes`](crate::ports::identity::AuthorizationDenial::protected_bytes).
+/// Use test-only keys and data. A conformance run deliberately retires a session and advances
 /// time and epoch, so create a fresh fixture for another run.
 pub trait IdentityFixture {
     type Provider: IdentityPort;

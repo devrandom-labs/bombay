@@ -598,13 +598,14 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             "another code",
         )?;
         let context = proof_binding(ProofPurpose::Denial, binding);
-        let proof = self.protect(case, host, denial.as_bytes(), context).await?;
+        let protected = AuthorizationDenial::Forbidden.protected_bytes();
+        let proof = self.protect(case, host, protected, context).await?;
         let loan = host
             .authorize_denial_publication(request, binding)
             .map_err(|cause| case.error(Failure::Authorization(cause)))?;
         drop(loan);
         let input = VerificationInput {
-            protected: denial.as_bytes(),
+            protected,
             proof: &proof,
             context: VerificationContext::Expected(context),
         };

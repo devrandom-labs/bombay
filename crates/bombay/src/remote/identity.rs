@@ -122,7 +122,7 @@ impl<'node> IdentityPreflight<'node> {
     }
 }
 
-pub(super) const FORBIDDEN: &[u8] = br#"{"bombay_denial":{"version":1,"code":"forbidden"}}"#;
+pub(super) const FORBIDDEN: &[u8] = AuthorizationDenial::Forbidden.protected_bytes();
 
 // The caller first checks complete JSON and proof limits. The reserved member
 // is interpreted only in an authenticated response, and only in its fixed frame.
