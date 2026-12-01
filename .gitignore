@@ -33,6 +33,7 @@ Thumbs.db
 *~
 
 # Local agent, research-session, and generated diagnostic state
+.cache/
 .auto/
 .research/
 .superpowers/

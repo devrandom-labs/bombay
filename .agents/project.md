@@ -49,7 +49,7 @@ AGY_RO='{"agentMode":"","toolPermission":"request-review","permissions":{"allow"
 - Every lead session ends its final output line with one of:
   - `STEP planned` — holistic `## Design` and `## Steps` written and reviewed; ready for Step 1 in the next session.
   - `STEP merged #<pr>` — PR passed `just local-gate`, independent R2/R3 review, and required GitHub Actions `Nix Flake Check`, and squash-merged onto `main` (`gh pr merge --squash --auto`).
-  - `STEP later <minutes> <reason>` — sets card aside when worktree holds no open change (e.g. while an open PR with `--auto` finishes cloud CI) and takes the next ready card.
+  - `STEP later <minutes> <reason>` — sets card aside when worktree holds no open change (or another card owns it) and takes the next ready card if one exists; after pushing an open PR with `--auto`, switch cleanly to `origin/main` (`git switch --detach origin/main` with empty `git status --porcelain`) so `open_change` is false instead of sleeping.
   - `STEP blocked #<card> <reason>` — parks until blocker `#<card>` reaches `Merged` or `linux-owed`.
   - `STEP waiting <minutes> <reason>` — waits on external/Joel input (`needs-joel` label).
   - `STEP failed <reason>` — retries once in a fresh session, then parks.
