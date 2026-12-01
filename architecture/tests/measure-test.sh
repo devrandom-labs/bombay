@@ -28,6 +28,10 @@ case "$*" in
   'api graphql --paginate -F query=@'*)
     [ "${BOARD_FAIL:-0}" = 0 ] || exit 1
     cat "$BOARD_PAGES" ;;
+  'pr list -R devrandom-labs/bombay --state open --limit 101 --json number,title,headRefName,isDraft,createdAt,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup')
+    [ "${OPEN_FAIL:-0}" = 0 ] || exit 1
+    echo '[{"number":60,"title":"Healthy pull request","headRefName":"feat/60","isDraft":false,"createdAt":"2025-11-10T13:30:00Z","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","autoMergeRequest":{"mergeMethod":"SQUASH"},"statusCheckRollup":[{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"Nix Flake Check","status":"IN_PROGRESS","conclusion":""}]},
+      {"number":61,"title":"Conflicting pull request","headRefName":"feat/61","isDraft":false,"createdAt":"2025-11-10T13:40:00Z","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","autoMergeRequest":{"mergeMethod":"SQUASH"},"statusCheckRollup":[]}]' ;;
   'pr list -R devrandom-labs/bombay --state merged --search merged:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
     echo '[{"number":50,"title":"Merged pull request"}]'
     exit "${PR_FAIL:-0}" ;;
@@ -112,6 +116,13 @@ open cards in a dependency loop:
 
 EXPECTED
 reject 'Deferred candidate'; reject 'Another owner'; reject 'blocks 3'; reject '  #2 ('; reject '  #9 ('; reject '  #70 ('
+diff -u - <(sed -n '/^== open pull requests ==$/,/^$/p' "$work/out") <<'EXPECTED' || fail 'wrong open pull requests'
+== open pull requests ==
+open pull requests: 2 (active: 1, stalled: 1, ignored: 0)
+  #61 STALLED [conflict] 20m Conflicting pull request
+  #60 active (auto-merge on, 1 pass / 1 pending) 30m Healthy pull request
+
+EXPECTED
 expect 'pull requests merged: 1'
 expect 'cards closed: 1'
 expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
@@ -133,7 +144,7 @@ expect 'fixture: no history'
 measure_dir=$(dirname -- "$measure")
 mkdir "$work/architecture"
 cp "$measure" "$work/architecture/measure.sh"
-cp "$measure_dir/"{board.sh,board.graphql,backlog.jq} "$work/architecture/"
+cp "$measure_dir/"{board.sh,board.graphql,backlog.jq,open-prs.sh} "$work/architecture/"
 sed 's/^HARNESS_LANES=.*/HARNESS_LANES="domain fixture nix"/' "$measure_dir/project.env" > "$work/architecture/project.env"
 bash "$work/architecture/measure.sh" "$work/lane copies" fixture-owner > "$work/out" || fail 'project lane configuration failed'
 diff -u <(printf '%s\n' domain fixture nix) <(lanes) || fail 'wrong project lanes'
@@ -167,6 +178,14 @@ open cards in a dependency loop:
   #3 #9 #11 #15 #17 #18 #27
 EXPECTED
 
+status=0
+OPEN_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || status=$?
+[ "$status" = 1 ] || fail "an unreadable open pull request list returned $status"
+expect 'open pull requests: unavailable'
+expect 'pull requests merged: 1'
+expect 'Phase 1 task cards Merged: 2 of 5'
+reject '  #61 STALLED [conflict] 20m Conflicting pull request'
+
 printf '%s\t%s\n' \
   '2025-11-10 13:00' 'session on #8' \
   '2025-11-10 13:02' '#8 STEP later 10 shared builder' \
@@ -175,13 +194,15 @@ printf '%s\t%s\n' \
   '2025-11-10 13:15' '#9 STEP planned' \
   '2025-11-10 14:01' '#10 STEP merged no-PR-qualification-7' \
   '2025-11-10 14:02' '#11 STEP merged no-PR-qualification-7' > "$work/lane copies/nix/.cache/run.history"
-if BOARD_FAIL=1 PR_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'failed read returned success'; fi
+if BOARD_FAIL=1 PR_FAIL=1 OPEN_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'failed read returned success'; fi
 expect 'the board could not be read'
 expect 'pull requests merged: unavailable'
+expect 'open pull requests: unavailable'
 expect 'nix: session starts 2, merged 2 (by the run 0, without a PR 2), planned 1, gate requests 0, gates 0 = 0 minutes (failed 0), main advanced during a gate 0, merge turn waits 0 = 0 minutes, later/waiting 1, set aside 1, failed/blocked 0, parks 0'
 reject 'Phase 1 task cards Merged'
 reject 'pull requests merged: 1'
+reject '  #61 STALLED [conflict] 20m Conflicting pull request'
 
 if bash "$measure" "$work/lane copies" fixture-owner 0 > "$work/out" 2>&1; then fail 'invalid hours returned success'; fi
 grep -q '^Usage:' "$work/out" || fail 'invalid hours gave no usage'
-echo 'measure-test: history window, missing lane, board, plan progress, dependency loops, GitHub and input errors pass'
+echo 'measure-test: history window, missing lane, board, plan progress, dependency loops, open pull requests, GitHub and input errors pass'
