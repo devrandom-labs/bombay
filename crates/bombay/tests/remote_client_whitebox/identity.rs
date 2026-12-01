@@ -14,8 +14,8 @@ use crate::ports::identity::{
     EvidenceClaims, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
     IdentityAssurance, IdentityNameError, IdentityPort, InvalidEvidence, IssuerAuthority,
     Operation, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
+    RequestBinding, RequestScope, ScopedActorId, VerificationContext, VerificationEpoch,
+    VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use crate::remote::client::tests::routes::configuration;
 use crate::remote::client::{Client, ClientLimits, OutboundRequest};
