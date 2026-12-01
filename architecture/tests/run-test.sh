@@ -4540,6 +4540,19 @@ expect "$name" '^run: returned #1: #9 is merged$'
 ! grep -q '^  #1 T1 card 1: blocked #9' "$dir/out" || fail "$name: recovered park stayed in the summary"
 expect "$name" '^  #3 T3 card 3: blocked #9: already done$'
 
+name="reload keeps a legacy self-block parked even when the card is linux-owed"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/.cache"
+cat > "$dir/.cache/old" <<'STATE'
+parked=1
+parked_text[1]='  #1 T1 card 1: blocked #1: itself\n'
+parked_lines=${parked_text[1]}
+STATE
+jq '(.items[0].labels)=["linux-owed"]' "$work/items.json" > "$dir/initial.json"
+ITEMS="$dir/initial.json" run_case "$name" 1 'blocked other|blocked extra' RUN_ITEMS=items.json RUN_STATE=.cache/old
+sessions "$name" 1; order 2
+! grep -q 'returned #1:' "$dir/out" || fail "$name: self-blocked card returned"
+expect "$name" '^  #1 T1 card 1: blocked #1: itself$'
+
 name="older supervisor state without parked blockers still loads"
 supervisor_repo
 mkdir -p .cache
