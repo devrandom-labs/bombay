@@ -10,7 +10,7 @@ use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
 use super::Exports;
 use crate::RetirementOutcome;
 use crate::actors::ActorExt;
-use crate::remote::verification::poll_verification;
+use crate::remote::verification::{Panics, poll_verification};
 use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics, RequestParts, json};
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, Completion, MailAddr,
@@ -744,12 +744,8 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                         request_refusal: RefCell::new(None),
                         reply_refusal: RefCell::new(None),
                         refusal: RefCell::new(None),
-                        verification_factory: RefCell::new(None),
-                        verification_poll: RefCell::new(None),
-                        verification_disposal: RefCell::new(None),
-                        protection_factory: RefCell::new(None),
-                        protection_poll: RefCell::new(None),
-                        protection_disposal: RefCell::new(None),
+                        verification_panics: Panics::default(),
+                        protection_panics: Panics::default(),
                         completed: RefCell::new(None),
                     }),
                 }));

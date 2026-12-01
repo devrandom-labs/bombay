@@ -1,5 +1,6 @@
 use super::{ExportError, RequestKey};
 use crate::address::MailAddr;
+use crate::remote::verification::Panics;
 use behavior::Protocol;
 use std::any::Any;
 use std::cell::RefCell;
@@ -48,6 +49,17 @@ pub struct ProducerPanics {
     pub poll: Option<Panic>,
     /// Panic while dropping the producer future, if retained.
     pub disposal: Option<Panic>,
+}
+
+impl From<Panics> for ProducerPanics {
+    fn from(panics: Panics) -> Self {
+        let (factory, poll, disposal) = panics.into_parts();
+        Self {
+            factory,
+            poll,
+            disposal,
+        }
+    }
 }
 
 /// Panic payloads from the verification and protection producers.
@@ -230,12 +242,8 @@ pub(super) struct Custody<
     pub request_refusal: RefCell<Option<RequestError>>,
     pub reply_refusal: RefCell<Option<ReplyError>>,
     pub refusal: RefCell<Option<ExportError>>,
-    pub verification_factory: RefCell<Option<Panic>>,
-    pub verification_poll: RefCell<Option<Panic>>,
-    pub verification_disposal: RefCell<Option<Panic>>,
-    pub protection_factory: RefCell<Option<Panic>>,
-    pub protection_poll: RefCell<Option<Panic>>,
-    pub protection_disposal: RefCell<Option<Panic>>,
+    pub verification_panics: Panics,
+    pub protection_panics: Panics,
     // The actual unit return acquired outside the request operation. It says
     // nothing about authentication, admission, publication or native EOF.
     pub completed: RefCell<Option<()>>,
@@ -283,12 +291,8 @@ impl<
                 request_refusal: RefCell::new(None),
                 reply_refusal: RefCell::new(None),
                 refusal: RefCell::new(None),
-                verification_factory: RefCell::new(None),
-                verification_poll: RefCell::new(None),
-                verification_disposal: RefCell::new(None),
-                protection_factory: RefCell::new(None),
-                protection_poll: RefCell::new(None),
-                protection_disposal: RefCell::new(None),
+                verification_panics: Panics::default(),
+                protection_panics: Panics::default(),
                 completed: RefCell::new(None),
             }),
         }
@@ -339,16 +343,8 @@ impl<
                 export: custody.refusal.into_inner(),
             },
             panics: ExportPanics {
-                verification: ProducerPanics {
-                    factory: custody.verification_factory.into_inner(),
-                    poll: custody.verification_poll.into_inner(),
-                    disposal: custody.verification_disposal.into_inner(),
-                },
-                protection: ProducerPanics {
-                    factory: custody.protection_factory.into_inner(),
-                    poll: custody.protection_poll.into_inner(),
-                    disposal: custody.protection_disposal.into_inner(),
-                },
+                verification: custody.verification_panics.into(),
+                protection: custody.protection_panics.into(),
             },
         })
     }

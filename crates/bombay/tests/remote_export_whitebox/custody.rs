@@ -2,6 +2,7 @@
 use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
 use crate::remote::json;
+use crate::remote::verification::Panics;
 use crate::{MailAddr, TrySendError};
 use behavior::MessageProtocol;
 use std::cell::{Cell, RefCell};
@@ -64,12 +65,8 @@ fn discharge_preserves_a_request_until_its_last_producer_ends() {
             request_refusal: RefCell::new(None),
             reply_refusal: RefCell::new(None),
             refusal: RefCell::new(None),
-            verification_factory: RefCell::new(None),
-            verification_poll: RefCell::new(None),
-            verification_disposal: RefCell::new(None),
-            protection_factory: RefCell::new(None),
-            protection_poll: RefCell::new(None),
-            protection_disposal: RefCell::new(None),
+            verification_panics: Panics::default(),
+            protection_panics: Panics::default(),
             completed: RefCell::new(Some(())),
         }),
     };

@@ -3,7 +3,7 @@
 //! unused envelopes while preserving original typed results and charged errors.
 
 use super::export::Exports;
-use super::verification::provide;
+use super::verification::{Panics, provide};
 use super::{Attempt, ExportError, IngressError, json, try_retain};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
@@ -90,9 +90,7 @@ pub struct ClientResponse<Receipt, Message, VerificationError, DecodingError, Re
         Option<Result<Either<Message, Attempt<Result<(), TrySendError<Message>>>>, DecodingError>>,
     >,
     permission: RefCell<Option<ReplyError>>,
-    verification_factory: RefCell<Option<Box<dyn Any + Send>>>,
-    verification_poll: RefCell<Option<Box<dyn Any + Send>>>,
-    verification_disposal: RefCell<Option<Box<dyn Any + Send>>>,
+    verification_panics: Panics,
 }
 
 impl<Receipt, Message, VerificationError, DecodingError, ReplyError> fmt::Debug
@@ -114,9 +112,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
             verified: RefCell::new(None),
             decoded: RefCell::new(None),
             permission: RefCell::new(None),
-            verification_factory: RefCell::new(None),
-            verification_poll: RefCell::new(None),
-            verification_disposal: RefCell::new(None),
+            verification_panics: Panics::default(),
         }
     }
 
@@ -193,11 +189,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
             self.verified.into_inner(),
             self.decoded.into_inner(),
             self.permission.into_inner(),
-            (
-                self.verification_factory.into_inner(),
-                self.verification_poll.into_inner(),
-                self.verification_disposal.into_inner(),
-            ),
+            self.verification_panics.into_parts(),
         )
     }
 }
@@ -255,12 +247,8 @@ struct OutboundRequest<
     >,
     // Acquired ONLY from actual receiver None. Native timeout Reply is not EOF.
     callback_eof: RefCell<Option<()>>,
-    protection_factory: RefCell<Option<Box<dyn Any + Send>>>,
-    protection_poll: RefCell<Option<Box<dyn Any + Send>>>,
-    protection_disposal: RefCell<Option<Box<dyn Any + Send>>>,
-    operation_factory: RefCell<Option<Box<dyn Any + Send>>>,
-    operation_poll: RefCell<Option<Box<dyn Any + Send>>>,
-    operation_disposal: RefCell<Option<Box<dyn Any + Send>>>,
+    protection_panics: Panics,
+    operation_panics: Panics,
     // Unit says the operation returned, not that any protocol stage succeeded.
     completed: RefCell<Option<()>>,
 }
@@ -303,12 +291,8 @@ where
             callback_refusal: Arc::new(Mutex::new(None)),
             replies: RefCell::new(Vec::new()),
             callback_eof: RefCell::new(None),
-            protection_factory: RefCell::new(None),
-            protection_poll: RefCell::new(None),
-            protection_disposal: RefCell::new(None),
-            operation_factory: RefCell::new(None),
-            operation_poll: RefCell::new(None),
-            operation_disposal: RefCell::new(None),
+            protection_panics: Panics::default(),
+            operation_panics: Panics::default(),
             completed: RefCell::new(None),
         }
     }
@@ -587,7 +571,6 @@ where
     #[expect(
         clippy::too_many_arguments,
         clippy::await_holding_refcell_ref,
-        clippy::too_many_lines,
         reason = "immutable original encoding and proof and the sole native receiver stay outside producers; authority guards end before suspending waits, while Get enters and returns synchronously through the selected Ready future"
     )]
     async fn request<'visibility, Target>(
@@ -641,16 +624,11 @@ where
         provide(
             || (inputs.5)(encoded, &request.original),
             &request.protected,
-            &request.protection_factory,
-            &request.protection_poll,
-            &request.protection_disposal,
+            &request.protection_panics,
             joined.clone(),
         )
         .await;
-        if request.protection_factory.borrow().is_some()
-            || request.protection_poll.borrow().is_some()
-            || request.protection_disposal.borrow().is_some()
-        {
+        if !request.protection_panics.is_empty() {
             return;
         }
         let protection = request.protected.borrow();
@@ -820,16 +798,11 @@ where
         provide(
             || (inputs.6)(&wire.0, &wire.1),
             &reply.verified,
-            &reply.verification_factory,
-            &reply.verification_poll,
-            &reply.verification_disposal,
+            &reply.verification_panics,
             joined.clone(),
         )
         .await;
-        if reply.verification_factory.borrow().is_some()
-            || reply.verification_poll.borrow().is_some()
-            || reply.verification_disposal.borrow().is_some()
-        {
+        if !reply.verification_panics.is_empty() {
             return;
         }
         let verified = reply.verified.borrow();
@@ -1187,23 +1160,16 @@ where
                                     source_address, target, runtime, capacity,
                                     async move { visible.await; visibility }, ending.clone()),
                                 &request.completed,
-                                &request.operation_factory,
-                                &request.operation_poll,
-                                &request.operation_disposal,
+                                &request.operation_panics,
                                 ending.clone(),
                             ).await;
                             // Preserve existing Node poll-unwind policy, moving
                             // the SAME payload only after actual producer Drop.
                             // Simultaneous disposal cause remains independently
                             // retained in its own outside slot.
-                            let construction = request.operation_factory.borrow_mut().take();
-                            if let Some(original) = construction { resume_unwind(original); }
-                            let polling = request.operation_poll.borrow_mut().take();
-                            if let Some(original) = polling { resume_unwind(original); }
-                            // A completed FU child is disposed during FU.poll;
-                            // a sole disposal panic therefore reaches Node.poll.
-                            let disposal = request.operation_disposal.borrow_mut().take();
-                            if let Some(original) = disposal { resume_unwind(original); }
+                            if let Some(original) = request.operation_panics.take_first() {
+                                resume_unwind(original);
+                            }
                         });
                     }
                 }
@@ -1305,16 +1271,8 @@ where
             refused,
             self.replies.into_inner(),
             self.callback_eof.into_inner(),
-            (
-                self.protection_factory.into_inner(),
-                self.protection_poll.into_inner(),
-                self.protection_disposal.into_inner(),
-            ),
-            (
-                self.operation_factory.into_inner(),
-                self.operation_poll.into_inner(),
-                self.operation_disposal.into_inner(),
-            ),
+            self.protection_panics.into_parts(),
+            self.operation_panics.into_parts(),
             self.completed.into_inner(),
         )
     }

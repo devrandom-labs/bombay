@@ -1,8 +1,8 @@
-use super::poll_verification;
-use core::future::Future;
+use super::{Panics, poll_verification, provide};
+use core::future::{Future, pending};
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 struct Refusal<'scope> {
@@ -163,4 +163,48 @@ fn poll_and_disposal_panics_keep_both_originals_without_a_provider_result() {
     assert_eq!(*polling, [193, 197]);
     assert_eq!(*disposal, [199, 211]);
     assert!(retained.is_none());
+}
+
+#[tokio::test]
+async fn producer_takes_poll_panic_first_and_keeps_original_disposal() {
+    let polling = Box::new([223_u8, 227]);
+    let disposal = Box::new([229_u8, 233]);
+    let polling_allocation = polling.as_ptr();
+    let disposal_allocation = disposal.as_ptr();
+    let polls = Cell::new(0);
+    let disposals = Cell::new(0);
+    let retained = RefCell::new(None);
+    let panics = Panics::default();
+
+    assert!(panics.is_empty());
+    provide(
+        || Verification {
+            result: None,
+            polling: Some(polling),
+            disposal: Some(disposal),
+            polls: &polls,
+            disposals: &disposals,
+        },
+        &retained,
+        &panics,
+        pending::<()>(),
+    )
+    .await;
+
+    assert_eq!(polls.get(), 1);
+    assert_eq!(disposals.get(), 1);
+    let result = retained.into_inner();
+    assert!(result.is_none());
+    assert!(!panics.is_empty());
+    let polling = panics.take_first().expect("poll panic has priority");
+    let polling = polling.downcast_ref::<[u8; 2]>().expect("poll payload");
+    assert_eq!(polling.as_ptr(), polling_allocation);
+    let (construction, polling, disposal) = panics.into_parts();
+    assert!(construction.is_none());
+    assert!(polling.is_none());
+    let disposal = disposal.expect("taking poll leaves disposal");
+    let disposal = disposal
+        .downcast_ref::<[u8; 2]>()
+        .expect("disposal payload");
+    assert_eq!(disposal.as_ptr(), disposal_allocation);
 }

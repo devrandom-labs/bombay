@@ -193,16 +193,11 @@ where
         provide(
             || verify(&custody.original.0, &custody.original.1),
             &custody.verified,
-            &custody.verification_factory,
-            &custody.verification_poll,
-            &custody.verification_disposal,
+            &custody.verification_panics,
             joined.clone(),
         )
         .await;
-        if custody.verification_factory.borrow().is_some()
-            || custody.verification_poll.borrow().is_some()
-            || custody.verification_disposal.borrow().is_some()
-        {
+        if !custody.verification_panics.is_empty() {
             return;
         }
         let verified = custody.verified.borrow();
@@ -366,9 +361,7 @@ where
         provide(
             || protect(encoded, receipt),
             &custody.protection,
-            &custody.protection_factory,
-            &custody.protection_poll,
-            &custody.protection_disposal,
+            &custody.protection_panics,
             joined,
         )
         .await;
@@ -400,9 +393,7 @@ where
             let verified = original.verified.borrow();
             let encoded = original.encoding.borrow();
             let protected = original.protection.borrow();
-            if original.protection_factory.borrow().is_none()
-                && original.protection_poll.borrow().is_none()
-                && original.protection_disposal.borrow().is_none()
+            if original.protection_panics.is_empty()
                 && let (Some(Ok(receipt)), Some(Ok(encoded)), Some(Ok(proof))) =
                     (verified.as_ref(), encoded.as_ref(), protected.as_ref())
             {
@@ -440,12 +431,8 @@ where
                 if custody.completed.borrow().is_none()
                     || custody.query.borrow().is_some()
                     || !matches!(*custody.identity.borrow(), Identity::Unassigned)
-                    || custody.verification_factory.borrow().is_some()
-                    || custody.verification_poll.borrow().is_some()
-                    || custody.verification_disposal.borrow().is_some()
-                    || custody.protection_factory.borrow().is_some()
-                    || custody.protection_poll.borrow().is_some()
-                    || custody.protection_disposal.borrow().is_some()
+                    || !custody.verification_panics.is_empty()
+                    || !custody.protection_panics.is_empty()
                 {
                     continue;
                 }
