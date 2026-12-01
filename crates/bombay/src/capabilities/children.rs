@@ -27,6 +27,7 @@ use core::task::Poll;
 use std::any::Any;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 use tokio::task::{JoinError, JoinHandle};
@@ -391,12 +392,14 @@ pub(crate) trait RetireChildTasks {
     fn retirement_failures() -> Self::Failures;
 
     /// Loan all original task/creation custody while acquiring each joined
-    /// row in the caller's ordered receiving lanes. Remaining input is kept.
+    /// row in the caller's ordered receiving lanes. Keep remaining input and
+    /// record any native conversion panic alongside the already acquired outputs.
     fn receive_retirement(
         bindings: &mut Option<Self>,
         retired: &mut Vec<Self::Root>,
         failures: &mut Self::Failures,
         descendant_report: &mut ActorRetirementReport,
+        retirement_failures: &mut Vec<Box<dyn Any + Send>>,
     ) -> impl core::future::Future<Output = ()> + Send
     where
         Self: Sized;
@@ -430,6 +433,7 @@ where
         _retired: &mut Vec<Self::Root>,
         _failures: &mut Self::Failures,
         _descendant_report: &mut ActorRetirementReport,
+        _retirement_failures: &mut Vec<Box<dyn Any + Send>>,
     ) -> impl core::future::Future<Output = ()> + Send {
         async move {
             *bindings = None;
@@ -524,6 +528,7 @@ where
         retired: &mut Vec<Self::Root>,
         failures: &mut Self::Failures,
         descendant_report: &mut ActorRetirementReport,
+        retirement_failures: &mut Vec<Box<dyn Any + Send>>,
     ) {
         let Some(owner) = bindings.as_mut() else {
             return;
@@ -559,16 +564,24 @@ where
             let Some(origin) = owner.receive_retirement_origin(id, descendant_report).await else {
                 return;
             };
-            // Origin policy completed before the row is transferred to the destination.
-            // Each completed row is recorded before the next child or tail is polled.
-            let binding = owner
-                .creations
-                .remove(&id)
-                .expect("the borrowed creation row remains installed");
-            Self::collect_retirement(binding, id, origin, retired, failures);
-            owner.creation_order.remove(0);
+            // Transfer both entries before consuming conversion can unwind.
+            let (id, binding) = owner.take_next_retirement();
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                Self::collect_retirement(binding, id, origin, retired, failures);
+            })) {
+                retirement_failures.push(payload);
+                *descendant_report =
+                    descendant_report.with_failures(ActorFailureAssessment::FailuresFound);
+            }
         }
-        Tail::receive_retirement(&mut owner.tail, retired, failures, descendant_report).await;
+        Tail::receive_retirement(
+            &mut owner.tail,
+            retired,
+            failures,
+            descendant_report,
+            retirement_failures,
+        )
+        .await;
         if owner.tail.is_none() {
             drop(bindings.take());
         }
@@ -581,6 +594,7 @@ where
         let mut bindings = Some(self);
         let mut retired = Vec::new();
         let mut failures = Self::retirement_failures();
+        let mut retirement_failures = Vec::new();
         let mut descendant_report = ActorRetirementReport::new(
             RetirementAssessment::Established,
             ActorFailureAssessment::NoFailuresFound,
@@ -590,8 +604,13 @@ where
             &mut retired,
             &mut failures,
             &mut descendant_report,
+            &mut retirement_failures,
         )
         .await;
+        let first_panic = retirement_failures.into_iter().next();
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
         assert!(
             bindings.is_none(),
             "the concrete child product completes retirement"
@@ -635,6 +654,16 @@ where
     Root::Failure: From<ChildFailure<Origins::Origin, Child>> + Send,
     Tail: RetireChildTasks<Root = Root, Failures = Vec<Root::Failure>> + Send,
 {
+    fn take_next_retirement(&mut self) -> (CreationId, ChildRetirement<Child, Root, Descendants>) {
+        let id = self.creation_order[0];
+        let binding = self
+            .creations
+            .remove(&id)
+            .expect("the borrowed creation row remains installed");
+        self.creation_order.remove(0);
+        (id, binding)
+    }
+
     fn begin_startup_retirement(&mut self, id: CreationId) {
         if matches!(
             self.creations.get(&id),
@@ -1084,15 +1113,39 @@ pub(crate) type NestedBindings<Child, Descendants> =
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::ptr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use behavior::{ChildHead, ChildTail, CreationSequence, Never};
+    use behavior::{ChildHead, ChildTail, CreationKind, CreationSequence, Never, User};
+    use communication::{Config, mailbox_channel};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinHandle;
 
     use crate::actor;
+    use crate::address::{ApplicationAddresses, MailAddr};
     use crate::capabilities::children::StructuralOrigins;
     use crate::capabilities::children::{
         ChildAuthority, ChildBinding, ChildBindingAt, ChildCreationAt, CreationBinding,
-        NoChildBindings, record_child_creation,
+        NoChildBindings, StartupRetirementCustody, record_child_creation,
+    };
+    use crate::capabilities::{
+        ApplicationCapabilities, ApplicationCapabilityInputs, RetireCapabilities,
+    };
+    use crate::local::observation::TerminationObservations;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::timers::LocalTimers;
+    use crate::terminal::{
+        ActorRetirement, ChildFailure, ChildOrigin, ProjectTerminal, RetirementNotificationError,
+        RetirementSchema,
+    };
+    use crate::{
+        ActorFailureAssessment, ActorRetirementReport, ActorSpace, MailboxCapacity,
+        RetirementAssessment,
     };
 
     struct Worker;
@@ -1110,6 +1163,195 @@ mod tests {
     >;
     type FirstOccurrence =
         ChildBinding<ChildHead, Worker, Never, StructuralOrigins<Worker>, LaterOccurrence, Never>;
+
+    struct RetiredChild(String);
+
+    type WorkerFailure = ChildFailure<ChildOrigin<Worker, ChildHead>, Worker>;
+
+    impl RetirementSchema for RetiredChild {
+        type Failure = ConversionPanic;
+    }
+
+    impl ProjectTerminal<ChildOrigin<Worker, ChildHead>, Worker> for RetiredChild {
+        type Descendants = Never;
+
+        fn project(
+            _: ChildOrigin<Worker, ChildHead>,
+            _: ActorRetirement<Worker, Never, Vec<Never>>,
+        ) -> Self {
+            panic!("this fixture starts at the terminal join")
+        }
+    }
+
+    struct ConversionPanic(Arc<AtomicUsize>);
+
+    impl From<WorkerFailure> for ConversionPanic {
+        fn from(failure: WorkerFailure) -> Self {
+            let ChildFailure::StartupTerminationNotificationFailed {
+                error: RetirementNotificationError::Panicked { payload },
+                ..
+            } = failure
+            else {
+                panic!("the first child must supply its original notification failure");
+            };
+            payload
+                .downcast_ref::<Self>()
+                .expect("the conversion panic payload")
+                .0
+                .fetch_add(1, Ordering::Relaxed);
+            resume_unwind(payload);
+        }
+    }
+
+    type RetiringChildren = ChildBinding<
+        ChildHead,
+        Worker,
+        RetiredChild,
+        StructuralOrigins<Worker>,
+        NoChildBindings<RetiredChild>,
+        Never,
+    >;
+
+    fn retiring_children(
+        first_terminal: RetiredChild,
+        later_task: JoinHandle<RetiredChild>,
+        payload: Box<ConversionPanic>,
+    ) -> RetiringChildren {
+        let mut bindings = ChildBinding {
+            creations: std::collections::HashMap::new(),
+            creation_order: Vec::new(),
+            actors: ActorSpace::new(),
+            tail: Some(NoChildBindings::default()),
+            position: core::marker::PhantomData,
+        };
+        let mut sequence = CreationSequence::new();
+        let first = sequence.issue().expect("first child creation");
+        let later = sequence.issue().expect("later child creation");
+        for (id, route, task, received, termination_notification, failures) in [
+            (
+                first,
+                0,
+                None,
+                Some(Ok(first_terminal)),
+                Err(RetirementNotificationError::Panicked { payload }),
+                ActorFailureAssessment::FailuresFound,
+            ),
+            (
+                later,
+                1,
+                Some(later_task),
+                None,
+                Ok(()),
+                ActorFailureAssessment::NoFailuresFound,
+            ),
+        ] {
+            record_child_creation(
+                &mut bindings.creations,
+                &mut bindings.creation_order,
+                id,
+                CreationBinding::RetiringStartup {
+                    kind: CreationKind::Birth,
+                    address: MailAddr::APPLICATION_ROOT,
+                    route,
+                    custody: StartupRetirementCustody::Projection {
+                        task,
+                        received,
+                        termination_notification,
+                        retirement_report: ActorRetirementReport::new(
+                            RetirementAssessment::Established,
+                            failures,
+                        ),
+                    },
+                },
+            );
+        }
+        bindings
+    }
+
+    #[tokio::test]
+    async fn child_retirement_keeps_outputs_and_joins_the_next_child_when_conversion_panics() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let payload = Box::new(ConversionPanic(Arc::clone(&attempts)));
+        let original_payload = ptr::from_ref(payload.as_ref());
+        let first_terminal = String::from("first terminal");
+        let first_allocation = first_terminal.as_ptr();
+        let later_terminal = String::from("later terminal");
+        let later_allocation = later_terminal.as_ptr();
+        let (release, pending) = oneshot::channel();
+        let later_task = tokio::spawn(async move {
+            pending.await.expect("the test releases the later join");
+            RetiredChild(later_terminal)
+        });
+        let bindings = retiring_children(RetiredChild(first_terminal), later_task, payload);
+        let (control, _source_owner, _mailbox, _receiver) =
+            mailbox_channel::<_, User<MailAddr, Never>>(Config::new(1));
+        let (terminal_sender, _terminal_receiver) = oneshot::channel();
+        let mut capabilities = Some(ApplicationCapabilities::<
+            Worker,
+            _,
+            _,
+            _,
+            StructuralOrigins<Worker>,
+        >::new_with_bindings(
+            ApplicationCapabilityInputs {
+                address: MailAddr::APPLICATION_ROOT,
+                actor_spaces: Arc::new(()),
+                allocations: ApplicationAddresses::new(),
+                mailbox_capacity: MailboxCapacity::default(),
+                control,
+                timers: LocalTimers::new(),
+                observations: TerminationObservations::new(),
+                terminal_reports: LocalTerminalReports::new(terminal_sender),
+            },
+            bindings,
+        ));
+        let mut retirement = None;
+        let polled = {
+            let mut receiving = pin!(RetireCapabilities::receive_retirement(
+                &mut capabilities,
+                &mut retirement
+            ));
+            catch_unwind(AssertUnwindSafe(|| {
+                receiving
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            }))
+        };
+        assert!(
+            matches!(polled, Ok(Poll::Pending)),
+            "the conversion panic must stay in retirement while the later child is pending"
+        );
+        let partial = retirement
+            .as_ref()
+            .expect("first child output is already acquired");
+        let [first] = partial.descendants.0.as_slice() else {
+            panic!("only the first child has joined");
+        };
+        assert_eq!(first.0.as_ptr(), first_allocation);
+        assert_eq!(partial.retirement_failures.len(), 1);
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        release
+            .send(())
+            .expect("the later child still owns its original join");
+        RetireCapabilities::receive_retirement(&mut capabilities, &mut retirement).await;
+        assert!(capabilities.is_none());
+        let retirement = retirement.expect("both children retired");
+        let [first, later] = retirement.descendants.0.as_slice() else {
+            panic!("both children must supply exactly one terminal in order");
+        };
+        assert_eq!(first.0.as_ptr(), first_allocation);
+        assert_eq!(later.0.as_ptr(), later_allocation);
+        assert!(retirement.descendants.1.is_empty());
+        let [panic] = retirement.retirement_failures.as_slice() else {
+            panic!("exactly one conversion panic must be recorded");
+        };
+        let payload = panic
+            .downcast_ref::<ConversionPanic>()
+            .expect("original conversion panic type");
+        assert!(ptr::eq(payload, original_payload));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
 
     fn creation_authority<Child, Bindings>(
         bindings: &Bindings,
