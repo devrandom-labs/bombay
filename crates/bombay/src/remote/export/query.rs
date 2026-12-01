@@ -19,7 +19,7 @@ use futures_util::{
     future::{OptionFuture, Shared},
     stream::FuturesUnordered,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc::error::TrySendError;
@@ -150,12 +150,13 @@ where
             startup: None,
             withdrawal,
             withdrawal_publication: Some(withdrawal_publication),
+            withdrawal_receipt: Cell::new(None),
             withdrawal_authority: Some(withdrawal_authority),
             withdrawal_intent,
             ingress: Arc::new(Mutex::new(Vec::new())),
             entries: RefCell::new(Vec::new()),
             active: None,
-            declaration: RefCell::new(None),
+            declaration: Cell::new(None),
         }
     }
     #[expect(
@@ -607,11 +608,7 @@ where
                 }
             }
         }
-        let declaration = self.declaration.borrow_mut().take();
-        let withdrawal = match declaration {
-            Some(queryable) => Some(queryable.undeclare().await),
-            None => None,
-        };
+        self.undeclare().await;
         incoming.close();
         while let Ok(original) = incoming.try_recv() {
             discard_query(Some(original));
@@ -620,7 +617,7 @@ where
             self.publish(&runtime, address);
         }
         drop(requests);
-        self.complete_withdrawal(withdrawal);
+        self.complete_withdrawal();
         self.drain().await;
     }
     #[expect(
@@ -800,7 +797,7 @@ where
             .await;
         match declaration {
             Ok(queryable) => {
-                *self.declaration.borrow_mut() = Some(queryable);
+                self.declaration.set(Some(queryable));
                 self.active = Some((received, issuer));
                 self.startup = Some(Ok(()));
                 Ok(())
@@ -812,18 +809,14 @@ where
         }
     }
     async fn withdraw(&mut self) {
-        let declaration = self.declaration.borrow_mut().take();
-        let withdrawal = match declaration {
-            Some(queryable) => Some(queryable.undeclare().await),
-            None => None,
-        };
+        self.undeclare().await;
         if let Some((mut incoming, _)) = self.active.take() {
             incoming.close();
             while let Ok(original) = incoming.try_recv() {
                 discard_query(Some(original));
             }
         }
-        self.complete_withdrawal(withdrawal);
+        self.complete_withdrawal();
         self.drain().await;
     }
     fn serve(
