@@ -31,9 +31,9 @@ pub struct IdentityClientConfig {
     pub json: json::Limits,
     /// Native query deadline. A deadline leaves remote execution uncertain.
     pub timeout: Duration,
-    /// The trusted local actor name assigned to the return endpoint by the application.
-    /// Native preflight checks that endpoint and the Client source against
-    /// the same Application. This name supplies no wire identity or authority.
+    /// The application's own name for the local return endpoint.
+    /// Native preflight checks ownership of the actual endpoints using the
+    /// application's allocations. This name is carried as local configuration.
     pub source: ScopedActorId,
     /// The authenticated principal using this Node's current runtime session.
     pub caller: PrincipalAid,

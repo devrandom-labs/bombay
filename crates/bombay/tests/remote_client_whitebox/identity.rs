@@ -13,10 +13,10 @@ use crate::ports::identity::{
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
     EvidenceClaims, EvidenceIssuance, GrantParent, GrantRefusal, HostedActor, HostingGrant,
     Identity, IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError,
-    IdentityVerificationFailure, InvalidEvidence, IssuerAuthority, Operation, OperationPermission,
-    PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput, RequestBinding, RequestScope,
-    RuntimeSessionId, ScopedActorId, VerificationContext, VerificationEpoch, VerificationFailure,
-    VerificationInput, VerifiedEvidence,
+    IdentityVerificationFailure, InvalidEvidence, IssuanceRefusal, IssuerAuthority, Operation,
+    OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use crate::remote::client::tests::routes::configuration;
 use crate::remote::client::{Client, ClientLimits, OutboundRequest};
@@ -604,9 +604,7 @@ async fn identity_denial_requires_exact_frame_proof_and_binding() {
         assert!(matches!(
             mismatched_verification,
             Some(Err(IdentityVerificationFailure::Unissued {
-                issuance: EvidenceIssuance::Refused(VerificationFailure::Invalid(
-                    InvalidEvidence::Binding
-                )),
+                issuance: EvidenceIssuance::Refused(IssuanceRefusal::Binding),
                 ..
             }))
         ));
@@ -818,35 +816,32 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
             let (((first, second), export), _, close, ..) = node.into_parts().expect("joined Node");
             close.expect("the native session closes");
             let (_, _, declaration, _, _, _) = export.into_parts();
-            match expected {
-                Ok(()) => {
-                    assert_eq!(work.get(), 1);
-                    assert!(matches!(declaration, Some(Ok(()))));
-                    assert!(matches!(
-                        outcome.into_parts().0,
-                        WorkOutcome::Completed { .. }
-                    ));
-                    for client in [&first, &second] {
-                        assert!(matches!(&client.startup, Some(Ok(()))));
-                        assert!(matches!(&client.listener_creation, Some(Ok(()))));
-                    }
-                    let first = first.inputs.session.expect("first route is registered");
-                    let second = second.inputs.session.expect("second route is registered");
-                    assert_eq!(first.caller.runtime, runtime);
-                    assert_eq!(first.caller, second.caller);
-                    assert!(Arc::ptr_eq(&first.sequence, &second.sequence));
+            if expected.is_ok() {
+                assert_eq!(work.get(), 1);
+                assert!(matches!(declaration, Some(Ok(()))));
+                assert!(matches!(
+                    outcome.into_parts().0,
+                    WorkOutcome::Completed { .. }
+                ));
+                for client in [&first, &second] {
+                    assert!(matches!(&client.startup, Some(Ok(()))));
+                    assert!(matches!(&client.listener_creation, Some(Ok(()))));
                 }
-                Err(_) => {
-                    assert_eq!(work.get(), 0);
-                    assert!(declaration.is_none());
-                    assert!(matches!(
-                        outcome.into_parts().0,
-                        WorkOutcome::NotInvoked { .. }
-                    ));
-                    for client in [&first, &second] {
-                        assert!(client.startup.is_none());
-                        assert!(client.listener_creation.is_none());
-                    }
+                let first = first.inputs.session.expect("first route is registered");
+                let second = second.inputs.session.expect("second route is registered");
+                assert_eq!(first.caller.runtime, runtime);
+                assert_eq!(first.caller, second.caller);
+                assert!(Arc::ptr_eq(&first.sequence, &second.sequence));
+            } else {
+                assert_eq!(work.get(), 0);
+                assert!(declaration.is_none());
+                assert!(matches!(
+                    outcome.into_parts().0,
+                    WorkOutcome::NotInvoked { .. }
+                ));
+                for client in [&first, &second] {
+                    assert!(client.startup.is_none());
+                    assert!(client.listener_creation.is_none());
                 }
             }
         }

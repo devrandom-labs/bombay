@@ -159,7 +159,7 @@ mod issuance {
         ProtectionInput, VerificationFailure, VerificationInput,
     };
     use crate::ports::identity::{
-        EvidenceIssuance, IdentityVerificationFailure, InvalidEvidence, ProofBinding, ProofPurpose,
+        EvidenceIssuance, IdentityVerificationFailure, IssuanceRefusal, ProofBinding, ProofPurpose,
         VerificationContext,
     };
     use crate::testing::conformance::identity::{
@@ -255,12 +255,7 @@ mod issuance {
             };
             assert_eq!(Arc::as_ptr(&claims), original);
             match (outcome, issuance) {
-                (
-                    Assurance::Changed,
-                    EvidenceIssuance::Refused(VerificationFailure::Invalid(
-                        InvalidEvidence::Assurance,
-                    )),
-                ) => {}
+                (Assurance::Changed, EvidenceIssuance::Refused(IssuanceRefusal::Assurance)) => {}
                 (Assurance::Panicked, EvidenceIssuance::Panicked(cause)) => {
                     assert_eq!(
                         cause.downcast_ref::<&'static str>(),

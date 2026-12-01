@@ -509,6 +509,48 @@ enum Retry {
     Permit,
 }
 
+impl Retry {
+    fn counter_after_capacity(self) -> u64 {
+        let slots = u64::try_from(MAILBOX_SLOTS).unwrap();
+        match self {
+            // Only the two earlier exports and the first set of fillers entered.
+            Self::Revoke => 2 + slots,
+            // The second set of fillers and exactly one retried export also entered.
+            Self::Permit => 3 + 2 * slots,
+        }
+    }
+}
+
+async fn wait_for_construction(constructed: &Cell<usize>, before: usize) {
+    while constructed.get() == before {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn check_full_reservation(
+    node: &NodeIdentity,
+    request: &RequestBinding,
+    authority: &Mutex<AuthoritySnapshot>,
+    retry: Retry,
+) {
+    let reservation = node
+        .replay()
+        .lock()
+        .unwrap()
+        .inspect(&request.caller, request.sequence);
+    assert_eq!(reservation, Err(ReplayRefusal::Replayed));
+    // The mailbox stays full throughout this change. A loan held by the
+    // producer across its wait would refuse this actual lock acquisition.
+    let mut current = authority
+        .try_lock()
+        .expect("capacity wait releases authority");
+    if matches!(retry, Retry::Revoke) {
+        current
+            .issuers
+            .insert(GrantRoute::Retry.issuer(), IssuerAuthority::Revoked);
+    }
+}
+
 async fn deliver_while_full(
     session: &Session,
     record: &Record,
@@ -542,32 +584,10 @@ async fn deliver_while_full(
     let before = constructed.get();
     let mut request = pin!(deliver(session, record));
     tokio::select! {
-        () = async {
-            while constructed.get() == before {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = wait_for_construction(constructed, before) => {}
         _ = request.as_mut() => panic!("the full actor cannot receive before capacity opens"),
     }
-    let request_binding = &record.claims.binding;
-    let reservation = node
-        .replay()
-        .lock()
-        .unwrap()
-        .inspect(&request_binding.caller, request_binding.sequence);
-    assert_eq!(reservation, Err(ReplayRefusal::Replayed));
-    {
-        // The mailbox stays full throughout this change. A loan held by the
-        // producer across its wait would refuse this actual lock acquisition.
-        let mut current = authority
-            .try_lock()
-            .expect("capacity wait releases authority");
-        if matches!(retry, Retry::Revoke) {
-            current
-                .issuers
-                .insert(GrantRoute::Retry.issuer(), IssuerAuthority::Revoked);
-        }
-    }
+    check_full_reservation(node, &record.claims.binding, authority, retry);
     release.send(()).expect("the actor worker resumes");
     let replies = request.await;
     let (announced, released) = worker.await.expect("the actor worker returns");
@@ -582,13 +602,7 @@ async fn deliver_while_full(
         .receive()
         .await
         .expect("the actor returns its value");
-    let slots = u64::try_from(MAILBOX_SLOTS).unwrap();
-    match retry {
-        // Only the two earlier exports and that first set of fillers entered.
-        Retry::Revoke => assert_eq!(observed.message, 2 + slots),
-        // The second set of fillers and exactly one retried export also entered.
-        Retry::Permit => assert_eq!(observed.message, 3 + 2 * slots),
-    }
+    assert_eq!(observed.message, retry.counter_after_capacity());
     replies
 }
 

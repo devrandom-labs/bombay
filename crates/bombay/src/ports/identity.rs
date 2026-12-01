@@ -72,16 +72,37 @@ pub enum IdentityVerificationFailure<Cause> {
         /// The exact provider claims remain available for local custody.
         claims: Arc<EvidenceClaims>,
         /// The receipt issuance outcome, independent of provider disposal.
-        issuance: EvidenceIssuance<Cause>,
+        issuance: EvidenceIssuance,
     },
 }
 
 /// Why the receiving Identity could not issue an authorizable receipt.
-pub enum EvidenceIssuance<Cause> {
+pub enum EvidenceIssuance {
     /// The receiving Identity refused the claims' context or assurance.
-    Refused(VerificationFailure<Cause>),
+    Refused(IssuanceRefusal),
     /// Receipt issuance unwound with this exact cause.
     Panicked(Box<dyn Any + Send>),
+}
+
+/// The receiving Identity's checks before it issues a receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IssuanceRefusal {
+    /// The provider's assurance changed.
+    Assurance,
+    /// The claims did not match the local deployment or expected request.
+    Binding,
+    /// The claims did not describe the expected proof purpose.
+    Purpose,
+}
+
+impl IssuanceRefusal {
+    fn verification<Cause>(self) -> VerificationFailure<Cause> {
+        VerificationFailure::Invalid(match self {
+            Self::Assurance => InvalidEvidence::Assurance,
+            Self::Binding => InvalidEvidence::Binding,
+            Self::Purpose => InvalidEvidence::Purpose,
+        })
+    }
 }
 
 impl<Cause> fmt::Debug for IdentityVerificationFailure<Cause> {
@@ -96,7 +117,7 @@ impl<Cause> fmt::Debug for IdentityVerificationFailure<Cause> {
     }
 }
 
-impl<Cause> fmt::Debug for EvidenceIssuance<Cause> {
+impl fmt::Debug for EvidenceIssuance {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(cause) => formatter.debug_tuple("Refused").field(cause).finish(),
@@ -283,7 +304,8 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         input: VerificationInput<'_>,
     ) -> Result<VerifiedEvidence, VerificationFailure<Provider::Error>> {
         let claims = self.verification(input).await?;
-        self.check_claims(&claims, input.context)?;
+        self.check_claims(&claims, input.context)
+            .map_err(IssuanceRefusal::verification)?;
         Ok(self.issuer.issue(claims))
     }
 
@@ -315,9 +337,9 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         &self,
         claims: &EvidenceClaims,
         context: VerificationContext<'_>,
-    ) -> Result<(), VerificationFailure<Provider::Error>> {
+    ) -> Result<(), IssuanceRefusal> {
         if !self.has_assurance() {
-            return Err(VerificationFailure::Invalid(InvalidEvidence::Assurance));
+            return Err(IssuanceRefusal::Assurance);
         }
         let (deployment, purpose) = match context {
             VerificationContext::InboundRequest { deployment } => {
@@ -325,19 +347,19 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
             }
             VerificationContext::Expected(expected) => {
                 if &claims.binding != expected.request {
-                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+                    return Err(IssuanceRefusal::Binding);
                 }
                 (&expected.request.deployment, expected.purpose)
             }
         };
         if deployment != &self.deployment || &claims.binding.deployment != deployment {
-            return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+            return Err(IssuanceRefusal::Binding);
         }
         match (&claims.proof, purpose) {
             (ProofEvidence::Request(_), ProofPurpose::Request)
             | (ProofEvidence::Reply, ProofPurpose::Reply)
             | (ProofEvidence::Denial, ProofPurpose::Denial) => Ok(()),
-            _ => Err(VerificationFailure::Invalid(InvalidEvidence::Purpose)),
+            _ => Err(IssuanceRefusal::Purpose),
         }
     }
 
