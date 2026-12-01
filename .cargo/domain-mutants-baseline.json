@@ -1,11 +1,39 @@
 {
-  "equivalent_mutants": [],
+  "equivalent_mutants": [
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:116:28: replace | with ^ in SequenceWindow::after",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs:128:29: replace | with ^ in SequenceWindow::after"
+  ],
   "floors": {
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/cache.rs::VerificationCache::lookup": 8,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/cache.rs::VerificationCache::record": 19,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/cache.rs::VerificationKey::matches": 5,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/grant.rs::DelegationChain::authorize": 21,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/grant.rs::DelegationChain::within": 5,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/grant.rs::DelegationGrant::attenuates": 5,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/grant.rs::DelegationGrant::authorize_issuer": 5,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/grant.rs::HostingGrant::authorize": 10,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl fmt::Debug for VerifiedEvidence>::fmt": 1,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl fmt::Display for AuthorizationDenial>::fmt": 1,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::EvidenceIssuer::recognize": 1,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::validate_name": 4,
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/mod.rs::compare_protected_bytes": 1,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::after": 2,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::inspect": 1,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::ReplayWindow::reserve": 1,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::RequestSequence::issue": 2,
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/replay.rs::SequenceWindow::after": 21,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::<impl StdError for Error>::source": 1,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::<impl fmt::Display for Error>::fmt": 1,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::check": 28,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::next_event": 5
   },
-  "known_zero_viable": []
+  "known_zero_viable": [
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::EvidenceIssuer::issue",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::VerifiedEvidence::assurance",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::VerifiedEvidence::binding",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::VerifiedEvidence::epoch",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::VerifiedEvidence::expires_at",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::VerifiedEvidence::proof",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::VerifiedEvidence::purpose"
+  ]
 }

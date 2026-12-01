@@ -1,8 +1,9 @@
 //! Pure `sans-IO` domain state machines (`ADR 0001` Layer 2a).
 
-#[cfg_attr(
-    not(feature = "remote"),
-    allow(dead_code, reason = "the remote adapter consumes the replay decision")
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "the standalone auth layer verifies identity before the port wiring in #505 step 2"
 )]
 pub(crate) mod auth;
 pub(crate) mod durable;
