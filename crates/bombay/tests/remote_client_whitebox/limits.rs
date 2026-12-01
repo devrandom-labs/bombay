@@ -85,6 +85,10 @@ async fn full_client_preserves_the_acquired_sender_and_refuses_the_next_original
     clippy::too_many_lines,
     reason = "one finite native trace acquires cleanup, all original rows and replies before independent count oracles"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn retain_requests(retained: usize, responses: usize, source_slots: usize) {
     let mut configuration = Config::default();
     configuration
@@ -663,6 +667,10 @@ enum ReplyTraffic {
 #[expect(
     clippy::too_many_lines,
     reason = "one permit trace retains both actual request futures, native originals and cleanup before the saved pre-release observations"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn held_replies(traffic: ReplyTraffic) {
     const HEALTH: &str = "bombay/outbound/reply-health";
@@ -1557,6 +1565,10 @@ fn retained_payload_bytes_include_pending_senders_and_unconsumed_replies() {
 #[expect(
     clippy::too_many_lines,
     reason = "one finite ownership trace retains all payload categories and original producer results before its complete oracle"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn retained_payloads() {
     let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

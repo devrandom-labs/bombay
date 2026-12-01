@@ -84,6 +84,10 @@ fn held_verifiers_bound_excess_requests_before_recovering_capacity() {
     clippy::await_holding_refcell_ref,
     reason = "one finite native trace retains complete input, admission and cleanup facts; its registered proof table is immutable throughout provider verification"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn verifier_capacity() {
     const EXCESS_QUERIES: usize = 3;
     const HEALTH: &str = "bombay/verifier-health";
@@ -210,11 +214,11 @@ async fn verifier_capacity() {
     .await
     .unwrap_or_else(|_| panic!("the actual bounded-verifier Node opens"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let address = listener_address(node.listen_addresses().await);
     let mut outgoing = configuration(&address, &EndpointRole::Caller);
     outgoing.max_retained_queries = native_queries;
-    let caller = zenoh::open(outgoing.to_configuration().unwrap())
+    let caller = zenoh::open(outgoing.raw_configuration().unwrap())
         .await
         .expect("the actual TLS caller opens");
     let caller_id = caller.zid().to_string();
@@ -819,7 +823,7 @@ async fn append_after_full(next_permission: Permission) {
     .unwrap_or_else(|_| panic!("the actual bounded Ledger Node opens"));
     let runtime = node.runtime_id();
     // Deliberate owning-test access: one real local query on this exact Session.
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let (configured, configured_request) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();

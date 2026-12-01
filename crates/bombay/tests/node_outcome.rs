@@ -15,9 +15,11 @@ use bombay::behavior::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeExecutionRefusal,
+    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeCloseError,
+    NodeExecutionRefusal,
 };
 use counter::{Counter, CounterMessage, CounterValue};
+use futures_util::FutureExt;
 use std::cell::Cell;
 use std::fs::File;
 use std::future::Future;
@@ -56,6 +58,70 @@ fn listening_configuration() -> Network {
         receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
         reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn into_closed_releases_the_listener() {
+    let node = Application::new(Counter::new().stop_on_shutdown())
+        .open_node(listening_configuration())
+        .await
+        .unwrap_or_else(|_| panic!("the native listener opens"));
+    let addresses = node.listen_addresses().await;
+    assert_ne!(addresses, [] as [String; 0]);
+
+    node.into_closed()
+        .await
+        .expect("the native close completes");
+
+    let mut network = listening_configuration();
+    let NetworkLayout::Peer {
+        listen: Some(listener),
+        ..
+    } = &mut network.layout
+    else {
+        panic!("the fixture has a peer listener");
+    };
+    listener.addresses = addresses;
+    let replacement = Application::new(Counter::new().stop_on_shutdown())
+        .open_node(network)
+        .await
+        .unwrap_or_else(|_| panic!("another Node can listen on the released addresses"));
+    replacement.into_closed().await.expect("replacement closes");
+}
+
+#[test]
+fn into_closed_returns_the_same_poll_panic_as_close() {
+    let host = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the native SDK host");
+    let (mut borrowed, consumed) = host.block_on(async {
+        let open = || async {
+            Application::new(Counter::new().stop_on_shutdown())
+                .open_node(listening_configuration())
+                .await
+                .unwrap_or_else(|_| panic!("the native listener opens"))
+        };
+        (open().await, open().await)
+    });
+
+    // Native close polls a Tokio timer. Outside the entered host it unwinds.
+    let borrowed_error = borrowed.close().now_or_never();
+    let consumed_error = consumed.into_closed().now_or_never();
+    host.block_on(borrowed.close())
+        .expect("the borrowed Node can still close in its host");
+
+    let (
+        Some(Err(NodeCloseError::PollPanic { original: borrowed })),
+        Some(Err(NodeCloseError::PollPanic { original: consumed })),
+    ) = (borrowed_error, consumed_error)
+    else {
+        panic!("both close methods return the actual native polling unwind");
+    };
+    let borrowed = borrowed.downcast::<String>().expect("Tokio panic text");
+    let consumed = consumed.downcast::<String>().expect("Tokio panic text");
+    assert_eq!(borrowed, consumed);
 }
 
 #[test]

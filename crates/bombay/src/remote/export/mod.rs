@@ -194,6 +194,8 @@ pub struct ExportLimits {
 /// one to submit work to another declaration.
 ///
 /// ```compile_fail,E0451
+/// # #[cfg(bombay_layer_check)]
+/// # extern crate bombay_remote as bombay;
 /// fn forge() -> bombay::remote::RequestKey<bombay::behavior::MessageProtocol<bombay::MailAddr, u8>> {
 ///     bombay::remote::RequestKey {
 ///         issuer: std::sync::Weak::new(),
@@ -204,12 +206,16 @@ pub struct ExportLimits {
 /// ```
 ///
 /// ```compile_fail,E0599
+/// # #[cfg(bombay_layer_check)]
+/// # extern crate bombay_remote as bombay;
 /// fn duplicate(key: bombay::remote::RequestKey<bombay::behavior::MessageProtocol<bombay::MailAddr, u8>>) {
 ///     let _duplicate = key.clone();
 /// }
 /// ```
 ///
 /// ```compile_fail,E0308
+/// # #[cfg(bombay_layer_check)]
+/// # extern crate bombay_remote as bombay;
 /// fn retarget(
 ///     key: bombay::remote::RequestKey<bombay::behavior::MessageProtocol<bombay::MailAddr, u8>>,
 /// ) -> bombay::remote::RequestKey<bombay::behavior::MessageProtocol<bombay::MailAddr, u64>> {
@@ -218,6 +224,8 @@ pub struct ExportLimits {
 /// ```
 ///
 /// ```compile_fail,E0599
+/// # #[cfg(bombay_layer_check)]
+/// # extern crate bombay_remote as bombay;
 /// # type CounterProtocol = bombay::behavior::MessageProtocol<bombay::MailAddr, u8>;
 /// fn resubmit(
 ///     key: &bombay::remote::RequestKey<CounterProtocol>,
@@ -411,6 +419,6 @@ impl<Inputs, Declarations, Entry> fmt::Debug for Export<Inputs, Declarations, En
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../../tests/remote_export_whitebox/tests.rs"]
 mod tests;

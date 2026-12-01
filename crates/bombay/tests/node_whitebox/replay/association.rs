@@ -145,7 +145,7 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
             .await
             .unwrap_or_else(|_| panic!("the actual Counter Node opens"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let (configured, request) = oneshot::channel();
         let mut node = node.exports(export, async |application| {
             let target = application.root().established_recipient();

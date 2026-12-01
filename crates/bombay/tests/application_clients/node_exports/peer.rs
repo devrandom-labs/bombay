@@ -125,6 +125,10 @@ impl Peer {
         Self::open_to(&[address]).await
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "exercise the native transport with a directly owned test session"
+    )]
     pub(super) async fn open_to(addresses: &[&str]) -> Self {
         let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/transport-custody/certificates");

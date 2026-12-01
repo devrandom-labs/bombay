@@ -1,5 +1,7 @@
 //! Actual native response custody, not provider or two-host transport evidence.
+#[cfg(not(bombay_layer_check))]
 mod limits;
+#[cfg(not(bombay_layer_check))]
 mod prefix;
 
 use super::Response;
@@ -26,6 +28,10 @@ enum Envelope {
 #[expect(
     clippy::too_many_lines,
     reason = "retain each actual native response and cleanup receipt before checking its affine handoff"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn response_handoff_preserves_native_error_charge_and_borrowed_originals() {
     let observations = timeout(Duration::from_secs(10), async {
@@ -311,4 +317,5 @@ async fn response_handoff_preserves_native_error_charge_and_borrowed_originals()
     }
 }
 
+#[cfg(not(bombay_layer_check))]
 mod routes;

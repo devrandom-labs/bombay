@@ -20,8 +20,8 @@ async fn runtime_identity_matches_its_owner_before_and_after_close() {
             .open_node(configuration(&address, &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("actual second Node opens"));
-        let first_owner = first.session.zid().to_string();
-        let second_owner = second.session.zid().to_string();
+        let first_owner = first.session.raw_session().zid().to_string();
+        let second_owner = second.session.raw_session().zid().to_string();
         let first_id = first.runtime_id();
         let second_id = second.runtime_id();
         let first_closed = first.close().await;

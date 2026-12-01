@@ -439,7 +439,7 @@ queued_queries: maximum, retained_queries: maximum,
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
             .unwrap_or_else(|_| panic!("the actual cold Counter Node opens"));
-        let connection = node.session.clone();
+        let connection = node.session.raw_session().clone();
         let initially_closed = connection.is_closed();
         let mut node = node.exports(export, move |application: &CounterHandle| {
             *acquired.borrow_mut() = Some(application.clone());
@@ -592,7 +592,7 @@ queued_queries: maximum, retained_queries: maximum,
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
             .unwrap_or_else(|_| panic!("the actual absent Work Counter Node opens"));
-        let connection = node.session.clone();
+        let connection = node.session.raw_session().clone();
         let initially_closed = connection.is_closed();
         let mut node = node.exports(export, move |application: &CounterHandle| {
             let target = application.root().established_recipient();

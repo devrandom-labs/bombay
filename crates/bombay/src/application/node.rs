@@ -12,7 +12,8 @@ use crate::capabilities::children::{
 use crate::capabilities::interpreters::NativeConstruction;
 use crate::entity::InstallEntityFamilies;
 use crate::local::settlement::CommitActions;
-use crate::remote::{Exports as ActorExports, Network, NodeStartupRefusal};
+pub use crate::remote::NodeCloseError;
+use crate::remote::{Exports as ActorExports, Network, NodeStartupRefusal, TransportSession};
 use crate::terminal::{ActorRetirement, RetirementSchema, RootOrigin};
 use crate::topology::{ApplicationTopology, RootRegistration};
 use behavior::{
@@ -20,62 +21,20 @@ use behavior::{
     ChildOccurrenceProduct, ClassifySettlement, Never, Protocol,
 };
 use core::fmt;
-use core::future::{Future, IntoFuture, Ready, poll_fn};
+use core::future::{Future, Ready, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
-use futures_util::FutureExt;
 use std::any::Any;
 use std::error::Error;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use tokio::runtime::{Handle, RuntimeFlavor, TryCurrentError};
-use zenoh::Session;
+use tokio::runtime::{Handle, TryCurrentError};
 
 type Panic = Box<dyn Any + Send>;
 
 enum Binding<Call, Receipt> {
     Uninvoked(Call),
     Invoked(Option<Receipt>),
-}
-
-/// An actual native close error or the original unwind from polling close.
-///
-/// A polling panic leaves native task joining unestablished. Its payload transfers
-/// without replacement; it may be Send without being Sync. Neither diagnostics
-/// nor the standard error source inspect that panic payload.
-pub enum NodeCloseError {
-    /// The native close operation returned its original error.
-    Native { cause: Box<dyn Error + Send + Sync> },
-    /// Polling native close unwound with this original payload.
-    PollPanic { original: Panic },
-}
-
-impl fmt::Display for NodeCloseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::Native { .. } => "the native Session close returned an error",
-            Self::PollPanic { .. } => "polling the native Session close panicked",
-        };
-        formatter.write_str(message)
-    }
-}
-
-impl Error for NodeCloseError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Native { cause } => Some(cause.as_ref()),
-            Self::PollPanic { .. } => None,
-        }
-    }
-}
-
-impl fmt::Debug for NodeCloseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Native { .. } => formatter.debug_struct("Native").finish_non_exhaustive(),
-            Self::PollPanic { .. } => formatter.debug_struct("PollPanic").finish_non_exhaustive(),
-        }
-    }
 }
 
 /// One finalized ordinary Application and its fresh owned native Session.
@@ -94,7 +53,7 @@ pub struct Node<
     BindResult = Never,
 > {
     application: Option<Application<Root, Spaces, Members, Families>>,
-    session: Session,
+    session: TransportSession,
     exports: Exports,
     binding: Option<Binding<BindingFn, BindResult>>,
     closed: Option<Result<(), NodeCloseError>>,
@@ -191,19 +150,7 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
         self,
         network: Network,
     ) -> Result<Node<Root, Spaces, Members, Families>, (Self, Network, NodeStartupRefusal)> {
-        let config = match network.to_configuration() {
-            Ok(config) => config,
-            Err(cause) => return Err((self, network, cause)),
-        };
-        let host = match Handle::try_current() {
-            Ok(host) => host,
-            Err(cause) => return Err((self, network, NodeStartupRefusal::Host { cause })),
-        };
-        let flavor = host.runtime_flavor();
-        if flavor != RuntimeFlavor::MultiThread {
-            return Err((self, network, NodeStartupRefusal::HostFlavor { flavor }));
-        }
-        match zenoh::open(config).await {
+        match TransportSession::open(&network).await {
             Ok(session) => Ok(Node {
                 application: Some(self),
                 session,
@@ -215,7 +162,7 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
                 withdrawal_poll_panic: None,
                 withdrawal_disposal_panic: None,
             }),
-            Err(cause) => Err((self, network, NodeStartupRefusal::Open { cause })),
+            Err(cause) => Err((self, network, cause)),
         }
     }
 }
@@ -229,7 +176,7 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, BindResult>
     /// operation permission remain the provider's separate policies.
     #[must_use]
     pub fn runtime_id(&self) -> String {
-        self.session.zid().to_string()
+        self.session.runtime_id()
     }
 
     /// Read this Node's listener address metadata.
@@ -240,13 +187,7 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, BindResult>
     /// All current listeners are included; a Node that only connects returns an
     /// empty list.
     pub async fn listen_addresses(&self) -> Vec<String> {
-        self.session
-            .info()
-            .locators()
-            .await
-            .into_iter()
-            .map(|locator| locator.address().as_str().to_owned())
-            .collect()
+        self.session.listen_addresses().await
     }
 
     #[expect(
@@ -283,13 +224,19 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, BindResult>
     /// polling unwinds, not construction/disposal panics or cancellation. Explicit
     /// close returns its receipt directly; finalization retains its own receipt.
     pub async fn close(&mut self) -> Result<(), NodeCloseError> {
-        match AssertUnwindSafe(self.session.close().into_future())
-            .catch_unwind()
-            .await
-        {
-            Ok(result) => result.map_err(|cause| NodeCloseError::Native { cause }),
-            Err(original) => Err(NodeCloseError::PollPanic { original }),
-        }
+        self.session.close().await
+    }
+
+    /// Consume the Node and close its connection with the same receipt as [`Self::close`].
+    ///
+    /// Take any attached execution receipts through [`Node::into_parts`] before
+    /// discarding a finished Node. Dropping this future surrenders the owned Node
+    /// and its receipts.
+    ///
+    /// # Errors
+    /// Returns the original native close error or close-poll panic payload.
+    pub async fn into_closed(mut self) -> Result<(), NodeCloseError> {
+        self.close().await
     }
 }
 
@@ -790,7 +737,7 @@ where
         let binding = &mut self.binding;
         let exports = &mut self.exports;
         let session = &self.session;
-        let runtime = session.zid().to_string();
+        let runtime = session.runtime_id();
         let startup = async move |application: &ApplicationHandle<
             Root::Protocol,
             Actor::Event,
@@ -819,7 +766,7 @@ where
                 return Err(());
             };
             let controls = exports.preflight(application, targets, &mut Vec::new())?;
-            exports.declare(session).await?;
+            session.declare(exports).await?;
             Ok(Some(exports.serve(controls, runtime, joined)))
         };
         let outcome = match application.execute_with_entities_invocation(
@@ -969,7 +916,7 @@ where
         let binding = &mut self.binding;
         let exports = &mut self.exports;
         let session = &self.session;
-        let runtime = session.zid().to_string();
+        let runtime = session.runtime_id();
         let startup = async move |application: &ApplicationHandle<
             Root::Protocol,
             Actor::Event,
@@ -998,7 +945,7 @@ where
                 return Err(());
             };
             let controls = exports.preflight(application, targets, &mut Vec::new())?;
-            exports.declare(session).await?;
+            session.declare(exports).await?;
             Ok(Some(exports.serve(controls, runtime, joined)))
         };
         let outcome = match application.execute_with_entities_invocation::<Never, fn(

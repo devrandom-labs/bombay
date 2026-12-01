@@ -73,7 +73,7 @@ impl Network {
         clippy::too_many_lines,
         reason = "one coherent connection profile preserves every supplied direction and credential"
     )]
-    pub(crate) fn to_configuration(&self) -> Result<Config, NodeStartupRefusal> {
+    pub(super) fn to_configuration(&self) -> Result<Config, NodeStartupRefusal> {
         let (mode, connect, listen) = match &self.layout {
             NetworkLayout::Peer { connect, listen } => {
                 (WhatAmI::Peer, connect.as_ref(), listen.as_ref())
@@ -284,6 +284,11 @@ impl Network {
             )?;
         }
         Ok(config)
+    }
+
+    #[cfg(all(test, not(bombay_layer_check)))]
+    pub(crate) fn raw_configuration(&self) -> Result<Config, NodeStartupRefusal> {
+        self.to_configuration()
     }
 }
 

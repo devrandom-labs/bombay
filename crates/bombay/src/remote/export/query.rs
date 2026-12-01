@@ -30,7 +30,7 @@ use zenoh::{Session, Wait};
 #[path = "../../../tests/remote_export_whitebox/custody.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../../tests/remote_export_whitebox/schedule.rs"]
 mod schedule;
 

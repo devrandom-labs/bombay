@@ -108,7 +108,7 @@ where
         .open_node(configuration(address, &EndpointRole::Caller))
         .await
         .unwrap_or_else(|_| panic!("the actual Task Node opens"));
-    let connection = sender.session.clone();
+    let connection = sender.session.raw_session().clone();
     let caller = sender.runtime_id();
     let current = metadata(profile, protocol, caller.clone(), receiver.to_owned());
     *claims.borrow_mut() = Some(metadata(

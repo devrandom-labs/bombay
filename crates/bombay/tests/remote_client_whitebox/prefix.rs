@@ -48,6 +48,10 @@ impl Wake for SourceJoin {
     clippy::too_many_lines,
     reason = "one actual capacity wake and both original messages retain native cleanup and complete row facts before the selection oracle"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn acquired_acknowledgment_is_selected_before_joined_cancels_its_operation() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut configuration = Config::default();

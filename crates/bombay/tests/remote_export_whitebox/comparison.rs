@@ -58,6 +58,10 @@ async fn pending_protection_keeps_canonical_receipt_readable() {
     clippy::too_many_lines,
     reason = "one finite comparison retains pending protection, complete native custody and cleanup before checking its trace"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn compare() {
     let address = "tls/localhost:0".to_owned();
     let mut network = configuration(&address, &EndpointRole::Receiver);

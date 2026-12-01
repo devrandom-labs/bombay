@@ -132,6 +132,10 @@ fn counter_release() -> (String, io::Result<usize>) {
 }
 #[test]
 #[ignore = "requires controlled TLS subprocess fixture"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 fn remote_counter_query_preserves_admission_and_processing() {
     let role = match env::var("BOMBAY_COUNTER_ROLE").as_deref() {
         Ok("router") => RemoteCounterRole::Router,
@@ -231,6 +235,10 @@ fn remote_counter_query_preserves_admission_and_processing() {
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "One typed two-provider native crossing retains every Query, Reply, Application and notification original before independent cleanup oracles."
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn counter_native_applications<R>(
     role: RemoteCounterRole,
@@ -2132,6 +2140,10 @@ fn native_query_count_covers_provider_and_queue_for_scheduled_proof() {
     clippy::too_many_lines,
     reason = "One two-provider native ownership law acquires every original and complete cleanup before independent count and custody oracles."
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 fn counter_query_count<R>(
     profile: CounterProofProfile,
     provider: &impl AsyncFn(
@@ -2634,6 +2646,10 @@ fn counter_query_count<R>(
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 fn native_reply_count_keeps_active_and_unread_originals() {
     let host = Builder::new_multi_thread()
         .worker_threads(1)

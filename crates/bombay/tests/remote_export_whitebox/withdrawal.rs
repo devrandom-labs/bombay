@@ -244,6 +244,10 @@ fn observer_notification_panic_keeps_the_original_native_refusal() {
     clippy::too_many_lines,
     reason = "one native cutoff trace retains pending provider, original request, allocation and actor outcomes through actual cleanup"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn requested_withdrawal_releases_the_pending_query_allocation() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let session = zenoh::open(configuration("tls/localhost:0", &EndpointRole::Receiver).to_configuration().unwrap())
