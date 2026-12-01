@@ -21,7 +21,10 @@ use crate::ports::identity::{
 use crate::remote::client::tests::routes::configuration;
 use crate::remote::client::{Client, ClientLimits, OutboundRequest};
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, NodeIdentity};
-use crate::remote::{Attempt, Exports, json};
+use crate::remote::{
+    Attempt, Export, ExportLimits, ExportProtocol, Exports, IdentityExportConfig, RefusalRetention,
+    SubmissionPermission, json, submission,
+};
 use crate::{ApplicationScope, MailAddr, WorkOutcome};
 use behavior::{Actions, BehaviorActed, EstablishedRecipient, MessageProtocol, Never, User};
 use communication::TrySendError;
@@ -249,29 +252,37 @@ impl Fixture {
                 operation: self.scope.operation.clone(),
                 decoded: RefCell::new(decoded),
             },
-            Identity::new(
-                DeploymentMode::ExplicitTest,
-                self.deployment.clone(),
-                Provider {
-                    protections: Rc::clone(&self.protections),
-                    verifications: Rc::clone(&self.verifications),
-                    expected: RequestBinding {
-                        caller: CallerSession {
-                            principal: self.caller.clone(),
-                            runtime,
-                        },
-                        deployment: self.deployment.clone(),
-                        scope: self.scope.clone(),
-                        target: self.target.placement.clone(),
-                        sequence: 0,
-                        grant_issuer: self.leaf.clone(),
-                        authority_revision: 1,
-                    },
-                },
-                Policy(Rc::clone(&self.authority)),
-            )
-            .expect("the explicit test deployment accepts the fixture provider"),
+            self.identity(runtime),
         )
+    }
+
+    fn binding(&self, runtime: RuntimeSessionId) -> RequestBinding {
+        RequestBinding {
+            caller: CallerSession {
+                principal: self.caller.clone(),
+                runtime,
+            },
+            deployment: self.deployment.clone(),
+            scope: self.scope.clone(),
+            target: self.target.placement.clone(),
+            sequence: 0,
+            grant_issuer: self.leaf.clone(),
+            authority_revision: 1,
+        }
+    }
+
+    fn identity(&self, runtime: RuntimeSessionId) -> Identity<Provider, Policy> {
+        Identity::new(
+            DeploymentMode::ExplicitTest,
+            self.deployment.clone(),
+            Provider {
+                protections: Rc::clone(&self.protections),
+                verifications: Rc::clone(&self.verifications),
+                expected: self.binding(runtime),
+            },
+            Policy(Rc::clone(&self.authority)),
+        )
+        .expect("the explicit test deployment accepts the fixture provider")
     }
 }
 
@@ -715,6 +726,23 @@ async fn identity_reply_capacity_retry_checks_revoked_intermediate_grant() {
 
 struct ReturnActor;
 
+struct ExportCodec(RequestBinding);
+
+impl ExportProtocol for ExportCodec {
+    type Input = u64;
+    type DecodeError = serde_json::Error;
+
+    fn decode(&self, protected: &[u8]) -> Result<Self::Input, Self::DecodeError> {
+        serde_json::from_slice(protected)
+    }
+
+    fn binding(&self, sequence: &u64) -> Result<RequestBinding, AuthorizationRefusal> {
+        let mut binding = self.0.clone();
+        binding.sequence = *sequence;
+        Ok(binding)
+    }
+}
+
 #[crate::actor]
 impl ReturnActor {
     fn receive(&mut self, _reply: u64) -> BehaviorActed<Self> {
@@ -746,21 +774,54 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
             let runtime = name::<RuntimeSessionId>(&node.runtime_id());
             let first = fixture.cold_client(source, runtime.clone(), None);
             let second = fixture.cold_client(sibling, runtime.clone(), None);
-            let mut node = node.exports((first, second), async |application| {
+            let export = Export::with_identity(
+                IdentityExportConfig {
+                    key: "bombay/test/identity-export".to_owned(),
+                    limits: ExportLimits {
+                        queued_queries: NonZeroUsize::MIN,
+                        retained_queries: NonZeroUsize::MIN,
+                        retained_requests: NonZeroUsize::MIN,
+                        diagnostics: NonZeroUsize::MIN,
+                        refusals: RefusalRetention::Retain,
+                    },
+                    json: first.inputs.config.json,
+                    actor: fixture.scope.actor.clone(),
+                    tenant: fixture.scope.tenant.clone(),
+                    protocol: fixture.scope.protocol.clone(),
+                },
+                submission::<_, ReturnActor, _, _>(
+                    |value| Ok::<_, u64>(move || value),
+                    |_: &VerifiedEvidence, _: &Attempt<Result<(), TrySendError<u64>>>| {
+                        Ok::<_, Infallible>(Box::from(MESSAGE))
+                    },
+                )
+                .with_operation(
+                    fixture.scope.operation.name.clone(),
+                    SubmissionPermission::Send,
+                ),
+                ExportCodec(fixture.binding(runtime.clone())),
+                fixture.identity(runtime.clone()),
+            );
+            let mut node = node.exports(((first, second), export), async |application| {
                 let target = application.root().established_recipient();
-                Ok::<_, Infallible>((target.clone(), target))
+                Ok::<_, Infallible>(((target.clone(), target.clone()), target))
             });
             let work = Cell::new(0);
             let outcome = node
-                .run_with(async |_| work.set(work.get() + 1))
+                .run_with(async |application| {
+                    work.set(work.get() + 1);
+                    application.shutdown().expect("the running root shuts down");
+                })
                 .await
                 .expect("the Node retains joined startup and Work");
             assert_eq!(node.identity_startup(), Some(&expected));
-            let ((first, second), _, close, ..) = node.into_parts().expect("joined Node");
+            let (((first, second), export), _, close, ..) = node.into_parts().expect("joined Node");
             close.expect("the native session closes");
+            let (_, _, declaration, _, _, _) = export.into_parts();
             match expected {
                 Ok(()) => {
                     assert_eq!(work.get(), 1);
+                    assert!(matches!(declaration, Some(Ok(()))));
                     assert!(matches!(
                         outcome.into_parts().0,
                         WorkOutcome::Completed { .. }
@@ -777,6 +838,7 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
                 }
                 Err(_) => {
                     assert_eq!(work.get(), 0);
+                    assert!(declaration.is_none());
                     assert!(matches!(
                         outcome.into_parts().0,
                         WorkOutcome::NotInvoked { .. }
