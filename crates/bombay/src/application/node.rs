@@ -21,9 +21,9 @@ use behavior::{
     ChildOccurrenceProduct, ClassifySettlement, Never, Protocol,
 };
 use core::fmt;
-use core::future::{Future, Ready, poll_fn};
+use core::future::{Future, Ready};
 use core::pin::pin;
-use core::task::Poll;
+use futures_util::FutureExt;
 use std::any::Any;
 use std::error::Error;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -35,6 +35,59 @@ type Panic = Box<dyn Any + Send>;
 enum Binding<Call, Receipt> {
     Uninvoked(Call),
     Invoked(Option<Receipt>),
+}
+
+async fn start_exports<
+    'exports,
+    RootProtocol,
+    Event,
+    Receptionists,
+    Exports,
+    BindingFn,
+    Targets,
+    BindError,
+>(
+    binding: &mut Option<Binding<BindingFn, Result<Targets, BindError>>>,
+    exports: &'exports mut Exports,
+    session: &TransportSession,
+    runtime: String,
+    application: &ApplicationHandle<RootProtocol, Event, Receptionists>,
+) -> Result<
+    Option<
+        impl Future<Output = ()>
+        + use<'exports, RootProtocol, Event, Receptionists, Exports, BindingFn, Targets, BindError>,
+    >,
+    (),
+>
+where
+    RootProtocol: Protocol<Addr = MailAddr>,
+    BindingFn: AsyncFnOnce(
+        &ApplicationHandle<RootProtocol, Event, Receptionists>,
+    ) -> Result<Targets, BindError>,
+    Exports: ActorExports<RootProtocol, Event, Receptionists, Targets>,
+{
+    let joined = application
+        .cleanup()
+        .expect("Node binding receives its actual Application cleanup observation");
+    let call = match binding.take() {
+        Some(Binding::Uninvoked(call)) => call,
+        Some(Binding::Invoked(_)) | None => {
+            unreachable!("the Application declaration issues its binding once")
+        }
+    };
+    *binding = Some(Binding::Invoked(None));
+    {
+        let invocation = pin!(call(application));
+        let receipt = invocation.await;
+        // Disposal can panic after the future has returned its receipt.
+        *binding = Some(Binding::Invoked(Some(receipt)));
+    }
+    let Some(Binding::Invoked(Some(Ok(targets)))) = binding.as_ref() else {
+        return Err(());
+    };
+    let controls = exports.preflight(application, targets, &mut Vec::new())?;
+    session.declare(exports).await?;
+    Ok(Some(exports.serve(controls, runtime, joined)))
 }
 
 /// One finalized ordinary Application and its fresh owned native Session.
@@ -613,14 +666,10 @@ where
         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
     {
         let mut withdrawal = Box::pin(self.exports.withdraw());
-        self.withdrawal_poll_panic = poll_fn(|context| {
-            match catch_unwind(AssertUnwindSafe(|| withdrawal.as_mut().poll(context))) {
-                Ok(Poll::Pending) => Poll::Pending,
-                original => Poll::Ready(original),
-            }
-        })
-        .await
-        .err();
+        self.withdrawal_poll_panic = AssertUnwindSafe(withdrawal.as_mut())
+            .catch_unwind()
+            .await
+            .err();
         self.withdrawal_disposal_panic = catch_unwind(AssertUnwindSafe(|| drop(withdrawal))).err();
         self.closed = Some(self.close().await);
     }
@@ -738,36 +787,8 @@ where
         let exports = &mut self.exports;
         let session = &self.session;
         let runtime = session.runtime_id();
-        let startup = async move |application: &ApplicationHandle<
-            Root::Protocol,
-            Actor::Event,
-            Families::Receptionists,
-        >| {
-            let joined = application
-                .cleanup()
-                .expect("Node binding receives its actual Application cleanup observation");
-            let call = match binding.take() {
-                Some(Binding::Uninvoked(call)) => call,
-                Some(Binding::Invoked(_)) | None => {
-                    unreachable!("the Application declaration issues its binding once")
-                }
-            };
-            *binding = Some(Binding::Invoked(None));
-            {
-                let mut invocation = pin!(call(application));
-                poll_fn(|context| {
-                    invocation.as_mut().poll(context).map(|receipt| {
-                        *binding = Some(Binding::Invoked(Some(receipt)));
-                    })
-                })
-                .await;
-            }
-            let Some(Binding::Invoked(Some(Ok(targets)))) = binding.as_ref() else {
-                return Err(());
-            };
-            let controls = exports.preflight(application, targets, &mut Vec::new())?;
-            session.declare(exports).await?;
-            Ok(Some(exports.serve(controls, runtime, joined)))
+        let startup = async move |application: &ApplicationHandle<_, _, _>| {
+            start_exports(binding, exports, session, runtime, application).await
         };
         let outcome = match application.execute_with_entities_invocation(
             ApplicationWorkPresence::Supplied((work, invoke)),
@@ -775,14 +796,10 @@ where
         ) {
             Ok((execution, (receiving, families))) => {
                 let mut execution = Box::pin(execution);
-                self.poll_panic = poll_fn(|context| {
-                    match catch_unwind(AssertUnwindSafe(|| execution.as_mut().poll(context))) {
-                        Ok(Poll::Pending) => Poll::Pending,
-                        original => Poll::Ready(original),
-                    }
-                })
-                .await
-                .err();
+                self.poll_panic = AssertUnwindSafe(execution.as_mut())
+                    .catch_unwind()
+                    .await
+                    .err();
                 self.disposal_panic = catch_unwind(AssertUnwindSafe(|| drop(execution))).err();
                 let (work, root_report, native, notes) = receiving.await;
                 let work = work.into_supplied_with_entities();
@@ -917,36 +934,8 @@ where
         let exports = &mut self.exports;
         let session = &self.session;
         let runtime = session.runtime_id();
-        let startup = async move |application: &ApplicationHandle<
-            Root::Protocol,
-            Actor::Event,
-            Families::Receptionists,
-        >| {
-            let joined = application
-                .cleanup()
-                .expect("Node binding receives its actual Application cleanup observation");
-            let call = match binding.take() {
-                Some(Binding::Uninvoked(call)) => call,
-                Some(Binding::Invoked(_)) | None => {
-                    unreachable!("the Application declaration issues its binding once")
-                }
-            };
-            *binding = Some(Binding::Invoked(None));
-            {
-                let mut invocation = pin!(call(application));
-                poll_fn(|context| {
-                    invocation.as_mut().poll(context).map(|receipt| {
-                        *binding = Some(Binding::Invoked(Some(receipt)));
-                    })
-                })
-                .await;
-            }
-            let Some(Binding::Invoked(Some(Ok(targets)))) = binding.as_ref() else {
-                return Err(());
-            };
-            let controls = exports.preflight(application, targets, &mut Vec::new())?;
-            session.declare(exports).await?;
-            Ok(Some(exports.serve(controls, runtime, joined)))
+        let startup = async move |application: &ApplicationHandle<_, _, _>| {
+            start_exports(binding, exports, session, runtime, application).await
         };
         let outcome = match application.execute_with_entities_invocation::<Never, fn(
             Never,
@@ -957,14 +946,10 @@ where
         ) {
             Ok((execution, (receiving, families))) => {
                 let mut execution = Box::pin(execution);
-                self.poll_panic = poll_fn(|context| {
-                    match catch_unwind(AssertUnwindSafe(|| execution.as_mut().poll(context))) {
-                        Ok(Poll::Pending) => Poll::Pending,
-                        original => Poll::Ready(original),
-                    }
-                })
-                .await
-                .err();
+                self.poll_panic = AssertUnwindSafe(execution.as_mut())
+                    .catch_unwind()
+                    .await
+                    .err();
                 self.disposal_panic = catch_unwind(AssertUnwindSafe(|| drop(execution))).err();
                 let (work, root_report, native, notes) = receiving.await;
                 let work = work.into_absent_with_entities();
