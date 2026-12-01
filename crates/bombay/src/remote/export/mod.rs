@@ -12,7 +12,7 @@ use core::fmt;
 use core::marker::PhantomData;
 pub use declaration::{Reply, Stop, Submission, reply, stop, submission};
 pub use request::ExportRequest;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::TryReserveError;
 use std::error::Error;
 use std::num::NonZeroUsize;
@@ -285,6 +285,8 @@ impl<Outcome> fmt::Debug for Attempt<Outcome> {
     }
 }
 
+type Withdrawal = Result<(), Arc<ExportError>>;
+
 /// Cold configuration, pure operation declarations and retained request facts.
 /// Native transport ownership stays private. Consuming extraction surrenders any
 /// unfinished declaration; only Node's joined result establishes cleanup.
@@ -292,17 +294,14 @@ pub struct Export<Inputs, Declarations, Entry> {
     inputs: Inputs,
     declarations: Declarations,
     startup: Option<Result<(), ExportError>>,
-    withdrawal: Observation<Option<Result<(), Arc<ExportError>>>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "one affine publication retains the optional native withdrawal outcome and its shared original error"
-    )]
-    withdrawal_publication: Option<Publisher<Option<Result<(), Arc<ExportError>>>>>,
+    withdrawal: Observation<Option<Withdrawal>>,
+    withdrawal_publication: Option<Publisher<Option<Withdrawal>>>,
+    withdrawal_receipt: Cell<Option<Withdrawal>>,
     withdrawal_authority: Option<Publisher<()>>,
     withdrawal_intent: Observation<()>,
     ingress: Arc<Mutex<Vec<ExportError>>>,
     entries: RefCell<Vec<Option<Entry>>>,
-    declaration: RefCell<Option<Queryable<()>>>,
+    declaration: Cell<Option<Queryable<()>>>,
     #[expect(
         clippy::type_complexity,
         reason = "active query ingress owns the actual counted query receiver and its issuing namespace"
@@ -351,17 +350,22 @@ impl<Inputs, Declarations, Entry> Export<Inputs, Declarations, Entry> {
         })
     }
 
-    fn complete_withdrawal(
-        &mut self,
-        withdrawal: Option<Result<(), Box<dyn Error + Send + Sync>>>,
-    ) {
+    async fn undeclare(&self) {
+        if let Some(queryable) = self.declaration.take() {
+            self.retain_withdrawal(queryable.undeclare().await);
+        }
+    }
+
+    fn retain_withdrawal(&self, receipt: Result<(), Box<dyn Error + Send + Sync>>) {
+        self.withdrawal_receipt.set(Some(
+            receipt.map_err(|cause| Arc::new(ExportError::Withdrawal { cause })),
+        ));
+    }
+
+    fn complete_withdrawal(&mut self) {
         if let Some(publication) = self.withdrawal_publication.take() {
             // Observe retains the original before notifying any foreign waker.
-            publication.complete(
-                withdrawal.map(|result| {
-                    result.map_err(|cause| Arc::new(ExportError::Withdrawal { cause }))
-                }),
-            );
+            publication.complete(self.withdrawal_receipt.take());
         }
     }
 
@@ -389,6 +393,7 @@ impl<Inputs, Declarations, Entry> Export<Inputs, Declarations, Entry> {
             declarations,
             startup,
             withdrawal,
+            withdrawal_receipt,
             ingress,
             entries,
             declaration,
@@ -407,7 +412,10 @@ impl<Inputs, Declarations, Entry> Export<Inputs, Declarations, Entry> {
             inputs,
             declarations,
             startup,
-            withdrawal.try_get().flatten(),
+            withdrawal
+                .try_get()
+                .flatten()
+                .or_else(|| withdrawal_receipt.into_inner()),
             diagnostics,
             entries.into_inner().into_iter().flatten().collect(),
         )

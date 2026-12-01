@@ -7,7 +7,7 @@ use super::protocol::{
 };
 use super::{
     Attempt, Command, Event, Export, ExportError, ExportLimits, RefusalRetention, completed_actor,
-    reply, request_originals,
+    reply, request_originals, submission,
 };
 use crate::actors::ActorExt;
 use crate::observe;
@@ -21,7 +21,7 @@ use futures_util::future::join;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::num::NonZeroUsize;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +30,7 @@ use std::task::Wake;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::oneshot;
+use zenoh::Wait;
 use zenoh::query::ConsolidationMode;
 use zenoh::sample::Locality;
 
@@ -44,11 +45,12 @@ fn unbound_export() -> Export<(), (), ()> {
         startup: None,
         withdrawal,
         withdrawal_publication: Some(publication),
+        withdrawal_receipt: Cell::new(None),
         withdrawal_authority: Some(authority),
         withdrawal_intent: intent,
         ingress: Arc::new(Mutex::new(Vec::new())),
         entries: RefCell::new(Vec::new()),
-        declaration: RefCell::new(None),
+        declaration: Cell::new(None),
         active: None,
     }
 }
@@ -95,13 +97,18 @@ fn borrowed_withdrawal_wait_keeps_the_original_refusal() {
     let error_address = ptr::from_ref(original.as_ref());
     let payload_address = original.original.as_ptr();
     let original: Box<dyn Error + Send + Sync> = original;
-    export.complete_withdrawal(Some(Err(original)));
+    export.retain_withdrawal(Err(original));
+    let before_publication = operation.as_mut().poll(&mut context);
+    assert!(before_publication.is_pending());
+    let recovered = export.undeclare().now_or_never();
+    assert_eq!(recovered, Some(()));
+    export.complete_withdrawal();
     let observed = operation.as_mut().poll(&mut context);
     let Poll::Ready(Some(Err(observed))) = observed else {
         panic!("the retained operation observes the actual acquired refusal");
     };
     // Repeat finalization cannot replace the acquired Err with settled absence.
-    export.complete_withdrawal(None);
+    export.complete_withdrawal();
     let final_result = export.into_parts().3.unwrap().unwrap_err();
     assert!(Arc::ptr_eq(&observed, &final_result));
     assert!(matches!(observed.as_ref(), ExportError::Withdrawal { .. }));
@@ -167,7 +174,8 @@ fn started_operation_surrender_keeps_the_owner_result() {
         assert!(polled.is_pending());
     }
     assert_eq!(intent.try_get(), Some(()));
-    export.complete_withdrawal(Some(Ok(())));
+    export.retain_withdrawal(Ok(()));
+    export.complete_withdrawal();
     let retained = export.into_parts().3;
     assert!(matches!(retained, Some(Ok(()))));
 }
@@ -181,7 +189,9 @@ fn settled_absence_differs_from_pending_withdrawal() {
     let mut context = Context::from_waker(Waker::noop());
     let pending = operation.as_mut().poll(&mut context);
     assert!(pending.is_pending());
-    export.complete_withdrawal(None);
+    let no_declaration = export.undeclare().now_or_never();
+    assert_eq!(no_declaration, Some(()));
+    export.complete_withdrawal();
     let observed = operation.as_mut().poll(&mut context);
     assert!(matches!(observed, Poll::Ready(None)));
     let retained = export.into_parts().3;
@@ -191,12 +201,13 @@ fn settled_absence_differs_from_pending_withdrawal() {
 #[test]
 fn late_withdrawal_reads_the_completed_native_success() {
     let mut export = unbound_export();
-    export.complete_withdrawal(Some(Ok(())));
+    export.retain_withdrawal(Ok(()));
+    export.complete_withdrawal();
     let withdraw = export.take_withdrawal().unwrap();
     let operation = withdraw();
     let observed = operation.now_or_never();
     assert!(matches!(observed, Some(Some(Ok(())))));
-    export.complete_withdrawal(None);
+    export.complete_withdrawal();
     let retained = export.into_parts().3;
     assert!(matches!(retained, Some(Ok(()))));
 }
@@ -224,8 +235,9 @@ fn observer_notification_panic_keeps_the_original_native_refusal() {
         disposals: Arc::new(AtomicUsize::new(0)),
     });
     let address = ptr::from_ref(original.as_ref());
+    export.retain_withdrawal(Err(original));
     let notification = catch_unwind(AssertUnwindSafe(|| {
-        export.complete_withdrawal(Some(Err(original)));
+        export.complete_withdrawal();
     }));
     assert!(notification.is_err());
     let mut context = Context::from_waker(Waker::noop());
@@ -233,7 +245,7 @@ fn observer_notification_panic_keeps_the_original_native_refusal() {
     let Poll::Ready(Some(Err(observed))) = observed else {
         panic!("publication retains the actual refusal before waking the observer");
     };
-    export.complete_withdrawal(None);
+    export.complete_withdrawal();
     let retained = export.into_parts().3.unwrap().unwrap_err();
     assert!(Arc::ptr_eq(&observed, &retained));
     assert!(matches!(retained.as_ref(), ExportError::Withdrawal { .. }));
@@ -241,6 +253,158 @@ fn observer_notification_panic_keeps_the_original_native_refusal() {
         .source()
         .expect("the acquired native cause survives notification panic");
     assert!(ptr::addr_eq(source, address));
+}
+
+#[test]
+fn extraction_keeps_a_receipt_when_cleanup_never_publishes() {
+    let export = unbound_export();
+    let observation = export.withdrawal.clone();
+    export.retain_withdrawal(Ok(()));
+    let extracted = export.into_parts().3;
+    assert!(matches!(extracted, Some(Ok(()))));
+    assert!(observation.try_get().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real query schedule proves native withdrawal, the pre-publication unwind, and recovery"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native declaration with a directly owned test session"
+)]
+async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
+    const PATH: &str = "bombay/withdrawal/interrupted-cleanup";
+    const PANIC: &str = "request policy interrupted export cleanup";
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let session = zenoh::open(
+            configuration("tls/localhost:0", &EndpointRole::Receiver)
+                .to_configuration()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let outcome = Application::new(Counter::new().stop_on_shutdown())
+            .run_with(|application| {
+                let session = &session;
+                async move {
+                    let (entered, verifying) = oneshot::channel();
+                    let (release, released) = oneshot::channel();
+                    let verification = Cell::new(Some((entered, released)));
+                    let querier = session
+                        .declare_querier(PATH)
+                        .allowed_destination(Locality::SessionLocal)
+                        .await
+                        .unwrap();
+                    let current_request = |(): &(), _: &str, _: MailAddr| -> Result<(), Never> {
+                        let matching = querier.matching_status().wait().unwrap().matching();
+                        assert!(!matching, "native undeclaration precedes the interruption");
+                        panic_any(PANIC);
+                    };
+                    let maximum = NonZeroUsize::MIN;
+                    let mut export =
+                            Export::new(
+                                PATH,
+                                ExportLimits {
+                                    refusals: RefusalRetention::Retain,
+                                    queued_queries: maximum,
+                                    retained_queries: maximum,
+                                    retained_requests: maximum,
+                                    diagnostics: maximum,
+                                },
+                                limits(),
+                                |_: &[u8]| Ok::<_, Never>(()),
+                                submission(
+                                    |()| Ok(|| CounterMessage::Increment),
+                                    |(): &(),
+                                     _: &Attempt<
+                                        Result<(), crate::TrySendError<CounterMessage>>,
+                                    >| {
+                                        Ok::<Box<[u8]>, Never>(Box::from([]))
+                                    },
+                                ),
+                                async |_: &[u8], _: &[u8]| {
+                                    let (entered, released) = verification.take().unwrap();
+                                    entered.send(()).unwrap();
+                                    released.await.unwrap();
+                                    Ok::<_, Never>(())
+                                },
+                                async |_: &[u8], (): &()| Ok::<Box<[u8]>, Never>(Box::from([])),
+                                |(), ()| true,
+                                current_request,
+                                |(): &(), _: &str, _: MailAddr| Ok::<_, Never>(()),
+                            );
+                    let target = application.root().established_recipient();
+                    let controls = export
+                        .preflight(&application, &target, &mut Vec::new())
+                        .unwrap();
+                    <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(
+                        &mut export,
+                        session,
+                    )
+                    .await
+                    .unwrap();
+                    let matching = querier.matching_status().await.unwrap().matching();
+                    assert!(matching);
+                    let _replies = querier.get().payload("{}").await.unwrap();
+                    let withdraw = export.take_withdrawal().unwrap();
+                    {
+                        let (stop, joined) = oneshot::channel();
+                        let mut serving = pin!(<_ as Exports<
+                            Counter,
+                            Event,
+                            (),
+                            EstablishedRecipient<Counter>,
+                        >>::serve(
+                            &mut export,
+                            controls,
+                            session.zid().to_string(),
+                            joined.shared(),
+                        ));
+                        tokio::select! {
+                            entered = verifying => entered.unwrap(),
+                            () = serving.as_mut() => panic!("verification must reach its wait"),
+                        }
+                        stop.send(()).unwrap();
+                        release.send(()).unwrap();
+                        let panic = AssertUnwindSafe(serving.as_mut()).catch_unwind().await;
+                        let panic = panic.expect_err("cleanup must reach the interrupted policy");
+                        assert_eq!(panic.downcast_ref::<&str>(), Some(&PANIC));
+                    }
+                    let mut observation = pin!(withdraw());
+                    let pending = observation.as_mut().now_or_never();
+                    assert!(pending.is_none(), "cleanup had yet to publish withdrawal");
+                    <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::withdraw(
+                        &mut export,
+                    )
+                    .await;
+                    let observed = observation.await;
+                    let extracted = export.into_parts().3;
+                    let shutdown = application.shutdown();
+                    (observed, extracted, shutdown)
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the real Application starts"));
+        let (work, _, _, _, ()) = outcome.into_parts();
+        let ((observed, extracted, shutdown), cleanup) = work
+            .try_into_completed()
+            .unwrap_or_else(|_| panic!("the real Application completes its cleanup"));
+        session.close().await.unwrap();
+        assert!(cleanup.is_ok());
+        assert!(shutdown.is_ok());
+        assert!(
+            matches!(observed, Some(Ok(()))),
+            "observer lost native success: {observed:?}"
+        );
+        assert!(
+            matches!(extracted, Some(Ok(()))),
+            "extraction lost native success: {extracted:?}"
+        );
+    })
+    .await
+    .expect("watchdog for the forced withdrawal schedule");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
