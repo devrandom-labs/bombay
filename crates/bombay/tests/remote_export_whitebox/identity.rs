@@ -1275,19 +1275,13 @@ async fn verify_issuance_custody(
     .await
     .unwrap();
     let (unused, joined) = oneshot::channel();
-    {
-        let serving =
-            <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::serve(
-                &mut export,
-                controls,
-                node.runtime().as_str().to_owned(),
-                joined.shared(),
-            );
-        tokio::select! {
-            replies = deliver(session, &record) => assert!(replies.is_empty()),
-            () = serving => panic!("the declared Export outlives its exchange"),
-        }
-    }
+    let serving = <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::serve(
+        &mut export,
+        controls,
+        node.runtime().as_str().to_owned(),
+        joined.shared(),
+    );
+    assert_no_publication(session, &record, serving).await;
     <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::withdraw(&mut export)
         .await;
     drop(unused);
@@ -1322,6 +1316,17 @@ async fn verify_issuance_custody(
     assert_eq!((decoded.get(), constructed.get()), (0, 0));
     assert!(signed.borrow().is_empty());
     application.shutdown().expect("the running root shuts down");
+}
+
+async fn assert_no_publication(
+    session: &Session,
+    record: &Record,
+    serving: impl Future<Output = ()>,
+) {
+    tokio::select! {
+        replies = deliver(session, record) => assert!(replies.is_empty()),
+        () = serving => panic!("the declared Export outlives its exchange"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
