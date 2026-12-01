@@ -3,13 +3,14 @@
 use behavior_actors::ShutdownRequested;
 use bombay::RetirementOutcome;
 use bombay::behavior::{
-    ActionSettlement, Behavior, BehaviorBase, ChildChoice, ChildCreationOutcome, CreationKind,
-    CreationSettlement, Creations, EventLayer, ItemSettlement, MessageProtocol, NoSends, SendLayer,
-    SettledItem, Step, Stopped, User,
+    ActionSettlement, ActiveTurn, Behavior, BehaviorBase, ChildChoice, ChildCreationOutcome,
+    CreationKind, CreationSettlement, Creations, EventLayer, ItemSettlement, MessageProtocol,
+    NoBirths, NoSends, SendLayer, SettledItem, Step, Stopped, User,
 };
 use bombay::http::{Router, bind_listener, routing::get};
-use bombay::{ActorCustody, ActorNotificationReceipts};
+use bombay::{ActorCustody, ActorNotificationReceipts, MailboxCapacity};
 use core::pin::pin;
+use futures_util::FutureExt;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::resume_unwind;
@@ -27,6 +28,168 @@ use std::sync::{
 use bombay::prelude::*;
 
 use bombay::{ApplicationScope, WorkOutcome};
+
+type StallReceipts = MessageProtocol<MailAddr, u8>;
+const STALL_RECEIPTS: [u8; 4] = [2, 3, 5, 7];
+const DRAIN_PREFIX: [[u8; 2]; 2] = [[11, 13], [17, 19]];
+
+#[derive(Debug)]
+enum DrainCommand {
+    Stall,
+    Append(Box<[u8]>),
+}
+
+struct DrainRoot {
+    receipts: EstablishedRecipient<StallReceipts>,
+    entries: Vec<Box<[u8]>>,
+    shutdown: Option<ShutdownRequested>,
+}
+
+impl Behavior for DrainRoot {
+    type Protocol = MessageProtocol<MailAddr, DrainCommand>;
+    type Event = EventLayer<ShutdownRequested, User<MailAddr, DrainCommand>>;
+    type Sends = Vec<EstablishedDelivery<StallReceipts>>;
+    type Birth = NoBirths;
+    type Ph = Never;
+    type Error = Never;
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        match event {
+            EventLayer::Inner(User {
+                message: DrainCommand::Stall,
+                ..
+            }) => {
+                let mut actions = Actions::cont();
+                for receipt in STALL_RECEIPTS {
+                    actions =
+                        actions.with_send(EstablishedDelivery::new(self.receipts.clone(), receipt));
+                }
+                return Ok(actions);
+            }
+            EventLayer::Inner(User {
+                message: DrainCommand::Append(entry),
+                ..
+            }) => {
+                self.entries.push(entry);
+            }
+            EventLayer::Owned(request) => self.shutdown = Some(request),
+        }
+        if self.shutdown.is_some() && self.entries.len() >= DRAIN_PREFIX.len() {
+            Ok(Actions::stop())
+        } else {
+            Ok(Actions::cont())
+        }
+    }
+}
+
+impl BehaviorBase for DrainRoot {
+    type Base = Self;
+
+    fn base(&self) -> &Self::Base {
+        self
+    }
+}
+
+#[tokio::test]
+async fn axum_shutdown_refuses_new_work_while_the_admitted_prefix_drains() {
+    let capacity = MailboxCapacity::new(2).expect("two reply slots");
+    let scope = ApplicationScope::new().client_capacity(capacity);
+    let mut receipts = scope
+        .external::<StallReceipts>()
+        .expect("stall receipts open");
+    let root = DrainRoot {
+        receipts: receipts.recipient(),
+        entries: Vec::new(),
+        shutdown: None,
+    };
+    let (published, application) = oneshot::channel();
+    let serving = scope.with_root(root).run_axum(
+        "127.0.0.1:0".parse().expect("loopback address"),
+        move |application| {
+            let sent = published.send(application);
+            assert!(sent.is_ok(), "the router hands off its live root authority");
+            Router::new()
+        },
+    );
+    let exercise = async {
+        let application = application.await.expect("Axum invokes its router");
+        let sender = application.sender().expect("root ingress opens");
+        sender
+            .send(DrainCommand::Stall)
+            .await
+            .expect("stall admitted");
+        let first = receipts.receive().await.expect("the root began sending");
+        assert_eq!(first.message, STALL_RECEIPTS[0]);
+        assert_eq!(first.from, MailAddr::APPLICATION_ROOT);
+        // With only two slots and one read, the fourth send holds the root's turn.
+        for entry in DRAIN_PREFIX {
+            sender
+                .send(DrainCommand::Append(Box::from(entry)))
+                .await
+                .expect("prefix admitted");
+        }
+        application
+            .shutdown()
+            .expect("the live root closes admission");
+        let entry = Box::<[u8]>::from([23, 29]);
+        let allocation = entry.as_ptr();
+        let attempt = sender.send(DrainCommand::Append(entry)).now_or_never();
+        let Some(Err(error)) = attempt else {
+            panic!("closed ingress must return SendError on the first poll");
+        };
+        let DrainCommand::Append(entry) = error.into_message() else {
+            panic!("SendError must return the original append command");
+        };
+        assert_eq!(entry.as_ptr(), allocation);
+        assert_eq!(*entry, [23, 29]);
+        for expected in &STALL_RECEIPTS[1..] {
+            let receipt = receipts
+                .receive()
+                .await
+                .expect("draining capacity releases the root");
+            assert_eq!(receipt.message, *expected);
+            assert_eq!(receipt.from, MailAddr::APPLICATION_ROOT);
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(serving, exercise)
+    })
+    .await
+    .expect("root, serving and cleanup finish after the stall is released");
+    let (
+        WorkOutcome::Completed {
+            output: Ok(()),
+            cleanup: Ok(()),
+        },
+        _report,
+        Ok((
+            _,
+            ActorRetirement::Retained {
+                custody,
+                outcome:
+                    RetirementOutcome::Completed {
+                        completion: Completion::Stopped,
+                        ..
+                    },
+            },
+        )),
+        Ok(ActorNotificationReceipts {
+            termination: Ok(()),
+            retirement: Ok(()),
+        }),
+        (),
+    ) = result
+        .unwrap_or_else(|_| panic!("Axum has an entered Tokio host"))
+        .into_parts()
+    else {
+        panic!("Axum serving and cooperative root retirement both complete");
+    };
+    let root = custody.behavior.base();
+    assert!(root.shutdown.is_some());
+    let entries: Vec<_> = root.entries.iter().map(Box::as_ref).collect();
+    assert_eq!(entries, DRAIN_PREFIX.each_ref().map(<[u8; 2]>::as_slice));
+    assert!(custody.user.is_empty(), "all admitted work was processed");
+}
 
 struct Root;
 
