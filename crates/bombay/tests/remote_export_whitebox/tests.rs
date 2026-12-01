@@ -23,6 +23,7 @@ use futures_util::future::{Either, OptionFuture};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::task::Wake;
@@ -565,6 +566,28 @@ async fn redeclared_counter() {
     );
     assert_ne!(processed, read);
     assert_ne!(read, neighbor);
+}
+
+#[test]
+fn send_unwind_retains_uncertain_admission_and_ends_retry() {
+    let mut construction = Some(Either::<(), _>::Right(42));
+    let mut admission = Attempt::Unattempted;
+    let entered = Cell::new(None);
+    let send = admission
+        .prepare_send(&mut construction, |command| {
+            entered.set(Some(command));
+            panic!("injected mailbox unwind");
+        })
+        .expect("the staged command is eligible for its first attempt");
+    let failure = catch_unwind(AssertUnwindSafe(send));
+    let can_retry = admission
+        .prepare_send(&mut construction, |_| Ok(()))
+        .is_some();
+    assert!(!can_retry);
+    assert!(failure.is_err());
+    assert_eq!(entered.get(), Some(42));
+    assert!(construction.is_none());
+    assert!(matches!(admission, Attempt::Uncertain));
 }
 
 #[test]
