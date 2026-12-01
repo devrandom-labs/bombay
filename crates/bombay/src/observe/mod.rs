@@ -74,7 +74,7 @@ use loom::sync::Mutex;
 #[cfg(loom)]
 use loom::sync::RwLock;
 #[cfg(loom)]
-use loom::thread::{Thread, current, park};
+use loom::thread::{Thread, ThreadId, current, park};
 #[cfg(not(loom))]
 use parking_lot::Mutex;
 #[cfg(not(loom))]
@@ -82,7 +82,7 @@ use parking_lot::RwLock;
 #[cfg(not(loom))]
 use std::cell::UnsafeCell;
 #[cfg(not(loom))]
-use std::thread::{Thread, current, park, park_timeout};
+use std::thread::{Thread, ThreadId, current, park, park_timeout};
 #[cfg(not(loom))]
 use triomphe::Arc;
 
@@ -195,6 +195,10 @@ impl Waiters {
                 };
             }
         }
+    }
+
+    fn remove_thread(&mut self, thread_id: ThreadId) {
+        self.retain(|waiter| !matches!(waiter, Waiter::Thread(thread) if thread.id() == thread_id));
     }
 
     fn retain_mut(&mut self, mut keep: impl FnMut(&mut Waiter) -> bool) {
@@ -962,29 +966,32 @@ impl<O: Clone> Observation<O> {
     #[must_use]
     pub fn wait(&self) -> O {
         loop {
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
-                // the outcome is present.
-                return unsafe { self.slot.outcome_ref() }.clone();
+            if let Some(outcome) = self.register_thread_or_get() {
+                return outcome;
             }
-            self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
-            let mut waiters = lock(self.slot.waiters());
-            let thread_id = current().id();
-            if !matches!(waiters.last(), Some(Waiter::Thread(t)) if t.id() == thread_id) {
-                waiters.push(Waiter::Thread(current()));
-            }
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so the
-                // outcome is present. Deregister: we are in the Vec, and a
-                // stale registration must not survive into a pooled slot.
-                waiters
-                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
-                drop(waiters);
-                return unsafe { self.slot.outcome_ref() }.clone();
-            }
-            drop(waiters);
             park();
         }
+    }
+
+    fn register_thread_or_get(&self) -> Option<O> {
+        if let Some(outcome) = self.try_get() {
+            return Some(outcome);
+        }
+        self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
+        let mut waiters = lock(self.slot.waiters());
+        let thread = current();
+        let thread_id = thread.id();
+        if !matches!(waiters.last(), Some(Waiter::Thread(last)) if last.id() == thread_id) {
+            waiters.push(Waiter::Thread(thread));
+        }
+        if self.slot.state.load(Ordering::Acquire) & COMPLETED == 0 {
+            return None;
+        }
+        waiters.remove_thread(thread_id);
+        // Cloning may re-enter the waiter registry.
+        drop(waiters);
+        // SAFETY: COMPLETED observed with Acquire (invariant 2).
+        Some(unsafe { self.slot.outcome_ref() }.clone())
     }
 
     /// Block the current thread until completion or `timeout` elapses.
@@ -1014,31 +1021,12 @@ impl<O: Clone> Observation<O> {
 
     fn wait_until(&self, mut time_left: impl FnMut() -> Option<Duration>) -> Option<O> {
         loop {
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
-                // the outcome is present.
-                return Some(unsafe { self.slot.outcome_ref() }.clone());
+            if let Some(outcome) = self.register_thread_or_get() {
+                return Some(outcome);
             }
-            self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
-            let mut waiters = lock(self.slot.waiters());
-            let thread_id = current().id();
-            if !matches!(waiters.last(), Some(Waiter::Thread(t)) if t.id() == thread_id) {
-                waiters.push(Waiter::Thread(current()));
-            }
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
-                // the outcome is present. Deregister: we are in the Vec, and
-                // a stale registration must not survive into a pooled slot.
-                waiters
-                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
-                drop(waiters);
-                return Some(unsafe { self.slot.outcome_ref() }.clone());
-            }
-            drop(waiters);
             let Some(remaining) = time_left().filter(|remaining| !remaining.is_zero()) else {
                 let mut waiters = lock(self.slot.waiters());
-                waiters
-                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
+                waiters.remove_thread(current().id());
                 drop(waiters);
                 return self.try_get();
             };
