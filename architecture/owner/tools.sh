@@ -38,6 +38,7 @@ blockers|check|Open cards by the number of open cards that wait for them, throug
 oracle|check|Removed and added assertions by card (which work touched the tests the wrong way round)|tool graph/q.sh "$state" oracle | tail -n +2
 hot-design|check|Files with a design signal, by the number of cards that changed them|tool graph/q.sh "$state" hot-design | tail -n +2
 merged-open|check|Cards that are Merged with an open issue|tool cards/close-merged.sh
+open-prs|check|Open pull requests that are conflicting, failing checks, missing auto-merge or past the merge age limit|tool open-prs.sh --check
 recorders|check|The host recorder and the gate time recorder are alive|status=0; tool host-series.sh status "$state" || status=$?; tool gate-times.sh status "$state" "$worktrees" || status=$?; exit "$status"
 doctor|check|The machine can start the harness|HARNESS_STATE="$state" HARNESS_WORKTREES="$worktrees" tool harness.sh doctor
 owner-loop|check|The owner check loop is running|HARNESS_STATE="$state" HARNESS_WORKTREES="$worktrees" tool owner/session.sh loop status
