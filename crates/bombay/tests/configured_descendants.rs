@@ -206,6 +206,10 @@ type DocumentRetirement = ActorRetirement<
     clippy::too_many_lines,
     reason = "one recursive custody check retains every original actor, file, creation, settlement and child assertion across both native outcomes"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn collect_documents(
     mut retirement: DocumentRetirement,
     expected: &[(usize, u8)],

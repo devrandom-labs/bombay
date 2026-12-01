@@ -1,5 +1,5 @@
 //! The selected initial route wait preserves originals and provider results.
-use super::super::{Client, ClientLimits};
+use super::super::{Client, ClientLimits, ClientRoute};
 use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
@@ -34,6 +34,10 @@ async fn unmatched_request_stays_unattempted_until_joined() {
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn unmatched() {
     let session = zenoh::open(configuration())
@@ -141,7 +145,10 @@ async fn unmatched() {
                 EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
             >>::serve(
                 &mut client,
-                (endpoint, target_address),
+                ClientRoute {
+                    endpoint,
+                    address: target_address
+                },
                 runtime.clone(),
                 joined.shared()
             )
@@ -282,6 +289,10 @@ async fn no_get_completes_beside_a_request_waiting_for_visibility_and_capacity()
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn no_get() {
     let session = zenoh::open(configuration())
         .await
@@ -390,7 +401,10 @@ async fn no_get() {
                 EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
             >>::serve(
                 &mut client,
-                (endpoint, target_address),
+                ClientRoute {
+                    endpoint,
+                    address: target_address
+                },
                 runtime.clone(),
                 joined.clone()
             )
@@ -539,6 +553,10 @@ async fn accepted_get_waits_for_a_later_queryable_then_delivers_the_checked_orig
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn later_queryable() {
     let session = zenoh::open(configuration())
         .await
@@ -665,7 +683,10 @@ async fn later_queryable() {
                 EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
             >>::serve(
                 &mut client,
-                (endpoint, target_address),
+                ClientRoute {
+                    endpoint,
+                    address: target_address
+                },
                 runtime.clone(),
                 joined.shared()
             )
@@ -858,6 +879,10 @@ async fn closed_native_listener_refuses_get_after_shared_wait_completes() {
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn closed_session() {
     let session = zenoh::open(configuration())
         .await
@@ -964,7 +989,10 @@ async fn closed_session() {
                 EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
             >>::serve(
                 &mut client,
-                (endpoint, target_address),
+                ClientRoute {
+                    endpoint,
+                    address: target_address
+                },
                 runtime.clone(),
                 joined.shared()
             )

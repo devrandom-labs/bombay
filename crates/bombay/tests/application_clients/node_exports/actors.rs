@@ -1,4 +1,9 @@
 //! Concrete actors for the single-Node consumer; every fold returns typed Actions.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::counter::{Counter, CounterMessage};
 use super::super::ledger::MailLedger;
 use bombay::actors::ActorExt;

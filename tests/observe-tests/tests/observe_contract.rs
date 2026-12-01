@@ -7,6 +7,13 @@ struct MoveOnly(String);
 
 #[test]
 fn affine_observation_moves_the_exact_published_outcome() {
+    #[cfg(loom)]
+    loom::model(assert_affine_outcome);
+    #[cfg(not(loom))]
+    assert_affine_outcome();
+}
+
+fn assert_affine_outcome() {
     let (publisher, observation) = affine_pair();
     publisher.complete(MoveOnly(String::from("owned")));
 

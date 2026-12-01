@@ -19,8 +19,8 @@ type Directory = LocalDirectory<u64, u64, u64, u64>;
 
 fn config(waiters: usize) -> DirectoryConfig {
     DirectoryConfig::new(
-        NonZeroUsize::new(64).unwrap(),
-        NonZeroUsize::new(waiters).unwrap(),
+        NonZeroUsize::new(64).expect("constant capacity is positive"),
+        NonZeroUsize::new(waiters).expect("activation or configured capacity is positive"),
     )
     .expect("valid directory limits")
 }
@@ -79,7 +79,7 @@ fn activating_hot_key() -> Duration {
     for command in 0..ITERATIONS {
         let output = directory
             .dispatch(EntityId::new(1), command)
-            .unwrap()
+            .expect("benchmark dispatch accepts its input")
             .decision;
         directory.interpret(output, &discard);
     }
@@ -90,9 +90,17 @@ fn active_hot_key() -> Duration {
     let directory = Arc::new(Directory::new(config(64)));
     let discard = Discard::new();
     let entity_id = EntityId::new(1);
-    directory.interpret(directory.dispatch(entity_id, 0).unwrap().decision, &discard);
-    let activation_id =
-        ActivationId::new(NonZeroU64::new(discard.activation.load(Ordering::Relaxed)).unwrap());
+    directory.interpret(
+        directory
+            .dispatch(entity_id, 0)
+            .expect("benchmark dispatch accepts its input")
+            .decision,
+        &discard,
+    );
+    let activation_id = ActivationId::new(
+        NonZeroU64::new(discard.activation.load(Ordering::Relaxed))
+            .expect("activation or configured capacity is positive"),
+    );
     let resolve = Resolve {
         directory: Arc::clone(&directory),
     };
@@ -102,7 +110,10 @@ fn active_hot_key() -> Duration {
     );
     let started = Instant::now();
     for command in 0..ITERATIONS {
-        let output = directory.dispatch(entity_id, command).unwrap().decision;
+        let output = directory
+            .dispatch(entity_id, command)
+            .expect("benchmark dispatch accepts its input")
+            .decision;
         directory.interpret(output, &resolve);
     }
     started.elapsed()
@@ -115,7 +126,7 @@ fn independent_keys() -> Duration {
     for command in 0..INDEPENDENT_ITERATIONS {
         let output = directory
             .dispatch(EntityId::new(command), command)
-            .unwrap()
+            .expect("benchmark dispatch accepts its input")
             .decision;
         directory.interpret(output, &discard);
     }
@@ -130,7 +141,9 @@ fn stale_absent_callbacks() -> Duration {
     let entity_id = EntityId::new(1);
     let started = Instant::now();
     for sequence in 1..=ITERATIONS {
-        let activation_id = ActivationId::new(NonZeroU64::new(sequence).unwrap());
+        let activation_id = ActivationId::new(
+            NonZeroU64::new(sequence).expect("activation or configured capacity is positive"),
+        );
         let output = directory.terminated(&entity_id, activation_id);
         directory.interpret(output, &discard);
     }
@@ -141,9 +154,17 @@ fn contended_active_key() -> Duration {
     let directory = Arc::new(Directory::new(config(THREADS)));
     let discard = Discard::new();
     let entity_id = EntityId::new(1);
-    directory.interpret(directory.dispatch(entity_id, 0).unwrap().decision, &discard);
-    let activation_id =
-        ActivationId::new(NonZeroU64::new(discard.activation.load(Ordering::Relaxed)).unwrap());
+    directory.interpret(
+        directory
+            .dispatch(entity_id, 0)
+            .expect("benchmark dispatch accepts its input")
+            .decision,
+        &discard,
+    );
+    let activation_id = ActivationId::new(
+        NonZeroU64::new(discard.activation.load(Ordering::Relaxed))
+            .expect("activation or configured capacity is positive"),
+    );
     let resolve = Arc::new(Resolve {
         directory: Arc::clone(&directory),
     });
@@ -162,7 +183,7 @@ fn contended_active_key() -> Duration {
                 for command in 0..CONTENDED_ITERATIONS {
                     let output = directory
                         .dispatch(EntityId::new(1), command + worker as u64)
-                        .unwrap()
+                        .expect("benchmark dispatch accepts its input")
                         .decision;
                     directory.interpret(output, resolve.as_ref());
                 }
@@ -172,7 +193,7 @@ fn contended_active_key() -> Duration {
     barrier.wait();
     let started = Instant::now();
     for thread in threads {
-        thread.join().unwrap();
+        thread.join().expect("benchmark worker completes");
     }
     started.elapsed()
 }

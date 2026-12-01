@@ -419,360 +419,362 @@ where
         received.expect("the installed original Driver produces one complete or surviving owner")
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one causal loop keeps the affine Driver slots and phase transitions under one authority"
-    )]
     async fn drive(&mut self) {
         loop {
             match self.phase {
-                ExecutionPhase::Prepared => {
-                    self.phase = ExecutionPhase::Activating;
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        behavior::initialize(&mut self.behavior)
-                    })) {
-                        Ok(Ok(actions)) => {
-                            self.decision = Some(ActionDecision::from_step(actions.become_));
-                            self.actions = Some(actions);
-                        }
-                        Ok(Err(error)) => {
-                            self.reject(DriverError::Behavior(error));
-                        }
-                        Err(payload) => {
-                            self.reject(DriverError::InitializationPanicked(payload));
-                        }
-                    }
-                }
-                ExecutionPhase::Activating => {
-                    let failures = receive_operation(
-                        || {
-                            E::activate(
-                                &mut self.environment,
-                                &mut self.actions,
-                                &mut self.activation,
-                            )
-                        },
-                        &mut None,
-                    )
-                    .await;
-                    if self.environment.is_some()
-                        || self.actions.is_some()
-                        || self.activation.is_none()
-                    {
-                        self.receive_activation_failures(failures);
-                        if !matches!(self.phase, ExecutionPhase::Retiring) {
-                            self.reject(DriverError::InterpreterContractFailed);
-                        }
-                        continue;
-                    }
-                    match self.activation.take() {
-                        Some(Ok((active, interpretation))) => {
-                            self.active = Some(active);
-                            self.interpretation = Some(interpretation);
-                            if !matches!(self.phase, ExecutionPhase::Retiring) {
-                                self.phase = ExecutionPhase::Initializing;
-                            }
-                        }
-                        Some(Err((error, residual))) => {
-                            self.residual = Some(residual);
-                            self.reject(DriverError::Activation(error));
-                        }
-                        None => {
-                            self.reject(DriverError::InterpreterContractFailed);
-                        }
-                    }
-                    self.receive_activation_failures(failures);
-                }
+                ExecutionPhase::Prepared => self.initialize(),
+                ExecutionPhase::Activating => self.activate().await,
                 ExecutionPhase::Initializing
                 | ExecutionPhase::SettlingInitialization
-                | ExecutionPhase::Active => {
-                    if self.interpretation.is_some() {
-                        let status = catch_unwind(AssertUnwindSafe(|| {
-                            self.interpretation
-                                .as_ref()
-                                .expect("the original interpretation is available")
-                                .settlement_status()
-                        }));
-                        let status = match status {
-                            Ok(status) => status,
-                            Err(payload) => {
-                                self.reject(DriverError::HostExecutionPanicked(payload));
-                                continue;
-                            }
-                        };
-                        let interpretation = self
-                            .interpretation
-                            .take()
-                            .expect("classification borrowed this original interpretation");
-                        self.settlements
-                            .push_front(SettlementTurn::Offer(interpretation.into_settlement()));
-                        match (status, self.decision.take()) {
-                            (SettlementStatus::Corrupt, _) => {
-                                self.reject(DriverError::Settlement(SettlementFailure::Corrupt));
-                                continue;
-                            }
-                            (SettlementStatus::Rejected, _)
-                                if matches!(self.phase, ExecutionPhase::Initializing) =>
-                            {
-                                self.reject(DriverError::Settlement(SettlementFailure::Rejected));
-                                continue;
-                            }
-                            (_, Some(ActionDecision::Stop)) => {
-                                self.complete(Completion::Stopped);
-                                continue;
-                            }
-                            (_, Some(ActionDecision::Continue)) => {
-                                if matches!(self.phase, ExecutionPhase::Initializing) {
-                                    self.phase = ExecutionPhase::SettlingInitialization;
-                                }
-                            }
-                            (_, None) => {
-                                self.reject(DriverError::InterpreterContractFailed);
-                                continue;
-                            }
-                        }
-                    }
-                    let Some(active) = self.active.as_mut() else {
-                        self.reject(DriverError::InterpreterContractFailed);
-                        continue;
-                    };
-                    if self.source_index.is_some() {
-                        let failures = if self.source_received.is_none() {
-                            receive_operation(
-                                || {
-                                    active.offer_next(
-                                        &mut self.source_input,
-                                        &mut self.source_received,
-                                    )
-                                },
-                                &mut None,
-                            )
-                            .await
-                        } else {
-                            Vec::new()
-                        };
-                        if self.source_input.is_some() || self.source_received.is_none() {
-                            self.receive_execution_failures(failures);
-                            if !matches!(self.phase, ExecutionPhase::Retiring) {
-                                self.reject(DriverError::InterpreterContractFailed);
-                            }
-                            continue;
-                        }
-                        let index = self
-                            .source_index
-                            .take()
-                            .expect("the actual source row retained its original index");
-                        match self
-                            .source_received
-                            .take()
-                            .expect("the genuine source reply was acquired")
-                        {
-                            SourceCustody::Exhausted(settlement) => {
-                                self.receive_execution_failures(failures);
-                                if let Err(payload) =
-                                    catch_unwind(AssertUnwindSafe(|| drop(settlement)))
-                                {
-                                    self.reject(DriverError::HostExecutionPanicked(payload));
-                                }
-                            }
-                            SourceCustody::Retained(settlement) => {
-                                self.settlements
-                                    .insert(index, SettlementTurn::Retained(settlement));
-                                self.receive_execution_failures(failures);
-                            }
-                            SourceCustody::Admitted(settlement) => {
-                                self.settlements
-                                    .insert(index, SettlementTurn::AwaitSource(settlement));
-                                self.receive_execution_failures(failures);
-                            }
-                            SourceCustody::Closed(settlement) => {
-                                self.settlements
-                                    .insert(index, SettlementTurn::Offer(settlement));
-                                self.reject(DriverError::Settlement(
-                                    SettlementFailure::SourceClosed,
-                                ));
-                                self.receive_execution_failures(failures);
-                            }
-                        }
-                        continue;
-                    }
-                    let next = self
-                        .settlements
-                        .iter()
-                        .position(|turn| !matches!(turn, SettlementTurn::Retained(_)));
-                    match next
-                        .and_then(|index| self.settlements.remove(index).map(|turn| (index, turn)))
-                    {
-                        Some((index, SettlementTurn::Offer(settlement))) => {
-                            self.source_index = Some(index);
-                            self.source_input = Some(settlement);
-                            continue;
-                        }
-                        Some((index, SettlementTurn::AwaitSource(settlement))) => {
-                            self.settlements
-                                .insert(index, SettlementTurn::Offer(settlement));
-                            let failures =
-                                receive_operation(|| active.next_source(), &mut self.ingress).await;
-                            if matches!(self.ingress.as_ref(), Some(ControlFlow::Continue(None))) {
-                                self.ingress = None;
-                                self.reject(DriverError::Settlement(
-                                    SettlementFailure::SourceClosed,
-                                ));
-                            }
-                            self.receive_execution_failures(failures);
-                            if matches!(self.phase, ExecutionPhase::Retiring) {
-                                continue;
-                            }
-                            if self.ingress.is_none() {
-                                self.reject(DriverError::InterpreterContractFailed);
-                                continue;
-                            }
-                        }
-                        Some((_, SettlementTurn::Retained(_))) => {
-                            unreachable!("retained source rows are not selected")
-                        }
-                        None if matches!(self.phase, ExecutionPhase::SettlingInitialization) => {
-                            let publication = catch_unwind(AssertUnwindSafe(|| active.publish()));
-                            match publication {
-                                Ok(ControlFlow::Continue(())) => {
-                                    self.phase = ExecutionPhase::Active;
-                                }
-                                Ok(ControlFlow::Break(request)) => {
-                                    self.complete(Completion::RetirementRequested(request));
-                                }
-                                Err(payload) => {
-                                    self.reject(DriverError::HostExecutionPanicked(payload));
-                                }
-                            }
-                            continue;
-                        }
-                        None => {
-                            let failures =
-                                receive_operation(|| active.next(), &mut self.ingress).await;
-                            self.receive_execution_failures(failures);
-                            if matches!(self.phase, ExecutionPhase::Retiring) {
-                                continue;
-                            }
-                        }
-                    }
-                    let event = match self.ingress.take() {
-                        Some(ControlFlow::Continue(Some(event))) => event,
-                        Some(ControlFlow::Continue(None)) => {
-                            self.complete(Completion::Exhausted);
-                            continue;
-                        }
-                        Some(ControlFlow::Break(request)) => {
-                            self.complete(Completion::RetirementRequested(request));
-                            continue;
-                        }
-                        None => {
-                            self.reject(DriverError::InterpreterContractFailed);
-                            continue;
-                        }
-                    };
-                    // A consuming application fold may destroy its supplied event;
-                    // only the surviving original Behavior is promised after that call.
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        behavior::delegate_transition(&mut self.behavior, event)
-                    })) {
-                        Ok(Ok(actions)) => {
-                            self.decision = Some(ActionDecision::from_step(actions.become_));
-                            self.actions = Some(actions);
-                        }
-                        Ok(Err(error)) => {
-                            self.reject(DriverError::Behavior(error));
-                            continue;
-                        }
-                        Err(payload) => {
-                            self.reject(DriverError::TransitionPanicked(payload));
-                            continue;
-                        }
-                    }
-                    let Some(active) = self.active.as_mut() else {
-                        self.reject(DriverError::InterpreterContractFailed);
-                        continue;
-                    };
-                    let failures = receive_operation(
-                        || active.apply(&mut self.actions, &mut self.interpretation),
-                        &mut None,
-                    )
-                    .await;
-                    self.receive_execution_failures(failures);
-                    if (self.actions.is_some() || self.interpretation.is_none())
-                        && !matches!(self.phase, ExecutionPhase::Retiring)
-                    {
-                        self.reject(DriverError::InterpreterContractFailed);
-                    }
-                }
+                | ExecutionPhase::Active => self.drive_active().await,
                 ExecutionPhase::Retiring => {
-                    // A malformed source reply cannot be separated from the
-                    // original input and its position in the ordered settlement.
-                    // Return their actual owner before transferring either value.
-                    if self.source_input.is_some() && self.source_received.is_some() {
-                        return;
-                    }
-                    if self.retirement_input.is_none() && self.active.is_some() {
-                        if let (Some(_), Some(index)) =
-                            (self.source_input.as_ref(), self.source_index)
-                            && let Some(settlement) = self.source_input.take()
-                        {
-                            self.source_index = None;
-                            self.settlements
-                                .insert(index, SettlementTurn::Retained(settlement));
-                        }
-                        self.retirement_input = Some(
-                            Vec::from(mem::take(&mut self.settlements))
-                                .into_iter()
-                                .map(SettlementTurn::into_settlement)
-                                .collect(),
-                        );
-                    }
-                    let failures = match (self.environment.as_ref(), self.active.as_ref()) {
-                        (Some(_), None) if self.residual.is_none() => {
-                            self.phase = ExecutionPhase::RetirementAttempted;
-                            receive_operation(
-                                || {
-                                    E::retire(
-                                        &mut self.environment,
-                                        &mut self.actions,
-                                        &mut self.residual,
-                                    )
-                                },
-                                &mut None,
-                            )
-                            .await
-                        }
-                        (None, Some(_)) if self.residual.is_none() => {
-                            self.phase = ExecutionPhase::RetirementAttempted;
-                            receive_operation(
-                                || {
-                                    <E::Active as ActiveEnvironment<B>>::retire(
-                                        &mut self.active,
-                                        &mut self.actions,
-                                        &mut self.interpretation,
-                                        &mut self.source_received,
-                                        &mut self.source_index,
-                                        &mut self.ingress,
-                                        &mut self.retirement_input,
-                                        &mut self.residual,
-                                    )
-                                },
-                                &mut None,
-                            )
-                            .await
-                        }
-                        _ => Vec::new(),
-                    };
-                    for payload in failures {
-                        self.additional_failures
-                            .push(DriverError::RetirementPanicked(payload));
-                    }
-                    // Do not replay an activation or event when cleanup is incomplete.
-                    // The surviving original Driver is returned synchronously next.
+                    self.retire_environment().await;
                     return;
                 }
                 ExecutionPhase::RetirementAttempted => return,
             }
+        }
+    }
+
+    fn initialize(&mut self) {
+        self.phase = ExecutionPhase::Activating;
+        match catch_unwind(AssertUnwindSafe(|| {
+            behavior::initialize(&mut self.behavior)
+        })) {
+            Ok(Ok(actions)) => {
+                self.decision = Some(ActionDecision::from_step(actions.become_));
+                self.actions = Some(actions);
+            }
+            Ok(Err(error)) => {
+                self.reject(DriverError::Behavior(error));
+            }
+            Err(payload) => {
+                self.reject(DriverError::InitializationPanicked(payload));
+            }
+        }
+    }
+
+    async fn activate(&mut self) {
+        let failures = receive_operation(
+            || {
+                E::activate(
+                    &mut self.environment,
+                    &mut self.actions,
+                    &mut self.activation,
+                )
+            },
+            &mut None,
+        )
+        .await;
+        if self.environment.is_some() || self.actions.is_some() || self.activation.is_none() {
+            self.receive_activation_failures(failures);
+            if !matches!(self.phase, ExecutionPhase::Retiring) {
+                self.reject(DriverError::InterpreterContractFailed);
+            }
+            return;
+        }
+        match self.activation.take() {
+            Some(Ok((active, interpretation))) => {
+                self.active = Some(active);
+                self.interpretation = Some(interpretation);
+                if !matches!(self.phase, ExecutionPhase::Retiring) {
+                    self.phase = ExecutionPhase::Initializing;
+                }
+            }
+            Some(Err((error, residual))) => {
+                self.residual = Some(residual);
+                self.reject(DriverError::Activation(error));
+            }
+            None => {
+                self.reject(DriverError::InterpreterContractFailed);
+            }
+        }
+        self.receive_activation_failures(failures);
+    }
+
+    fn settle_interpretation(&mut self) {
+        let status = catch_unwind(AssertUnwindSafe(|| {
+            self.interpretation
+                .as_ref()
+                .expect("the original interpretation is available")
+                .settlement_status()
+        }));
+        let status = match status {
+            Ok(status) => status,
+            Err(payload) => {
+                self.reject(DriverError::HostExecutionPanicked(payload));
+                return;
+            }
+        };
+        let interpretation = self
+            .interpretation
+            .take()
+            .expect("classification borrowed this original interpretation");
+        self.settlements
+            .push_front(SettlementTurn::Offer(interpretation.into_settlement()));
+        match (status, self.decision.take()) {
+            (SettlementStatus::Corrupt, _) => {
+                self.reject(DriverError::Settlement(SettlementFailure::Corrupt));
+            }
+            (SettlementStatus::Rejected, _)
+                if matches!(self.phase, ExecutionPhase::Initializing) =>
+            {
+                self.reject(DriverError::Settlement(SettlementFailure::Rejected));
+            }
+            (_, Some(ActionDecision::Stop)) => {
+                self.complete(Completion::Stopped);
+            }
+            (_, Some(ActionDecision::Continue)) => {
+                if matches!(self.phase, ExecutionPhase::Initializing) {
+                    self.phase = ExecutionPhase::SettlingInitialization;
+                }
+            }
+            (_, None) => {
+                self.reject(DriverError::InterpreterContractFailed);
+            }
+        }
+    }
+
+    async fn offer_source(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            self.reject(DriverError::InterpreterContractFailed);
+            return;
+        };
+        let failures = if self.source_received.is_none() {
+            receive_operation(
+                || active.offer_next(&mut self.source_input, &mut self.source_received),
+                &mut None,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+        if self.source_input.is_some() || self.source_received.is_none() {
+            self.receive_execution_failures(failures);
+            if !matches!(self.phase, ExecutionPhase::Retiring) {
+                self.reject(DriverError::InterpreterContractFailed);
+            }
+            return;
+        }
+        let index = self
+            .source_index
+            .take()
+            .expect("the actual source row retained its original index");
+        match self
+            .source_received
+            .take()
+            .expect("the genuine source reply was acquired")
+        {
+            SourceCustody::Exhausted(settlement) => {
+                self.receive_execution_failures(failures);
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(settlement))) {
+                    self.reject(DriverError::HostExecutionPanicked(payload));
+                }
+            }
+            SourceCustody::Retained(settlement) => {
+                self.settlements
+                    .insert(index, SettlementTurn::Retained(settlement));
+                self.receive_execution_failures(failures);
+            }
+            SourceCustody::Admitted(settlement) => {
+                self.settlements
+                    .insert(index, SettlementTurn::AwaitSource(settlement));
+                self.receive_execution_failures(failures);
+            }
+            SourceCustody::Closed(settlement) => {
+                self.settlements
+                    .insert(index, SettlementTurn::Offer(settlement));
+                self.reject(DriverError::Settlement(SettlementFailure::SourceClosed));
+                self.receive_execution_failures(failures);
+            }
+        }
+    }
+
+    async fn drive_active(&mut self) {
+        if self.interpretation.is_some() {
+            self.settle_interpretation();
+            if matches!(self.phase, ExecutionPhase::Retiring) {
+                return;
+            }
+        }
+        if self.source_index.is_some() {
+            self.offer_source().await;
+            return;
+        }
+        let Some(active) = self.active.as_mut() else {
+            self.reject(DriverError::InterpreterContractFailed);
+            return;
+        };
+        let next = self
+            .settlements
+            .iter()
+            .position(|turn| !matches!(turn, SettlementTurn::Retained(_)));
+        match next.and_then(|index| self.settlements.remove(index).map(|turn| (index, turn))) {
+            Some((index, SettlementTurn::Offer(settlement))) => {
+                self.source_index = Some(index);
+                self.source_input = Some(settlement);
+                return;
+            }
+            Some((index, SettlementTurn::AwaitSource(settlement))) => {
+                self.settlements
+                    .insert(index, SettlementTurn::Offer(settlement));
+                let failures = receive_operation(|| active.next_source(), &mut self.ingress).await;
+                if matches!(self.ingress.as_ref(), Some(ControlFlow::Continue(None))) {
+                    self.ingress = None;
+                    self.reject(DriverError::Settlement(SettlementFailure::SourceClosed));
+                }
+                self.receive_execution_failures(failures);
+                if matches!(self.phase, ExecutionPhase::Retiring) {
+                    return;
+                }
+                if self.ingress.is_none() {
+                    self.reject(DriverError::InterpreterContractFailed);
+                    return;
+                }
+            }
+            Some((_, SettlementTurn::Retained(_))) => {
+                unreachable!("retained source rows are not selected")
+            }
+            None if matches!(self.phase, ExecutionPhase::SettlingInitialization) => {
+                self.publish_initialization();
+                return;
+            }
+            None => {
+                let failures = receive_operation(|| active.next(), &mut self.ingress).await;
+                self.receive_execution_failures(failures);
+                if matches!(self.phase, ExecutionPhase::Retiring) {
+                    return;
+                }
+            }
+        }
+        self.apply_ingress().await;
+    }
+
+    fn publish_initialization(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            self.reject(DriverError::InterpreterContractFailed);
+            return;
+        };
+        let publication = catch_unwind(AssertUnwindSafe(|| active.publish()));
+        match publication {
+            Ok(ControlFlow::Continue(())) => {
+                self.phase = ExecutionPhase::Active;
+            }
+            Ok(ControlFlow::Break(request)) => {
+                self.complete(Completion::RetirementRequested(request));
+            }
+            Err(payload) => {
+                self.reject(DriverError::HostExecutionPanicked(payload));
+            }
+        }
+    }
+
+    async fn apply_ingress(&mut self) {
+        let event = match self.ingress.take() {
+            Some(ControlFlow::Continue(Some(event))) => event,
+            Some(ControlFlow::Continue(None)) => {
+                self.complete(Completion::Exhausted);
+                return;
+            }
+            Some(ControlFlow::Break(request)) => {
+                self.complete(Completion::RetirementRequested(request));
+                return;
+            }
+            None => {
+                self.reject(DriverError::InterpreterContractFailed);
+                return;
+            }
+        };
+        // A consuming application fold may destroy its supplied event;
+        // only the surviving original Behavior is promised after that call.
+        match catch_unwind(AssertUnwindSafe(|| {
+            behavior::delegate_transition(&mut self.behavior, event)
+        })) {
+            Ok(Ok(actions)) => {
+                self.decision = Some(ActionDecision::from_step(actions.become_));
+                self.actions = Some(actions);
+            }
+            Ok(Err(error)) => {
+                self.reject(DriverError::Behavior(error));
+                return;
+            }
+            Err(payload) => {
+                self.reject(DriverError::TransitionPanicked(payload));
+                return;
+            }
+        }
+        let Some(active) = self.active.as_mut() else {
+            self.reject(DriverError::InterpreterContractFailed);
+            return;
+        };
+        let failures = receive_operation(
+            || active.apply(&mut self.actions, &mut self.interpretation),
+            &mut None,
+        )
+        .await;
+        self.receive_execution_failures(failures);
+        if (self.actions.is_some() || self.interpretation.is_none())
+            && !matches!(self.phase, ExecutionPhase::Retiring)
+        {
+            self.reject(DriverError::InterpreterContractFailed);
+        }
+    }
+
+    async fn retire_environment(&mut self) {
+        // A malformed source reply cannot be separated from the
+        // original input and its position in the ordered settlement.
+        // Return their actual owner before transferring either value.
+        if self.source_input.is_some() && self.source_received.is_some() {
+            return;
+        }
+        if self.retirement_input.is_none() && self.active.is_some() {
+            if let (Some(_), Some(index)) = (self.source_input.as_ref(), self.source_index)
+                && let Some(settlement) = self.source_input.take()
+            {
+                self.source_index = None;
+                self.settlements
+                    .insert(index, SettlementTurn::Retained(settlement));
+            }
+            self.retirement_input = Some(
+                Vec::from(mem::take(&mut self.settlements))
+                    .into_iter()
+                    .map(SettlementTurn::into_settlement)
+                    .collect(),
+            );
+        }
+        let failures = match (self.environment.as_ref(), self.active.as_ref()) {
+            (Some(_), None) if self.residual.is_none() => {
+                self.phase = ExecutionPhase::RetirementAttempted;
+                receive_operation(
+                    || E::retire(&mut self.environment, &mut self.actions, &mut self.residual),
+                    &mut None,
+                )
+                .await
+            }
+            (None, Some(_)) if self.residual.is_none() => {
+                self.phase = ExecutionPhase::RetirementAttempted;
+                receive_operation(
+                    || {
+                        <E::Active as ActiveEnvironment<B>>::retire(
+                            &mut self.active,
+                            &mut self.actions,
+                            &mut self.interpretation,
+                            &mut self.source_received,
+                            &mut self.source_index,
+                            &mut self.ingress,
+                            &mut self.retirement_input,
+                            &mut self.residual,
+                        )
+                    },
+                    &mut None,
+                )
+                .await
+            }
+            _ => Vec::new(),
+        };
+        for payload in failures {
+            self.additional_failures
+                .push(DriverError::RetirementPanicked(payload));
         }
     }
 }
@@ -1182,6 +1184,57 @@ mod source_offer_custody {
         );
     }
 
+    fn expected_source_trace(
+        boundary: SourceBoundary,
+        receipt: SourceReceipt,
+        loan: SourceLoan,
+    ) -> Vec<SourceObservation> {
+        let mut expected = vec![
+            SourceObservation::ActivationReceived,
+            SourceObservation::OfferConstructed,
+            SourceObservation::OfferPolled,
+            SourceObservation::SourceTransferred,
+        ];
+        if matches!(boundary, SourceBoundary::ReceivedCustody) {
+            expected.push(SourceObservation::SourceReceived(receipt));
+        }
+        match loan {
+            SourceLoan::RetainedFuture => expected.push(SourceObservation::OfferPolled),
+            SourceLoan::FreshReceive => {
+                expected.push(SourceObservation::OfferDropped);
+                if matches!(boundary, SourceBoundary::HostCustody) {
+                    expected.extend([
+                        SourceObservation::OfferConstructed,
+                        SourceObservation::OfferPolled,
+                    ]);
+                }
+            }
+        }
+        if matches!(boundary, SourceBoundary::HostCustody) {
+            expected.push(SourceObservation::SourceReceived(receipt));
+        }
+        if !matches!(
+            (loan, boundary),
+            (SourceLoan::FreshReceive, SourceBoundary::ReceivedCustody)
+        ) {
+            expected.push(SourceObservation::OfferDropped);
+        }
+        match receipt {
+            SourceReceipt::Exhausted | SourceReceipt::Retained => expected.extend([
+                SourceObservation::Published,
+                SourceObservation::OrdinaryRequested,
+            ]),
+            SourceReceipt::Admitted => expected.push(SourceObservation::SourceRequested),
+            SourceReceipt::Closed => {}
+        }
+        expected.extend([
+            SourceObservation::RetirementConstructed,
+            SourceObservation::RetirementPolled,
+            SourceObservation::RetirementReceived,
+        ]);
+        expected
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one exact outside owner spans source admission, loan disposal and joined retirement"
@@ -1301,50 +1354,8 @@ mod source_offer_custody {
             (retained, additional_failures.len()),
             (expected_retained, 0)
         );
-        let mut expected = vec![
-            SourceObservation::ActivationReceived,
-            SourceObservation::OfferConstructed,
-            SourceObservation::OfferPolled,
-            SourceObservation::SourceTransferred,
-        ];
-        if matches!(boundary, SourceBoundary::ReceivedCustody) {
-            expected.push(SourceObservation::SourceReceived(receipt));
-        }
-        match loan {
-            SourceLoan::RetainedFuture => expected.push(SourceObservation::OfferPolled),
-            SourceLoan::FreshReceive => {
-                expected.push(SourceObservation::OfferDropped);
-                if matches!(boundary, SourceBoundary::HostCustody) {
-                    expected.extend([
-                        SourceObservation::OfferConstructed,
-                        SourceObservation::OfferPolled,
-                    ]);
-                }
-            }
-        }
-        if matches!(boundary, SourceBoundary::HostCustody) {
-            expected.push(SourceObservation::SourceReceived(receipt));
-        }
-        if !matches!(
-            (loan, boundary),
-            (SourceLoan::FreshReceive, SourceBoundary::ReceivedCustody)
-        ) {
-            expected.push(SourceObservation::OfferDropped);
-        }
-        match receipt {
-            SourceReceipt::Exhausted | SourceReceipt::Retained => expected.extend([
-                SourceObservation::Published,
-                SourceObservation::OrdinaryRequested,
-            ]),
-            SourceReceipt::Admitted => expected.push(SourceObservation::SourceRequested),
-            SourceReceipt::Closed => {}
-        }
-        expected.extend([
-            SourceObservation::RetirementConstructed,
-            SourceObservation::RetirementPolled,
-            SourceObservation::RetirementReceived,
-        ]);
         let observed = trace.borrow().clone();
+        let expected = expected_source_trace(boundary, receipt, loan);
         assert_eq!(observed, expected);
     }
 

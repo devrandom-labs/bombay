@@ -20,12 +20,19 @@ use tokio::task::JoinError;
 use crate::ActorExecutionOutcome;
 use crate::address::MailAddr;
 use crate::local::environment::{LocalActivationRejection, LocalResidual};
-use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
+use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
 use crate::local::settlement::ActionSettlementOf;
 use crate::observe::Publisher;
 use crate::termination::Termination;
 
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
+
+fn require_joined_activation<Event>(activation_tasks: &ActivationTasks<Event>) {
+    assert!(
+        activation_tasks.is_empty(),
+        "terminal projection follows every original capability task join"
+    );
+}
 
 impl ActorRetirementReport {
     /// Inspect retained runtime evidence without invoking application policy.
@@ -1026,10 +1033,7 @@ where
                 additional_failures,
                 error,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1074,10 +1078,7 @@ where
                 additional_failures,
                 error,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1124,10 +1125,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1172,10 +1170,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1225,10 +1220,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1296,10 +1288,7 @@ where
                 additional_failures,
                 error: LocalActivationRejection::HostCommitPanicked(payload),
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1367,10 +1356,7 @@ where
                 additional_failures,
                 error: LocalActivationRejection::HostCommitPanicked(payload),
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1416,10 +1402,7 @@ where
                 additional_failures,
                 error: LocalActivationRejection::Address(error),
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1465,10 +1448,7 @@ where
                 additional_failures,
                 error: LocalActivationRejection::BindingAbandoned,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1513,10 +1493,7 @@ where
                 additional_failures,
                 error,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1565,10 +1542,7 @@ where
                 additional_failures,
                 error,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1616,10 +1590,7 @@ where
                 additional_failures,
                 error,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1803,10 +1774,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1849,10 +1817,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1900,10 +1865,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,
@@ -1953,10 +1915,7 @@ where
                 additional_failures,
                 payload,
             } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "terminal projection follows every original capability task join"
-                );
+                require_joined_activation(&activation_tasks);
                 Self::Retained {
                     custody: ActorCustody {
                         behavior,

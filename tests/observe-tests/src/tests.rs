@@ -8,16 +8,17 @@ use std::future::IntoFuture;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::{Arc, Barrier, Weak, mpsc};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
-use std::thread::{current, spawn};
-use std::time::Duration;
+use std::thread::{current, spawn, yield_now};
+use std::time::{Duration, Instant};
 use triomphe::Arc as SlotArc;
 
 use super::external_tests::wait_for_thread_registrations;
 use super::{
-    INLINE_CAP, ObservationSpace, RetainedKeyHasher, SLOT_POOL_CAP, Slot, SlotEntry, SmallMap,
-    Waiter, Waiters, lock, write_lock,
+    COMPLETED, HAS_WAITER, INLINE_CAP, Mutex, OUTCOME_VALID, Observation, ObservationFuture,
+    ObservationSpace, RetainedKeyHasher, SLOT_POOL_CAP, Slot, SlotEntry, SmallMap, Waiter, Waiters,
+    lock, pair, write_lock,
 };
 
 #[test]
@@ -138,8 +139,8 @@ fn cancelled_fanout_returns_to_inline_and_empty_waiter_storage() {
 fn completion_without_waiters_does_not_acquire_the_waiter_lock() {
     let slot = Arc::new(Slot::<u64>::new());
     let waiter_lock = lock(slot.waiters());
-    let (started_sender, started_receiver) = mpsc::channel();
-    let (completed_sender, completed_receiver) = mpsc::channel();
+    let (started_sender, started_receiver) = mpsc::sync_channel(1);
+    let (completed_sender, completed_receiver) = mpsc::sync_channel(1);
     let published_slot = Arc::clone(&slot);
     let publisher = spawn(move || {
         started_sender.send(()).expect("the test owner is live");
@@ -159,8 +160,8 @@ fn completion_without_waiters_does_not_acquire_the_waiter_lock() {
 fn reset_without_waiters_does_not_acquire_the_waiter_lock() {
     let slot = Arc::new(Slot::<u64>::new());
     let waiter_lock = lock(slot.waiters());
-    let (started_sender, started_receiver) = mpsc::channel();
-    let (reset_sender, reset_receiver) = mpsc::channel();
+    let (started_sender, started_receiver) = mpsc::sync_channel(1);
+    let (reset_sender, reset_receiver) = mpsc::sync_channel(1);
     let pooled_slot = Arc::clone(&slot);
     let recycler = spawn(move || {
         started_sender.send(()).expect("the test owner is live");
@@ -614,6 +615,124 @@ fn wait_timeout_zero_times_out_immediately() {
     }
     subject.complete(9_u64);
     assert_eq!(observation.try_get(), Some(9_u64));
+}
+
+#[test]
+fn wait_timeout_observes_completion_after_registration_at_deadline() {
+    let space = ObservationSpace::new();
+    let mut subject = space.subject(7_u64).unwrap();
+    let observation = space.observe(&7_u64).unwrap();
+    let outcome = observation.wait_until(|| {
+        subject.complete(9_u64);
+        None
+    });
+    assert_eq!(outcome, Some(9_u64));
+}
+
+type Sibling = Mutex<Option<ObservationFuture<CancelOnClone>>>;
+
+struct CancelOnClone {
+    value: u64,
+    sibling: Weak<Sibling>,
+}
+
+impl Clone for CancelOnClone {
+    fn clone(&self) -> Self {
+        let sibling = self.sibling.upgrade().expect("the test owns the sibling");
+        let mut pending = lock(&sibling);
+        let future = pending.as_ref().expect("the sibling was polled");
+        // Fail before taking the future so a regression can unwind without
+        // trying to re-lock the waiter registry in the future's destructor.
+        let waiters = future
+            .registration
+            .slot
+            .waiters()
+            .try_lock()
+            .expect("the waiter lock must be released before cloning the outcome");
+        drop(waiters);
+        let future = pending.take();
+        drop(pending);
+        drop(future);
+        Self {
+            value: self.value,
+            sibling: Weak::new(),
+        }
+    }
+}
+
+fn poll_sibling(observation: &Observation<CancelOnClone>) -> Arc<Sibling> {
+    let mut future = observation.clone().into_future();
+    let pending = Pin::new(&mut future).poll(&mut Context::from_waker(Waker::noop()));
+    assert!(pending.is_pending());
+    Arc::new(Mutex::new(Some(future)))
+}
+
+fn check_clone_when_completion_races_registration(
+    wait: fn(&Observation<CancelOnClone>) -> CancelOnClone,
+) {
+    let (publisher, observation) = pair();
+    let sibling = poll_sibling(&observation);
+    let slot = &publisher.slot;
+    let waiters = lock(slot.waiters());
+    // Clear the sibling's hint so the blocking waiter's registration can be
+    // detected while it is still held at the mutex. No publisher runs here.
+    slot.state.fetch_and(!HAS_WAITER, Ordering::Relaxed);
+    let waiter = spawn(move || wait(&observation));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.state.load(Ordering::Acquire) & HAS_WAITER == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "waiter did not start registration"
+        );
+        yield_now();
+    }
+    // Pause completion between publishing and draining, forcing the waiter
+    // to see the outcome in its locked recheck.
+    // SAFETY: this test owns the unique publisher and writes the outcome once.
+    unsafe {
+        slot.set_outcome(CancelOnClone {
+            value: 9,
+            sibling: Arc::downgrade(&sibling),
+        });
+    }
+    slot.state
+        .fetch_or(COMPLETED | OUTCOME_VALID, Ordering::Release);
+    drop(waiters);
+    let outcome = waiter.join().expect("the waiter completed");
+    assert_eq!(outcome.value, 9);
+    assert!(lock(&sibling).is_none());
+    assert!(lock(slot.waiters()).is_empty());
+}
+
+#[test]
+fn wait_can_cancel_a_sibling_when_completion_races_registration() {
+    check_clone_when_completion_races_registration(Observation::wait);
+}
+
+#[test]
+fn wait_timeout_can_cancel_a_sibling_when_completion_races_registration() {
+    check_clone_when_completion_races_registration(|observation| {
+        observation
+            .wait_timeout(Duration::ZERO)
+            .expect("the outcome was published before the registration recheck")
+    });
+}
+
+#[test]
+fn wait_timeout_can_cancel_a_sibling_at_deadline_expiry() {
+    let space = ObservationSpace::new();
+    let mut subject = space.subject(7_u64).unwrap();
+    let observation = space.observe(&7_u64).unwrap();
+    let sibling = poll_sibling(&observation);
+    let outcome = observation.wait_until(|| {
+        subject.complete(CancelOnClone {
+            value: 9,
+            sibling: Arc::downgrade(&sibling),
+        });
+        None
+    });
+    assert_eq!(outcome.map(|outcome| outcome.value), Some(9));
+    assert!(lock(&sibling).is_none());
 }
 
 #[derive(Clone)]

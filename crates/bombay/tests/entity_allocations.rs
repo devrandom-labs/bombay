@@ -1,5 +1,10 @@
 //! Allocation profile for the representative hot dispatch path.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use std::sync::Arc;
 use std::sync::Mutex;
 

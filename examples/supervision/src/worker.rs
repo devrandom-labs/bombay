@@ -26,13 +26,13 @@ impl Worker {
 
 pub(super) fn worker_submission(
     role: WorkerRole,
-    activated: &mpsc::UnboundedSender<WorkerRole>,
+    activated: &mpsc::Sender<WorkerRole>,
 ) -> WorkerSubmission<StopOnShutdown<Worker>, impl StartupPlan<Ready = (), Rejection = Never> + use<>>
 {
     let activated = activated.clone();
     WorkerSubmission::with_startup(Worker.stop_on_shutdown(), move || async move {
         activated
-            .send(role)
+            .try_send(role)
             .expect("the application observes each worker activation");
         Ok(())
     })

@@ -88,6 +88,10 @@ fn held_verifiers_bound_excess_requests_before_recovering_capacity() {
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verifier_capacity() {
     const EXCESS_QUERIES: usize = 3;
     const HEALTH: &str = "bombay/verifier-health";
@@ -683,6 +687,10 @@ fn revoked_full_append_keeps_the_original_without_admission() {
     clippy::await_holding_refcell_ref,
     reason = "one causal Full trace retains complete native custody; request and reply proof tables stay immutable through actual verification"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn append_after_full(next_permission: Permission) {
     let requests = RefCell::new(Vec::<ProtectedMessage>::new());
     let replies = RefCell::new(Vec::<ProtectedMessage>::new());
@@ -860,7 +868,7 @@ async fn append_after_full(next_permission: Permission) {
                 let mut ordinary = application
                     .client::<Receipts>()
                     .unwrap_or_else(|_| panic!("the independent Ledger client allocates"));
-                let (release_worker, released) = mpsc::channel::<()>();
+                let (release_worker, released) = mpsc::sync_channel::<()>(1);
                 let (announced, worker_entered) = oneshot::channel();
                 let worker = tokio::spawn(async move {
                     let announced = announced.send(());

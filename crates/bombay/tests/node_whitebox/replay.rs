@@ -306,6 +306,10 @@ where
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_exchange<Operation, Receipt, Value>(
     exchange: &ReadExchange<Operation, Receipt, Value>,
     expected: &Value,
@@ -406,6 +410,10 @@ fn assert_verification<Receipt>(verification: Option<&Result<Receipt, Verificati
     clippy::too_many_lines,
     clippy::await_holding_refcell_ref,
     reason = "the finite concrete Counter trace retains all outcomes and borrows immutable registered fixtures during verification without boxing the producer"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn read_counter<Receipt>(
     profile: ProviderProfile,
@@ -647,6 +655,10 @@ async fn read_counter<Receipt>(
     clippy::too_many_lines,
     clippy::await_holding_refcell_ref,
     reason = "the finite concrete Ledger trace retains append, read and retirement originals and borrows immutable registered fixtures during verification without boxing the producer"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn read_ledger<Receipt>(
     profile: ProviderProfile,

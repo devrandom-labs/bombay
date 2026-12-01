@@ -6,7 +6,7 @@ changes:
     git diff --stat
     git ls-files --others --exclude-standard
 
-# Run Bombay AST architecture rules and cognitive complexity gate.
+# Run Bombay AST architecture rules.
 architecture:
     bash architecture/check.sh rules
 

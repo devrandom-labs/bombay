@@ -162,6 +162,10 @@ fn shutdown_conserves_saturated_counter_admissions_and_the_pending_original() {
     clippy::too_many_lines,
     reason = "one causal witness retains original sends, reply Users, unread commands and separate cleanup results"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn saturated_counter_shutdown() {
     let scope = ApplicationScope::new()
         .mailbox_capacity(MailboxCapacity::new(2).expect("two actual actor mailbox slots"));
@@ -198,7 +202,7 @@ async fn saturated_counter_shutdown() {
                         reply_to: reply_to.clone(),
                     }
                 });
-            let (release_worker, worker_release) = mpsc::channel();
+            let (release_worker, worker_release) = mpsc::sync_channel(1);
             let (announce_worker, worker_entered) = oneshot::channel();
             let worker = tokio::spawn(async move {
                 let announced = announce_worker.send(());
@@ -439,6 +443,10 @@ fn committed_initialization_serves_a_protected_read() {
 #[expect(
     clippy::too_many_lines,
     reason = "one concrete startup trace retains original initialization, declaration, protected reply and joined cleanup outcomes"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn startup_exports(initializations: u64) {
     let scope = ApplicationScope::new();
@@ -900,6 +908,10 @@ fn automatic_router_reconnect_preserves_initialization_and_acknowledged_replay()
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn reconnect_counter() {
     let (router, address) = reconnect_router("tls/localhost:0").await;
@@ -1842,6 +1854,10 @@ fn remote_stop_retains_joined_startup_failure_and_sibling_progress() {
     clippy::await_holding_refcell_ref,
     reason = "one remote stop trace conserves original startup/native/notification custody, and the configured proof table is immutable during actual verification"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn stop_with_held_startup(completion: StartupCompletion) {
     let resources = Arc::new(Semaphore::new(1));
     let resource = Arc::clone(&resources)
@@ -2446,6 +2462,10 @@ async fn retired_target_replays_while_work_remains_live() {
     clippy::await_holding_refcell_ref,
     reason = "one causal retirement and replay trace retains all cleanup originals; the configured verification table stays immutable during its provider wait"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn replay_after_retirement() {
     let records = RefCell::new(Vec::<ProtectedMessage>::new());
     let decoded = Cell::new(0);
@@ -2842,6 +2862,10 @@ mod campaign {
     #[allow(
         clippy::disallowed_methods,
         reason = "exercise the native transport with a directly owned test session"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     async fn combined_failures(stage: &Cell<&str>) {
         const COUNTER: &str = "bombay/campaign/draining-counter";

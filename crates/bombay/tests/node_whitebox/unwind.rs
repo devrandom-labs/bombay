@@ -70,7 +70,7 @@ fn session_close_returns_native_timeout_while_query_callback_is_held() {
                         .await
                         .unwrap();
                     // Disconnect on controller cancellation before native owners drop.
-                    let (release, continuation) = mpsc::channel::<()>();
+                    let (release, continuation) = mpsc::sync_channel::<()>(1);
                     let continuation = Mutex::new(continuation);
                     let (entered, callback_entry) = oneshot::channel();
                     let entered = Mutex::new(Some(entered));
@@ -248,7 +248,7 @@ async fn into_closed_keeps_the_native_timeout_when_it_drops_the_session() {
             .allowed_origin(Locality::SessionLocal)
             .await
             .unwrap();
-        let (release, continuation) = mpsc::channel::<()>();
+        let (release, continuation) = mpsc::sync_channel::<()>(1);
         let continuation = Mutex::new(continuation);
         let (entered, callback_entry) = oneshot::channel();
         let entered = Mutex::new(Some(entered));
@@ -766,7 +766,7 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                         .await
                         .unwrap();
                     // Disconnect before native owners drop if this controller is cancelled.
-                    let (release, continuation) = mpsc::channel::<()>();
+                    let (release, continuation) = mpsc::sync_channel::<()>(1);
                     let continuation = Mutex::new(continuation);
                     let (entered, callback_entry) = oneshot::channel();
                     let entered = Mutex::new(Some(entered));
@@ -1334,7 +1334,7 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                 let first_worker = RefCell::new(None);
                 let second_worker = RefCell::new(None);
                 let second_entered = RefCell::new(None);
-                let (release_second, retry_wait) = mpsc::channel::<()>();
+                let (release_second, retry_wait) = mpsc::sync_channel::<()>(1);
                 let retry_wait = RefCell::new(Some(retry_wait));
                 let (first_returned, returned_first) = oneshot::channel();
                 let first_returned = RefCell::new(Some(first_returned));
@@ -1394,7 +1394,7 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                                     .borrow_mut()
                                     .take()
                                     .expect("exactly one actual retry occupies the worker");
-                                let (announced, entered) = mpsc::channel::<()>();
+                                let (announced, entered) = mpsc::sync_channel::<()>(1);
                                 let worker = tokio::spawn(async move {
                                     let announced = announced.send(());
                                     let released = released.recv_timeout(Duration::from_secs(5));
@@ -1524,7 +1524,7 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                         panic!("the independent actual Counter client allocates")
                     });
                     *ordinary_ref.borrow_mut() = Some(ordinary);
-                    let (release_first, released) = mpsc::channel::<()>();
+                    let (release_first, released) = mpsc::sync_channel::<()>(1);
                     let (announced, entered) = oneshot::channel();
                     *first_worker_ref.borrow_mut() = Some(tokio::spawn(async move {
                         let announced = announced.send(());

@@ -1,4 +1,9 @@
 //! The lifetime custody maximum includes original canonical and refused rows.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::counter::Counter;
 use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
@@ -96,6 +101,10 @@ fn available_keyed_custody_admits_both_distinct_valid_requests() {
 #[expect(
     clippy::too_many_lines,
     reason = "one complete quota trace retains original causes, native outcomes and both closes"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     let address = "tls/localhost:0".to_owned();

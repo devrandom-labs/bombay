@@ -1,4 +1,9 @@
 //! Ordinary cold exports retain borrowed Work and independent native outcomes.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::counter::{CounterMessage, CounterProcessed, CounterValue};
 use super::actors::{ActorExports, Counters, CountersRole, Creator, Exports, topology};
 use super::{assert_exports, assert_retirement};
@@ -94,6 +99,10 @@ fn send_permission_cannot_retire_an_actor() {
 #[expect(
     clippy::too_many_lines,
     reason = "one finite permission trace retains four authenticated requests, independent actor effects and all joined originals"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn stop_permissions() {
     let mut sender = wire::binding("counter");
@@ -672,6 +681,10 @@ async fn pending_verification_allows_other_actor_requests() {
 #[expect(
     clippy::too_many_lines,
     reason = "one causal two-target trace retains all native, provider, family and cleanup originals"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn complete(presence: Presence, pending: ProviderStage) {
     let address = "tls/localhost:0".to_owned();

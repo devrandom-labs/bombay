@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "shared test fixtures assert successful setup and acquired results"
+)]
+
 use super::declaration::{Commands, Delivery, Reception, reply, submission};
 use super::query::Exports;
 use super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
@@ -173,6 +178,10 @@ async fn request_keys_preserve_declarations_across_reply_protocols() {
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn redeclared_counter() {
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
@@ -603,7 +612,7 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                         prepared
                             .expect("Reply owns endpoint preparation")
                             .expect("the real reply endpoint allocates");
-                        let (release_worker, released) = mpsc::channel::<()>();
+                        let (release_worker, released) = mpsc::sync_channel::<()>(1);
                         let (announced, worker_entered) = oneshot::channel();
                         let worker = tokio::spawn(async move {
                             let announced = announced.send(());
@@ -875,6 +884,10 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
     clippy::too_many_lines,
     reason = "one cancellation trace observes the same pending native wait and its wake, independent FIFO fence, exact client and joined cleanup"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn cancelled_native_wait_keeps_its_original_reply_client() {
     let outcome = timeout(
         Duration::from_secs(10),
@@ -1056,6 +1069,10 @@ async fn later_expiry_preserves_the_admitted_increment() {
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn first_attempt_expiry(expiry: Expiry) {
     let clock = Cell::new(Duration::ZERO);
@@ -1330,7 +1347,7 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                     prepared
                         .expect("Submission owns sender preparation")
                         .expect("the original native sender allocates");
-                    let (release_worker, released) = mpsc::channel::<()>();
+                    let (release_worker, released) = mpsc::sync_channel::<()>(1);
                     let (announced, entered) = oneshot::channel();
                     let worker = tokio::spawn(async move {
                         let announced = announced.send(());
@@ -1512,6 +1529,10 @@ fn legal_fragmented_request_reaches_its_actual_actor() {
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn fragmented_ingress(refusal: Option<json::Error>) {
     // This trace checks input carriage. Its deterministic reply protection
@@ -1911,6 +1932,10 @@ async fn native_get_and_export_refuse_beyond_three_retained_queries() {
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn retained_tls_queries() {
     const PATH: &str = "bombay/counter/retained-queries";

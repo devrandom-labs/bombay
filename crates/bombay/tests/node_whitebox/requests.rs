@@ -66,6 +66,10 @@ fn current_scope(
     clippy::similar_names,
     reason = "retain distinct native receiver/received values and receipt projection/reply protection in the original trace"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn live_read<Receipt>(
     profile: ProviderProfile,
     request_protector: impl AsyncFn(
@@ -546,6 +550,10 @@ fn scheduled_live_requester_stores_checked_read_reply() {
 #[expect(
     clippy::too_many_lines,
     reason = "one causal trace retains pending provider custody, independent progress, replay and all cleanup before its oracles"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn cold_pending_protection<Receipt>(
     profile: ProviderProfile,

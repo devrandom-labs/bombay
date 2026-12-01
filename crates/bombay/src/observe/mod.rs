@@ -255,16 +255,22 @@ impl DerefMut for Waiters {
 ///   happens-before the `COMPLETED|OUTCOME_VALID` bits are set by the Release
 ///   `fetch_or`.
 /// - The outcome cell is read only after observing COMPLETED via an
-///   Acquire-or-stronger load of `state`, which synchronizes-with that
-///   Release RMW.
+///   Acquire load of `state`. Reading the releasing RMW or a later RMW
+///   in its release sequence synchronizes with the outcome publication.
 /// - The outcome cell is dropped exactly once: by `reset` (a pooled slot has
 ///   no observers), by the slot's final drop, or transferred by a unique take
 ///   (which clears `OUTCOME_VALID`, so the slot's final drop skips it).
-/// - The `HAS_WAITER` bit and the `COMPLETED` bit share one word, so the two
-///   RMWs are totally ordered by the modification order: a waiter that
-///   completes its registration never parks without either seeing `COMPLETED`
-///   on its post-push recheck or receiving an unpark token from the drain.
+/// - `HAS_WAITER` and `COMPLETED` share one atomic modification order.
+///   If publication comes first, the registration RMW preserves `COMPLETED`
+///   and its later Acquire recheck sees it by atomic coherence. If the
+///   waiter RMW comes first, publication sees `HAS_WAITER` and takes the
+///   waiters mutex. If the waiter has the lock first, its registration
+///   happens before the publisher drains it. If the publisher has the lock
+///   first, releasing it makes publication happen before the waiter's
+///   recheck. See Mara Bos, [Rust Atomics and Locks, ch. 3].
 /// - Reclamation is entirely `Arc`-based; no raw pointer outlives the slot.
+///
+/// [Rust Atomics and Locks, ch. 3]: https://mara.nl/atomics/memory-ordering.html
 struct Slot<O> {
     state: AtomicUsize,
     // O-sized (no Option tag): OUTCOME_VALID tracks unclaimed outcome
@@ -417,9 +423,9 @@ impl<O> Slot<O> {
         if self.state.load(Ordering::Acquire) & COMPLETED != 0 {
             return None;
         }
-        self.state.fetch_or(HAS_WAITER, Ordering::SeqCst);
+        self.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
         let mut waiters = lock(self.waiters());
-        if self.state.load(Ordering::SeqCst) & COMPLETED != 0 {
+        if self.state.load(Ordering::Acquire) & COMPLETED != 0 {
             return None;
         }
         if previous.is_some_and(|waker| waker.will_wake(&next)) {
@@ -551,10 +557,11 @@ impl<O> Slot<O> {
         let state = self.state.load(Ordering::Relaxed);
         if state & OUTCOME_VALID != 0 {
             self.state.store(state & !OUTCOME_VALID, Ordering::Relaxed);
-            // SAFETY: pooled slots have no observers (see `Subject::drop`),
-            // so this caller owns the live outcome. Claim its destruction
-            // before user Drop can unwind; final slot destruction cannot
-            // repeat it. The final Release store publishes completed reuse.
+            // SAFETY: `Subject::drop` proved uniqueness with `Arc::get_mut`.
+            // Its Acquire synchronizes with prior Observation drops, ordering
+            // their reads before reuse through the entries lock. Claim the
+            // outcome before user Drop can unwind so final slot destruction
+            // cannot repeat it. The final Release store publishes the reset.
             unsafe { self.drop_outcome() };
         }
         if state & HAS_WAITER != 0 {
@@ -899,12 +906,10 @@ where
     fn drop(&mut self) {
         let mut entries = write_lock(&self.inner.entries);
         if entries.map.remove_if(&self.key, self.generation) {
-            // With the entry gone and the entries lock held, no new observer
-            // can reference this slot (`observe` needs both), so the strong
-            // count can only decrease from here: it is exactly 1 (our own
-            // handle) exactly when no observer still holds it, making the
-            // slot safe to recycle.
-            if Arc::strong_count(&self.slot) == 1 && entries.pool.len() < SLOT_POOL_CAP {
+            // Removing the entry prevents new observers from attaching.
+            // `Arc::get_mut` proves no observers remain and acquires their
+            // Release drops, ordering their outcome reads before reuse.
+            if entries.pool.len() < SLOT_POOL_CAP && Arc::get_mut(&mut self.slot).is_some() {
                 entries.pool.push(self.slot.clone());
             }
         }
@@ -961,18 +966,19 @@ impl<O: Clone> Observation<O> {
                 // the outcome is present.
                 return unsafe { self.slot.outcome_ref() }.clone();
             }
-            self.slot.state.fetch_or(HAS_WAITER, Ordering::SeqCst);
+            self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
             let mut waiters = lock(self.slot.waiters());
             let thread_id = current().id();
             if !matches!(waiters.last(), Some(Waiter::Thread(t)) if t.id() == thread_id) {
                 waiters.push(Waiter::Thread(current()));
             }
-            if self.slot.state.load(Ordering::SeqCst) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with SeqCst (invariant 2), so the
+            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
+                // SAFETY: COMPLETED observed with Acquire (invariant 2), so the
                 // outcome is present. Deregister: we are in the Vec, and a
                 // stale registration must not survive into a pooled slot.
                 waiters
                     .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
+                drop(waiters);
                 return unsafe { self.slot.outcome_ref() }.clone();
             }
             drop(waiters);
@@ -984,8 +990,8 @@ impl<O: Clone> Observation<O> {
     ///
     /// Returns `None` when the timeout elapses before the outcome is
     /// published. A completion that races the deadline is still observed:
-    /// the loop re-checks after every wake, before the deadline test. A
-    /// timed-out waiter is deregistered before returning, so a later
+    /// the loop re-checks after every wake and during deadline deregistration.
+    /// A timed-out waiter is deregistered before returning, so a later
     /// completion cannot wake it.
     ///
     /// # Panics
@@ -995,50 +1001,51 @@ impl<O: Clone> Observation<O> {
     #[must_use]
     pub fn wait_timeout(&self, timeout: Duration) -> Option<O> {
         #[cfg(not(loom))]
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .expect("wait timeout overflows Instant");
+        {
+            let deadline = Instant::now()
+                .checked_add(timeout)
+                .expect("wait timeout overflows Instant");
+            self.wait_until(|| deadline.checked_duration_since(Instant::now()))
+        }
         #[cfg(loom)]
-        let _ = timeout;
+        self.wait_until(|| Some(timeout))
+    }
+
+    fn wait_until(&self, mut time_left: impl FnMut() -> Option<Duration>) -> Option<O> {
         loop {
             if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
                 // SAFETY: COMPLETED observed with Acquire (invariant 2), so
                 // the outcome is present.
                 return Some(unsafe { self.slot.outcome_ref() }.clone());
             }
-            self.slot.state.fetch_or(HAS_WAITER, Ordering::SeqCst);
+            self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
             let mut waiters = lock(self.slot.waiters());
             let thread_id = current().id();
             if !matches!(waiters.last(), Some(Waiter::Thread(t)) if t.id() == thread_id) {
                 waiters.push(Waiter::Thread(current()));
             }
-            if self.slot.state.load(Ordering::SeqCst) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with SeqCst (invariant 2), so
+            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
+                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
                 // the outcome is present. Deregister: we are in the Vec, and
                 // a stale registration must not survive into a pooled slot.
                 waiters
                     .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
+                drop(waiters);
                 return Some(unsafe { self.slot.outcome_ref() }.clone());
             }
             drop(waiters);
+            let Some(remaining) = time_left().filter(|remaining| !remaining.is_zero()) else {
+                let mut waiters = lock(self.slot.waiters());
+                waiters
+                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
+                drop(waiters);
+                return self.try_get();
+            };
             #[cfg(not(loom))]
-            {
-                let Some(remaining) = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|remaining| !remaining.is_zero())
-                else {
-                    // Deregister: the deadline passed while we were
-                    // registered.
-                    let mut waiters = lock(self.slot.waiters());
-                    waiters.retain(
-                        |waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id),
-                    );
-                    return None;
-                };
-                park_timeout(remaining);
-            }
+            park_timeout(remaining);
             #[cfg(loom)]
             {
+                let _ = remaining;
                 park();
             }
         }
@@ -1074,9 +1081,9 @@ impl<O> Observation<O> {
         if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             return Poll::Ready(());
         }
-        self.slot.state.fetch_or(HAS_WAITER, Ordering::SeqCst);
+        self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
         let mut waiters = lock(self.slot.waiters());
-        if self.slot.state.load(Ordering::SeqCst) & COMPLETED != 0 {
+        if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // We may still be registered; a later drain produces only a
             // spurious wake, which callers must tolerate.
             return Poll::Ready(());

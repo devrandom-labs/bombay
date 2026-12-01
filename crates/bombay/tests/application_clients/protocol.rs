@@ -236,11 +236,11 @@ pub(super) fn metadata(
 }
 pub(super) fn limits() -> json::Limits {
     json::Limits {
-        input_bytes: NonZeroUsize::new(8192).unwrap(),
-        proof_bytes: NonZeroUsize::new(64).unwrap(),
-        token_bytes: NonZeroUsize::new(128).unwrap(),
-        nesting: NonZeroUsize::new(4).unwrap(),
-        parser_states: NonZeroUsize::new(16).unwrap(),
+        input_bytes: NonZeroUsize::new(8192).expect("positive fixture limit"),
+        proof_bytes: NonZeroUsize::new(64).expect("positive fixture limit"),
+        token_bytes: NonZeroUsize::new(128).expect("positive fixture limit"),
+        nesting: NonZeroUsize::new(4).expect("positive fixture limit"),
+        parser_states: NonZeroUsize::new(16).expect("positive fixture limit"),
     }
 }
 pub(super) fn current_scope<Operation: Eq>(
@@ -263,7 +263,9 @@ pub(super) fn current_scope<Operation: Eq>(
 pub(super) fn assert_notifications(
     receipts: &Result<ActorNotificationReceipts, oneshot::error::RecvError>,
 ) {
-    let receipts = receipts.as_ref().unwrap();
+    let receipts = receipts
+        .as_ref()
+        .expect("the fixture receives its notifications");
     assert!(receipts.termination.is_ok());
     assert!(receipts.retirement.is_ok());
 }

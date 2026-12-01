@@ -225,6 +225,10 @@ enum AdmissionCase {
     clippy::too_many_lines,
     reason = "one temporal trace retains provider, payload, Actions and complete native custody"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn verify_provider_admission<Provider>(
     provider: Provider,
     consume_verification: fn(

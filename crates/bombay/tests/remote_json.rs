@@ -69,6 +69,10 @@ const LEDGER_REPLY: &[u8] = br#"{"bombay":{"wire_version":1,"schema_version":1,"
     clippy::too_many_lines,
     reason = "compare the independent shape vectors, native causes and original buffers together"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn fixed_shape_vectors_preserve_originals_and_protocol_arrays() {
     // Explicit test inputs only; no production default or peak-allocation claim.
     let limits = Limits {

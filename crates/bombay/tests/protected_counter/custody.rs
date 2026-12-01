@@ -6,6 +6,10 @@ use bombay::behavior::{
 use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootOrigin};
 
 // Actual native custody, not a reduced shadow outcome. Every native field is inspected.
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 pub(super) fn completed_actor<B>(
     origin: RootOrigin<B>,
     retirement: ActorRetirement<B, Never, Vec<Never>>,

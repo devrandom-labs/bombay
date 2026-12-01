@@ -1,4 +1,9 @@
 //! Ready provider results coexist with actual disposal causes before any later stage.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
@@ -107,6 +112,10 @@ async fn verification_disposal_preserves_ready_receipt_without_delivering() {
     clippy::too_many_lines,
     clippy::result_large_err,
     reason = "one causal provider fault trace retains the original request, independent acquired results, exact panic cause and both joined outcomes"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn read(fault: ProviderFault) {
     let address = "tls/localhost:0".to_owned();

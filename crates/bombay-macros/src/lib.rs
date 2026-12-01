@@ -40,9 +40,9 @@ fn bombay_crate() -> syn::Result<TokenStream2> {
         Err(_) if matches!(package.as_deref(), Ok("bombay-runtime" | "bombay-remote")) => {
             Ok(quote!(::bombay))
         }
-        Err(_) => Err(Error::new(
+        Err(error) => Err(Error::new(
             Span::call_site(),
-            "could not resolve the `bombay-rs` facade crate",
+            format!("could not resolve the `bombay-rs` facade crate: {error}"),
         )),
     }
 }
@@ -302,16 +302,16 @@ fn expand_terminal_projection(input: &DeriveInput) -> syn::Result<TokenStream2> 
             OriginProjection::DeclaredChild(attribute) => {
                 let arguments =
                     attribute.parse_args_with(Punctuated::<Type, Token![,]>::parse_terminated)?;
-                let [owner, role, actor] = arguments
-                    .iter()
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .map_err(|_| {
-                        Error::new_spanned(
-                            attribute,
-                            "declared_child requires owner, role, and actor types",
-                        )
-                    })?;
+                let arguments = arguments.iter().collect::<Vec<_>>();
+                let [owner, role, actor] = arguments.as_slice() else {
+                    return Err(Error::new_spanned(
+                        attribute,
+                        format!(
+                            "declared_child requires owner, role, and actor types, got {} arguments",
+                            arguments.len()
+                        ),
+                    ));
+                };
                 generics.make_where_clause().predicates.push(parse_quote!(
                     #role: #bombay::behavior::ChildRole<#owner, Child = #actor>
                 ));

@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
 #![cfg(feature = "remote")]
 
 mod counter {
@@ -218,6 +222,10 @@ fn node_work_uses_only_actor_capabilities_and_returns_original_work_for_retry() 
     });
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_counter_retirement(
     root: &ActorRetirement<StopOnShutdown<Counter>, Never, Vec<Never>>,
     expected_value: u64,

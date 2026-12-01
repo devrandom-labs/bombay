@@ -60,6 +60,10 @@ async fn admission_diagnostics_preserve_opaque_commands_and_native_permission_ca
     clippy::await_holding_refcell_ref,
     reason = "the exclusive authority loan deliberately remains held until its Query returns BorrowError; the verification table stays immutable during the provider wait"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn borrowed_permission() {
     let permission = RefCell::new(());
     let checks = Cell::new(0);
@@ -396,6 +400,10 @@ async fn permission_replies(
     clippy::too_many_lines,
     clippy::await_holding_refcell_ref,
     reason = "the first Query must observe the deliberately held exclusive authority loan; immutable provider records and all native originals survive the actual waits"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn counter_permissions<Receipt>(
     profile: ProviderProfile,
@@ -799,6 +807,10 @@ async fn scheduled_counter_permissions_survive_cold_queries() {
     clippy::await_holding_refcell_ref,
     clippy::await_holding_lock,
     reason = "the first Query must observe the actual held MutexGuard as WouldBlock; immutable provider records and complete native originals survive the actual waits"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn ledger_permissions<Receipt>(
     profile: ProviderProfile,
@@ -1799,6 +1811,10 @@ mod delegation {
         clippy::await_holding_refcell_ref,
         reason = "one finite real Application journey preserves both provider receipts and all original requests; authenticated evidence remains immutable across its scheduled provider wait"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn delegated_permissions<Receipt>(
         profile: ProviderProfile,
         verify: impl AsyncFn(
@@ -2308,6 +2324,10 @@ mod delegation {
         clippy::too_many_lines,
         clippy::await_holding_refcell_ref,
         reason = "one finite provider chronology retains immutable authenticated chains, original native inputs and every independent cleanup result"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     async fn delayed_grant_after_rotation() {
         let retired_sequence = 301;

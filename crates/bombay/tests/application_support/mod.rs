@@ -10,6 +10,10 @@ pub(crate) type RootTerminal<R> = (RootOrigin<R>, ActorRetirement<R, Never, Vec<
     dead_code,
     reason = "integration tests compile their shared support independently"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 pub(crate) fn assert_completed<R>(terminal: RootTerminal<R>, expected_terminal_report: Option<()>)
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,

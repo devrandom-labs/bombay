@@ -36,6 +36,11 @@ use zenoh::query::{
 };
 use zenoh::sample::Locality;
 
+pub(crate) struct ClientRoute<Target: Protocol<Addr = MailAddr>> {
+    endpoint: ActorRef<Target>,
+    address: MailAddr,
+}
+
 /// A local outgoing boundary refusal; originals remain in their owning row.
 #[derive(Error)]
 pub enum ClientError {
@@ -67,7 +72,7 @@ impl fmt::Debug for ClientError {
 ///
 /// The native envelope and count charge remain private. Borrowed raw inspection
 /// does not authenticate the payload or claim successful verification/admission.
-pub struct Response<Receipt, Message, VerificationError, DecodingError, ReplyError> {
+pub struct ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError> {
     // Exact native object and its count charge stay together, in this order.
     original: (NativeReply, OwnedSemaphorePermit),
     #[expect(
@@ -91,7 +96,7 @@ pub struct Response<Receipt, Message, VerificationError, DecodingError, ReplyErr
 }
 
 impl<Receipt, Message, VerificationError, DecodingError, ReplyError> fmt::Debug
-    for Response<Receipt, Message, VerificationError, DecodingError, ReplyError>
+    for ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Response").finish_non_exhaustive()
@@ -99,7 +104,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError> fmt::Debug
 }
 
 impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
-    Response<Receipt, Message, VerificationError, DecodingError, ReplyError>
+    ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>
 {
     fn new(original: (NativeReply, OwnedSemaphorePermit)) -> Self {
         Self {
@@ -215,7 +220,7 @@ impl fmt::Debug for ResponseError {
     }
 }
 
-struct Request<
+struct OutboundRequest<
     Requests,
     Receipt,
     Message,
@@ -245,7 +250,9 @@ struct Request<
         clippy::type_complexity,
         reason = "each response retains its concrete receipt, message and independent verification and permission causes"
     )]
-    replies: RefCell<Vec<Response<Receipt, Message, VerificationError, DecodingError, ReplyError>>>,
+    replies: RefCell<
+        Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
+    >,
     // Acquired ONLY from actual receiver None. Native timeout Reply is not EOF.
     callback_eof: RefCell<Option<()>>,
     protection_factory: RefCell<Option<Box<dyn Any + Send>>>,
@@ -269,7 +276,7 @@ impl<
     RequestError,
     ReplyError,
 >
-    Request<
+    OutboundRequest<
         Requests,
         Receipt,
         Message,
@@ -350,7 +357,7 @@ pub struct Client<
     requests: RefCell<
         Vec<
             Rc<
-                Request<
+                OutboundRequest<
                     Requests,
                     Receipt,
                     Message,
@@ -545,7 +552,7 @@ where
             CurrentRequest,
             CurrentReply,
         ),
-        request: &Request<
+        request: &OutboundRequest<
             Requests,
             Receipt,
             Message,
@@ -596,7 +603,7 @@ where
             CurrentRequest,
             CurrentReply,
         ),
-        request: &Request<
+        request: &OutboundRequest<
             Requests,
             Receipt,
             Message,
@@ -718,7 +725,7 @@ where
                 *request.callback_eof.borrow_mut() = Some(());
                 return;
             };
-            let reply = Response::new(original);
+            let reply = ClientResponse::new(original);
             let position = request.replies.borrow().len();
             request.replies.borrow_mut().push(reply);
             let replies = request.replies.borrow();
@@ -755,7 +762,7 @@ where
             CurrentRequest,
             CurrentReply,
         ),
-        request: &Request<
+        request: &OutboundRequest<
             Requests,
             Receipt,
             Message,
@@ -766,7 +773,7 @@ where
             RequestError,
             ReplyError,
         >,
-        reply: &Response<Receipt, Message, VerificationError, DecodingError, ReplyError>,
+        reply: &ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>,
         endpoint: &ActorRef<Target>,
         source: MailAddr,
         target: MailAddr,
@@ -942,7 +949,10 @@ where
                 continue;
             };
             while let Some(original) = incoming.recv().await {
-                request.replies.borrow_mut().push(Response::new(original));
+                request
+                    .replies
+                    .borrow_mut()
+                    .push(ClientResponse::new(original));
             }
             *request.callback_eof.borrow_mut() = Some(());
         }
@@ -1017,7 +1027,7 @@ where
         MailAddr,
     ) -> Result<ReplyGuard, ReplyError>,
 {
-    type Controls = (ActorRef<Target>, MailAddr);
+    type Controls = ClientRoute<Target>;
 
     fn preflight(
         &mut self,
@@ -1028,7 +1038,10 @@ where
         // This is not an incoming declaration: it reserves no incoming actor
         // slot and may return to the same actor as a genuine incoming Export.
         match application.actor_address(target) {
-            Ok(origin) => Ok((target.clone().interpret(&mut ExtractLocalEndpoint), origin)),
+            Ok(address) => Ok(ClientRoute {
+                endpoint: target.clone().interpret(&mut ExtractLocalEndpoint),
+                address,
+            }),
             Err(cause) => {
                 self.startup = Some(Err(cause));
                 Err(())
@@ -1097,10 +1110,14 @@ where
 
     async fn serve(
         &mut self,
-        (endpoint, target): Self::Controls,
+        route: Self::Controls,
         runtime: String,
         mut joined: Shared<oneshot::Receiver<()>>,
     ) {
+        let ClientRoute {
+            endpoint,
+            address: target,
+        } = route;
         {
             let inputs = &self.inputs;
             let querier = self
@@ -1149,7 +1166,7 @@ where
                             self.joined = Some(joined.clone().await);
                             break;
                         };
-                        let request = Rc::new(Request::new(original));
+                        let request = Rc::new(OutboundRequest::new(original));
                         retained.borrow_mut().push(Rc::clone(&request));
                         if retained.borrow().len() == inputs.1.retained_requests.get() {
                             // Quota closes admission now, not after an actor's
@@ -1204,7 +1221,7 @@ where
                     self.source_eof = Some(());
                     break;
                 };
-                let request = Rc::new(Request::new(original));
+                let request = Rc::new(OutboundRequest::new(original));
                 self.requests.borrow_mut().push(Rc::clone(&request));
                 // This can observe the genuine terminal ACK/no-Get message;
                 // it starts no provider, native query or actor delivery.
@@ -1226,7 +1243,7 @@ impl<
     RequestError,
     ReplyError,
 >
-    Request<
+    OutboundRequest<
         Requests,
         Receipt,
         Message,
@@ -1255,7 +1272,7 @@ where
         Option<AcquireError>,
         Attempt<Result<(), Box<dyn StdError + Send + Sync>>>,
         Option<Box<dyn StdError + Send + Sync>>,
-        Vec<Response<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
+        Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
         Option<()>,
         (
             Option<Box<dyn Any + Send>>,
@@ -1367,7 +1384,7 @@ where
             Option<AcquireError>,
             Attempt<Result<(), Box<dyn StdError + Send + Sync>>>,
             Option<Box<dyn StdError + Send + Sync>>,
-            Vec<Response<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
+            Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
             Option<()>,
             (
                 Option<Box<dyn Any + Send>>,

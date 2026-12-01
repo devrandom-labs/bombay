@@ -533,6 +533,10 @@ fn fifo_pool_returns_the_assigned_payload_when_interruption_fails() {
     clippy::too_many_lines,
     reason = "one held-source shutdown controller completes cleanup before the full replacement and retirement oracles"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn shutdown_while_worker_source_is_held_avoids_replacement() {
     let preparations = Arc::new(AtomicUsize::new(0));
     let prepared = Arc::new(Notify::new());
@@ -693,6 +697,10 @@ fn shutdown_while_worker_source_is_held_avoids_replacement() {
     clippy::too_many_lines,
     reason = "keep the complete ordered ownership trace in one observable regression; test length does not justify a new abstraction"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn source_task_failure_terminates_the_active_pool() {
     let preparations = Arc::new(AtomicUsize::new(0));
     let prepared = Arc::new(Notify::new());
@@ -811,6 +819,10 @@ fn source_task_failure_terminates_the_active_pool() {
     drop((behavior, settlements, descendants, error));
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_recovered_pool_terminal(
     origin: RootOrigin<Pool>,
     terminal: ActorRetirement<
@@ -922,6 +934,10 @@ fn assert_recovered_pool_terminal(
 #[expect(
     clippy::too_many_lines,
     reason = "keep the complete ordered ownership trace in one observable regression; test length does not justify a new abstraction"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn fifo_factory_replaces_workers_and_drains_the_complete_graph() {
     let preparations = Arc::new(AtomicUsize::new(0));

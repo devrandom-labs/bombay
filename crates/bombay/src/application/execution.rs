@@ -1937,6 +1937,10 @@ mod startup {
         clippy::too_many_lines,
         reason = "startup borrows the original boxed cold Application; retain its owners, panic and custody in one trace"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn ready_startup_owner_is_released_when_its_producer_disposal_panics() {
         let observations = {
             let host = Builder::new_current_thread().enable_all().build().unwrap();

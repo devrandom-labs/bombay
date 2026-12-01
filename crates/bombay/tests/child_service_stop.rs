@@ -179,6 +179,10 @@ bombay::topology! {
     reason = "one actual Application trace and its complete native custody oracle remain contiguous"
 )]
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn service_requests_exact_child_stop_and_waits_for_joined_report() {
     let host = Builder::new_current_thread()
         .enable_all()
@@ -498,6 +502,10 @@ fn service_requests_exact_child_stop_and_waits_for_joined_report() {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_child_native(terminal: &ActorRetirement<Worker, Never, Vec<Never>>) {
     let ActorRetirement::Retained {
         custody:

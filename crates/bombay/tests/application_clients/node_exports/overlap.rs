@@ -1,4 +1,9 @@
 //! One command reaches both real declarations; only its assigned actor executes.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::counter::{Counter, CounterMessage, CounterValue};
 use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
@@ -50,6 +55,10 @@ fn same_name_deployments_authenticate_without_sharing_placement() {
 #[expect(
     clippy::too_many_lines,
     reason = "two reciprocal live deployments retain every original and join both owners before the first independent effect oracle"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn isolated_deployments() {
     const COUNTER: &str = "bombay/deployments/counter";
@@ -499,6 +508,10 @@ async fn isolated_deployments() {
 #[expect(
     clippy::too_many_lines,
     reason = "one two-responder trace preserves both original receptions, native actor states and every joined owner before its ownership oracle"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn overlapping_counters() {
     let address = "tls/localhost:0".to_owned();

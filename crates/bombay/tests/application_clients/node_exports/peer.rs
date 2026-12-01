@@ -1,4 +1,9 @@
 //! Private native peer. Application consumers never assemble this query loop.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::ProviderStage;
 use super::protocol::ProtectedMessage;
 use bombay::prelude::ShutdownRejection;
@@ -223,6 +228,10 @@ impl Peer {
         clippy::type_complexity,
         reason = "the sibling owns separate native request and causal oneshot originals"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     pub(super) async fn rejected(
         self,
         request: ProtectedMessage,
@@ -293,6 +302,10 @@ impl Peer {
         )
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     pub(super) async fn exchange(
         self,
         requests: Requests,

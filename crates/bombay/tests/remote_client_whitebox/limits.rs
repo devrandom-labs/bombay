@@ -1,5 +1,5 @@
 //! Distinct active-operation, Source-row and native-response count policies.
-use super::super::{Client, ClientLimits, Request};
+use super::super::{Client, ClientLimits, ClientRoute, OutboundRequest};
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::remote::export::Exports;
@@ -88,6 +88,10 @@ async fn full_client_preserves_the_acquired_sender_and_refuses_the_next_original
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn retain_requests(retained: usize, responses: usize, source_slots: usize) {
     let mut configuration = Config::default();
@@ -220,7 +224,7 @@ async fn retain_requests(retained: usize, responses: usize, source_slots: usize)
             let request: ReadRequest =
                 serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
             let position = usize::try_from(request.bombay.request_sequence)
-                .map_err(|_| VerificationError::Invalid)?;
+                .map_err(|_out_of_range| VerificationError::Invalid)?;
             protection_calls
                 .borrow_mut()
                 .push((request.bombay.request_sequence, original.message.as_ptr()));
@@ -240,7 +244,7 @@ async fn retain_requests(retained: usize, responses: usize, source_slots: usize)
             let response: ReadReply =
                 serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
             let position = usize::try_from(response.bombay.request_sequence)
-                .map_err(|_| VerificationError::Invalid)?;
+                .map_err(|_out_of_range| VerificationError::Invalid)?;
             let receipt = recorded::verify(
                 &ProtectedMessage {
                     protected: bytes.into(),
@@ -301,7 +305,10 @@ async fn retain_requests(retained: usize, responses: usize, source_slots: usize)
                 EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
             >>::serve(
                 &mut client,
-                (target_endpoint, target_address),
+                ClientRoute {
+                    endpoint: target_endpoint,
+                    address: target_address
+                },
                 runtime.clone(),
                 joined.shared()
             )
@@ -850,7 +857,7 @@ async fn held_replies(traffic: ReplyTraffic) {
                 let request: ReadRequest =
                     serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
                 let position = usize::try_from(request.bombay.request_sequence)
-                    .map_err(|_| VerificationError::Invalid)?;
+                    .map_err(|_out_of_range| VerificationError::Invalid)?;
                 let mut logical = logical_scope();
                 logical.identity.sequence = request.bombay.request_sequence;
                 logical.identity.binding.actor_generation = target_address.0;
@@ -861,7 +868,7 @@ async fn held_replies(traffic: ReplyTraffic) {
                 let response: ReadReply =
                     serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
                 let position = usize::try_from(response.bombay.request_sequence)
-                    .map_err(|_| VerificationError::Invalid)?;
+                    .map_err(|_out_of_range| VerificationError::Invalid)?;
                 let receipt = recorded::verify(
                     &ProtectedMessage {
                         protected: bytes.into(),
@@ -956,8 +963,8 @@ async fn held_replies(traffic: ReplyTraffic) {
             second_registry_before_release,
             received,
         ) = {
-            let first = Rc::new(Request::new(first_original));
-            let second = Rc::new(Request::new(second_original));
+            let first = Rc::new(OutboundRequest::new(first_original));
+            let second = Rc::new(OutboundRequest::new(second_original));
             client.requests.borrow_mut().push(Rc::clone(&first));
             client.requests.borrow_mut().push(Rc::clone(&second));
             Client::<_, _, _, _, _, _, _, _, _, _>::select(
@@ -1047,7 +1054,7 @@ async fn held_replies(traffic: ReplyTraffic) {
                 .protected
                 .borrow()
                 .as_ref()
-                .map(|original| original.as_ref().map(|_| ()).map_err(|_| ()));
+                .map(|original| original.as_ref().map(|_| ()).map_err(|_retained_cause| ()));
             let second_registry_before_release = registries[1].borrow().len();
             // No assertion precedes release. The same two-query driver also
             // completes if the inverse has already submitted B while A is held.
@@ -1570,6 +1577,10 @@ fn retained_payload_bytes_include_pending_senders_and_unconsumed_replies() {
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn retained_payloads() {
     let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/transport-custody/certificates");
@@ -1817,7 +1828,9 @@ async fn retained_payloads() {
             poll_fn(|context| Poll::Ready(blocked_sender.as_mut().poll(context))).await;
         let phase = |observed: &Poll<Result<(), SendError<Box<[u8]>>>>| match observed {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(result) => Poll::Ready(result.as_ref().copied().map_err(|_| ())),
+            Poll::Ready(result) => {
+                Poll::Ready(result.as_ref().copied().map_err(|_retained_cause| ()))
+            }
         };
         let filling_initial = phase(&filling_poll);
         let blocked_initial = phase(&blocked_poll);
@@ -1835,7 +1848,7 @@ async fn retained_payloads() {
         };
         let filling_phase = phase(&filling_frontier);
         let (held_payloads, completed_payloads, native, refused_reply, native_cleanup) = {
-            let first = Rc::new(Request::new(acquired_original));
+            let first = Rc::new(OutboundRequest::new(acquired_original));
             client.requests.borrow_mut().push(Rc::clone(&first));
             Client::<_, _, _, _, _, _, _, _, _, _>::select(
                 &client.inputs,

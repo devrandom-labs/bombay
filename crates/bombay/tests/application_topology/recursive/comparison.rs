@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::{
     ManagedLeaf, ManagedNode, Node, NodeError, NodeStartup, Root, RootStartup, Trace, garden,
     root_deadline_reached, stopped_root_deadline_reached,

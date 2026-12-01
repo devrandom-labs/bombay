@@ -9,7 +9,9 @@ use bombay::entity::{
 const ITERATIONS: u64 = 1_000_000;
 
 fn activation(value: u64) -> ActivationId {
-    ActivationId::new(NonZeroU64::new(value).unwrap())
+    ActivationId::new(
+        NonZeroU64::new(value).expect("activation or configured capacity is positive"),
+    )
 }
 
 const REPETITIONS: usize = 7;

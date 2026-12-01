@@ -161,6 +161,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "one complete recursive Entity custody journey preserves every owned actor and independent failure"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn recursive_hydration_preserves_each_actor_and_original_launch_refusal() {
     let root_payload: Box<[u8]> = Box::from([11]);
     let root_pointer = root_payload.as_ptr();

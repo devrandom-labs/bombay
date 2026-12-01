@@ -1,4 +1,9 @@
 //! Finite read providers shared by native custody and isolated sharing-cost tests.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::requester::{Binding, CounterOperation as NativeOperation, Identity, Scope};
 use bombay::remote::{Metadata, json};
 use serde::{Deserialize, Serialize};

@@ -641,24 +641,10 @@ impl TopologyDeclaration {
                     if !pending.contains(&name) {
                         continue;
                     }
-                    let (base, dependencies) = if let Some(base) = &parent.role_parent
-                        && child.role.is_some()
-                    {
-                        (quote!(#base), BTreeSet::new())
-                    } else if let Some(creator) = types.get(&parent.name.to_string()) {
-                        (
-                            role_parent(parent, creator, bombay),
-                            sources[&parent.name.to_string()].clone(),
-                        )
-                    } else {
+                    let Some((child_actor, dependencies)) =
+                        Self::infer_child_type(parent, child, &types, &sources, bombay)
+                    else {
                         continue;
-                    };
-                    let position = child_position(child, &base, bombay);
-                    let child_actor = if let Some(role) = &child.role {
-                        syn::parse_quote!(<#role as #bombay::behavior::ChildRole<#base>>::Child)
-                    } else {
-                        let creator = &types[&parent.name.to_string()];
-                        syn::parse_quote!(<<<#creator as #bombay::behavior::Behavior>::Birth as #bombay::behavior::BirthMode>::Child as #bombay::behavior::BirthNodeAt<#position>>::Child)
                     };
                     types.insert(name.clone(), child_actor);
                     sources.insert(name.clone(), dependencies);
@@ -688,6 +674,32 @@ impl TopologyDeclaration {
         }
         assert!(pending.is_empty(), "validated actor class sources");
         (types, sources, selected)
+    }
+
+    fn infer_child_type(
+        parent: &ActorClass,
+        child: &TopologyChild,
+        types: &BTreeMap<String, Type>,
+        sources: &BTreeMap<String, BTreeSet<Ident>>,
+        bombay: &TokenStream,
+    ) -> Option<(Type, BTreeSet<Ident>)> {
+        let (base, dependencies) = if let Some(base) = &parent.role_parent
+            && child.role.is_some()
+        {
+            (quote!(#base), BTreeSet::new())
+        } else {
+            let name = parent.name.to_string();
+            let creator = types.get(&name)?;
+            (role_parent(parent, creator, bombay), sources[&name].clone())
+        };
+        let position = child_position(child, &base, bombay);
+        let child_actor = if let Some(role) = &child.role {
+            syn::parse_quote!(<#role as #bombay::behavior::ChildRole<#base>>::Child)
+        } else {
+            let creator = &types[&parent.name.to_string()];
+            syn::parse_quote!(<<<#creator as #bombay::behavior::Behavior>::Birth as #bombay::behavior::BirthMode>::Child as #bombay::behavior::BirthNodeAt<#position>>::Child)
+        };
+        Some((child_actor, dependencies))
     }
 
     fn schema_dependencies(&self, dependent: &BTreeSet<String>) -> BTreeSet<String> {
@@ -781,15 +793,10 @@ impl TopologyDeclaration {
         quote!(#(#bounds)*)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "derive one complete cold occurrence schema, its actor dependencies and exact native creation proofs"
-    )]
-    fn expand_members(&self, bombay: &TokenStream) -> TokenStream {
-        let root = self.root_class();
-        let root_actor = root.behavior.as_ref().expect("cold roots are nominal");
-        let root_protocol = quote!(<#root_actor as #bombay::behavior::Behavior>::Protocol);
-        let (types, sources, selected) = self.actor_types(bombay);
+    fn custody_parameters(
+        &self,
+        sources: &BTreeMap<String, BTreeSet<Ident>>,
+    ) -> BTreeMap<String, BTreeSet<Ident>> {
         let mut custody = self
             .actors
             .iter()
@@ -836,6 +843,145 @@ impl TopologyDeclaration {
                 break;
             }
         }
+        custody
+    }
+
+    fn cold_occurrences<'a>(
+        &'a self,
+        actor: &'a ActorClass,
+        parent_base: &TokenStream,
+        bombay: &TokenStream,
+    ) -> Vec<(&'a TopologyChild, TokenStream, TokenStream)> {
+        let mut occurrences = actor
+            .children
+            .iter()
+            .map(|child| {
+                let position = child_position(child, parent_base, bombay);
+                (
+                    child,
+                    quote!(#bombay::ChildOrigin<#parent_base, #position>),
+                    position,
+                )
+            })
+            .collect::<Vec<_>>();
+        if actor.name == "root" {
+            for (index, member) in self.members.iter().enumerate() {
+                let role = member.role.as_ref().expect("cold role");
+                let mut position = quote!(#bombay::behavior::ChildHead);
+                for _ in 0..actor.children.len() + self.members.len() - 1 - index {
+                    position = quote!(#bombay::behavior::ChildTail<#position>);
+                }
+                occurrences.push((
+                    member,
+                    quote!(#bombay::ChildOrigin<OriginalRoot, #role>),
+                    position,
+                ));
+            }
+        }
+        occurrences
+    }
+
+    fn cold_parameter_bounds(
+        &self,
+        parameters: &BTreeSet<Ident>,
+        types: &BTreeMap<String, Type>,
+        sources: &BTreeMap<String, BTreeSet<Ident>>,
+        selected: &BTreeMap<String, (String, String)>,
+        bombay: &TokenStream,
+    ) -> TokenStream {
+        let root_actor = self
+            .root_class()
+            .behavior
+            .as_ref()
+            .expect("cold roots are nominal");
+        let root_protocol = quote!(<#root_actor as #bombay::behavior::Behavior>::Protocol);
+        let mut bounds = Vec::new();
+        if parameters.contains(&format_ident!("OriginalRoot")) {
+            bounds.push(quote!(OriginalRoot: #bombay::behavior::BehaviorBase<Base = <#root_actor as #bombay::behavior::BehaviorBase>::Base> + #bombay::behavior::Behavior<Protocol = #root_protocol>,));
+        }
+        for actor in &self.actors {
+            let dependencies = &sources[&actor.name.to_string()];
+            if dependencies.is_empty() || !dependencies.is_subset(parameters) {
+                continue;
+            }
+            let creator = &types[&actor.name.to_string()];
+            bounds.push(quote!(#creator: #bombay::behavior::BehaviorSettlements<Protocol: #bombay::behavior::Protocol<Addr = #bombay::MailAddr>, Ph = #bombay::behavior::Never>,));
+            if !actor.children.is_empty() {
+                bounds.push(quote!(#creator: #bombay::behavior::BehaviorBase,));
+            }
+            bounds.push(role_parent_bounds(actor, creator, bombay));
+            if let Some(host) = &actor.host {
+                let protocol = &self
+                    .hosts
+                    .iter()
+                    .find(|declared| declared.name == *host)
+                    .expect("declared host")
+                    .protocol;
+                bounds.push(quote!(#creator: #bombay::behavior::Behavior<Protocol = #protocol>,));
+            }
+            if actor.children.is_empty() {
+                bounds.push(quote!(<#creator as #bombay::behavior::Behavior>::Birth: #bombay::behavior::BirthMode<Child = #bombay::behavior::Never>,));
+            }
+            for child in &actor.children {
+                let base = role_parent(actor, creator, bombay);
+                let position = child_position(child, &base, bombay);
+                let child_actor = &types[&child.actor.to_string()];
+                if let Some(role) = &child.role {
+                    let equality = if selected.get(&child.actor.to_string())
+                        == Some(&(actor.name.to_string(), child.name.to_string()))
+                    {
+                        TokenStream::new()
+                    } else {
+                        quote!(, Child = #child_actor)
+                    };
+                    bounds.push(quote!(#base: #bombay::behavior::Behavior, #role: #bombay::behavior::ChildRole<#base #equality>,));
+                }
+                let equality = if child.role.is_none()
+                    && selected.get(&child.actor.to_string())
+                        == Some(&(actor.name.to_string(), child.name.to_string()))
+                {
+                    TokenStream::new()
+                } else {
+                    quote!(, Child = #child_actor)
+                };
+                bounds.push(quote!(<<#creator as #bombay::behavior::Behavior>::Birth as #bombay::behavior::BirthMode>::Child: #bombay::behavior::BirthNodeAt<#position #equality>,));
+            }
+        }
+        quote!(#(#bounds)*)
+    }
+
+    fn cold_native_parameters(
+        &self,
+        actor: &ActorClass,
+        child: &TopologyChild,
+        sources: &BTreeMap<String, BTreeSet<Ident>>,
+        custody: &BTreeMap<String, BTreeSet<Ident>>,
+    ) -> BTreeSet<Ident> {
+        let parent = actor.name.to_string();
+        let target = child.actor.to_string();
+        let mut parameters = custody[&parent].clone();
+        parameters.extend(sources[&target].iter().cloned());
+        parameters.extend(custody[&target].iter().cloned());
+        parameters.extend(sources[&parent].iter().cloned());
+        if actor.name == "root" {
+            for member in &self.members {
+                parameters.extend(sources[&member.actor.to_string()].iter().cloned());
+            }
+            parameters.insert(format_ident!("ExecutedRoot"));
+        }
+        parameters
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "derive one complete cold occurrence schema, its actor dependencies and exact native creation proofs"
+    )]
+    fn expand_members(&self, bombay: &TokenStream) -> TokenStream {
+        let root = self.root_class();
+        let root_actor = root.behavior.as_ref().expect("cold roots are nominal");
+        let root_protocol = quote!(<#root_actor as #bombay::behavior::Behavior>::Protocol);
+        let (types, sources, selected) = self.actor_types(bombay);
+        let custody = self.custody_parameters(&sources);
         let generic_tokens = |parameters: &BTreeSet<Ident>| {
             if parameters.is_empty() {
                 TokenStream::new()
@@ -859,60 +1005,7 @@ impl TopologyDeclaration {
             }
         };
         let parameter_bounds = |parameters: &BTreeSet<Ident>| {
-            let mut bounds = Vec::new();
-            if parameters.contains(&format_ident!("OriginalRoot")) {
-                bounds.push(quote!(OriginalRoot: #bombay::behavior::BehaviorBase<Base = <#root_actor as #bombay::behavior::BehaviorBase>::Base> + #bombay::behavior::Behavior<Protocol = #root_protocol>,));
-            }
-            for actor in &self.actors {
-                let dependencies = &sources[&actor.name.to_string()];
-                if dependencies.is_empty() || !dependencies.is_subset(parameters) {
-                    continue;
-                }
-                let creator = &types[&actor.name.to_string()];
-                bounds.push(quote!(#creator: #bombay::behavior::BehaviorSettlements<Protocol: #bombay::behavior::Protocol<Addr = #bombay::MailAddr>, Ph = #bombay::behavior::Never>,));
-                if !actor.children.is_empty() {
-                    bounds.push(quote!(#creator: #bombay::behavior::BehaviorBase,));
-                }
-                bounds.push(role_parent_bounds(actor, creator, bombay));
-                if let Some(host) = &actor.host {
-                    let protocol = &self
-                        .hosts
-                        .iter()
-                        .find(|declared| declared.name == *host)
-                        .expect("declared host")
-                        .protocol;
-                    bounds
-                        .push(quote!(#creator: #bombay::behavior::Behavior<Protocol = #protocol>,));
-                }
-                if actor.children.is_empty() {
-                    bounds.push(quote!(<#creator as #bombay::behavior::Behavior>::Birth: #bombay::behavior::BirthMode<Child = #bombay::behavior::Never>,));
-                }
-                for child in &actor.children {
-                    let base = role_parent(actor, creator, bombay);
-                    let position = child_position(child, &base, bombay);
-                    let child_actor = &types[&child.actor.to_string()];
-                    if let Some(role) = &child.role {
-                        let equality = if selected.get(&child.actor.to_string())
-                            == Some(&(actor.name.to_string(), child.name.to_string()))
-                        {
-                            TokenStream::new()
-                        } else {
-                            quote!(, Child = #child_actor)
-                        };
-                        bounds.push(quote!(#base: #bombay::behavior::Behavior, #role: #bombay::behavior::ChildRole<#base #equality>,));
-                    }
-                    let equality = if child.role.is_none()
-                        && selected.get(&child.actor.to_string())
-                            == Some(&(actor.name.to_string(), child.name.to_string()))
-                    {
-                        TokenStream::new()
-                    } else {
-                        quote!(, Child = #child_actor)
-                    };
-                    bounds.push(quote!(<<#creator as #bombay::behavior::Behavior>::Birth as #bombay::behavior::BirthMode>::Child: #bombay::behavior::BirthNodeAt<#position #equality>,));
-                }
-            }
-            quote!(#(#bounds)*)
+            self.cold_parameter_bounds(parameters, &types, &sources, &selected, bombay)
         };
         let caller_visibility = self.caller_visibility();
         let visibility = &self.visibility;
@@ -951,32 +1044,7 @@ impl TopologyDeclaration {
                 continue;
             }
             let parent_base = role_parent(actor, actor_type, bombay);
-            let mut occurrences = actor
-                .children
-                .iter()
-                .map(|child| {
-                    let position = child_position(child, &parent_base, bombay);
-                    (
-                        child,
-                        quote!(#bombay::ChildOrigin<#parent_base, #position>),
-                        position,
-                    )
-                })
-                .collect::<Vec<_>>();
-            if actor.name == "root" {
-                for (index, member) in self.members.iter().enumerate() {
-                    let role = member.role.as_ref().expect("cold role");
-                    let mut position = quote!(#bombay::behavior::ChildHead);
-                    for _ in 0..actor.children.len() + self.members.len() - 1 - index {
-                        position = quote!(#bombay::behavior::ChildTail<#position>);
-                    }
-                    occurrences.push((
-                        member,
-                        quote!(#bombay::ChildOrigin<OriginalRoot, #role>),
-                        position,
-                    ));
-                }
-            }
+            let occurrences = self.cold_occurrences(actor, &parent_base, bombay);
             let parameters = &custody[&actor.name.to_string()];
             let generics = generic_tokens(parameters);
             let bounds = parameter_bounds(parameters);
@@ -995,18 +1063,8 @@ impl TopologyDeclaration {
                 } else {
                     quote!(#actor_type)
                 };
-                let mut native_parameters = parameters.clone();
-                native_parameters.extend(sources[&child.actor.to_string()].clone());
-                native_parameters.extend(custody[&child.actor.to_string()].clone());
-                native_parameters.extend(sources[&actor.name.to_string()].clone());
-                if actor.name == "root" {
-                    for member in &self.members {
-                        native_parameters.extend(sources[&member.actor.to_string()].clone());
-                    }
-                }
-                if actor.name == "root" {
-                    native_parameters.insert(format_ident!("ExecutedRoot"));
-                }
+                let native_parameters =
+                    self.cold_native_parameters(actor, child, &sources, &custody);
                 let native_generics = generic_tokens(&native_parameters);
                 let native_bounds = parameter_bounds(&native_parameters);
                 let proof = if native_parameters.is_empty() {
@@ -1057,10 +1115,12 @@ impl TopologyDeclaration {
                 bombay,
             ));
         }
-        let mut all_parameters = BTreeSet::from([format_ident!("OriginalRoot")]);
-        for dependencies in sources.values() {
-            all_parameters.extend(dependencies.clone());
-        }
+        let all_parameters = sources
+            .values()
+            .flatten()
+            .cloned()
+            .chain([format_ident!("OriginalRoot")])
+            .collect();
         let all_generics = generic_tokens(&all_parameters);
         let all_bounds = parameter_bounds(&all_parameters);
         let root_descendants = schema_tokens(&root.name);
@@ -1186,15 +1246,10 @@ impl TopologyDeclaration {
         let scope = self.scope();
         let root_bounds = Self::root_protocol_bounds(bombay);
         let actor_bounds = self.actor_bounds(types, dependent, selected, bombay);
-        let schema_bounds = if schemas.contains(&actor.name.to_string()) {
-            quote!(where #actor_bounds)
+        let (schema_generics, schema_bounds) = if schemas.contains(&actor.name.to_string()) {
+            (quote!(<ExecutedRoot>), quote!(where #actor_bounds))
         } else {
-            TokenStream::new()
-        };
-        let schema_generics = if schemas.contains(&actor.name.to_string()) {
-            quote!(<ExecutedRoot>)
-        } else {
-            TokenStream::new()
+            (TokenStream::new(), TokenStream::new())
         };
         let parent_terminal = quote!(#descendants #schema_generics);
         let mut retirement_rows = Vec::new();
@@ -1241,11 +1296,7 @@ impl TopologyDeclaration {
                 let position = child_position(child, &parent_base, bombay);
                 let roles =
                     role_consistency(actor, child, &parent_base, child_actor, selected, bombay);
-                let eligibility = if actor.behavior.is_none() {
-                    quote!(#actor_bounds)
-                } else {
-                    quote!(ExecutedRoot: #bombay::behavior::BehaviorBase<Base = <#primary as #bombay::behavior::BehaviorBase>::Base> + #bombay::behavior::Behavior<Protocol = <#primary as #bombay::behavior::Behavior>::Protocol>,)
-                };
+                let eligibility = root_eligibility(actor, primary, &actor_bounds, bombay);
                 native.push(native_creation(&quote!(ExecutedRoot), &position, &quote!(#child_actor), &quote!(#child_descendants), &quote!(#parent_terminal), &child_registration(target, bombay), &quote!(<ExecutedRoot>), &quote!(
                     #eligibility
                     #roles
@@ -1254,18 +1305,19 @@ impl TopologyDeclaration {
                     #position: #bombay::behavior::ChildPosition<<<ExecutedRoot as #bombay::behavior::Behavior>::Birth as #bombay::behavior::BirthMode>::Child, #child_actor>,
                     Self: #bombay::EstablishNativeChild<ExecutedRoot, #child_actor, #child_descendants>,
                 ), &scope, bombay));
-            }
-            if actor.name != "root" {
+            } else {
                 let creator = primary;
-                let native_generics = if self.root_class().behavior.is_none() {
-                    quote!(<ExecutedRoot>)
+                let (native_generics, ancestor_registration) = if self
+                    .root_class()
+                    .behavior
+                    .is_none()
+                {
+                    (
+                        quote!(<ExecutedRoot>),
+                        quote!(#root_bounds + 'static, <ExecutedRoot as #bombay::behavior::Behavior>::Protocol: 'static, <<ExecutedRoot as #bombay::behavior::Behavior>::Protocol as #bombay::behavior::Protocol>::Msg: Send,),
+                    )
                 } else {
-                    TokenStream::new()
-                };
-                let ancestor_registration = if self.root_class().behavior.is_none() {
-                    quote!(#root_bounds + 'static, <ExecutedRoot as #bombay::behavior::Behavior>::Protocol: 'static, <<ExecutedRoot as #bombay::behavior::Behavior>::Protocol as #bombay::behavior::Protocol>::Msg: Send,)
-                } else {
-                    TokenStream::new()
+                    (TokenStream::new(), TokenStream::new())
                 };
                 let position = child_position(child, &parent_base, bombay);
                 let parent = role_parent_bounds(actor, creator, bombay);
@@ -1293,11 +1345,7 @@ impl TopologyDeclaration {
             } else {
                 TokenStream::new()
             };
-            let eligibility = if actor.behavior.is_none() {
-                quote!(#actor_bounds)
-            } else {
-                quote!(ExecutedRoot: #bombay::behavior::BehaviorBase<Base = <#primary as #bombay::behavior::BehaviorBase>::Base> + #bombay::behavior::Behavior<Protocol = <#primary as #bombay::behavior::Behavior>::Protocol>,)
-            };
+            let eligibility = root_eligibility(actor, primary, &actor_bounds, bombay);
             metadata.push(quote! {
                 impl<ExecutedRoot> #bombay::ApplicationTopology<ExecutedRoot, ()> for #scope
                 where #eligibility #births { type Descendants = #parent_terminal; }
@@ -1312,6 +1360,19 @@ impl TopologyDeclaration {
             bombay,
         );
         quote!(#custody #(#native)* #(#metadata)*)
+    }
+}
+
+fn root_eligibility(
+    actor: &ActorClass,
+    primary: &Type,
+    actor_bounds: &TokenStream,
+    bombay: &TokenStream,
+) -> TokenStream {
+    if actor.behavior.is_none() {
+        quote!(#actor_bounds)
+    } else {
+        quote!(ExecutedRoot: #bombay::behavior::BehaviorBase<Base = <#primary as #bombay::behavior::BehaviorBase>::Base> + #bombay::behavior::Behavior<Protocol = <#primary as #bombay::behavior::Behavior>::Protocol>,)
     }
 }
 

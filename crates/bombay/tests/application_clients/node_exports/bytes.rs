@@ -1,4 +1,9 @@
 //! Verification receives the original protected text and independent opaque proof.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::ledger::{LedgerCommand, MailLedger, Receipts};
 use super::super::assert_retirement;
 use super::{peer, protocol, same_ledger, wire};
@@ -65,6 +70,10 @@ fn excess_nesting_refuses_before_ledger_admission() {
 #[expect(
     clippy::too_many_lines,
     reason = "one native request retains the complete protected pair, moved Ledger payload and independently joined owners before the byte oracle"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::Error>) {
     let address = "tls/localhost:0".to_owned();

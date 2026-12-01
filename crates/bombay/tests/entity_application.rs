@@ -342,6 +342,10 @@ bombay::topology! {
     clippy::too_many_lines,
     reason = "one end-to-end journey asserts the complete native Entity composition law"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn application_runs_two_native_entity_families() {
     let account_capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one is non-zero"),

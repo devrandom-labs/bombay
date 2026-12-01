@@ -2411,6 +2411,10 @@ mod tests {
         drop(termination_publisher);
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn assert_retired_initialization(
         residual: LocalResidual<ActivationProbe, User<MailAddr, ()>, RetirementCustody>,
         expected_status: SettlementStatus,
@@ -2544,6 +2548,10 @@ mod tests {
         assert_retired_initialization(residual, SettlementStatus::Accepted);
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn assert_failed_initialization_never_claims(
         disposition: InitializationDisposition,
         expected_status: SettlementStatus,
@@ -3346,6 +3354,10 @@ mod tests {
         clippy::too_many_lines,
         reason = "Keep simultaneous native readiness, replenishment, exact retirement, and full event trace in one controller."
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn acquire_ready_campaign(mailbox_inputs: Vec<u64>) {
         let address = MailAddr(141);
         let sender = MailAddr(143);
@@ -3689,6 +3701,10 @@ mod source_acquisition_custody {
         clippy::too_many_lines,
         reason = "keep the complete outside-fold controller, joined disposal and whole typed original-value oracles together; shortening it would split the single custody law or weaken observations"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn preserve_source_cancellation(timing: CancellationTiming) {
         let mailbox = Arc::new(vec![11, 111]);
         let capability = Arc::new(vec![22, 122]);
@@ -3807,6 +3823,10 @@ mod source_acquisition_custody {
         drop((control, publisher));
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn verify_source_input_retirement(
         settled: <LocalEnvironment<SourceCustodyActor, SourceCapabilityCustody, StandardIngress> as Environment<SourceCustodyActor>>::Residual,
         allocations: (*const u64, *const u64),

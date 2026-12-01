@@ -645,11 +645,13 @@ where
                 acquired_ingress: None,
                 unread_owner_cancellation,
             }) => {
-                assert!(capability_failures.is_empty());
-                assert!(unread_owner_cancellation.is_none());
-                assert!(control.is_empty());
-                assert!(user.is_empty());
-                assert!(descendants.is_empty());
+                require_unbound_child(
+                    &capability_failures,
+                    unread_owner_cancellation,
+                    &control,
+                    &user,
+                    &descendants,
+                );
                 // This standard child has not crossed its binding ACK, so its freshly
                 // constructed nested bindings have interpreted no initialization effects.
                 drop(child_failures);
@@ -692,11 +694,13 @@ where
                 acquired_ingress: None,
                 unread_owner_cancellation,
             }) => {
-                assert!(capability_failures.is_empty());
-                assert!(unread_owner_cancellation.is_none());
-                assert!(control.is_empty());
-                assert!(user.is_empty());
-                assert!(descendants.is_empty());
+                require_unbound_child(
+                    &capability_failures,
+                    unread_owner_cancellation,
+                    &control,
+                    &user,
+                    &descendants,
+                );
                 // This standard child has not crossed its binding ACK, so its freshly
                 // constructed nested bindings have interpreted no initialization effects.
                 drop(child_failures);
@@ -739,11 +743,13 @@ where
                 acquired_ingress: None,
                 unread_owner_cancellation,
             }) => {
-                assert!(capability_failures.is_empty());
-                assert!(unread_owner_cancellation.is_none());
-                assert!(control.is_empty());
-                assert!(user.is_empty());
-                assert!(descendants.is_empty());
+                require_unbound_child(
+                    &capability_failures,
+                    unread_owner_cancellation,
+                    &control,
+                    &user,
+                    &descendants,
+                );
                 // This standard child has not crossed its binding ACK, so its freshly
                 // constructed nested bindings have interpreted no initialization effects.
                 drop(child_failures);
@@ -795,11 +801,13 @@ where
                 acquired_ingress: None,
                 unread_owner_cancellation,
             }) => {
-                assert!(capability_failures.is_empty());
-                assert!(unread_owner_cancellation.is_none());
-                assert!(control.is_empty());
-                assert!(user.is_empty());
-                assert!(descendants.is_empty());
+                require_unbound_child(
+                    &capability_failures,
+                    unread_owner_cancellation,
+                    &control,
+                    &user,
+                    &descendants,
+                );
                 // This standard child has not crossed its binding ACK, so its freshly
                 // constructed nested bindings have interpreted no initialization effects.
                 drop(child_failures);
@@ -856,11 +864,13 @@ where
                 // This branch is reached only after the real private committed
                 // receiver closed. No ACK or initialization interpreter ran.
                 assert!(activation_tasks.is_empty());
-                assert!(capability_failures.is_empty());
-                assert!(unread_owner_cancellation.is_none());
-                assert!(ingress.control.is_empty());
-                assert!(ingress.user.is_empty());
-                assert!(descendants.is_empty());
+                require_unbound_child(
+                    &capability_failures,
+                    unread_owner_cancellation,
+                    &ingress.control,
+                    &ingress.user,
+                    &descendants,
+                );
                 drop(activation_tasks);
                 // The exact freshly defaulted nested product has no creation
                 // occurrence; its failure lanes have no admitted child rows.
@@ -899,6 +909,22 @@ where
             }
         }
     }
+}
+
+// Before the binding acknowledgement, no initialization effect or command
+// could have reached the child's freshly installed runtime.
+fn require_unbound_child<Control, Message, Descendant>(
+    capability_failures: &[tokio::task::JoinError],
+    unread_owner_cancellation: Option<()>,
+    control: &[Control],
+    user: &[Message],
+    descendants: &[Descendant],
+) {
+    assert!(capability_failures.is_empty());
+    assert!(unread_owner_cancellation.is_none());
+    assert!(control.is_empty());
+    assert!(user.is_empty());
+    assert!(descendants.is_empty());
 }
 
 impl<C, N, P, Bindings, Origins, Position, Child, Descendants, Services>
@@ -1622,6 +1648,10 @@ mailbox_capacity: MailboxCapacity::default(),
         clippy::too_many_lines,
         reason = "keep the actual pending startup, parent retirement and complete original custody oracle together"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn pending_creation_cancellation_retains_child_custody() {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -1912,6 +1942,10 @@ mailbox_capacity: MailboxCapacity::default(),
     #[expect(
         clippy::too_many_lines,
         reason = "one finite native projector controller joins owners before complete custody oracles"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn actual_projection_panic_keeps_origin_native_cause_and_later_sibling() {
         let runtime = Builder::new_current_thread()
@@ -2425,6 +2459,10 @@ mailbox_capacity: MailboxCapacity::default(),
         clippy::too_many_lines,
         reason = "one actual quiet startup preserves complete settlement lanes and joined sibling custody"
     )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     fn quiet_startup_keeps_failure_assessment_without_a_native_failure_row() {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -2625,6 +2663,10 @@ mailbox_capacity: MailboxCapacity::default(),
     #[expect(
         clippy::too_many_lines,
         reason = "one native trace proves both interrupted receiving loans and later-child retirement preserve the original affine values"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn pending_startup_projection_failure_preserves_raw_retry_projection_retry_and_later_child() {
         let runtime = Builder::new_current_thread()
@@ -2984,6 +3026,10 @@ mailbox_capacity: MailboxCapacity::default(),
     #[expect(
         clippy::too_many_lines,
         reason = "one executor-shutdown trace retains the surviving creator future and exact native failure through receipt and retirement"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn normal_native_startup_failure_retains_original_join_error_without_a_definition() {
         let runtime = Builder::new_current_thread()

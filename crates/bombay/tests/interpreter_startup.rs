@@ -497,6 +497,10 @@ async fn pure_initialization_panic_retains_the_original_actor_request_and_cause_
     clippy::too_many_lines,
     reason = "one missing-host retry checks original application, constructor, callable and every native retirement lane"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn missing_host_returns_the_original_application_constructor_and_work_for_retry() {
     let scope = ApplicationScope::new();
     let mut replies = scope

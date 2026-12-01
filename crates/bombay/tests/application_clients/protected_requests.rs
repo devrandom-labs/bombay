@@ -1,5 +1,10 @@
 //! Controlled request-scope comparison; no shipping format or public API selection.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, EstablishedRecipient};
@@ -327,6 +332,10 @@ fn request_authority<Operation>(
 #[expect(
     clippy::too_many_lines,
     reason = "retain both actual applications and complete native and notification custody in one causal scope"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
     counter_original: &OriginalRequest,

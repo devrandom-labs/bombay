@@ -289,6 +289,10 @@ bombay::topology! {
 use garden::{NodeRetirements, RootRetirements, Topology as Spaces};
 type NodeFailures = Vec<garden::NodeChildFailure>;
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn inspect_node(
     retirement: ActorRetirement<ManagedNode, NodeRetirements, NodeFailures>,
     actual: &mut Trace,

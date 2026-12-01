@@ -1,5 +1,10 @@
 //! Counter transition and native processing laws, exercised against the public example actor.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use bombay::RetirementOutcome;
 use bombay::behavior::{BehaviorSettlements, ClassifySettlement, SettlementStatus};
 use bombay::prelude::*;
@@ -14,6 +19,10 @@ mod counter {
         }
     }
 
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     pub(super) fn assert_increment_processing_actions(
         processing_reply_to: EstablishedRecipient<CounterProcessed>,
         values_reply_to: EstablishedRecipient<CounterValue>,
@@ -146,6 +155,10 @@ mod counter {
 
 use counter::{Counter, CounterMessage};
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn assert_application_stopped<R>(terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>))
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
@@ -460,6 +473,10 @@ mod tests {
     #[expect(
         clippy::too_many_lines,
         reason = "retain all request ports, cancelled waits, exact refused deliveries and native receipts before the oracles"
+    )]
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "keep the complete test scenario and its assertions together"
     )]
     fn separate_read_ports_preserve_cancelled_waits_and_refuse_late_replies() {
         let host = Builder::new_current_thread().enable_all().build().unwrap();

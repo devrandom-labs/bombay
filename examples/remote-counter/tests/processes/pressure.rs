@@ -1,4 +1,9 @@
 //! Actual held-reply pressure across two independent public Nodes and OS processes.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::bounded_output;
 use super::{
     Mode, Program, ProgramRole, ReplyProof, counter, deployment, network, protocol, provision,
@@ -1197,6 +1202,10 @@ fn full_counter_recovers_before_the_shipping_caller() {
 #[expect(
     clippy::too_many_lines,
     reason = "actual mailbox admissions, original retry, remote operations and every native owner remain retained through cleanup"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn mailbox_receiver() {
     let address =

@@ -80,6 +80,10 @@ where
     clippy::too_many_lines,
     reason = "One causal trace preserves original actors and both notification receipts before checking complete child custody."
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn cold_children_keep_original_root_through_timer_outer() {
     let first = vec![1].into_boxed_slice();
     let second = vec![10].into_boxed_slice();

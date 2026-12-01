@@ -63,6 +63,10 @@ impl ApplicationAddresses {
         }
     }
 
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the rejected counter value is always u64::MAX, represented by Exhausted"
+    )]
     pub(crate) fn allocate(&self) -> Result<MailAddr, AllocationRejection> {
         self.next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |address| {

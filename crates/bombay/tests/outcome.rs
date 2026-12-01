@@ -573,6 +573,10 @@ async fn failed_counter_keeps_business_observation_and_original_native_error() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn destroyed_host_keeps_ready_work_and_every_receiving_failure() {
     let host = Builder::new_current_thread()
         .enable_all()

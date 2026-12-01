@@ -66,6 +66,10 @@ impl Counter {
     clippy::too_many_lines,
     reason = "one temporal witness conserves the original notification, queued input and complete independent native product"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn notification_unwind_preserves_the_admitted_original_and_independent_actor_progress() {
     let host = Builder::new_current_thread()
         .enable_all()

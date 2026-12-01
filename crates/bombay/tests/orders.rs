@@ -363,7 +363,7 @@ mod http {
                 .expect("a free test port is available")
                 .local_addr()
                 .expect("the test port has an address");
-            let (ready, started) = mpsc::channel();
+            let (ready, started) = mpsc::sync_channel(1);
             let server = thread::spawn(move || {
                 let application_host = Builder::new_current_thread()
                     .enable_all()
@@ -474,6 +474,10 @@ mod http {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 pub(crate) fn assert_application_stopped<R>(
     terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>),
 ) where

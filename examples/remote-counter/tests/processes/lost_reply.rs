@@ -1,4 +1,9 @@
 //! Proposed child of tests/processes.rs; fault custody belongs only to this test.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::{
     Mode, Program, ProgramRole, ReplyProof, assignment, counter, deployment, network, protocol,
     provision,
@@ -136,7 +141,9 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
                 .protect(Purpose::Reply, bytes)
                 .map_err(|cause| Refusal::Deployment { cause })?;
             let sender = processed.borrow_mut().take().ok_or(Refusal::Scope)?;
-            sender.send((parsed, proof)).map_err(|_| Refusal::Scope)?;
+            sender
+                .send((parsed, proof))
+                .map_err(|_closed_report_lane| Refusal::Scope)?;
             // The actual processed response and its valid finite proof have
             // been acquired. No proof is returned to Export for publication.
             pending::<Result<Box<[u8]>, Refusal>>().await
@@ -743,6 +750,10 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
 #[expect(
     clippy::too_many_lines,
     reason = "both actual process exits and control release are retained before semantic assertions"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn observe_counter_stop(proof: StopProof) {
     let directory = Builder::new()

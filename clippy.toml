@@ -1,5 +1,12 @@
+cognitive-complexity-threshold = 15
+max-fn-params-bools = 1
+max-struct-bools = 1
+allow-unwrap-in-tests = true
+
 disallowed-methods = [
     { path = "axum::serve", reason = "Use Layer 3 bombay::http::serve_until_shutdown" },
     { path = "tokio::net::TcpListener::bind", allow-invalid = true, reason = "Use Layer 3 bombay::http::bind_listener when Tokio networking is enabled" },
     { path = "zenoh::open", allow-invalid = true, reason = "The Layer 3 remote adapter owns native session startup" },
+    { path = "tokio::sync::mpsc::unbounded_channel", allow-invalid = true, reason = "Bound every queue and ingress channel explicitly" },
+    { path = "std::sync::mpsc::channel", reason = "Use std::sync::mpsc::sync_channel or bounded async channels so queues are explicitly bounded" },
 ]

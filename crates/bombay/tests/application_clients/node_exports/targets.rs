@@ -1,4 +1,9 @@
 //! Common target certification precedes every declaration and Work invocation.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::super::counter::{Counter, CounterMessage, CounterValue};
 use super::super::assert_retirement;
 use super::{protocol, same_counter, wire};
@@ -39,6 +44,10 @@ async fn foreign_actor_target_refuses_before_numeric_duplicate_comparison() {
 #[expect(
     clippy::too_many_lines,
     reason = "both actual Applications join before checking target refusal and original Work custody"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn refused(selection: Selection) {
     let address = "tls/localhost:0";

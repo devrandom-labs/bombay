@@ -16,9 +16,10 @@ pub(super) enum Identity<Target: Protocol<Addr = MailAddr>> {
 }
 
 /// Affine ownership of a request's original inputs and independently acquired facts.
+///
 /// Private producers may borrow these facts. Consuming extraction refuses while
 /// any producer lease survives, returning the same request without reconstruction.
-pub struct Request<
+pub struct ExportRequest<
     Target: Protocol<Addr = MailAddr>,
     Receipt,
     Input,
@@ -95,7 +96,7 @@ impl<
     RequestError,
     ReplyError,
 >
-    Request<
+    ExportRequest<
         Target,
         Receipt,
         Input,

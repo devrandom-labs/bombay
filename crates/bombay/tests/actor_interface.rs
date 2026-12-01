@@ -476,6 +476,10 @@ fn interface_denies_lifecycle_and_receive_authority_duplication() {
     clippy::too_many_lines,
     reason = "retain the exact pressure, retry and closure originals until native cleanup"
 )]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn fixed_target_client_try_send_preserves_originals_and_origin() {
     let host = Builder::new_current_thread().enable_all().build().unwrap();
     let receipts = host

@@ -1,5 +1,10 @@
 //! Machine contracts through Bombay's ordinary Application and exact native custody.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "test fixtures assert successful setup and acquired results"
+)]
+
 use bombay::RetirementOutcome;
 use bombay::behavior::{
     Actions, ExactDeliveryReason, ItemSettlement, MessageProtocol, Never, NoBirths, Recipient,
@@ -85,6 +90,10 @@ fn continuing(actions: &Actions<MailAddr, Never, Vec<Never>, NoBirths>) {
 #[expect(
     clippy::too_many_lines,
     reason = "one joined failure journey preserves every original input and independent native custody lane"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 fn native_refusal_preserves_progress_and_each_original_input() {
     let host = Builder::new_current_thread().enable_all().build().unwrap();
@@ -271,6 +280,10 @@ async fn bounded_machine_keeps_closed_customer_refusals_in_native_settlements() 
 #[expect(
     clippy::too_many_lines,
     reason = "one joined journey accounts for original deposits across held inputs, delivered refusals and native rejected settlements"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn deposits(customer: Customer) {
     let capacity = MailboxCapacity::new(8).unwrap();
@@ -509,6 +522,10 @@ fn zero_slots_returns_original_actions_after_the_callback_mutation() {
 }
 
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn admitted_replay_keeps_its_slot_without_a_new_capacity_refusal() {
     let refused =
         Recipient::<MessageProtocol<MailAddr, User<MailAddr, Command>>>::global(MailAddr(109));

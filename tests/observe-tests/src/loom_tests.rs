@@ -1,11 +1,13 @@
 //! Loom models over the real implementation (map side, generation safety,
-//! completion publication, and the blocking wait path).
+//! completion publication, and the blocking and async wait paths).
 //!
 //! Runs with `RUSTFLAGS="--cfg loom" cargo test -p observe --lib
 //! --release`; the frozen gate runs these with `LOOM_MAX_PREEMPTIONS=3`.
 
+use loom::future::block_on;
 use loom::thread;
 use loom::thread::yield_now;
+use std::future::poll_fn;
 
 use super::{ObservationSpace, pair};
 
@@ -43,6 +45,22 @@ fn pair_completion_wakes_all_blocking_observers() {
         assert_eq!(first_outcome, 9);
         let second_outcome = second.join().unwrap();
         assert_eq!(second_outcome, 9);
+    });
+}
+
+#[test]
+fn pair_completion_racing_waker_registration_wakes_observer() {
+    loom::model(|| {
+        let (publisher, observation) = pair::<u64>();
+        let observer = thread::spawn(move || {
+            block_on(poll_fn(|context| {
+                observation.register_waker(context.waker())
+            }));
+            observation.try_get()
+        });
+        publisher.complete(9);
+        let outcome = observer.join().unwrap();
+        assert_eq!(outcome, Some(9));
     });
 }
 
@@ -206,6 +224,32 @@ fn pooled_slot_reuse_isolates_generations() {
         assert_eq!(observation.try_get(), None);
         subject.complete(2_u64);
         assert_eq!(observation.try_get(), Some(2_u64));
+    });
+}
+
+#[test]
+fn observer_read_and_drop_race_pooled_slot_reuse() {
+    loom::model(|| {
+        let space = ObservationSpace::new();
+        let mut subject = space.subject(7_u64).unwrap();
+        subject.complete(1_u64);
+        let observation = space.observe(&7_u64).unwrap();
+        let observer = thread::spawn(move || {
+            let outcome = observation.try_get();
+            drop(observation);
+            outcome
+        });
+
+        // Reuse can begin before the join and pool the slot if the observer
+        // has dropped its Arc. The join must not order the read before reuse.
+        drop(subject);
+        let mut replacement = space.subject(7_u64).unwrap();
+        let observation = space.observe(&7_u64).unwrap();
+        assert_eq!(observation.try_get(), None);
+        replacement.complete(2_u64);
+        assert_eq!(observation.try_get(), Some(2_u64));
+        let previous = observer.join().unwrap();
+        assert_eq!(previous, Some(1_u64));
     });
 }
 

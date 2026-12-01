@@ -1,4 +1,9 @@
 //! Actual receipt comparisons while the first native submission's protection is pending.
+#![allow(
+    clippy::unwrap_used,
+    reason = "shared test fixtures assert successful setup and acquired results"
+)]
+
 use super::super::query::Exports;
 use super::super::request::Identity;
 use super::super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, submission};
@@ -61,6 +66,10 @@ async fn pending_protection_keeps_canonical_receipt_readable() {
 #[allow(
     clippy::disallowed_methods,
     reason = "exercise the native transport with a directly owned test session"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
 async fn compare() {
     let address = "tls/localhost:0".to_owned();

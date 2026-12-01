@@ -154,7 +154,7 @@ impl ProjectTerminal<ChildOrigin<ExecutionParent, ChildHead>, StopOnShutdown<Exe
     ) -> Self {
         let publication = CHILD_EXECUTION_COMPLETION
             .lock()
-            .unwrap()
+            .expect("the child execution completion lock remains available")
             .take()
             .expect("the runtime projector owns one original completion publication");
         let sent = publication.send((id(), origin));
@@ -219,6 +219,10 @@ impl
 #[expect(
     clippy::too_many_lines,
     reason = "keep exact measured regions, native task provenance and complete joined parent/child custody visible together"
+)]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the measured region and the complete parent and child assertions together"
 )]
 fn measure_declared_parent_child_throughput_and_scoped_allocations() {
     let requests = 128;

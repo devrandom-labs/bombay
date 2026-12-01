@@ -11,12 +11,12 @@ pub(crate) mod startup;
 mod verification;
 
 mod client;
-pub use client::{Client, ClientError, ClientLimits, Response};
+pub use client::{Client, ClientError, ClientLimits, ClientResponse as Response};
 
 pub(crate) use export::Exports;
 pub use export::{
-    Attempt, Export, ExportError, ExportLimits, RefusalRetention, Reply, Request, RequestKey, Stop,
-    Submission, reply, stop, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportRequest as Request, RefusalRetention, Reply,
+    RequestKey, Stop, Submission, reply, stop, submission,
 };
 pub use ingress::{IngressError, try_retain};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};

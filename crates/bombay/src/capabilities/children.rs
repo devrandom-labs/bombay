@@ -519,10 +519,6 @@ where
         Vec::new()
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one ordered concrete child retirement traversal conserves original child state, projection failures, native causes and tail custody across every await"
-    )]
     async fn receive_retirement(
         bindings: &mut Option<Self>,
         retired: &mut Vec<Self::Root>,
@@ -559,320 +555,17 @@ where
         }
         owner.request_retirement();
         while let Some(id) = owner.creation_order.first().copied() {
-            if matches!(
-                owner.creations.get(&id),
-                Some(CreationBinding::Starting { .. })
-            ) {
-                let starting = owner
-                    .creations
-                    .remove(&id)
-                    .expect("the original startup row remains owned");
-                let CreationBinding::Starting {
-                    kind,
-                    address,
-                    route,
-                    task,
-                    ..
-                } = starting
-                else {
-                    unreachable!("the selected current value is startup custody");
-                };
-                owner.creations.insert(
-                    id,
-                    CreationBinding::RetiringStartup {
-                        kind,
-                        address,
-                        route,
-                        custody: StartupRetirementCustody::Raw {
-                            task,
-                            received: None,
-                            termination_notification: None,
-                        },
-                    },
-                );
-            }
-            let binding = owner
-                .creations
-                .get_mut(&id)
-                .expect("ordered child creation retains its owned binding");
-            let origin = match binding {
-                CreationBinding::Established {
-                    kind,
-                    route,
-                    endpoint,
-                    task,
-                    joined,
-                    notifications,
-                    retirement,
-                    ..
-                } => {
-                    ProjectedTask::receive_retirement(task, joined, notifications).await;
-                    if task.is_some() || joined.is_none() || notifications.is_none() {
-                        return;
-                    }
-                    let report = retirement.try_get().unwrap_or_else(|| {
-                        ActorRetirementReport::new(
-                            RetirementAssessment::NotEstablished,
-                            ActorFailureAssessment::Incomplete,
-                        )
-                    });
-                    *descendant_report = descendant_report.combine(report);
-                    if matches!(joined, Some(Err(_) | Ok(Err(_))))
-                        || matches!(notifications, Some(Err(_)))
-                        || matches!(notifications, Some(Ok(receipts)) if receipts.has_failures())
-                    {
-                        *descendant_report =
-                            descendant_report.with_failures(ActorFailureAssessment::FailuresFound);
-                    }
-                    // Any origin construction borrows the original binding;
-                    // no whole parent is taken across this policy call.
-                    Origins::origin(endpoint.address(), *route, id, *kind)
-                }
-                CreationBinding::RetiringStartup {
-                    kind,
-                    address,
-                    route,
-                    custody,
-                    ..
-                } => {
-                    let origin = Origins::origin(*address, *route, id, *kind);
-                    if let StartupRetirementCustody::Raw {
-                        task,
-                        received,
-                        termination_notification,
-                    } = custody
-                    {
-                        OwnedTask::receive_retirement(task, received, termination_notification)
-                            .await;
-                        if task.is_some()
-                            || received.is_none()
-                            || termination_notification.is_none()
-                        {
-                            return;
-                        }
-                        let retirement_report = ActorRetirementReport::from_joined(
-                            received
-                                .as_ref()
-                                .expect("the original raw actor result was acquired"),
-                            termination_notification
-                                .as_ref()
-                                .expect("the original raw termination notification was acquired"),
-                        );
-                        *descendant_report = descendant_report.combine(retirement_report);
-                        if matches!(received, Some(Ok(_))) {
-                            let termination_notification = termination_notification
-                                .take()
-                                .expect("raw retirement retained its original notification");
-                            let Some(Ok(outcome)) = received.take() else {
-                                unreachable!("the original native outcome was acquired");
-                            };
-                            let task = tokio::spawn(async move {
-                                Root::project(origin, ActorRetirement::from_local(outcome))
-                            });
-                            *custody = StartupRetirementCustody::Projection {
-                                task: Some(task),
-                                received: None,
-                                termination_notification,
-                                retirement_report,
-                            };
-                        }
-                    }
-                    if let StartupRetirementCustody::Projection {
-                        task,
-                        received,
-                        retirement_report,
-                        ..
-                    } = custody
-                    {
-                        if received.is_none() {
-                            poll_fn(|context| {
-                                let Some(projection) = task.as_mut() else {
-                                    return Poll::Ready(());
-                                };
-                                match Pin::new(projection).poll(context) {
-                                    Poll::Pending => Poll::Pending,
-                                    Poll::Ready(joined) => {
-                                        *received = Some(joined);
-                                        drop(task.take());
-                                        Poll::Ready(())
-                                    }
-                                }
-                            })
-                            .await;
-                        }
-                        if task.is_some() || received.is_none() {
-                            return;
-                        }
-                        *descendant_report = descendant_report.combine(*retirement_report);
-                        if matches!(received, Some(Err(_))) {
-                            *descendant_report = descendant_report
-                                .with_failures(ActorFailureAssessment::FailuresFound);
-                        }
-                    }
-                    Origins::origin(*address, *route, id, *kind)
-                }
-                CreationBinding::Starting { .. } => unreachable!(
-                    "the creator transferred startup to raw retirement before borrowing"
-                ),
-                CreationBinding::StartupRejected {
-                    kind,
-                    address,
-                    route,
-                    ..
-                } => Origins::origin(*address, *route, id, *kind),
-                CreationBinding::Rejected => {
-                    panic!(
-                        "only established tasks and owned startup retirement facts enter creation order"
-                    );
-                }
+            owner.begin_startup_retirement(id);
+            let Some(origin) = owner.receive_retirement_origin(id, descendant_report).await else {
+                return;
             };
-            // Origin policy completed. All following transfers are structural,
-            // and each genuine row enters the outside destination before the
-            // next child/tail operation is constructed or polled.
+            // Origin policy completed before the row is transferred to the destination.
+            // Each completed row is recorded before the next child or tail is polled.
             let binding = owner
                 .creations
                 .remove(&id)
                 .expect("the borrowed creation row remains installed");
-            match binding {
-                CreationBinding::Established {
-                    kind,
-                    endpoint,
-                    control,
-                    joined: Some(joined),
-                    notifications: Some(notifications),
-                    retirement,
-                    ..
-                } => match joined {
-                    Ok(Ok(terminal)) => {
-                        retired.push(terminal);
-                        if !matches!(&notifications, Ok(receipts) if !receipts.has_failures()) {
-                            failures.push(
-                                (ChildFailure::NotificationsFailed {
-                                    id,
-                                    kind,
-                                    origin,
-                                    actor: EstablishedActor::issued(InstalledActor::new(
-                                        endpoint, control, retirement,
-                                    )),
-                                    notifications,
-                                })
-                                .into(),
-                            );
-                        }
-                    }
-                    Ok(Err(error)) => failures.push(
-                        (ChildFailure::ActorTaskFailed {
-                            notifications,
-                            origin,
-                            actor: EstablishedActor::issued(InstalledActor::new(
-                                endpoint, control, retirement,
-                            )),
-                            error,
-                        })
-                        .into(),
-                    ),
-                    Err(error) => failures.push(
-                        (ChildFailure::ProjectionTaskFailed {
-                            notifications,
-                            origin,
-                            actor: EstablishedActor::issued(InstalledActor::new(
-                                endpoint, control, retirement,
-                            )),
-                            error,
-                        })
-                        .into(),
-                    ),
-                },
-                CreationBinding::RetiringStartup { custody, .. } => match custody {
-                    StartupRetirementCustody::Raw {
-                        received: Some(Err(error)),
-                        termination_notification: Some(termination_notification),
-                        ..
-                    } => {
-                        failures.push(
-                            ChildFailure::StartupActorTaskFailed {
-                                origin,
-                                error,
-                                termination_notification,
-                            }
-                            .into(),
-                        );
-                    }
-                    StartupRetirementCustody::Projection {
-                        received: Some(Ok(terminal)),
-                        termination_notification,
-                        ..
-                    } => {
-                        retired.push(terminal);
-                        if let Err(error) = termination_notification {
-                            failures.push(
-                                ChildFailure::StartupTerminationNotificationFailed {
-                                    origin,
-                                    error,
-                                }
-                                .into(),
-                            );
-                        }
-                    }
-                    StartupRetirementCustody::Projection {
-                        received: Some(Err(error)),
-                        termination_notification,
-                        ..
-                    } => failures.push(
-                        ChildFailure::StartupProjectionTaskFailed {
-                            origin,
-                            error,
-                            termination_notification,
-                        }
-                        .into(),
-                    ),
-                    _ => unreachable!(
-                        "only complete outside-owned startup retirement crosses extraction"
-                    ),
-                },
-                CreationBinding::Starting { .. } => {
-                    unreachable!("starting input was transferred before receiving")
-                }
-                CreationBinding::StartupRejected {
-                    primary_failure,
-                    additional_failures,
-                    terminal_report,
-                    retirement_failures,
-                    termination_notification,
-                    retirement_report,
-                    ..
-                } => match primary_failure {
-                    Some(DriverError::InitializationPanicked(payload)) => {
-                        failures.push(
-                            (ChildFailure::InitializationPanicked {
-                                termination_notification,
-                                retirement_report,
-                                origin,
-                                payload,
-                                additional_failures,
-                                terminal_report,
-                                retirement_failures,
-                            })
-                            .into(),
-                        );
-                    }
-                    primary_failure => failures.push(
-                        (ChildFailure::StartupRetirementFailed {
-                            termination_notification,
-                            retirement_report,
-                            origin,
-                            primary_failure,
-                            additional_failures,
-                            terminal_report,
-                            retirement_failures,
-                        })
-                        .into(),
-                    ),
-                },
-                CreationBinding::Established { .. } | CreationBinding::Rejected => {
-                    unreachable!("only an observed complete row crosses structural extraction");
-                }
-            }
+            Self::collect_retirement(binding, id, origin, retired, failures);
             owner.creation_order.remove(0);
         }
         Tail::receive_retirement(&mut owner.tail, retired, failures, descendant_report).await;
@@ -907,6 +600,387 @@ where
     }
 }
 
+type ChildRetirement<Child, Root, Descendants> =
+    CreationBinding<Child, Root, Descendants, Vec<<Descendants as RetirementSchema>::Failure>>;
+
+type StartupRetirement<Child, Root, Descendants> = StartupRetirementCustody<
+    Child,
+    Root,
+    Descendants,
+    Vec<<Descendants as RetirementSchema>::Failure>,
+>;
+
+impl<Position, Child, Root, Origins, Tail, Descendants>
+    ChildBinding<Position, Child, Root, Origins, Tail, Descendants>
+where
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Descendants: RetirementSchema,
+    Vec<<Descendants as RetirementSchema>::Failure>: Send + 'static,
+    Descendants: Send + 'static,
+    Child::InterpretationCustody: Send + 'static,
+    Child::SourceCustody: Send + 'static,
+    Child::Sends: Send + 'static,
+    Child::Settlements: Send + 'static,
+    <Child::Birth as BirthMode>::Child: Send + 'static,
+    Child: Send + 'static,
+    Child::Protocol: Send + Sync,
+    <Child::Protocol as behavior::Protocol>::Msg: Send,
+    Child::Event: Send + 'static,
+    Child::Error: Send + 'static,
+    Root: RetirementSchema
+        + ProjectTerminal<Origins::Origin, Child, Descendants = Descendants>
+        + Send
+        + 'static,
+    Origins: ChildOriginAt<Position, Child>,
+    Root::Failure: From<ChildFailure<Origins::Origin, Child>> + Send,
+    Tail: RetireChildTasks<Root = Root, Failures = Vec<Root::Failure>> + Send,
+{
+    fn begin_startup_retirement(&mut self, id: CreationId) {
+        if matches!(
+            self.creations.get(&id),
+            Some(CreationBinding::Starting { .. })
+        ) {
+            let starting = self
+                .creations
+                .remove(&id)
+                .expect("the original startup row remains owned");
+            let CreationBinding::Starting {
+                kind,
+                address,
+                route,
+                task,
+                ..
+            } = starting
+            else {
+                unreachable!("the selected current value is startup custody");
+            };
+            self.creations.insert(
+                id,
+                CreationBinding::RetiringStartup {
+                    kind,
+                    address,
+                    route,
+                    custody: StartupRetirementCustody::Raw {
+                        task,
+                        received: None,
+                        termination_notification: None,
+                    },
+                },
+            );
+        }
+    }
+
+    async fn receive_retirement_origin(
+        &mut self,
+        id: CreationId,
+        descendant_report: &mut ActorRetirementReport,
+    ) -> Option<Origins::Origin> {
+        let binding = self
+            .creations
+            .get_mut(&id)
+            .expect("ordered child creation retains its owned binding");
+        let origin = match binding {
+            CreationBinding::Established {
+                kind,
+                route,
+                endpoint,
+                task,
+                joined,
+                notifications,
+                retirement,
+                ..
+            } => {
+                ProjectedTask::receive_retirement(task, joined, notifications).await;
+                if task.is_some() || joined.is_none() || notifications.is_none() {
+                    return None;
+                }
+                let report = retirement.try_get().unwrap_or_else(|| {
+                    ActorRetirementReport::new(
+                        RetirementAssessment::NotEstablished,
+                        ActorFailureAssessment::Incomplete,
+                    )
+                });
+                *descendant_report = descendant_report.combine(report);
+                if matches!(joined, Some(Err(_) | Ok(Err(_))))
+                    || matches!(notifications, Some(Err(_)))
+                    || matches!(notifications, Some(Ok(receipts)) if receipts.has_failures())
+                {
+                    *descendant_report =
+                        descendant_report.with_failures(ActorFailureAssessment::FailuresFound);
+                }
+                // Any origin construction borrows the original binding;
+                // no whole parent is taken across this policy call.
+                Origins::origin(endpoint.address(), *route, id, *kind)
+            }
+            CreationBinding::RetiringStartup {
+                kind,
+                address,
+                route,
+                custody,
+                ..
+            } => {
+                let mut origin = Some(Origins::origin(*address, *route, id, *kind));
+                Self::retire_raw_startup(custody, &mut origin, descendant_report).await?;
+                Self::receive_startup_projection(custody, descendant_report).await?;
+                Origins::origin(*address, *route, id, *kind)
+            }
+            CreationBinding::Starting { .. } => {
+                unreachable!("the creator transferred startup to raw retirement before borrowing")
+            }
+            CreationBinding::StartupRejected {
+                kind,
+                address,
+                route,
+                ..
+            } => Origins::origin(*address, *route, id, *kind),
+            CreationBinding::Rejected => {
+                panic!(
+                    "only established tasks and owned startup retirement facts enter creation order"
+                );
+            }
+        };
+        Some(origin)
+    }
+
+    async fn retire_raw_startup(
+        custody: &mut StartupRetirement<Child, Root, Descendants>,
+        origin: &mut Option<Origins::Origin>,
+        descendant_report: &mut ActorRetirementReport,
+    ) -> Option<()> {
+        if let StartupRetirementCustody::Raw {
+            task,
+            received,
+            termination_notification,
+        } = custody
+        {
+            OwnedTask::receive_retirement(task, received, termination_notification).await;
+            if task.is_some() || received.is_none() || termination_notification.is_none() {
+                return None;
+            }
+            let retirement_report = ActorRetirementReport::from_joined(
+                received
+                    .as_ref()
+                    .expect("the original raw actor result was acquired"),
+                termination_notification
+                    .as_ref()
+                    .expect("the original raw termination notification was acquired"),
+            );
+            *descendant_report = descendant_report.combine(retirement_report);
+            if matches!(received, Some(Ok(_))) {
+                let termination_notification = termination_notification
+                    .take()
+                    .expect("raw retirement retained its original notification");
+                let Some(Ok(outcome)) = received.take() else {
+                    unreachable!("the original native outcome was acquired");
+                };
+                let origin = origin.take().expect("startup projection owns its origin");
+                let task = tokio::spawn(async move {
+                    Root::project(origin, ActorRetirement::from_local(outcome))
+                });
+                *custody = StartupRetirementCustody::Projection {
+                    task: Some(task),
+                    received: None,
+                    termination_notification,
+                    retirement_report,
+                };
+            }
+        }
+        Some(())
+    }
+
+    async fn receive_startup_projection(
+        custody: &mut StartupRetirement<Child, Root, Descendants>,
+        descendant_report: &mut ActorRetirementReport,
+    ) -> Option<()> {
+        if let StartupRetirementCustody::Projection {
+            task,
+            received,
+            retirement_report,
+            ..
+        } = custody
+        {
+            if received.is_none() {
+                poll_fn(|context| {
+                    let Some(projection) = task.as_mut() else {
+                        return Poll::Ready(());
+                    };
+                    match Pin::new(projection).poll(context) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(joined) => {
+                            *received = Some(joined);
+                            drop(task.take());
+                            Poll::Ready(())
+                        }
+                    }
+                })
+                .await;
+            }
+            if task.is_some() || received.is_none() {
+                return None;
+            }
+            *descendant_report = descendant_report.combine(*retirement_report);
+            if matches!(received, Some(Err(_))) {
+                *descendant_report =
+                    descendant_report.with_failures(ActorFailureAssessment::FailuresFound);
+            }
+        }
+        Some(())
+    }
+
+    fn collect_retirement(
+        binding: ChildRetirement<Child, Root, Descendants>,
+        id: CreationId,
+        origin: Origins::Origin,
+        retired: &mut Vec<Root>,
+        failures: &mut Vec<Root::Failure>,
+    ) {
+        match binding {
+            CreationBinding::Established {
+                kind,
+                endpoint,
+                control,
+                joined: Some(joined),
+                notifications: Some(notifications),
+                retirement,
+                ..
+            } => match joined {
+                Ok(Ok(terminal)) => {
+                    retired.push(terminal);
+                    if !matches!(&notifications, Ok(receipts) if !receipts.has_failures()) {
+                        failures.push(
+                            (ChildFailure::NotificationsFailed {
+                                id,
+                                kind,
+                                origin,
+                                actor: EstablishedActor::issued(InstalledActor::new(
+                                    endpoint, control, retirement,
+                                )),
+                                notifications,
+                            })
+                            .into(),
+                        );
+                    }
+                }
+                Ok(Err(error)) => failures.push(
+                    (ChildFailure::ActorTaskFailed {
+                        notifications,
+                        origin,
+                        actor: EstablishedActor::issued(InstalledActor::new(
+                            endpoint, control, retirement,
+                        )),
+                        error,
+                    })
+                    .into(),
+                ),
+                Err(error) => failures.push(
+                    (ChildFailure::ProjectionTaskFailed {
+                        notifications,
+                        origin,
+                        actor: EstablishedActor::issued(InstalledActor::new(
+                            endpoint, control, retirement,
+                        )),
+                        error,
+                    })
+                    .into(),
+                ),
+            },
+            CreationBinding::RetiringStartup { custody, .. } => {
+                Self::collect_startup_retirement(custody, origin, retired, failures);
+            }
+            CreationBinding::Starting { .. } => {
+                unreachable!("starting input was transferred before receiving")
+            }
+            CreationBinding::StartupRejected {
+                primary_failure,
+                additional_failures,
+                terminal_report,
+                retirement_failures,
+                termination_notification,
+                retirement_report,
+                ..
+            } => match primary_failure {
+                Some(DriverError::InitializationPanicked(payload)) => {
+                    failures.push(
+                        (ChildFailure::InitializationPanicked {
+                            termination_notification,
+                            retirement_report,
+                            origin,
+                            payload,
+                            additional_failures,
+                            terminal_report,
+                            retirement_failures,
+                        })
+                        .into(),
+                    );
+                }
+                primary_failure => failures.push(
+                    (ChildFailure::StartupRetirementFailed {
+                        termination_notification,
+                        retirement_report,
+                        origin,
+                        primary_failure,
+                        additional_failures,
+                        terminal_report,
+                        retirement_failures,
+                    })
+                    .into(),
+                ),
+            },
+            CreationBinding::Established { .. } | CreationBinding::Rejected => {
+                unreachable!("only an observed complete row crosses structural extraction");
+            }
+        }
+    }
+    fn collect_startup_retirement(
+        custody: StartupRetirement<Child, Root, Descendants>,
+        origin: Origins::Origin,
+        retired: &mut Vec<Root>,
+        failures: &mut Vec<Root::Failure>,
+    ) {
+        match custody {
+            StartupRetirementCustody::Raw {
+                received: Some(Err(error)),
+                termination_notification: Some(termination_notification),
+                ..
+            } => {
+                failures.push(
+                    ChildFailure::StartupActorTaskFailed {
+                        origin,
+                        error,
+                        termination_notification,
+                    }
+                    .into(),
+                );
+            }
+            StartupRetirementCustody::Projection {
+                received: Some(Ok(terminal)),
+                termination_notification,
+                ..
+            } => {
+                retired.push(terminal);
+                if let Err(error) = termination_notification {
+                    failures.push(
+                        ChildFailure::StartupTerminationNotificationFailed { origin, error }.into(),
+                    );
+                }
+            }
+            StartupRetirementCustody::Projection {
+                received: Some(Err(error)),
+                termination_notification,
+                ..
+            } => failures.push(
+                ChildFailure::StartupProjectionTaskFailed {
+                    origin,
+                    error,
+                    termination_notification,
+                }
+                .into(),
+            ),
+            _ => unreachable!("only complete outside-owned startup retirement crosses extraction"),
+        }
+    }
+}
+
 pub(crate) struct StructuralOrigins<Owner>(PhantomData<fn() -> Owner>);
 
 type ChildNode<Owner> = <<Owner as Behavior>::Birth as BirthMode>::Child;
@@ -927,14 +1001,7 @@ where
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
     Descendants: RetirementSchema,
 {
-    #[expect(
-        clippy::type_complexity,
-        reason = "one registry retains each original child and its selected descendant/failure custody"
-    )]
-    creations: HashMap<
-        CreationId,
-        CreationBinding<Child, Root, Descendants, Vec<<Descendants as RetirementSchema>::Failure>>,
-    >,
+    creations: HashMap<CreationId, ChildRetirement<Child, Root, Descendants>>,
     creation_order: Vec<CreationId>,
     actors: ActorSpace<Child::Protocol>,
     tail: Option<Tail>,

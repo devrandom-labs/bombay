@@ -38,8 +38,12 @@ bombay::topology! {
     reason = "one complete replacement and drain trace preserves original incarnation and terminal custody"
 )]
 #[test]
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 fn supervisor_replaces_worker_and_preserves_complete_retirement() {
-    let (activated, mut activations) = mpsc::unbounded_channel();
+    let (activated, mut activations) = mpsc::channel(2);
     let supervisor = {
         let roles =
             OrderedRoles::new(WorkerRole::Primary, []).expect("the one-role roster is distinct");
@@ -235,7 +239,7 @@ mod tests {
 
     #[test]
     fn fixed_supervisor_initialization_preserves_role_and_correlation() {
-        let (activated, _) = mpsc::unbounded_channel();
+        let (activated, _) = mpsc::channel(2);
         let supervisor = {
             let roles = OrderedRoles::new(WorkerRole::Primary, [])
                 .expect("the one-role roster is distinct");
