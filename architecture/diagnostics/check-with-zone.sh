@@ -61,7 +61,7 @@ a=$(inuse); sleep 20; b=$(inuse)
 printf 'idle 20 s\tzone %+d\n' "$((b - a))"
 status=0
 export GITHUB_OUTPUT="$out/github-output"
-# host-test (it runs commit-test first) belongs to checks.workflow, not to check.sh.
+# host-test runs separately from check.sh.
 for name in "${suites[@]}" host; do
   echo "$name" > "$scratch/current"
   a=$(inuse); t0=$(date +%s); x0=$(scan)

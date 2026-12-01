@@ -30,7 +30,7 @@ esac
 case "$*" in
   "rev-parse origin/main") ;;
   log*--numstat*) cat "$STUB_DIR/numstat" ;;
-  log*--format=%B*) cat "$STUB_DIR/commits" ;;
+  log*--name-only*) cat "$STUB_DIR/commits.paths" ;;
   *) exit 98 ;;
 esac
 STUB
@@ -70,7 +70,7 @@ printf '%s\t%s\n' \
   '2026-11-10 08:10' 'session on the weekly design review' \
   '2026-11-10 08:20' 'the weekly design review STEP failed no judge' \
   '2026-11-10 08:21' 'session on the weekly design review' \
-  '2026-11-10 08:40' 'the weekly design review STEP reviewed 2 apps/studio/src/program' \
+  '2026-11-10 08:40' 'the weekly design review STEP reviewed 2 crates/bombay/src/local' \
   '2026-11-10 09:00' 'session on #2' \
   '2026-11-10 09:20' '#2 STEP waiting 10 Linux GPU host busy' \
   '2026-11-10 09:30' 'session on #2' \
@@ -87,37 +87,48 @@ printf '%s\t%s\n' \
   '2026-11-10 12:00' 'stopped: GitHub could not be read 36 times in a row' > "$work/history"
 
 # Merged pull requests. #7 changes one scope and its tests. #8 changes two
-# scopes. #10 changes two modules in one file each and the application file.
-# #11 changes the two files of the application itself, which are one scope.
-# #12 changes only a design document of the Studio lane. #13 changes two files
-# of the execution crate, which is one scope. #9 belongs to the Server lane.
+# scopes. #10 changes several modules. #11 changes two files in the same
+# module. #12 changes only a local example's documentation. #13 changes two
+# files of the engine crate. #9, #14 and #15 belong to other lanes.
 cat > "$work/prs.json" << 'JSON'
 [
   {"number": 7, "body": "Text.\nReview rounds: 3\nMore.", "files": [
-    {"path": "apps/studio/src/program/engine/mod.rs"}, {"path": "apps/studio/src/program/schedule.rs"},
-    {"path": "apps/studio/tests/engine/mod.rs"}]},
+    {"path": "crates/bombay/src/local/engine/mod.rs"}, {"path": "crates/bombay/src/local/schedule.rs"},
+    {"path": "crates/bombay/tests/local_engine.rs"}, {"path": "crates/bombay/src/lib.rs"}]},
   {"number": 8, "body": "Review rounds: 1", "files": [
-    {"path": "apps/studio/src/timing/clock.rs"}, {"path": "apps/studio/src/formats/time.rs"},
-    {"path": "docs/arch/studio/architecture.md"}]},
-  {"number": 9, "body": "No record.", "files": [{"path": "apps/server/src/models/events.rs"}]},
+    {"path": "crates/bombay/src/entity/clock.rs"}, {"path": "crates/bombay/src/interface/time.rs"},
+    {"path": "examples/local-counter/architecture.md"}]},
+  {"number": 9, "body": "No record.", "files": [
+    {"path": "crates/bombay/src/domain/wire/events.rs"}, {"path": ".cargo/domain-mutants-baseline.json"}]},
   {"number": 10, "body": "No record.", "files": [
-    {"path": "apps/studio/src/output.rs"}, {"path": "apps/studio/src/telemetry.rs"},
-    {"path": "apps/studio/src/lib.rs"}, {"path": "apps/studio/Cargo.toml"}]},
+    {"path": "crates/bombay/src/launch.rs"}, {"path": "crates/bombay/src/ports.rs"},
+    {"path": "crates/bombay/src/application/mod.rs"}, {"path": "examples/local-counter/Cargo.toml"}]},
   {"number": 11, "body": "Review rounds: 2", "files": [
-    {"path": "apps/studio/src/lib.rs"}, {"path": "apps/studio/src/main.rs"}]},
-  {"number": 12, "body": "Review rounds: 2", "files": [{"path": "docs/arch/studio/timing.md"}]},
+    {"path": "crates/bombay/src/application/mod.rs"}, {"path": "crates/bombay/src/application/local.rs"}]},
+  {"number": 12, "body": "Review rounds: 2", "files": [{"path": "examples/local-counter/README.md"}]},
   {"number": 13, "body": "Review rounds: 2", "files": [
-    {"path": "apps/studio/execution/src/lib.rs"}, {"path": "apps/studio/execution/build.rs"}]}
+    {"path": "crates/bombay-engine/src/lib.rs"}, {"path": "crates/bombay-engine/build.rs"}]},
+  {"number": 14, "body": "", "files": [
+    {"path": "crates/bombay/src/application/node.rs"}, {"path": "crates/bombay/tests/network_roundtrip.rs"},
+    {"path": "tests/layers/remote/Cargo.toml"}, {"path": "examples/axum/src/main.rs"}]},
+  {"number": 15, "body": "", "files": [{"path": "justfile"}, {"path": "tools/mutants-gate/src/main.rs"}]}
 ]
 JSON
 printf '%s\n' 'feat: one' '' 'Reuse: std' '' 'fix: two' '' 'Step-size: one move' 'Rules: with its code' \
   'Reuse: none fills the gap' > "$work/commits"
-# Changed lines: Rust code of both lanes, tests, a binary file and files that are no Rust code.
-printf '%s\t%s\t%s\n' 40 10 apps/studio/src/program/engine/mod.rs 5 5 apps/studio/src/timing/clock.rs \
-  300 0 apps/studio/tests/engine/mod.rs - - apps/studio/tests/fixture.bin 7 0 crates/editorial/src/lib.rs \
-  3 1 apps/studio/src/output.rs 2 0 apps/studio/src/lib.rs 20 0 apps/studio/domain/timing/src/lib.rs \
-  90 0 apps/studio/domain/timing/tests/a.rs 500 0 apps/studio/Cargo.toml 9 0 apps/server/migration/src/m1.rs \
-  600 0 apps/server/assets/views/a.html > "$work/numstat"
+printf '%s\0\n%s\0\0%s\0\n%s\0\0%s\0\n%s\0' \
+  $'feat: one\n\nReuse: std\n' crates/bombay/src/local.rs \
+  $'fix: domain baseline\n\nLanes: domain-only change\n' .cargo/domain-mutants-baseline.json \
+  $'fix: two\n\nStep-size: one move\nRules: with its code\nReuse: none fills the gap\n' crates/bombay-engine/src/lib.rs \
+  > "$work/commits.paths"
+# Changed lines cover each lane, tests, a binary file and non-Rust paths.
+printf '%s\t%s\t%s\0' 40 10 crates/bombay/src/local/engine/café.rs 5 5 crates/bombay/src/entity/clock.rs \
+  300 0 crates/bombay/tests/local_engine.rs - - crates/bombay/tests/fixture.bin 7 0 crates/bombay-macros/src/lib.rs \
+  3 1 crates/bombay/src/launch.rs 2 0 crates/bombay/src/application/mod.rs 20 0 examples/cache/src/lib.rs \
+  90 0 examples/cache/tests/a.rs 500 0 examples/local-counter/Cargo.toml 9 0 crates/bombay/src/domain/wire/frame.rs \
+  600 0 tests/layers/domain-wire/fixtures/a.html 30 0 crates/bombay/src/application/node.rs \
+  31 0 crates/bombay/tests/network_roundtrip.rs 8 0 examples/axum/src/main.rs \
+  12 0 tools/mutants-gate/src/main.rs 20 0 justfile 800 0 crates/bombay/src/lib.rs > "$work/numstat"
 # Checks runs, newest first: a cancelled run, a skipped night, a green manual
 # run and a night that timed out in the days of the report, a failed push check
 # of the earlier workflow, and a failed night before the date.
@@ -131,15 +142,14 @@ cat > "$work/runs.json" << 'JSON'
   {"conclusion": "failure", "event": "schedule", "createdAt": "2026-11-01T02:17:00Z"}
 ]
 JSON
-# The code of the lane: a tests folder with three tests, and with comments and
-# an attribute that only look like tests; an execution folder without Rust files;
-# the source folder; no domain folder yet.
-mkdir -p "$work/apps/studio/tests/engine" "$work/apps/studio/src" "$work/apps/studio/execution"
+# The two lanes share the test folder. Comments and other attributes do not count.
+mkdir -p "$work/crates/bombay/tests" "$work/crates/bombay/src"
 printf '%s\n' '#[test]' 'fn one() {}' '#[tokio::test]' 'async fn two() {}' \
   '    #[tokio::test(flavor = "multi_thread")]' '    async fn three() {}' \
   '// #[test] in a comment is no test' '#[test_case(1)]' 'fn four(_: u8) {}' \
   '/*' '#[test]' 'fn old() {}' '*/' '/* #[test] */' \
-  > "$work/apps/studio/tests/engine/mod.rs"
+  > "$work/crates/bombay/tests/local_engine.rs"
+printf '%s\n' '#[test]' 'fn network() {}' > "$work/crates/bombay/tests/network_roundtrip.rs"
 
 # A report that waits for input or does not end is stopped after a minute.
 limit=()
@@ -160,13 +170,13 @@ run_tools() {
   local lane=$1 tools=$2; shift 2
   got=0; rm -f "$work/git.calls" "$work/gh.calls"
   env -u GH_TOKEN PATH="$work/bin:$PATH" STUB_DIR="$work" STUB_TOOLS="$tools" REPORT_SINCE=2026-11-05 \
-    REPORT_HISTORY="$work/history" "$@" \
+    HARNESS_REPO=example/lane-fixtures HARNESS_ASSIGNEE=fixture-assignee HARNESS_MAIN=main REPORT_HISTORY="$work/history" "$@" \
     ${limit[@]+"${limit[@]}"} "$BASH" "$report" "$lane" < /dev/null > "$work/out" 2>&1 || got=$?
   [ "$got" -ne 124 ] || fail "the report did not end in a minute"
 }
 ranked() { sed -n '/^Code scopes/,$p' "$work/out" | tail -n +2 | awk '{ print $1 ":" $2 }' | tr '\n' ' '; }
 # The numbers that the fixture files and the stand-ins must both give.
-studio_numbers() {
+runtime_numbers() {
   expect "pull requests merged" 6
   expect "files for each pull request (median)" 2.5
   expect "pull requests that touch several scopes" 2
@@ -178,14 +188,15 @@ studio_numbers() {
   expect "Checks runs of main that failed" "1 of 2"
   expect "last Checks run of main" success
   # Tests, binary files, files that are no Rust code and the other lane do not count.
-  [ "$(ranked)" = "apps/studio/src/program:50 apps/studio/domain/timing:20 apps/studio/src/timing:10 crates/editorial:7 apps/studio/src/output:4 " ] \
+  [ "$(ranked)" = "crates/bombay/src/local:50 examples/cache:20 crates/bombay/src/entity:10 crates/bombay-macros:7 crates/bombay/src/launch:4 " ] \
     || fail "$name: scope ranking: $(ranked)"
 }
 
 cd "$work"
-name="the Studio lane"
-printf 'one\ntwo\n' > scan; echo 1 > scan.code
-run studio; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
+name="the Runtime lane"
+printf '{"file":"%s"}\n' crates/bombay/src/local.rs crates/bombay/src/ports.rs crates/bombay/src/application/node.rs > scan
+echo 1 > scan.code
+run runtime; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
 expect "sessions " 8
 expect "steps merged" 1
 expect "sessions for each merge (all sessions)" 8.0
@@ -197,12 +208,10 @@ expect "starts without a lead (no session)" 3
 expect "cards parked" 1
 expect "stops of the run" 1
 expect "weekly design reviews" 1
-studio_numbers
-expect "rule findings in apps/studio/src" 2
-expect "tests in pure domain crates" 0
+runtime_numbers
+expect "rule findings in lane" 2
 if command -v fd > /dev/null; then
-  expect "tests of the assembled application" 3
-  expect "tests in the execution shell" 0
+  expect "tests in lane test suites" 3
 fi
 expect "open cards that wait for Joel" n/a
 grep -q "Flow of the run ($work/history)" "$work/out" || fail "$name: the history file is not named"
@@ -211,7 +220,7 @@ name="waiting and later both count as waits"
 printf '%s\t%s\n' \
   '2026-11-10 09:20' '#2 STEP waiting 10 host busy' \
   '2026-11-10 09:50' '#2 STEP later 120 nightly Checks evidence on main' > "$work/waits.history"
-run studio REPORT_HISTORY="$work/waits.history"
+run runtime REPORT_HISTORY="$work/waits.history"
 expect "sessions that ended in a wait" 2
 expect "  wait: host busy" 1
 expect "  wait: nightly Checks evidence on main" 1
@@ -227,7 +236,7 @@ printf '%s\t%s\n' \
   '2026-11-10 10:01' 'session on #2' \
   '2026-11-10 10:02' '#2 STEP gate 17 files' \
   '2026-11-10 10:10' 'full gate for #2 did not end in 360 minutes' > "$work/gates.history"
-run studio REPORT_HISTORY="$work/gates.history"
+run runtime REPORT_HISTORY="$work/gates.history"
 expect "sessions " 3
 expect "sessions that ended in a wait" 3
 expect "  wait: full gate" 1
@@ -237,52 +246,64 @@ expect "sessions that failed" 0
 
 name="the rule scan: no finding, and a scan that could not run"
 : > scan; echo 0 > scan.code
-run studio; expect "rule findings in apps/studio/src" 0
+run runtime; expect "rule findings in lane" 0
 echo 1 > scan.code
-run studio; expect "rule findings in apps/studio/src" n/a
+run runtime; expect "rule findings in lane" n/a
 echo 2 > scan.code
-run studio; expect "rule findings in apps/studio/src" n/a
+run runtime; expect "rule findings in lane" n/a
 
 name="Git and GitHub give the same numbers, and they are asked the right questions"
-run_tools studio answer; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
-studio_numbers
+run_tools runtime answer; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
+runtime_numbers
 expect "open cards that wait for Joel" 4
 asked() { grep -qF -- "$2" "$work/$1.calls" || fail "$name: $1 was not asked: $2"; }
-asked git "log origin/main --since=2026-11-05 00:00 --format=%B -- apps/studio crates/editorial docs/arch/studio"
-asked git "log origin/main --since=2026-11-05 00:00 --numstat --no-renames --format= -- apps/studio crates/editorial docs/arch/studio"
-asked gh "auth token --user joeldsouzax"
-asked gh "pr list -R labcast/labcast-server --state merged --search merged:>=2026-11-05 --limit 200 --json number,files,body"
-asked gh "issue list -R labcast/labcast-server --label needs-joel --state open --limit 500"
-asked gh "run list -R labcast/labcast-server --workflow checks.yml --branch main --status completed --limit 300"
+asked git "log origin/main --since=2026-11-05 00:00 --format=format:%B%x00 --name-only --no-renames -z -- crates examples tests"
+asked git "log origin/main --since=2026-11-05 00:00 --numstat --no-renames -z --format= -- crates examples tests"
+asked gh "auth token --user fixture-assignee"
+asked gh "pr list -R example/lane-fixtures --state merged --search merged:>=2026-11-05 --limit 200 --json number,files,body"
+asked gh "issue list -R example/lane-fixtures --label needs-joel --state open --limit 500"
+asked gh "run list -R example/lane-fixtures --workflow checks.yml --branch main --status completed --limit 300"
 
 name="tools that fail give no number"
-run_tools studio fail REPORT_FD=false
+run_tools runtime fail REPORT_FD=false
 expect "pull requests" n/a
 expect "override trailers and reuse notes" n/a
 expect "open cards that wait for Joel" n/a
 expect "Checks runs of main" n/a
 expect "changed lines" n/a
-expect "tests of the assembled application" n/a
-expect "tests in the execution shell" n/a
-expect "tests in pure domain crates" 0
+expect "tests in lane test suites" n/a
 
 name="an odd number of pull requests, lists that are cut off, an empty ranking"
 jq -c '[.[] | select(.number != 7)]' prs.json > five.json
-run studio REPORT_PRS="$work/five.json"
+run runtime REPORT_PRS="$work/five.json"
 expect "files for each pull request (median)" 2
-jq -cn '[range(200) | {number: ., body: "", files: [{path: "apps/studio/src/a.rs"}]}]' > many.json
+jq -cn '[range(200) | {number: ., body: "", files: [{path: "crates/bombay/src/a.rs"}]}]' > many.json
 jq -cn '[range(300) | {conclusion: "success", event: "schedule", createdAt: "2026-11-10T00:00:00Z"}]' > nights.json
-run studio REPORT_PRS="$work/many.json" REPORT_RUNS="$work/nights.json"
+run runtime REPORT_PRS="$work/many.json" REPORT_RUNS="$work/nights.json"
 expect "pull requests merged" "200 (at least)"
 expect "Checks runs of main that failed" "0 of 300 (at least)"
 # A full list that reaches back before the date is not cut off in the days of the report.
 jq -cn '[range(299) | {conclusion: "success", event: "schedule", createdAt: "2026-11-10T00:00:00Z"}] + [{conclusion: "success", event: "schedule", createdAt: "2026-10-01T00:00:00Z"}]' > older.json
-run studio REPORT_RUNS="$work/older.json"
+run runtime REPORT_RUNS="$work/older.json"
 expect "Checks runs of main that failed" "0 of 299"
 # Only tests and files that are no Rust code changed: the ranking says none.
-printf '%s\t%s\t%s\n' 5 0 apps/studio/tests/a.rs 9 0 apps/studio/Cargo.toml > plain.numstat
-run studio REPORT_NUMSTAT="$work/plain.numstat"
+printf '%s\t%s\t%s\0' 5 0 crates/bombay/tests/local.rs 9 0 examples/local-counter/Cargo.toml > plain.numstat
+run runtime REPORT_NUMSTAT="$work/plain.numstat"
 [ "$(sed -n '/^Code scopes/,$p' "$work/out" | tail -n +2)" = "  none" ] || fail "$name: an empty ranking does not say none"
+
+name="short paths still have an owner, and malformed PR input yields n/a"
+jq '.[0].files += [{"path":"crates/bombay/src/application"}, {"path":"crates/bombay/tests"}, {"path":"tests/layers"}]' prs.json > short.json
+run runtime REPORT_PRS="$work/short.json"
+expect "pull requests merged" 6
+expect "review rounds for each step (mean)" "2 (5 of 6 recorded)"
+for invalid in 'invalid JSON' '  ' '{}' '[] []'; do
+  printf '%s\n' "$invalid" > invalid.json
+  run runtime REPORT_PRS="$work/invalid.json"
+  expect "pull requests" n/a
+done
+printf '[]\n' > empty.json
+run runtime REPORT_PRS="$work/empty.json"
+expect "pull requests merged" 0
 
 name="the first day is today minus the days less one, with either date tool"
 mkdir "$work/datebin"
@@ -301,31 +322,51 @@ since_of() { # the date tool, then the arguments after the lane
   rm -f "$work/date.calls"
   env PATH="$work/datebin:$work/bin:$PATH" STUB_DIR="$work" STUB_DATE="$kind" REPORT_HISTORY="$work/history" \
     REPORT_PRS="$work/prs.json" REPORT_COMMITS="$work/commits" REPORT_NUMSTAT="$work/numstat" \
-    REPORT_RUNS="$work/runs.json" REPORT_OFFLINE=1 "$BASH" "$report" studio "$@" < /dev/null > "$work/out" 2>&1 || true
+    REPORT_RUNS="$work/runs.json" REPORT_OFFLINE=1 "$BASH" "$report" runtime "$@" < /dev/null > "$work/out" 2>&1 || true
   head -n 1 "$work/out"
 }
-[ "$(since_of gnu)" = "Lane studio since 2026-11-06" ] || fail "$name: the default days"
+[ "$(since_of gnu)" = "Lane runtime since 2026-11-06" ] || fail "$name: the default days"
 grep -qxF -- "-d -6 days +%Y-%m-%d" "$work/date.calls" || fail "$name: seven days are not today and six days before"
-[ "$(since_of gnu 3)" = "Lane studio since 2026-11-06" ] || fail "$name: three days"
+[ "$(since_of gnu 3)" = "Lane runtime since 2026-11-06" ] || fail "$name: three days"
 grep -qxF -- "-d -2 days +%Y-%m-%d" "$work/date.calls" || fail "$name: three days are not today and two days before"
-[ "$(since_of bsd)" = "Lane studio since 2026-11-07" ] || fail "$name: the BSD date tool"
+[ "$(since_of bsd)" = "Lane runtime since 2026-11-07" ] || fail "$name: the BSD date tool"
 grep -qxF -- "-v-6d +%Y-%m-%d" "$work/date.calls" || fail "$name: the BSD form was not asked"
 
-name="the Server lane counts its own pull request and its own code only"
-run server REPORT_HISTORY="$work/none"; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
+name="the Domain lane counts its own pull request and its own code only"
+run domain REPORT_HISTORY="$work/none"; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
 expect "pull requests merged" 1
+expect "files for each pull request (median)" 2
 expect "review rounds for each step (mean)" "n/a (0 of 1 recorded)"
 grep -q 'run history .* n/a' "$work/out" || fail "$name: a missing history is not shown as n/a"
-[ "$(ranked)" = "apps/server/migration:9 " ] || fail "$name: scope ranking: $(ranked)"
+[ "$(ranked)" = "crates/bombay/src/domain/wire:9 " ] || fail "$name: scope ranking: $(ranked)"
+run_tools domain answer
+expect "override trailers Lanes" 1
+asked git "log origin/main --since=2026-11-05 00:00 --format=format:%B%x00 --name-only --no-renames -z -- crates/bombay/src tests .cargo/domain-mutants-baseline.json"
+
+name="the Adapters lane owns the node module, adapter tests and the Axum example"
+run adapters; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
+expect "pull requests merged" 1
+expect "files for each pull request (median)" 4
+expect "pull requests that touch several scopes" 1
+[ "$(ranked)" = "crates/bombay/src/application/node:30 examples/axum:8 " ] || fail "$name: scope ranking: $(ranked)"
+if command -v fd > /dev/null; then
+  expect "tests in lane test suites" 1
+fi
+
+name="the Nix lane owns the Just recipes and tool crates"
+run nix; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
+expect "pull requests merged" 1
+expect "files for each pull request (median)" 2
+[ "$(ranked)" = "tools/mutants-gate:12 " ] || fail "$name: scope ranking: $(ranked)"
 
 name="wrong arguments"
-run nix; [ "$got" -eq 2 ] || fail "$name: an unknown lane returned $got"
+run other; [ "$got" -eq 2 ] || fail "$name: an unknown lane returned $got"
 got=0
-env PATH="$work/bin:$PATH" STUB_DIR="$work" REPORT_OFFLINE=1 "$BASH" "$report" studio many < /dev/null > "$work/out" 2>&1 || got=$?
+env PATH="$work/bin:$PATH" STUB_DIR="$work" REPORT_OFFLINE=1 "$BASH" "$report" runtime many < /dev/null > "$work/out" 2>&1 || got=$?
 [ "$got" -eq 2 ] || fail "$name: days that are no number returned $got"
 got=0
-env PATH="$work/bin:$PATH" STUB_DIR="$work" REPORT_OFFLINE=1 "$BASH" "$report" studio 0 < /dev/null > "$work/out" 2>&1 || got=$?
+env PATH="$work/bin:$PATH" STUB_DIR="$work" REPORT_OFFLINE=1 "$BASH" "$report" runtime 0 < /dev/null > "$work/out" 2>&1 || got=$?
 [ "$got" -eq 2 ] || fail "$name: zero days returned $got"
 [ ! -e "$work/unexpected.calls" ] || fail "$name: the report called a tool: $(cat "$work/unexpected.calls")"
 
-echo "report-test: 10 cases pass"
+echo "report-test: 13 cases pass"

@@ -59,11 +59,6 @@ and step, in the OpenTelemetry form.
 - The authorized change of `architecture/quality/authorized.tsv` is tied to
   its file and to the added paths, not to the variable that holds the OpenAPI
   document.
-- `architecture/backlog.jq`, `architecture/report.sh` and `architecture/run.sh`
-  hold the assignee as a literal, and `architecture/board.sh` holds the
-  project. They must read `architecture/project.env`, so that a second project
-  changes one file. Until then an override of `HARNESS_ASSIGNEE` makes the
-  graph query `ready` differ from the selection of the run.
 - `architecture/owner/tools.sh`: a tool that starts a background job in its own
   process group survives the time limit of the check.
 - `architecture/graph/build.sh`: a crash between the making of the lock folder

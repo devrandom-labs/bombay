@@ -29,16 +29,19 @@ local-gate:
 gate:
     bash architecture/gate.sh
 
-# Automatic run board helpers (.agents/project.md).
-items := "GH_TOKEN=$(gh auth token --user joeldsouzax) bash architecture/board.sh"
-
 # Print the next ready card of a lane: runtime, domain, adapters, or nix.
-next lane skip="":
-    @{{items}} | jq -r --arg lane {{lane}} --arg mode next --arg skip "{{skip}}" -f architecture/backlog.jq
+next lane skip="": (_cards lane "next" skip)
 
 # Show the ready cards of a lane and external blockers.
-backlog lane:
-    @{{items}} | jq -r --arg lane {{lane}} --arg mode status --arg skip "" -f architecture/backlog.jq
+backlog lane: (_cards lane "status" "")
+
+_cards lane mode skip:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source architecture/project.env
+    GH_TOKEN=${GH_TOKEN:-$(gh auth token --user "$HARNESS_ASSIGNEE")}
+    export GH_TOKEN
+    bash architecture/board.sh | jq -r --arg lane {{quote(lane)}} --arg mode {{quote(mode)}} --arg skip {{quote(skip)}} --arg assignee "$HARNESS_ASSIGNEE" -f architecture/backlog.jq
 
 # Show how a lane flowed over the last N days.
 report lane days="7":

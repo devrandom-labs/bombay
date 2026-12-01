@@ -1,6 +1,6 @@
 # Card selection for the automatic run (.agents/project.md, Automatic run).
 # Input: `bash architecture/board.sh`.
-# Arguments: lane (runtime | domain | adapters | nix), mode (next | status | joel | state | dependents | measure) and skip.
+# Arguments: lane, mode, skip and assignee (HARNESS_ASSIGNEE).
 
 def streams: {
   runtime: ["Runtime", "Shared"],
@@ -14,7 +14,7 @@ def streams: {
   studio: ["Studio"]
 };
 def phases: ["Phase 1", "Phase 2", "Phase 3"];
-def target_assignee: ($ARGS.named.assignee // "joeldsouzax");
+def target_assignee: ($ARGS.named.assignee // error("backlog: pass --arg assignee"));
 def done:
   if .status == "Merged" then "merged"
   elif (.labels // []) | index("linux-owed") then "linux-owed"

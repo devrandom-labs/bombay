@@ -70,7 +70,7 @@ awk '/<urn:harness:v0:sequence>/' "$work/board" | diff -u - 3<<'EXPECTED' /dev/f
 EXPECTED
 diff -u <(printf 'graph: card #31 has a nonnumeric Sequence\n') "$work/warning"
 
-jq -r --arg project fixture -f "$graph/changes.jq" <<'INPUT' | diff -u /dev/fd/3 - 3<<'EXPECTED'
+jq -r -L "$graph" --arg project fixture -f "$graph/changes.jq" <<'INPUT' | diff -u /dev/fd/3 - 3<<'EXPECTED'
 [
   {"number":15,"title":"A \"change\" with \\","mergedAt":"2026-11-20T09:00:00Z",
    "headRefName":"feat/card-007_work.12-done","mergeCommit":{"oid":"0123456789abcdef"},
@@ -159,7 +159,7 @@ shared apps/server/legacy.rs
 shared apps/studio/legacy.rs
 PATHS
 jq -Rn '[inputs | split(" ") | {path: .[1]}] | [{number: 1, files: ., mergedAt: "2026-11-20T09:00:00Z"}]' "$work/lanes" |
-  jq -r --arg project fixture -f "$graph/changes.jq" |
+  jq -r -L "$graph" --arg project fixture -f "$graph/changes.jq" |
   awk '/ <urn:harness:v0:lane> / { print $1, $3 }' |
   diff -u <(jq -Rr 'split(" ") | "<urn:harness:fixture:file:\(.[1] | @uri)> \(.[0] | tojson)"' "$work/lanes") -
 

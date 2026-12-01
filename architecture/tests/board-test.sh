@@ -20,6 +20,7 @@ exit "$BOARD_CODE"
 STUB
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH" BOARD_PAGES="$fixtures/pages.json" BOARD_CODE=0
+export HARNESS_PROJECT_OWNER=labcast HARNESS_PROJECT_NUMBER=2
 
 bash "$board" > "$work/out" 2> "$work/error" || fail 'two pages: reader failed'
 jq -S . "$work/out" > "$work/actual"
