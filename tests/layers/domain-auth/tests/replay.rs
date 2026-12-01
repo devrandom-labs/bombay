@@ -1,4 +1,10 @@
-use bombay_domain_auth::{PayloadMatch, compare_protected_bytes};
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+
+use bombay_domain_auth::{
+    CallerSession, PayloadMatch, PrincipalAid, ReplayRefusal, ReplayWindow, RequestSequence,
+    RuntimeSessionId, compare_protected_bytes,
+};
 use proptest::prelude::*;
 use proptest::sample::Index;
 
@@ -56,6 +62,109 @@ proptest! {
         for shortened in [prefix, suffix] {
             prop_assert_eq!(compare_protected_bytes(&original, shortened), PayloadMatch::ConflictingBytes);
             prop_assert_eq!(compare_protected_bytes(shortened, &original), PayloadMatch::ConflictingBytes);
+        }
+    }
+}
+
+fn caller(principal: &str, runtime: &str) -> CallerSession {
+    CallerSession {
+        principal: PrincipalAid::try_from(Box::from(principal)).expect("valid caller identity"),
+        runtime: RuntimeSessionId::try_from(Box::from(runtime)).expect("valid caller identity"),
+    }
+}
+
+#[test]
+fn a_session_stays_tracked_when_capacity_is_exhausted() {
+    let mut window = ReplayWindow::new(NonZeroUsize::new(3).unwrap());
+    let first = caller("caller", "old-runtime");
+    let second = caller("caller", "new-runtime");
+    let third = caller("other-caller", "old-runtime");
+    let fourth = caller("other-caller", "new-runtime");
+    let mut sequence = RequestSequence::default();
+    let zero = sequence.issue();
+    let one = sequence.issue();
+    assert_eq!(zero, Ok(0));
+    assert_eq!(one, Ok(1));
+
+    let exhausted = window.reserve(&fourth, u64::MAX);
+    assert_eq!(exhausted, Err(ReplayRefusal::Exhausted));
+    for session in [&first, &second, &third] {
+        assert_eq!(window.inspect(session, 0), Ok(()));
+        assert_eq!(window.inspect(session, 0), Ok(()));
+        let first = window.reserve(session, 0);
+        assert_eq!(first, Ok(()));
+    }
+    assert_eq!(
+        window.inspect(&fourth, 0),
+        Err(ReplayRefusal::SessionCapacity)
+    );
+    let full = window.reserve(&fourth, 0);
+    assert_eq!(full, Err(ReplayRefusal::SessionCapacity));
+    for session in [&first, &second, &third] {
+        let duplicate = window.reserve(session, 0);
+        let next = window.reserve(session, 1);
+        assert_eq!(duplicate, Err(ReplayRefusal::Replayed));
+        assert_eq!(next, Ok(()));
+    }
+}
+
+#[test]
+fn the_window_keeps_63_older_positions_and_handles_large_jumps() {
+    let mut window = ReplayWindow::new(NonZeroUsize::MIN);
+    let session = caller("caller", "runtime");
+    let original = window.reserve(&session, 2);
+    let high = window.reserve(&session, 65);
+    let duplicate = window.reserve(&session, 2);
+    let too_old = window.reserve(&session, 1);
+    let reordered = window.reserve(&session, 3);
+    let duplicate_reordered = window.reserve(&session, 3);
+    let boundary_jump = window.reserve(&session, 129);
+    let jump = window.reserve(&session, u64::MAX - 1);
+    assert_eq!(original, Ok(()));
+    assert_eq!(high, Ok(()));
+    assert_eq!(duplicate, Err(ReplayRefusal::Replayed));
+    assert_eq!(too_old, Err(ReplayRefusal::TooOld));
+    assert_eq!(reordered, Ok(()));
+    assert_eq!(duplicate_reordered, Err(ReplayRefusal::Replayed));
+    assert_eq!(boundary_jump, Ok(()));
+    assert_eq!(jump, Ok(()));
+    assert_eq!(window.inspect(&session, 129), Err(ReplayRefusal::TooOld));
+    assert_eq!(
+        window.inspect(&session, u64::MAX - 1),
+        Err(ReplayRefusal::Replayed)
+    );
+    assert_eq!(
+        window.inspect(&session, u64::MAX),
+        Err(ReplayRefusal::Exhausted)
+    );
+}
+
+proptest! {
+    #[test]
+    fn replay_admission_matches_a_reference_set(
+        observations in prop::collection::vec(
+            (0..3_usize, prop_oneof![0..130_u64, u64::MAX - 130..=u64::MAX]), 1..100,
+        ),
+    ) {
+        let callers = [caller("caller", "first"), caller("caller", "second"), caller("other", "first")];
+        let mut reference = callers.each_ref().map(|_| BTreeSet::new());
+        let mut window = ReplayWindow::new(NonZeroUsize::new(callers.len()).unwrap());
+        for (index, sequence) in observations {
+            let seen = &mut reference[index];
+            let oldest = seen.last().copied().unwrap_or(0_u64).saturating_sub(63);
+            let expected = if sequence == u64::MAX {
+                Err(ReplayRefusal::Exhausted)
+            } else if sequence < oldest {
+                Err(ReplayRefusal::TooOld)
+            } else if seen.contains(&sequence) {
+                Err(ReplayRefusal::Replayed)
+            } else {
+                seen.insert(sequence);
+                Ok(())
+            };
+            prop_assert_eq!(window.inspect(&callers[index], sequence), expected);
+            let reserved = window.reserve(&callers[index], sequence);
+            prop_assert_eq!(reserved, expected);
         }
     }
 }

@@ -1,0 +1,111 @@
+mod cache;
+mod grants;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
+
+use bombay_domain_auth::{
+    ActorHost, ActorName, AuthorityTime, CallerSession, DelegationDepth, DelegationGrant,
+    DelegationLimits, DelegationRoot, DeploymentId, GrantId, GrantParent, IssuerAuthority, NodeAid,
+    Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
+    RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+};
+
+const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("valid fixture value");
+
+fn request() -> RequestBinding {
+    RequestBinding {
+        caller: CallerSession {
+            principal: PrincipalAid::try_from(Box::from("caller")).expect("valid fixture value"),
+            runtime: RuntimeSessionId::try_from(Box::from("sender-runtime"))
+                .expect("valid fixture value"),
+        },
+        deployment: DeploymentId::try_from(Box::from("deployment")).expect("valid fixture value"),
+        scope: RequestScope {
+            tenant: TenantId::try_from(Box::from("tenant")).expect("valid fixture value"),
+            actor: ScopedActorId {
+                controller: PrincipalAid::try_from(Box::from("controller"))
+                    .expect("valid fixture value"),
+                name: ActorName::try_from(Box::from("counter")).expect("valid fixture value"),
+            },
+            protocol: ProtocolName::try_from(Box::from("counter-v1")).expect("valid fixture value"),
+            operation: Operation {
+                name: OperationName::try_from(Box::from("Read")).expect("valid fixture value"),
+                permission: OperationPermission::Send,
+            },
+        },
+        target: ActorHost {
+            node: NodeAid::try_from(Box::from("host")).expect("valid fixture value"),
+            runtime: RuntimeSessionId::try_from(Box::from("host-runtime"))
+                .expect("valid fixture value"),
+            generation: 82,
+        },
+        sequence: 13,
+        grant_issuer: PrincipalAid::try_from(Box::from("broker")).expect("valid fixture value"),
+        authority_revision: 7,
+    }
+}
+
+fn grants(request: &RequestBinding) -> Vec<DelegationGrant> {
+    let parent = GrantId::try_from(Box::from("parent")).expect("valid fixture value");
+    let mut increment = request.scope.clone();
+    increment.operation.name =
+        OperationName::try_from(Box::from("Increment")).expect("valid fixture value");
+    vec![
+        DelegationGrant {
+            id: parent.clone(),
+            deployment: request.deployment.clone(),
+            parent: GrantParent::Root,
+            issuer: request.scope.actor.controller.clone(),
+            subject: request.grant_issuer.clone(),
+            issuer_revision: 3,
+            expires_at: AuthorityTime(30),
+            scopes: BTreeSet::from([request.scope.clone(), increment]),
+        },
+        DelegationGrant {
+            id: GrantId::try_from(Box::from("leaf")).expect("valid fixture value"),
+            deployment: request.deployment.clone(),
+            parent: GrantParent::Delegated(parent),
+            issuer: request.grant_issuer.clone(),
+            subject: request.caller.principal.clone(),
+            issuer_revision: request.authority_revision,
+            expires_at: AuthorityTime(25),
+            scopes: BTreeSet::from([request.scope.clone()]),
+        },
+    ]
+}
+
+fn limits() -> DelegationLimits {
+    DelegationLimits {
+        depth: TWO,
+        scopes_per_grant: TWO,
+    }
+}
+
+fn root(request: &RequestBinding) -> DelegationRoot {
+    let mut increment = request.scope.clone();
+    increment.operation.name =
+        OperationName::try_from(Box::from("Increment")).expect("valid fixture value");
+    DelegationRoot {
+        deployment: request.deployment.clone(),
+        issuer: request.scope.actor.controller.clone(),
+        expires_at: AuthorityTime(30),
+        depth: DelegationDepth::Exactly(TWO),
+        scopes: BTreeSet::from([request.scope.clone(), increment]),
+    }
+}
+
+fn issuers(request: &RequestBinding) -> BTreeMap<PrincipalAid, IssuerAuthority> {
+    BTreeMap::from([
+        (
+            request.scope.actor.controller.clone(),
+            IssuerAuthority::Active { revision: 3 },
+        ),
+        (
+            request.grant_issuer.clone(),
+            IssuerAuthority::Active {
+                revision: request.authority_revision,
+            },
+        ),
+    ])
+}
