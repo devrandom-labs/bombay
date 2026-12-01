@@ -187,6 +187,51 @@ mod test_support {
 fn test_helper() {}
 mod checked { fn f() { status == "outside-test-module"; } }
 RUST
+cat > "$peer/dto.rs" <<'RUST'
+#![allow(clippy::type_complexity)]
+struct Packed {
+    pair: (u8, u16),
+    wire: RefCell<Option<(Box<[u8]>, Box<[u8]>)>>,
+    reply: Box<dyn Fn(u8) -> (u16, u32)>,
+    unit: (),
+    callback: Box<dyn Fn(u8, u16) -> u32>,
+    pointer: fn(u8, u16) -> u32,
+    single: (u8,),
+    grouped: (u8),
+    marker: std::marker:: /* comment */ PhantomData<(u8, u16)>,
+}
+pub fn split() -> Result<(u8, u16), Error> { todo!() }
+fn private_pair() -> (u8, u16) { todo!() }
+fn private_triple() -> Option<(u8, u16, u32)> { todo!() }
+trait Source { fn pair() -> (u8, u16); }
+impl Source for Packed { fn pair() -> (u8, u16) { todo!() } }
+#[expect(clippy::type_complexity, reason = "legacy")]
+#[allow(dead_code, clippy :: too_many_arguments)]
+fn wide(inputs: (u8, u8, u8)) -> u8 { inputs.2 + inputs.1 + inputs.0 }
+#[deny(clippy::type_complexity)]
+#[allow(type_complexity)]
+/* ast-grep-ignore: dto-tuple-index */ fn kept(frame: Frame) -> u8 { frame.header.12 }
+#[cfg(test)]
+mod tests { struct Hidden { pair: (u8, u16) } fn f(t: (u8, u8, u8)) -> u8 { t.2 } }
+struct Envelope(u8, Option<(u8, u16)>);
+struct Flat(u8, u16);
+enum Event { Batch(u8, (u8, u16)), Split(u8, u16), Call(fn((u8, u16)) -> u8) }
+fn factory() -> impl Fn((u8, u16, u32)) { |_| {} }
+mod framing { #![r#allow /* c1 */ (r#clippy /* c2 */ :: /* c3 */ r#too_many_arguments)] }
+#[doc = stringify!(allow(clippy::type_complexity))]
+#[cfg_attr(test, doc = stringify!(expect(clippy::too_many_arguments)))]
+pub fn word() -> [u8; size_of::<(u16, u16)>()] { [0; 4] }
+struct Word([u8; size_of::<(u16, u16)>()], Fixed<{ size_of::<(u16, u16)>() }>);
+fn literal_ignore() { status == "ast-grep-ignore"; }
+fn outer() {
+    struct Local((u8, u8));
+    fn nested_triple() -> (u8, u8, u8) { (1, 2, 3) }
+}
+struct Path(#[allow(clippy::type_complexity)] pub std::time::Duration);
+struct OuterLen { bytes: [u8; { struct Length((u8, u16)); 4 }] }
+pub fn outer_arr() -> [u8; { fn len_triple() -> (u8, u8, u8) { (1, 2, 3) }; 4 }] { [0; 4] }
+RUST
+printf 'const NUL: &str = "a\0b";\n// ast-grep-ignore: dto-tuple-index\nfn nul_third(t: (u8, u8, u8)) -> u8 { t.2 }\n// note\0 /*\nstruct CommentNul { nul_pair: (u8, u16) }\nconst MARKER: &str = "ast-grep-ignore */";\n' > "$peer/nul.rs"
 echo 'fn f(short: u32) { status == "test-file"; } // constraint_trigger' > "$peer/test.rs"
 echo 'fn f(short: u32) { status == "tests-file"; } // constraint_trigger' > "$peer/tests.rs"
 
@@ -288,6 +333,27 @@ condition	Column::Rank.lte(1)	3	crates/peer/src/conditions.rs:8 crates/peer/src/
 condition	Column::Rank.ne(1)	3	crates/peer/src/conditions.rs:2 crates/peer/src/conditions.rs:2 crates/peer/src/conditions.rs:2
 condition	Column::State.eq("live")	3	crates/design-fixture/src/a.rs:16 crates/design-fixture/src/b.rs:8 crates/peer/src/c.rs:3
 condition	things.len() > 64	3	crates/design-fixture/src/a.rs:17 crates/design-fixture/src/b.rs:9 crates/peer/src/c.rs:4
+hidden-dto	field Batch: (u8, u16)	1	crates/peer/src/dto.rs:28
+hidden-dto	field Envelope: (u8, u16)	1	crates/peer/src/dto.rs:26
+hidden-dto	field Length: (u8, u16)	1	crates/peer/src/dto.rs:41
+hidden-dto	field Local: (u8, u8)	1	crates/peer/src/dto.rs:37
+hidden-dto	field nul_pair: (u8, u16)	1	crates/peer/src/nul.rs:5
+hidden-dto	field pair: (u8, u16)	1	crates/peer/src/dto.rs:3
+hidden-dto	field reply: (u16, u32)	1	crates/peer/src/dto.rs:5
+hidden-dto	field wire: (Box<[u8]>, Box<[u8]>)	1	crates/peer/src/dto.rs:4
+hidden-dto	return len_triple -> (u8, u8, u8)	1	crates/peer/src/dto.rs:42
+hidden-dto	return nested_triple -> (u8, u8, u8)	1	crates/peer/src/dto.rs:38
+hidden-dto	return pair -> (u8, u16)	1	crates/peer/src/dto.rs:16
+hidden-dto	return private_triple -> (u8, u16, u32)	1	crates/peer/src/dto.rs:15
+hidden-dto	return split -> (u8, u16)	1	crates/peer/src/dto.rs:13
+hidden-dto	suppressed clippy::too_many_arguments in framing	1	crates/peer/src/dto.rs:30
+hidden-dto	suppressed clippy::too_many_arguments on wide	1	crates/peer/src/dto.rs:19
+hidden-dto	suppressed clippy::type_complexity in dto	1	crates/peer/src/dto.rs:1
+hidden-dto	suppressed clippy::type_complexity on Path	1	crates/peer/src/dto.rs:40
+hidden-dto	suppressed clippy::type_complexity on wide	1	crates/peer/src/dto.rs:18
+hidden-dto	tuple-index .12 in kept	1	crates/peer/src/dto.rs:23
+hidden-dto	tuple-index .2 in nul_third	1	crates/peer/src/nul.rs:3
+hidden-dto	tuple-index .2 in wide	1	crates/peer/src/dto.rs:20
 mirror-enum	Cold|Hot	2	crates/design-fixture/src/a.rs:11 First crates/design-fixture/src/b.rs:4 Second
 primitive	port: u16	13	crates/peer/src/c.rs:18 crates/peer/src/c.rs:19 crates/peer/src/c.rs:20 crates/peer/src/c.rs:21 crates/peer/src/c.rs:22 crates/peer/src/c.rs:23 crates/peer/src/c.rs:24 crates/peer/src/c.rs:25 crates/peer/src/c.rs:26 crates/peer/src/c.rs:27 crates/peer/src/c.rs:28 crates/peer/src/c.rs:29 +1
 primitive	id: u64	5	crates/design-fixture/src/a.rs:2 crates/design-fixture/src/a.rs:15 crates/design-fixture/src/b.rs:7 crates/peer/src/c.rs:1 crates/peer/src/c.rs:2
@@ -304,6 +370,7 @@ state-literal	"blocked"	2	crates/design-fixture/src/a.rs:29 crates/design-fixtur
 state-literal	"after-test-module"	1	crates/peer/src/conditions.rs:49
 state-literal	"arm"	1	crates/peer/src/conditions.rs:30
 state-literal	"as-str"	1	crates/peer/src/conditions.rs:25
+state-literal	"ast-grep-ignore"	1	crates/peer/src/dto.rs:35
 state-literal	"dereferenced"	1	crates/peer/src/conditions.rs:26
 state-literal	"eq-method"	1	crates/peer/src/conditions.rs:17
 state-literal	"eq-op"	1	crates/peer/src/conditions.rs:11
@@ -357,4 +424,9 @@ fi
 printf 'sql-rule\tlast_trigger\t0\ttools/large/rules.sql:72001\n# history\n' > "$work/expected"
 timeout 15 bash "$facts" tools/large > "$work/out"
 diff -u "$work/expected" "$work/out"
-echo 'design-facts-test: exact report, repeatability, absent scope, header and large SQL pass'
+
+printf '"a\0b" // ast-grep-ignore\n// note\0 /*\nconst MARKER: &str = "ast-grep-ignore */";\n' > "$work/nul-in.rs"
+printf '"a\0b" // ast-grep-review\n// note\0 /*\nconst MARKER: &str = "ast-grep-ignore */";\n' > "$work/nul-expected.rs"
+bash "$(dirname "$facts")/deignore.sh" "$work/nul-in.rs" > "$work/nul-out.rs"
+cmp "$work/nul-expected.rs" "$work/nul-out.rs"
+echo 'design-facts-test: exact report with hidden DTOs, repeatability, absent scope, header and large SQL pass'
