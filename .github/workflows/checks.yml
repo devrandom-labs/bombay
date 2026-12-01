@@ -308,7 +308,7 @@ jobs:
             crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions \
             .github/workflows/checks.yml > "$evidence/inputs.sha256"
           campaign=(cargo test --locked "${profile_args[@]}" -p bombay-rs
-            --all-features --lib remote::export::query::schedule
+            --all-features --lib export::query::schedule::
             -- --nocapture --test-threads=1)
           printf '%q ' "${campaign[@]}" > "$evidence/command.txt"
           printf '\n' >> "$evidence/command.txt"
