@@ -29,4 +29,5 @@ suites=(
   owner-registry
   host-series
   diagnostics
+  trybuild-group
 )

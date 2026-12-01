@@ -9,6 +9,9 @@ fixture_copy architecture/owner/agy-settings.json
 mkdir -p "$checkout/.agents/agents"
 fixture_copy .agents/agents/harness-owner.md
 fixture_copy .agents/hooks.json
+fixture_copy architecture/owner/settings.json
+mkdir -p "$checkout/.claude/agents"
+fixture_copy .claude/agents/harness-owner.md
 session=$checkout/architecture/owner/session.sh
 cleanup() {
   local code=$? file pid
@@ -40,6 +43,7 @@ STUB
 cat >> "$BASH_ENV" <<'ENV'
 command() {
   if [ "$*" = '-v agy' ] && [ "${FIXTURE_NO_AGY:-0}" = 1 ]; then return 1; fi
+  if [ "$*" = '-v claude' ] && [ "${FIXTURE_NO_CLAUDE:-0}" = 1 ]; then return 1; fi
   case "$*" in '-v timeout'|'-v gtimeout'|'-v flock') return 1 ;; esac
   builtin command "$@"
 }
@@ -126,6 +130,28 @@ case "${CLAUDE_TEST_MODE:-agy}" in
     ;;
   *) exit 2 ;;
 esac
+STUB
+# The Claude runner: the agy stub above already models every outcome of the
+# runner-independent session code, so this one records its call.
+fixture_stub claude <<'STUB'
+set -eu
+if [ "$#" = 0 ]; then
+  printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
+  printf '%s\n' "$0" > "$FIXTURE/plain-command"
+  exec 6<> "$FIXTURE/hold"
+  printf '%s\n' "$$" > "$FIXTURE/plain-ready"
+  read -r unused <&6
+  exit
+fi
+input=EOF
+if IFS= read -r value; then input=$value; fi
+{
+  printf 'cwd=<%s> stdin=<%s>\n' "$PWD" "$input"
+  printf 'arg=<%s>\n' "$@"
+} > "$FIXTURE/claude-cli-args"
+printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/claude-cli-env"
+cat "$FIXTURE_STATE/owner.lock/kind" >> "$FIXTURE/claude-lock-kinds"
+echo 'Claude check output'
 STUB
 fixture_commit
 git -C "$checkout" worktree add -q --detach "$worktrees/another" HEAD
@@ -447,10 +473,22 @@ expected_env=$(printf '%s\n' 1 "$checkout")
 default_agy=(--model gemini-4-carbon-high --settings "$agy_settings")
 check_prompt=(-p 'Run one harness check and stop.')
 unset CLAUDE_TEST_MODE HARNESS_OWNER_SESSION CLAUDE_PROJECT_DIR
+# An empty runner falls back to the project default, agy.
 HARNESS_OWNER_CLI='' invoke 0 "$BASH" "$session" talk <<< 'terminal input'
 expect 'Antigravity check output' "$actual"
 expect "$(agy_args 'terminal input' "${default_agy[@]}" --dangerously-skip-permissions)" "$(cat "$fixture/agy-args")"
 expect "$expected_env" "$(cat "$fixture/agy-env")"
+[ ! -e "$fixture/claude-cli-args" ]
+
+# Without a project runner, the session supplies the same default.
+sed '/^HARNESS_OWNER_CLI=/d' "$checkout/architecture/project.env" > "$fixture/project.env"
+mv "$fixture/project.env" "$checkout/architecture/project.env"
+rm "$fixture/agy-args"
+(unset HARNESS_OWNER_CLI; invoke 0 "$BASH" "$session" talk </dev/null
+ expect 'Antigravity check output' "$actual")
+expect "$(agy_args EOF "${default_agy[@]}" --dangerously-skip-permissions)" "$(cat "$fixture/agy-args")"
+[ ! -e "$fixture/claude-cli-args" ]
+fixture_copy architecture/project.env
 
 # Without a project model, the session supplies the same default.
 sed '/^HARNESS_OWNER_MODEL=/d' "$checkout/architecture/project.env" > "$fixture/project.env"
@@ -509,19 +547,50 @@ expect_history failed "$actual"
 expect "$saved_args" "$(cat "$fixture/agy-args")"
 expect "$saved_logs" "$(printf '%s\n' "$state"/owner-checks/*.log)"
 
+# HARNESS_OWNER_CLI=claude starts the Claude agent with the guard settings.
+settings=$checkout/architecture/owner/settings.json
+claude_talk_args() {
+  local input=$1
+  shift
+  printf 'cwd=<%s> stdin=<%s>\n' "$checkout" "$input"
+  printf 'arg=<%s>\n' --agent harness-owner --settings "$settings" "$@"
+}
+claude_check_args() {
+  printf 'cwd=<%s> stdin=<EOF>\n' "$checkout"
+  printf 'arg=<%s>\n' -p --agent harness-owner --settings "$settings" \
+    --permission-mode "$1" 'Run one harness check and stop.'
+}
+saved_agy=$(cat "$fixture/agy-args")
+HARNESS_OWNER_CLI=claude HARNESS_OWNER_SESSION=0 CLAUDE_PROJECT_DIR=$fixture \
+  invoke 0 "$BASH" "$session" talk --model 'fixture model' 'hello world' <<< 'terminal input'
+expect 'Claude check output' "$actual"
+expect "$(claude_talk_args 'terminal input' --model 'fixture model' 'hello world')" "$(cat "$fixture/claude-cli-args")"
+expect "$expected_env" "$(cat "$fixture/claude-cli-env")"
+expect talk "$(tail -n 1 "$fixture/claude-lock-kinds")"
+[ ! -e "$state/owner.lock" ]
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check <<< 'must not reach Claude'
+expect '' "$actual"
+expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
+expect check "$(tail -n 1 "$fixture/claude-lock-kinds")"
+expect_history ok 'Claude check output'
+HARNESS_OWNER_CLI=claude OWNER_PERMISSION_MODE=plan invoke 0 "$BASH" "$session" check
+expect "$(claude_check_args plan)" "$(cat "$fixture/claude-cli-args")"
+expect_history ok 'Claude check output'
+expect "$saved_agy" "$(cat "$fixture/agy-args")"
+
 for action in talk check; do
-  for rejected in unknown claude; do
-    HARNESS_OWNER_CLI=$rejected invoke 2 "$BASH" "$session" "$action" </dev/null
-    expect 'owner: HARNESS_OWNER_CLI must be agy' "$actual"
-  done
+  HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" "$action" </dev/null
+  expect 'owner: HARNESS_OWNER_CLI must be agy or claude' "$actual"
   HARNESS_OWNER_CLI=agy FIXTURE_NO_AGY=1 invoke 127 "$BASH" "$session" "$action" </dev/null
   expect 'owner: agy is not on PATH' "$actual"
   [ ! -e "$state/owner.lock" ]
+  HARNESS_OWNER_CLI=claude FIXTURE_NO_CLAUDE=1 invoke 127 "$BASH" "$session" "$action" </dev/null
+  expect 'owner: claude is not on PATH' "$actual"
+  [ ! -e "$state/owner.lock" ]
 done
-for rejected in unknown claude; do
-  HARNESS_OWNER_CLI=$rejected invoke 2 "$BASH" "$session" loop start
-  expect 'owner: HARNESS_OWNER_CLI must be agy' "$actual"
-done
+HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" loop start
+expect 'owner: HARNESS_OWNER_CLI must be agy or claude' "$actual"
+[ ! -e "$state/owner-loop.pid" ]
 HARNESS_OWNER_CLI=agy HARNESS_OWNER_MODEL=$' \t' invoke 2 "$BASH" "$session" check
 expect 'owner: HARNESS_OWNER_MODEL must be non-empty' "$actual"
 expect_history failed "$actual"
@@ -562,16 +631,65 @@ expect_history failed "$missing_files"
 expect "$saved_args" "$(cat "$fixture/agy-args")"
 mv "$fixture/removed" "$checkout/.agents/hooks.json"
 
-(cd "$checkout" && exec agy) </dev/null &
-plain=$!
-echo "$plain" > "$fixture/plain.parent"
-await test -s "$fixture/plain-ready"
+saved_args=$(cat "$fixture/claude-cli-args")
+claude_refused() {
+  HARNESS_OWNER_CLI=claude invoke 1 "$BASH" "$session" talk </dev/null
+  expect "$1" "$actual"
+  HARNESS_OWNER_CLI=claude invoke 1 "$BASH" "$session" check
+  expect "$1" "$actual"
+  expect_history failed "$1"
+  expect "$saved_args" "$(cat "$fixture/claude-cli-args")"
+}
+for file in .claude/agents/harness-owner.md architecture/owner/settings.json; do
+  mv "$checkout/$file" "$fixture/removed"
+  claude_refused "$missing_files"
+  mv "$fixture/removed" "$checkout/$file"
+done
+mv "$settings" "$fixture/removed"
+echo '{}' > "$settings"
+claude_refused "$missing_files"
+mv "$fixture/removed" "$settings"
+# An agent written with Antigravity tool names starts Claude without Read or Bash.
+agent=$checkout/.claude/agents/harness-owner.md
+for tool in run_command read_file; do
+  cp "$agent" "$fixture/agent.md"
+  awk -v tool="$tool" 'NR == 1 { print; printf "tools:\n  - %s\n", tool; next } { print }' \
+    "$fixture/agent.md" > "$agent"
+  claude_refused 'owner: .claude/agents/harness-owner.md names Antigravity tools (run_command, read_file)'
+  mv "$fixture/agent.md" "$agent"
+done
+# The same names in the prose body are not a tool list.
+cp "$agent" "$fixture/agent.md"
+printf 'Never call run_command or read_file.\n' >> "$agent"
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check
+expect_history ok 'Claude check output'
+mv "$fixture/agent.md" "$agent"
+
+# Each runner needs only its own files.
+mv "$checkout/.agents/hooks.json" "$fixture/removed"
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" check
+expect_history ok 'Claude check output'
+mv "$fixture/removed" "$checkout/.agents/hooks.json"
+mv "$settings" "$fixture/removed"
 HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" check
 expect_history ok 'Antigravity check output'
-fixture_alive "$plain"
-printf 'close\n' > "$fixture/hold"
-wait "$plain"
-rm "$fixture/plain.parent" "$fixture/plain-ready"
+mv "$fixture/removed" "$settings"
+
+for runner in agy claude; do
+  (cd "$checkout" && exec "$runner") </dev/null &
+  plain=$!
+  echo "$plain" > "$fixture/plain.parent"
+  await test -s "$fixture/plain-ready"
+  HARNESS_OWNER_CLI=$runner invoke 0 "$BASH" "$session" check
+  case "$runner" in
+    agy) expect_history ok 'Antigravity check output' ;;
+    claude) expect_history ok 'Claude check output' ;;
+  esac
+  fixture_alive "$plain"
+  printf 'close\n' > "$fixture/hold"
+  wait "$plain"
+  rm "$fixture/plain.parent" "$fixture/plain-ready"
+done
 
 start_count=$(awk 'END { print NR }' "$state/owner.history")
 HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" loop start
@@ -583,4 +701,14 @@ expect "$(agy_args EOF "${default_agy[@]}" --dangerously-skip-permissions "${che
   "$(cat "$fixture/agy-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"
-echo 'owner-session-test: Antigravity talk, check, concurrent plain sessions and loop pass'
+
+start_count=$(awk 'END { print NR }' "$state/owner.history")
+HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" loop start
+loop=$(cat "$state/owner-loop.pid")
+await history_count "$((start_count + 1))"
+await test ! -e "$state/owner.lock"
+expect_history ok 'Claude check output'
+expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
+expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
+await fixture_dead "$loop"
+echo 'owner-session-test: Antigravity (default) and Claude talk, check, concurrent plain sessions and loop pass'
