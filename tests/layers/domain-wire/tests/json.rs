@@ -1,5 +1,6 @@
 use bombay_domain_wire::json::{Error, Limits, check};
 use proptest::prelude::*;
+use std::error::Error as _;
 use std::num::NonZeroUsize;
 
 const LIMITS: Limits = Limits {
@@ -30,6 +31,56 @@ fn only_top_level_bombay_keys_require_object_values() {
     }
     let result = check(b"[]", b"", &LIMITS);
     assert!(matches!(result, Err(Error::OuterObject)), "{result:?}");
+}
+
+#[test]
+fn syntax_refusal_preserves_the_parser_diagnostic() {
+    let refusal = check(b"{]", b"", &LIMITS).expect_err("malformed JSON must be refused");
+    let Error::Syntax(ref cause) = refusal else {
+        panic!("expected a syntax refusal, got {refusal:?}");
+    };
+    let source = refusal.source().expect("syntax error retains its cause");
+    assert_eq!(source.to_string(), cause.to_string());
+    assert_eq!(
+        refusal.to_string(),
+        format!("JSON syntax was refused: {cause}")
+    );
+}
+
+#[test]
+fn parser_state_limit_counts_the_pending_parent_and_child() {
+    let protected = br#"{"payload":{}}"#;
+    let exact = Limits {
+        parser_states: NonZeroUsize::new(2).unwrap(),
+        ..LIMITS
+    };
+    let smaller = Limits {
+        parser_states: NonZeroUsize::MIN,
+        ..exact
+    };
+    check(protected, b"", &exact).expect("two parser states are sufficient");
+    let refusal = check(protected, b"", &smaller);
+    assert!(matches!(refusal, Err(Error::Syntax(_))), "{refusal:?}");
+}
+
+#[test]
+fn decoded_token_limit_includes_keys_strings_and_numbers() {
+    let limits = Limits {
+        token_bytes: NonZeroUsize::new(2).unwrap(),
+        ..LIMITS
+    };
+    for (exact, longer) in [
+        (br#"{"ab":0}"#.as_slice(), br#"{"abc":0}"#.as_slice()),
+        (
+            br#"{"v":"a\u0062"}"#.as_slice(),
+            br#"{"v":"a\u0062c"}"#.as_slice(),
+        ),
+        (br#"{"v":12}"#.as_slice(), br#"{"v":123}"#.as_slice()),
+    ] {
+        check(exact, b"", &limits).expect("a two-byte token fits");
+        let refusal = check(longer, b"", &limits);
+        assert!(matches!(refusal, Err(Error::TokenBytes)), "{refusal:?}");
+    }
 }
 
 proptest! {

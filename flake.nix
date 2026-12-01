@@ -207,6 +207,57 @@
           BOMBAY_REMOTE_COUNTER_050_DEBUG = "${counter050Debug}/bin/bombay-example-remote-counter";
           BOMBAY_REMOTE_COUNTER_050_RELEASE = "${counter050Release}/bin/bombay-example-remote-counter";
         };
+        workspaceTests =
+          partition:
+          craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit src cargoArtifacts;
+              pnameSuffix = "-test-${toString partition}";
+              nativeBuildInputs = [ pkgs.cargo-nextest ];
+              env = commonArgs.env // {
+                inherit (counter050Paths) BOMBAY_REMOTE_COUNTER_050_RELEASE;
+              };
+              buildPhaseCargoCommand = ''
+                cargo nextest run --locked --workspace --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
+                  --partition hash:${toString partition}/3 -E 'not kind(bench)'
+              ''
+              # Standalone benchmarks do not implement Nextest's test-list protocol.
+              + pkgs.lib.optionalString (partition == 3) ''
+                cargoWithProfile test --locked --workspace --bench '*'
+              '';
+            }
+          );
+        domainMutants = craneLib.mkCargoDerivation (
+          commonArgs
+          // {
+            inherit src cargoArtifacts;
+            pnameSuffix = "-domain-mutants";
+            nativeBuildInputs = [
+              pkgs.cargo-mutants
+              pkgs.cargo-nextest
+            ];
+            buildPhaseCargoCommand = ''
+              set -o pipefail
+              campaign_status=0
+              cargo-mutants mutants \
+                --package bombay-domain-wire --package bombay-domain-auth \
+                --test-tool nextest --test-workspace false --jobs 2 \
+                --no-shuffle --colors never \
+                --minimum-test-timeout 30 \
+                --output "$out" -- --profile domain-mutants || campaign_status=$?
+              cargo run --locked --release -p mutants-gate -- \
+                check "$out/mutants.out" "$PWD/.cargo/domain-mutants-baseline.json" \
+                | tee "$out/domain-mutants-gate-report.txt"
+              # Exit 2 reports survivors, which the baseline check above judges.
+              case "$campaign_status" in
+                0|2) ;;
+                *) exit "$campaign_status" ;;
+              esac
+            '';
+            doCheck = false;
+          }
+        );
         minimumCargoArtifacts = minimumCraneLib.buildDepsOnly (
           commonArgs // { cargoExtraArgs = "--locked ${diagnosticCargoArgs}"; }
         );
@@ -323,17 +374,9 @@
               cargoExtraArgs = "--workspace --all-targets";
             }
           );
-          bombay-test = craneLib.cargoTest (
-            commonArgs
-            // {
-              inherit src;
-              inherit cargoArtifacts;
-              env = commonArgs.env // {
-                inherit (counter050Paths) BOMBAY_REMOTE_COUNTER_050_RELEASE;
-              };
-              cargoTestExtraArgs = "--workspace --all-targets";
-            }
-          );
+          bombay-test-1 = workspaceTests 1;
+          bombay-test-2 = workspaceTests 2;
+          bombay-test-3 = workspaceTests 3;
           bombay-minimum-compiler = minimumCraneLib.cargoTest (
             commonArgs
             // {
@@ -516,6 +559,7 @@
               doCheck = false;
             }
           );
+          domain-mutants = domainMutants;
           bombay-entity-loom = craneLib.mkCargoDerivation (
             commonArgs
             // {
@@ -585,6 +629,16 @@
                 set -e
                 test "$status" -ne 0
                 printf '%s\n' "$output" | grep -F "bombay requires panic=unwind to classify actor panics and complete terminal retirement"
+              '';
+            }
+          );
+          bombay-example-entity = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              buildPhaseCargoCommand = ''
+                cargo test --locked -p bombay-example-entity
+                cargo run --locked -p bombay-example-entity
               '';
             }
           );
@@ -736,7 +790,7 @@
               buildPhaseCargoCommand = ''
                 set -o pipefail
                 export CARGO_INCREMENTAL=0
-                PROPTEST_CASES=64 cargo mutants \
+                PROPTEST_CASES=64 cargo-mutants mutants \
                   --package bombay-rs --package bombay-engine \
                   --all-features \
                   --test-tool nextest --test-workspace false --jobs 2 \
@@ -765,7 +819,7 @@
               ];
               buildPhaseCargoCommand = ''
                 export CARGO_INCREMENTAL=0
-                PROPTEST_CASES=64 cargo mutants \
+                PROPTEST_CASES=64 cargo-mutants mutants \
                   --package bombay-rs --package bombay-engine \
                   --all-features \
                   --test-tool nextest --test-workspace false --jobs 2 \
