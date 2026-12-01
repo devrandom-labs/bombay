@@ -428,3 +428,7 @@ where
         self.codec.decode(protected, request)
     }
 }
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../../tests/remote_client_whitebox/identity.rs"]
+mod tests;

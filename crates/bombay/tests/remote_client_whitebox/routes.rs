@@ -232,7 +232,7 @@ async fn unmatched() {
         (Attempt::Unattempted, None)
     ));
 }
-fn configuration() -> Config {
+pub(in crate::remote::client) fn configuration() -> Config {
     let mut configuration = Config::default();
     configuration
         .set_mode(Some(WhatAmI::Peer))

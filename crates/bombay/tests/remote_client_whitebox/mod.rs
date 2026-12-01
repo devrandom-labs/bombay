@@ -317,4 +317,4 @@ async fn response_handoff_preserves_native_error_charge_and_borrowed_originals()
 }
 
 #[cfg(not(bombay_layer_check))]
-mod routes;
+pub(super) mod routes;

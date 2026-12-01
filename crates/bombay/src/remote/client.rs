@@ -540,6 +540,10 @@ where
     }
 }
 
+#[expect(
+    private_bounds,
+    reason = "the shared native Client producer uses this internal input contract"
+)]
 impl<
     Requests,
     Inputs,
