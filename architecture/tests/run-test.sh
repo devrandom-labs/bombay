@@ -4409,6 +4409,24 @@ sessions "$name" 2; order 1 2
 ! grep -q 'returned #' "$dir/out" || fail "$name: absent blocker returned a card"
 
 for done in merged linux-owed; do
+  name="an unboarded blocker returns its card only after reaching $done"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir"
+  printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" > "$dir/initial.json"
+  before 2 'jq '\''.items += [{content:{number:9},kind:"Milestone",status:"Active"}]'\'' items.json > items.new; mv items.new items.json'
+  if [ "$done" = merged ]; then
+    before 3 'jq '\''(.items[3].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
+    message='returned #1: #9 is merged'
+  else
+    before 3 'jq '\''(.items[3].labels)=["linux-owed"]'\'' items.json > items.new; mv items.new items.json'
+    message='returned #1: #9 only owes its Linux check'
+  fi
+  ITEMS="$dir/initial.json" run_case "$name" 1 'blocked #9: waiting|blocked second|blocked third|blocked done' RUN_ITEMS=items.json
+  sessions "$name" 4; order 1 2 3 1
+  [ "$(grep -Fxc "run: $message" "$dir/out")" -eq 1 ] || fail "$name: return was not printed once"
+  grep -q '^  #1 T1 card 1: blocked done$' "$dir/out" || fail "$name: new park missing from summary"
+done
+
+for done in merged linux-owed; do
   name="a blocker already $done at the park cannot return the card"
   dir=$work/case$((case_number + 1)); mkdir -p "$dir"
   jq --arg done "$done" '(.items[1]) |= (if $done == "merged" then .status="Merged" else .labels=["linux-owed"] end)' "$work/items.json" > "$dir/initial.json"
@@ -4472,6 +4490,25 @@ sessions "$name" 4; order 1 2 1 3
 restarted_once
 expect "$name" 'returned #1: #2 is merged'
 ! grep -q '^  #1 ' "$dir/out" || fail "$name: returned card stayed in the summary after restart"
+
+name="reload recovers an untracked blocker for a parked card"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/.cache"
+cat > "$dir/.cache/old" <<'STATE'
+parked=1,3
+parked_text[1]='  #1 T1 card 1: blocked #9: waiting\n'
+parked_text[2]='  #2 T2 card 2: blocked #9: stale entry\n'
+parked_text[3]='  #3 T3 card 3: blocked #9: already done\n'
+parked_behind[3]=''
+parked_lines="${parked_text[1]}${parked_text[3]}"
+STATE
+printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" > "$dir/initial.json"
+before 1 'jq '\''.items += [{content:{number:9},status:"Merged"}]'\'' items.json > items.new; mv items.new items.json'
+ITEMS="$dir/initial.json" run_case "$name" 1 'blocked other|blocked done' RUN_ITEMS=items.json RUN_STATE=.cache/old
+sessions "$name" 2; order 2 1
+expect "$name" '^run: returned #1: #9 is merged$'
+! grep -q 'returned #2:' "$dir/out" || fail "$name: a stale entry returned a card"
+! grep -q '^  #1 T1 card 1: blocked #9' "$dir/out" || fail "$name: recovered park stayed in the summary"
+expect "$name" '^  #3 T3 card 3: blocked #9: already done$'
 
 name="older supervisor state without parked blockers still loads"
 supervisor_repo
