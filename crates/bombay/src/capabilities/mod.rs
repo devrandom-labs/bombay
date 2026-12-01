@@ -286,6 +286,7 @@ where
             &mut retirement.descendants.0,
             &mut retirement.descendants.1,
             &mut retirement.descendant_report,
+            &mut retirement.retirement_failures,
         )
         .await;
         if owner.child_bindings.is_some() {
