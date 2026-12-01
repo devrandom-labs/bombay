@@ -5,7 +5,7 @@ description: R3 council. Two fresh sessions judge independently, check each othe
 
 # Council
 
-Use two independent cross-family read-only reviewers as configured in [Models](../../project.md#models) (OpenAI Codex `gpt-6.2-sol` via `codex exec` + Google Gemini `gemini-4-neon-high` via `agy`; never invoke `claude`). Each reviewer can use several sessions with a narrow scope. Use executed checks to prove behavior.
+Use the active cross-family Council pair in [Models](../../project.md#models): until 2026-12-05, read-only Anthropic Claude Opus via `claude` + read-only OpenAI Codex `gpt-6.2-sol` via `codex exec`, with Google Gemini `gemini-4-neon-high` via `agy` as a third-family judge or replacing an unavailable reviewer; post-2026-12-05, read-only Claude Opus + read-only Gemini `gemini-4-neon-xhigh` (or `gemini-4-carbon-high`) via `agy`. Each reviewer can use several sessions with a narrow scope. Use executed checks to prove behavior.
 
 **Context.** Under a Patstack lead this is the R3 level of [review](../review/SKILL.md) for the task's exact candidate. Invoked directly on a plan or technical decision, run it within the user's request; it creates no ticket. Choices only Joel can make go to [grilling](../grilling/SKILL.md), not to a council vote.
 

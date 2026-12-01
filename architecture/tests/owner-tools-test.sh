@@ -279,6 +279,7 @@ lookup|on-demand|Symbols, similar names and applicable gate rules on origin/main
 design-facts|on-demand|The design signals of one scope with every place|architecture/design/facts.sh <scope>
 fitness|on-demand|Book-grounded AST fitness counts for a revision|architecture/design/fitness.sh <rev> [scope...]
 quality-facts|on-demand|Test honesty and rework of one scope|architecture/quality/facts.sh [--commits r] [--window a b] <scope>
+trybuild-group|on-demand|Every Trybuild test is in the one-at-a-time Nextest group, and nothing else is|architecture/trybuild-group.sh [repository root]
 release-dep|on-demand|A card stops waiting for the whole of another card|architecture/cards/release-dep.sh <card> <dependency> <new text line> <note file>
 new-card|on-demand|Make a card with the board fields that make it selectable|architecture/cards/new.sh <title> <body file> <workstream> <sequence> [--phase <phase>]
 harness|on-demand|Check the machine and start or show the harness|architecture/harness.sh up|status|doctor

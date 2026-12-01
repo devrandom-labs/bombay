@@ -22,6 +22,11 @@ tarpaulin-report.html
 .zed/
 .serena/
 .claude/
+!/.claude/
+/.claude/*
+!/.claude/agents/
+/.claude/agents/*
+!/.claude/agents/harness-owner.md
 .codex/
 .cursor/
 .DS_Store

@@ -49,6 +49,7 @@ lookup|on-demand|Symbols, similar names and applicable gate rules on origin/main
 design-facts|on-demand|The design signals of one scope with every place|architecture/design/facts.sh <scope>
 fitness|on-demand|Book-grounded AST fitness counts for a revision|architecture/design/fitness.sh <rev> [scope...]
 quality-facts|on-demand|Test honesty and rework of one scope|architecture/quality/facts.sh [--commits r] [--window a b] <scope>
+trybuild-group|on-demand|Every Trybuild test is in the one-at-a-time Nextest group, and nothing else is|architecture/trybuild-group.sh [repository root]
 release-dep|on-demand|A card stops waiting for the whole of another card|architecture/cards/release-dep.sh <card> <dependency> <new text line> <note file>
 new-card|on-demand|Make a card with the board fields that make it selectable|architecture/cards/new.sh <title> <body file> <workstream> <sequence> [--phase <phase>]
 harness|on-demand|Check the machine and start or show the harness|architecture/harness.sh up|status|doctor
@@ -96,22 +97,49 @@ fi
 work=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$work"' EXIT
 
+# Print the direct children of a process, with whichever lister the host has.
+children() {
+  if command -v pgrep >/dev/null; then
+    pgrep -P "$1" 2>/dev/null
+  elif command -v ps >/dev/null; then
+    ps -A -o pid= -o ppid= 2>/dev/null | awk -v parent="$1" '$2 == parent { print $1 }'
+  fi
+  return 0
+}
+
+# Kill the process group a job leads. When the job could not lead one, stop the
+# job so it forks no more, kill its tree through the child lists, then kill it.
+stop_tree() {
+  local child
+  kill -KILL -- "-$1" 2>/dev/null && return
+  kill -STOP "$1" 2>/dev/null || return 0
+  while IFS= read -r child; do
+    [ -n "$child" ] && stop_tree "$child"
+  done < <(children "$1")
+  kill -KILL "$1" 2>/dev/null
+  return 0
+}
+
 run_check() {
   local job watch result=0
   rm -f -- "$work/absent" "$work/timeout" || return 1
   # Bash job control puts each job and its children in a separate process group.
+  # A forked job reports a refused setpgid (the macOS build sandbox refuses some)
+  # on the stderr it inherits, so the forks inherit a file instead of ours.
   set -m
-  (eval "$command") </dev/null > "$work/out" 2>&1 &
-  job=$!
-  (
-    sleep "$limit"
-    : > "$work/timeout"
-    kill -KILL -- "-$job" 2>/dev/null
-  ) &
-  watch=$!
+  {
+    (eval "$command") </dev/null > "$work/out" 2>&1 &
+    job=$!
+    (
+      sleep "$limit"
+      : > "$work/timeout"
+      stop_tree "$job"
+    ) &
+    watch=$!
+  } 2> "$work/spawn"
   set +m
   wait "$job" 2>/dev/null || result=$?
-  kill -KILL -- "-$watch" 2>/dev/null || true
+  stop_tree "$watch"
   wait "$watch" 2>/dev/null || true
   return "$result"
 }

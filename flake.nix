@@ -293,14 +293,19 @@
                 nativeBuildInputs = [
                   pkgs.ast-grep
                   pkgs.oxigraph
+                  pkgs.jq
+                  pkgs.taplo
                 ];
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
                   fileset = pkgs.lib.fileset.unions [
+                    ./Cargo.toml
                     ./architecture
+                    ./.config/nextest.toml
                     ./crates
                     ./examples
                     ./tests
+                    ./tools
                   ];
                 };
               }
@@ -316,6 +321,7 @@
                   pkgs.ast-grep
                   pkgs.oxigraph
                   pkgs.jq
+                  pkgs.taplo
                   pkgs.fd
                   pkgs.git
                 ]
@@ -326,6 +332,7 @@
                     ./architecture
                     ./.agents/agents/harness-owner.md
                     ./.agents/hooks.json
+                    ./.claude/agents/harness-owner.md
                   ];
                 };
               }

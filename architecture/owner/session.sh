@@ -11,6 +11,7 @@ architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 . "$architecture/start-common.sh"
 
 script=$architecture/owner/session.sh
+settings=$harness_main/architecture/owner/settings.json
 agy_settings=$harness_main/architecture/owner/agy-settings.json
 owner_cli=${HARNESS_OWNER_CLI:-agy}
 owner_model=${HARNESS_OWNER_MODEL:-gemini-4-carbon-high}
@@ -21,6 +22,7 @@ loop_file=$harness_state/owner-loop.pid
 next_file=$harness_state/owner-loop.next
 child='' watch='' timeout_note='' active_log='' check_started=''
 claim_dir=$harness_state/owner.claim
+held_signal=''
 candidate='' claim_token='' claimed=0
 
 clear_lock() {
@@ -168,8 +170,8 @@ take_session() {
 
 valid_runner() {
   case "$owner_cli" in
-    agy) return 0 ;;
-    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be agy' ;;
+    agy|claude) return 0 ;;
+    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be agy or claude' ;;
   esac
 }
 
@@ -181,6 +183,40 @@ check_agy_files() {
   done
   grep -Fq 'architecture/owner/guard.sh' "$hooks" ||
     fail_start 1 'owner: harness-owner or owner settings missing'
+}
+
+# The Claude agent must not name Antigravity tools: Claude Code would grant
+# no tool that it knows, and the owner would start without Read or Bash.
+check_claude_files() {
+  local file agent=$harness_main/.claude/agents/harness-owner.md
+  for file in "$agent" "$settings"; do
+    [ -f "$file" ] && [ -r "$file" ] ||
+      { fail_start 1 'owner: harness-owner or owner settings missing'; return; }
+  done
+  grep -Fq 'architecture/owner/guard.sh' "$settings" ||
+    { fail_start 1 'owner: harness-owner or owner settings missing'; return; }
+  if awk 'NR == 1 && /^---$/ { fm = 1; next } fm && /^---$/ { exit } fm { print }' "$agent" |
+    grep -Ewq 'run_command|read_file'; then
+    fail_start 1 'owner: .claude/agents/harness-owner.md names Antigravity tools (run_command, read_file)'
+  fi
+}
+
+# A signal between the start of a runner and child=$! (or watch=$! in check)
+# would leave end_session without a process to stop, so defer the signals until
+# both are set. A caught signal resets to the default in the runner; an ignored
+# one ('') would stay ignored across exec and keep the runner from stopping.
+hold_signals() {
+  held_signal=''
+  trap 'held_signal=130' INT
+  trap 'held_signal=143' TERM
+  trap 'held_signal=129' HUP
+}
+
+release_signals() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  if [ -n "$held_signal" ]; then exit "$held_signal"; fi
 }
 
 # Keep the terminal available to the runner while wait lets this shell handle
@@ -211,11 +247,19 @@ talk() {
         *) break ;;
       esac
     done
+    hold_signals
     HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
       agy --agent harness-owner ${model[@]+"${model[@]}"} --settings "$agy_settings" \
       ${permission[@]+"${permission[@]}"} "$@" <&3 3<&- &
+  else
+    command -v claude >/dev/null || { fail_start 127 'owner: claude is not on PATH'; return; }
+    check_claude_files || return
+    hold_signals
+    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+      claude --agent harness-owner --settings "$settings" "$@" <&3 3<&- &
   fi
   child=$!
+  release_signals
   wait "$child" || code=$?
   child=
   return "$code"
@@ -249,7 +293,7 @@ check() {
     return
   fi
   command -v "$owner_cli" >/dev/null || { fail_start 127 "owner: $owner_cli is not on PATH"; return; }
-  if [ "$owner_cli" = agy ]; then check_agy_files || return; fi
+  if [ "$owner_cli" = agy ]; then check_agy_files || return; else check_claude_files || return; fi
   mkdir -p -- "$logs" || { fail_start 1 "owner: cannot create $logs"; return; }
   check_started=$(date +%s) || { fail_start 1 'owner: cannot read the clock'; return; }
   stamp=$check_started
@@ -272,10 +316,18 @@ check() {
   timeout_note=$log.timeout
   # As in tools.sh, job control gives each tree a separate process group.
   set -m
-  HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-    agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-    "${permission[@]}" -p 'Run one harness check and stop.' \
-    </dev/null > "$log" 2>&1 &
+  hold_signals
+  if [ "$owner_cli" = agy ]; then
+    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+      agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+      "${permission[@]}" -p 'Run one harness check and stop.' \
+      </dev/null > "$log" 2>&1 &
+  else
+    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+      claude -p --agent harness-owner --settings "$settings" \
+      --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
+      </dev/null > "$log" 2>&1 &
+  fi
   child=$!
   (
     sleep "$seconds" || exit 1
@@ -283,6 +335,7 @@ check() {
     kill -KILL -- "-$child" 2>/dev/null
   ) &
   watch=$!
+  release_signals
   set +m
   wait "$child" 2>/dev/null || code=$?
   child=
@@ -461,10 +514,10 @@ case "${1:-}" in
     fi
     case "$2" in
       start|run)
-        if [ "$owner_cli" != agy ]; then
-          echo 'owner: HARNESS_OWNER_CLI must be agy' >&2
-          exit 2
-        fi
+        case "$owner_cli" in
+          agy|claude) ;;
+          *) echo 'owner: HARNESS_OWNER_CLI must be agy or claude' >&2; exit 2 ;;
+        esac
         hours=${OWNER_CHECK_HOURS:-2}
         poll=${OWNER_POLL_SECONDS:-30}
         if ! [[ $hours =~ ^[1-9][0-9]*$ ]]; then
