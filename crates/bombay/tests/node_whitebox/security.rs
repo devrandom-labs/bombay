@@ -3,8 +3,8 @@ use super::{counter, custody, protocol};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
-    Attempt, CredentialSource, Export, ExportLimits, Network, NetworkLayout, RefusalRetention,
-    reply,
+    Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
+    NetworkLayout, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
 use futures_util::future::Either;
@@ -467,18 +467,18 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
             listener_withdrawal.expect("actual matched listener withdraws");
             querier_withdrawal.expect("actual matched querier withdraws");
             closed.expect("actual matched Peer closes");
-            let (
+            let RequestParts {
                 key,
-                raw,
+                received: raw,
                 verified,
                 decoded,
-                native_reply,
-                encoded,
-                protected,
+                native: native_reply,
+                encoding: encoded,
+                protection: protected,
                 publications,
                 refusals,
                 panics,
-            ) = row
+            } = row
                 .try_into_parts()
                 .unwrap_or_else(|_| panic!("joined request has no surviving producer loan"));
             let expected_native = Some(Some(User::new(actor, expected_value)));
@@ -487,8 +487,8 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
             assert!(matched.matching() && disconnected);
             let _eof = eof;
             assert!(key.is_some() && decoded.is_none());
-            assert_eq!(raw.0, request.protected);
-            assert_eq!(raw.1, request.proof);
+            assert_eq!(raw.protected, request.protected);
+            assert_eq!(raw.proof, request.proof);
             assert_eq!(caller_scope, actual_caller);
             let receipt = verified.expect("actual request verifier returned").unwrap();
             let request_scope = recorded::projection(&receipt);
@@ -508,8 +508,29 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
                 .unwrap();
             assert_eq!(publications.len(), 1);
             assert!(publications.iter().all(Result::is_ok));
-            assert!(matches!(&refusals, (None, None, None)));
-            assert!(matches!(&panics, (None, None, None, None, None, None)));
+            assert!(matches!(
+                &refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            ));
+            assert!(matches!(
+                &panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
             let [reply] = <[_; 1]>::try_from(replies)
                 .unwrap_or_else(|_| panic!("one original reply arrived before actual EOF"));
             let result = reply.result();

@@ -12,8 +12,8 @@ use crate::application::{Application, ApplicationScope, MailboxCapacity, WorkOut
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use crate::remote::{
-    Attempt, CredentialSource, Export, ExportLimits, Network, NetworkLayout, RefusalRetention,
-    reply, stop, submission,
+    Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
+    NetworkLayout, ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
 };
 use crate::worker::{StartupPlan, WorkerStartup};
 use crate::{
@@ -767,27 +767,30 @@ async fn startup_exports(initializations: u64) {
             );
             let [request] = <[_; 1]>::try_from(requests)
                 .unwrap_or_else(|_| panic!("the one actual request remains"));
-            let (
+            let RequestParts {
                 key,
-                raw,
+                received: raw,
                 verified,
-                input,
+                decoded: input,
                 native,
                 encoding,
                 protection,
                 publications,
                 refusals,
                 panics,
-            ) = request
+            } = request
                 .try_into_parts()
                 .unwrap_or_else(|_| panic!("actual producer loans return before inspection"));
             assert!(key.is_some() && input.is_none());
             let records = records.borrow();
-            assert_eq!((&raw.0, &raw.1), (&records[0].protected, &records[0].proof));
+            assert_eq!(
+                (&raw.protected, &raw.proof),
+                (&records[0].protected, &records[0].proof)
+            );
             let verified = verified
                 .expect("the actual verifier returns")
                 .expect("the exact configured original authenticates");
-            let declared: ReadRequest<Command> = serde_json::from_slice(&raw.0).unwrap();
+            let declared: ReadRequest<Command> = serde_json::from_slice(&raw.protected).unwrap();
             assert_eq!(
                 recorded::identity(&verified),
                 (&binding, declared.bombay.request_sequence)
@@ -817,8 +820,28 @@ async fn startup_exports(initializations: u64) {
             assert_eq!(protection, response.proof);
             assert!(matches!(publications.as_slice(), [Ok(())]));
             assert!(
-                matches!(refusals, (None, None, None))
-                    && matches!(panics, (None, None, None, None, None, None))
+                matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: None,
+                        reply: None,
+                        export: None
+                    }
+                ) && matches!(
+                    panics,
+                    ExportPanics {
+                        verification: ProducerPanics {
+                            factory: None,
+                            poll: None,
+                            disposal: None
+                        },
+                        protection: ProducerPanics {
+                            factory: None,
+                            poll: None,
+                            disposal: None
+                        }
+                    }
+                )
             );
         }
         _ => unreachable!("the original configured count was checked above"),
@@ -1322,7 +1345,7 @@ async fn reconnect_counter() {
     let down = down.expect("the actor progresses while both transport clients are disconnected");
     let after = after.expect("the independent final Read returns");
     let sequence = claims.borrow().as_ref().unwrap().request_sequence;
-    let admitted = [&first_request.4, &second_request.4].map(|row| {
+    let admitted = [&first_request.native, &second_request.native].map(|row| {
         row.as_ref().and_then(
             |(_, _, admission, received, _)| match (admission, received) {
                 (Attempt::Returned(Ok(())), Some(Some(original))) => {
@@ -1465,15 +1488,21 @@ async fn reconnect_counter() {
         assert_eq!(value.value, value.bombay.request_sequence);
     }
     assert!(first_end.is_err() && second_end.is_err());
-    assert_eq!(first_request.0, second_request.0);
-    assert_eq!(first_request.1, second_request.1);
+    assert_eq!(first_request.key, second_request.key);
+    assert_eq!(first_request.received, second_request.received);
     assert_eq!(
-        (first_request.1.0.as_ref(), first_request.1.1.as_ref()),
+        (
+            first_request.received.protected.as_ref(),
+            first_request.received.proof.as_ref()
+        ),
         (original.protected.as_ref(), original.proof.as_ref())
     );
-    assert!(matches!(first_request.2, Some(Ok(_))) && matches!(second_request.2, Some(Ok(_))));
+    assert!(
+        matches!(first_request.verified, Some(Ok(_)))
+            && matches!(second_request.verified, Some(Ok(_)))
+    );
     let (constructor, client, admission, received, tail) = first_request
-        .4
+        .native
         .expect("the original native operation is retained");
     assert!(
         constructor.is_none()
@@ -1495,22 +1524,69 @@ async fn reconnect_counter() {
     );
     assert!(matches!(tail.as_slice(), [None]));
     assert!(
-        second_request.3.is_none()
-            && second_request.4.is_none()
-            && second_request.5.is_none()
-            && second_request.6.is_none()
+        second_request.decoded.is_none()
+            && second_request.native.is_none()
+            && second_request.encoding.is_none()
+            && second_request.protection.is_none()
     );
-    assert_eq!((first_request.7.len(), second_request.7.len()), (1, 1));
-    assert!(
-        first_request.7.iter().all(Result::is_ok) && second_request.7.iter().all(Result::is_ok)
+    assert_eq!(
+        (
+            first_request.publications.len(),
+            second_request.publications.len()
+        ),
+        (1, 1)
     );
     assert!(
-        matches!(first_request.8, (None, None, None))
-            && matches!(second_request.8, (None, None, None))
+        first_request.publications.iter().all(Result::is_ok)
+            && second_request.publications.iter().all(Result::is_ok)
     );
     assert!(
-        matches!(first_request.9, (None, None, None, None, None, None))
-            && matches!(second_request.9, (None, None, None, None, None, None))
+        matches!(
+            first_request.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ) && matches!(
+            second_request.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        )
+    );
+    assert!(
+        matches!(
+            first_request.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ) && matches!(
+            second_request.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        )
     );
     let ActorRetirement::Retained {
         custody,
@@ -2408,23 +2484,23 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
     }
     let [request] = <[_; 1]>::try_from(requests)
         .unwrap_or_else(|_| panic!("one complete native Stop request remains"));
-    let (
+    let RequestParts {
         key,
-        raw,
+        received: raw,
         verified,
         decoded,
-        operation,
-        encoded,
-        protected,
+        native: operation,
+        encoding: encoded,
+        protection: protected,
         publications,
         refusals,
         panics,
-    ) = request
+    } = request
         .try_into_parts()
         .unwrap_or_else(|_| panic!("all actual request producers ended"));
     assert!(key.is_some() && decoded.is_none());
     assert_eq!(
-        (raw.0.as_ref(), raw.1.as_ref()),
+        (raw.protected.as_ref(), raw.proof.as_ref()),
         (original.protected.as_ref(), original.proof.as_ref())
     );
     let receipt = verified.expect("the actual request provider ran").unwrap();
@@ -2446,8 +2522,29 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
     );
     assert_eq!(publications.len(), 1);
     assert!(publications.iter().all(Result::is_ok));
-    assert!(matches!(refusals, (None, None, None)));
-    assert!(matches!(panics, (None, None, None, None, None, None)));
+    assert!(matches!(
+        refusals,
+        ExportRefusals {
+            request: None,
+            reply: None,
+            export: None
+        }
+    ));
+    assert!(matches!(
+        panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2666,18 +2763,68 @@ async fn replay_after_retirement() {
     let second = second
         .try_into_parts()
         .unwrap_or_else(|_| panic!("the duplicate request releases its producer loans"));
-    assert!(first.0.is_some());
-    assert_eq!(first.0, second.0);
-    assert_eq!(first.1, second.1);
-    assert!(matches!(first.2, Some(Ok(_))) && matches!(second.2, Some(Ok(_))));
-    let (_, _, admitted) = first.4.expect("the first native attempt is retained");
+    assert!(first.key.is_some());
+    assert_eq!(first.key, second.key);
+    assert_eq!(first.received, second.received);
+    assert!(matches!(first.verified, Some(Ok(_))) && matches!(second.verified, Some(Ok(_))));
+    let (_, _, admitted) = first.native.expect("the first native attempt is retained");
     assert!(matches!(admitted, Attempt::Returned(Ok(()))));
-    assert!(second.4.is_none() && second.5.is_none() && second.6.is_none());
-    assert!(first.7.iter().all(Result::is_ok) && second.7.iter().all(Result::is_ok));
-    assert_eq!((first.7.len(), second.7.len()), (1, 1));
-    assert!(matches!(first.8, (None, None, None)) && matches!(second.8, (None, None, None)));
-    assert!(matches!(first.9, (None, None, None, None, None, None)));
-    assert!(matches!(second.9, (None, None, None, None, None, None)));
+    assert!(second.native.is_none() && second.encoding.is_none() && second.protection.is_none());
+    assert!(
+        first.publications.iter().all(Result::is_ok)
+            && second.publications.iter().all(Result::is_ok)
+    );
+    assert_eq!(
+        (first.publications.len(), second.publications.len()),
+        (1, 1)
+    );
+    assert!(
+        matches!(
+            first.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ) && matches!(
+            second.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        )
+    );
+    assert!(matches!(
+        first.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
+    assert!(matches!(
+        second.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
 }
 
 #[path = "../../../../examples/remote-counter/src/deployment.rs"]
@@ -2698,7 +2845,10 @@ mod campaign {
     use crate::application::ApplicationScope;
     use crate::diagnostic::DiagnosticDisposition;
     use crate::lifecycle::ActorDrainPolicy;
-    use crate::remote::{Attempt, Export, ExportLimits, Metadata, RefusalRetention, reply};
+    use crate::remote::{
+        Attempt, Export, ExportLimits, ExportPanics, Metadata, ProducerPanics, RefusalRetention,
+        reply,
+    };
     use crate::supervisor::roster::{
         self, FailureReaction, FixedLifecycle, FixedLifecycleEvent, FixedSupervisor,
         FixedSupervisorEvent, Recovery,
@@ -3415,15 +3565,18 @@ mod campaign {
             .iter()
             .map(|row| {
                 let request: ReadRequest<ReconnectOperation> =
-                    serde_json::from_slice(&row.1.0).unwrap();
-                let admitted = row.4.as_ref().and_then(|(_, _, admission, received, _)| {
-                    match (admission, received) {
-                        (Attempt::Returned(Ok(())), Some(Some(original))) => {
-                            Some((original.from, original.message.request_sequence))
-                        }
-                        _ => None,
-                    }
-                });
+                    serde_json::from_slice(&row.received.protected).unwrap();
+                let admitted =
+                    row.native
+                        .as_ref()
+                        .and_then(
+                            |(_, _, admission, received, _)| match (admission, received) {
+                                (Attempt::Returned(Ok(())), Some(Some(original))) => {
+                                    Some((original.from, original.message.request_sequence))
+                                }
+                                _ => None,
+                            },
+                        );
                 (request.bombay.request_sequence, admitted)
             })
             .collect::<Vec<_>>();
@@ -3519,22 +3672,39 @@ mod campaign {
         // Every typed rejection is inspected only after the independent complete
         // native-admission, state, actual-expiry and retirement-frontier oracle.
         assert!(matches!(
-            &rows[1].8.0,
+            &rows[1].refusals.request,
             Some(CampaignGuard::Incompatible(Incompatibility::Wire {
                 required: 1,
                 actual: 2
             }))
         ));
         assert!(matches!(
-            &rows[2].2,
+            &rows[2].verified,
             Some(Err(VerificationError::Unavailable(_)))
         ));
         for (row, original) in rows.iter().zip(&originals) {
-            if let Some(CampaignGuard::Verification(cause)) = &row.8.0 {
+            if let Some(CampaignGuard::Verification(cause)) = &row.refusals.request {
                 panic!("unexpected current-authority refusal: {cause:?}");
             }
-            assert_eq!((&row.1.0, &row.1.1), (&original.protected, &original.proof));
-            assert!(matches!(&row.9, (None, None, None, None, None, None)));
+            assert_eq!(
+                (&row.received.protected, &row.received.proof),
+                (&original.protected, &original.proof)
+            );
+            assert!(matches!(
+                &row.panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
         }
         assert_eq!(rows.len(), sequences.len());
 

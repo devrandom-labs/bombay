@@ -9,7 +9,10 @@ use super::protocol::{
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
-use bombay::remote::{Attempt, Export, ExportLimits, Metadata, RefusalRetention, reply};
+use bombay::remote::{
+    Attempt, Export, ExportLimits, ExportPanics, Metadata, ProducerPanics, RefusalRetention,
+    RequestParts, reply,
+};
 use bombay::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment, TrySendError};
 use core::ops::AsyncFn;
 use serde::Serialize;
@@ -205,22 +208,32 @@ async fn borrowed_permission() {
     let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
     let [request] =
         <[_; 1]>::try_from(requests).unwrap_or_else(|_| panic!("one actual request is retained"));
-    let (key, raw, verified, input, native, encoding, protection, publications, refusals, panics) =
-        request
-            .try_into_parts()
-            .unwrap_or_else(|_| panic!("the actual request releases its producer loans"));
+    let RequestParts {
+        key,
+        received: raw,
+        verified,
+        decoded: input,
+        native,
+        encoding,
+        protection,
+        publications,
+        refusals,
+        panics,
+    } = request
+        .try_into_parts()
+        .unwrap_or_else(|_| panic!("the actual request releases its producer loans"));
     let cause: &BorrowError = refusals
-        .0
+        .request
         .as_ref()
         .expect("the original typed native permission cause remains inspectable");
     // Presentation starts only after actual join; no writer can hold retirement.
     let original_cause = ptr::from_ref(cause);
-    let original_pair = (raw.0.as_ptr(), raw.1.as_ptr());
+    let original_pair = (raw.protected.as_ptr(), raw.proof.as_ptr());
     let receipt = verified.as_ref().unwrap().as_ref().unwrap();
     let (authority, sequence) = recorded::identity(receipt);
     let original_authority = ptr::from_ref(authority);
     let scope = recorded::projection(receipt);
-    let declared: ReadRequest<CounterOperation> = serde_json::from_slice(&raw.0).unwrap();
+    let declared: ReadRequest<CounterOperation> = serde_json::from_slice(&raw.protected).unwrap();
     let runtime = session.zid().to_string();
     let present = |mut diagnostic: &mut [u8]| {
         let result = write!(
@@ -250,8 +263,8 @@ async fn borrowed_permission() {
     );
     let failed_kind = failed.as_ref().err().map(io::Error::kind);
     let written = written.as_ref().map_err(io::Error::kind).copied();
-    let retained_cause = refusals.0.as_ref().map(ptr::from_ref);
-    let retained_pair = (raw.0.as_ptr(), raw.1.as_ptr());
+    let retained_cause = refusals.request.as_ref().map(ptr::from_ref);
+    let retained_pair = (raw.protected.as_ptr(), raw.proof.as_ptr());
     let retained_authority = ptr::from_ref(recorded::identity(receipt).0);
     let native_source = cause.source();
     assert_eq!(
@@ -284,12 +297,26 @@ async fn borrowed_permission() {
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
     assert!(diagnostics.is_empty() && ending.is_err() && shutdown.is_ok() && session.is_closed());
     assert!(key.is_none());
-    assert_eq!(raw.0, original.protected);
-    assert_eq!(raw.1, original.proof);
+    assert_eq!(raw.protected, original.protected);
+    assert_eq!(raw.proof, original.proof);
     assert!(matches!(verified, Some(Ok(_))));
     assert!(input.is_none() && native.is_none() && encoding.is_none() && protection.is_none());
-    assert!(publications.is_empty() && refusals.1.is_none() && refusals.2.is_none());
-    assert!(matches!(panics, (None, None, None, None, None, None)));
+    assert!(publications.is_empty() && refusals.reply.is_none() && refusals.export.is_none());
+    assert!(matches!(
+        panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     assert_eq!(
         (
             checks.get(),
@@ -641,9 +668,9 @@ async fn counter_permissions<Receipt>(
         .iter()
         .map(|row| {
             permission_originals(
-                &row.1.0,
-                &row.1.1,
-                row.2.as_ref().unwrap().as_ref().unwrap(),
+                &row.received.protected,
+                &row.received.proof,
+                row.verified.as_ref().unwrap().as_ref().unwrap(),
                 projection,
                 identity,
             )
@@ -654,74 +681,90 @@ async fn counter_permissions<Receipt>(
     let current_claims = current_claims.borrow();
     let current_claims = current_claims.as_ref().unwrap();
     for row in &rows {
-        let receipt = row.2.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(row.1.0, original.protected);
-        assert_eq!(row.1.1, original.proof);
+        let receipt = row.verified.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(row.received.protected, original.protected);
+        assert_eq!(row.received.proof, original.proof);
         assert_eq!(projection(receipt).bombay, *current_claims);
         assert_eq!(projection(receipt).operation, CounterOperation::Read);
         assert_eq!(projection(receipt).kind, Purpose::Request);
         if let Some(actual) = proof(receipt) {
             assert_eq!(actual, [7, 11]);
         }
-        assert!(row.3.is_none());
-        assert!(row.8.1.is_none() && row.8.2.is_none());
-        assert!(matches!(row.9, (None, None, None, None, None, None)));
+        assert!(row.decoded.is_none());
+        assert!(row.refusals.reply.is_none() && row.refusals.export.is_none());
+        assert!(matches!(
+            row.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
     }
-    let LocalAuthorityRefusal::Borrow { cause } = rows[0].8.0.as_ref().unwrap() else {
+    let LocalAuthorityRefusal::Borrow { cause } = rows[0].refusals.request.as_ref().unwrap() else {
         panic!("actual native BorrowError remains");
     };
     let _: &BorrowError = cause;
     assert!(matches!(
-        rows[1].8.0,
+        rows[1].refusals.request,
         Some(LocalAuthorityRefusal::GrantRemoved)
     ));
     assert!(matches!(
-        rows[2].8.0,
+        rows[2].refusals.request,
         Some(LocalAuthorityRefusal::Scope {
             cause: VerificationError::Invalid
         })
     ));
     assert!(matches!(
-        rows[4].8.0,
+        rows[4].refusals.request,
         Some(LocalAuthorityRefusal::GrantRemoved)
     ));
     assert!(matches!(
-        rows[6].8.0,
+        rows[6].refusals.request,
         Some(LocalAuthorityRefusal::BindingMismatch)
     ));
     for position in [0, 1, 2, 4, 6] {
         let row = &rows[position];
         assert!(
-            row.0.is_none()
-                && row.4.is_none()
-                && row.5.is_none()
-                && row.6.is_none()
-                && row.7.is_empty()
+            row.key.is_none()
+                && row.native.is_none()
+                && row.encoding.is_none()
+                && row.protection.is_none()
+                && row.publications.is_empty()
         );
     }
-    assert!(rows[3].0.is_some() && rows[7].0.is_some());
-    assert_eq!(rows[3].0, rows[5].0);
-    assert_ne!(rows[3].0, rows[7].0);
+    assert!(rows[3].key.is_some() && rows[7].key.is_some());
+    assert_eq!(rows[3].key, rows[5].key);
+    assert_ne!(rows[3].key, rows[7].key);
     assert_eq!(
-        identity(rows[3].2.as_ref().unwrap().as_ref().unwrap()).0,
+        identity(rows[3].verified.as_ref().unwrap().as_ref().unwrap()).0,
         &first_binding
     );
     assert_eq!(
-        identity(rows[7].2.as_ref().unwrap().as_ref().unwrap()).0,
+        identity(rows[7].verified.as_ref().unwrap().as_ref().unwrap()).0,
         &second_binding
     );
     let duplicate = &rows[5];
     assert!(
-        duplicate.4.is_none()
-            && duplicate.5.is_none()
-            && duplicate.6.is_none()
-            && duplicate.8.0.is_none()
+        duplicate.native.is_none()
+            && duplicate.encoding.is_none()
+            && duplicate.protection.is_none()
+            && duplicate.refusals.request.is_none()
     );
     let mut recipients = Vec::new();
     for position in [3, 7] {
         let row = &mut rows[position];
-        let (constructor, client, admission, received, tail) =
-            row.4.take().expect("the actual native request remains");
+        let (constructor, client, admission, received, tail) = row
+            .native
+            .take()
+            .expect("the actual native request remains");
         assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
         let Attempt::Returned(Ok(client)) = client else {
             panic!("the actual reply client remains");
@@ -733,8 +776,11 @@ async fn counter_permissions<Receipt>(
         assert_eq!((original.from, original.message), (origin.address(), 1));
         assert_ne!(client.address(), origin.address());
         assert!(matches!(tail.as_slice(), [None]));
-        assert!(matches!(row.5.as_ref(), Some(Ok(_))) && matches!(row.6.as_ref(), Some(Ok(_))));
-        assert!(row.8.0.is_none());
+        assert!(
+            matches!(row.encoding.as_ref(), Some(Ok(_)))
+                && matches!(row.protection.as_ref(), Some(Ok(_)))
+        );
+        assert!(row.refusals.request.is_none());
     }
     assert_ne!(recipients[0], recipients[1]);
     assert_eq!(
@@ -753,8 +799,8 @@ async fn counter_permissions<Receipt>(
         [0, 0, 0, 1, 0, 1, 0, 1]
     );
     for (row, replies) in rows.iter().zip(&replies) {
-        assert_eq!(row.7.len(), replies.len());
-        assert!(row.7.iter().all(Result::is_ok));
+        assert_eq!(row.publications.len(), replies.len());
+        assert!(row.publications.iter().all(Result::is_ok));
         for reply in replies {
             let result = reply.result();
             let sample = result
@@ -1071,9 +1117,9 @@ async fn ledger_permissions<Receipt>(
         .iter()
         .map(|row| {
             permission_originals(
-                &row.1.0,
-                &row.1.1,
-                row.2.as_ref().unwrap().as_ref().unwrap(),
+                &row.received.protected,
+                &row.received.proof,
+                row.verified.as_ref().unwrap().as_ref().unwrap(),
                 projection,
                 identity,
             )
@@ -1084,80 +1130,97 @@ async fn ledger_permissions<Receipt>(
     let current_claims = current_claims.borrow();
     let current_claims = current_claims.as_ref().unwrap();
     for row in &rows {
-        let receipt = row.2.as_ref().unwrap().as_ref().unwrap();
-        assert_eq!(row.1.0, original.protected);
-        assert_eq!(row.1.1, original.proof);
+        let receipt = row.verified.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(row.received.protected, original.protected);
+        assert_eq!(row.received.proof, original.proof);
         assert_eq!(projection(receipt).bombay, *current_claims);
         assert_eq!(projection(receipt).operation, LedgerOperation::Read);
         assert_eq!(projection(receipt).kind, Purpose::Request);
         if let Some(actual) = proof(receipt) {
             assert_eq!(actual, [7, 11]);
         }
-        assert!(row.3.is_none());
-        assert!(row.8.2.is_none());
-        assert!(matches!(row.9, (None, None, None, None, None, None)));
+        assert!(row.decoded.is_none());
+        assert!(row.refusals.export.is_none());
+        assert!(matches!(
+            row.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
     }
-    let SynchronizedAuthorityRefusal::Lock { cause } = rows[0].8.0.as_ref().unwrap() else {
+    let SynchronizedAuthorityRefusal::Lock { cause } = rows[0].refusals.request.as_ref().unwrap()
+    else {
         panic!("actual native TryLockError remains");
     };
     assert!(matches!(cause, TryLockError::WouldBlock));
     assert!(matches!(
-        rows[1].8.0,
+        rows[1].refusals.request,
         Some(SynchronizedAuthorityRefusal::GrantRemoved)
     ));
     assert!(matches!(
-        rows[2].8.0,
+        rows[2].refusals.request,
         Some(SynchronizedAuthorityRefusal::Scope {
             cause: VerificationError::Invalid
         })
     ));
     assert!(matches!(
-        rows[4].8.0,
+        rows[4].refusals.request,
         Some(SynchronizedAuthorityRefusal::GrantRemoved)
     ));
     assert!(matches!(
-        rows[6].8.0,
+        rows[6].refusals.request,
         Some(SynchronizedAuthorityRefusal::BindingMismatch)
     ));
     for position in [0, 1, 2, 4, 6] {
         let row = &rows[position];
         assert!(
-            row.0.is_none()
-                && row.4.is_none()
-                && row.5.is_none()
-                && row.6.is_none()
-                && row.7.is_empty()
+            row.key.is_none()
+                && row.native.is_none()
+                && row.encoding.is_none()
+                && row.protection.is_none()
+                && row.publications.is_empty()
         );
     }
     assert!(
-        rows[5].8.1.is_none(),
+        rows[5].refusals.reply.is_none(),
         "cached replies end request authority before independently checking reply authority: {:?}",
-        rows[5].8.1
+        rows[5].refusals.reply
     );
-    assert!(rows.iter().all(|row| row.8.1.is_none()));
-    assert!(rows[3].0.is_some() && rows[7].0.is_some());
-    assert_eq!(rows[3].0, rows[5].0);
-    assert_ne!(rows[3].0, rows[7].0);
+    assert!(rows.iter().all(|row| row.refusals.reply.is_none()));
+    assert!(rows[3].key.is_some() && rows[7].key.is_some());
+    assert_eq!(rows[3].key, rows[5].key);
+    assert_ne!(rows[3].key, rows[7].key);
     assert_eq!(
-        identity(rows[3].2.as_ref().unwrap().as_ref().unwrap()).0,
+        identity(rows[3].verified.as_ref().unwrap().as_ref().unwrap()).0,
         &first_binding
     );
     assert_eq!(
-        identity(rows[7].2.as_ref().unwrap().as_ref().unwrap()).0,
+        identity(rows[7].verified.as_ref().unwrap().as_ref().unwrap()).0,
         &second_binding
     );
     let duplicate = &rows[5];
     assert!(
-        duplicate.4.is_none()
-            && duplicate.5.is_none()
-            && duplicate.6.is_none()
-            && duplicate.8.0.is_none()
+        duplicate.native.is_none()
+            && duplicate.encoding.is_none()
+            && duplicate.protection.is_none()
+            && duplicate.refusals.request.is_none()
     );
     let mut recipients = Vec::new();
     for position in [3, 7] {
         let row = &mut rows[position];
-        let (constructor, client, admission, received, tail) =
-            row.4.take().expect("the actual native request remains");
+        let (constructor, client, admission, received, tail) = row
+            .native
+            .take()
+            .expect("the actual native request remains");
         assert!(constructor.is_none());
         let Attempt::Returned(Ok(client)) = client else {
             panic!("the actual reply client remains");
@@ -1175,19 +1238,20 @@ async fn ledger_permissions<Receipt>(
                 assert_eq!(original.from, origin.address());
                 assert_eq!(original.message.as_slice(), [caller]);
                 assert!(
-                    matches!(row.5.as_ref(), Some(Ok(_))) && matches!(row.6.as_ref(), Some(Ok(_)))
+                    matches!(row.encoding.as_ref(), Some(Ok(_)))
+                        && matches!(row.protection.as_ref(), Some(Ok(_)))
                 );
             }
             Attempt::Returned(Err(TrySendError::Closed(LedgerCommand::Read(returned)))) => {
                 assert_eq!(position, 7);
                 assert_eq!(returned, recipient);
-                assert!(received.is_none() && row.5.is_none() && row.6.is_none());
+                assert!(received.is_none() && row.encoding.is_none() && row.protection.is_none());
             }
             _ => panic!(
                 "A is admitted and freshly constructed B returns native Closed(Read) after actual retirement"
             ),
         }
-        assert!(row.8.0.is_none());
+        assert!(row.refusals.request.is_none());
     }
     assert_ne!(recipients[0], recipients[1]);
     assert_eq!(
@@ -1206,8 +1270,8 @@ async fn ledger_permissions<Receipt>(
     );
     let expected = serde_json::to_vec(&[u64::from(caller)]).unwrap();
     for (row, replies) in rows.iter().zip(&replies) {
-        assert_eq!(row.7.len(), replies.len());
-        assert!(row.7.iter().all(Result::is_ok));
+        assert_eq!(row.publications.len(), replies.len());
+        assert!(row.publications.iter().all(Result::is_ok));
         for reply in replies {
             let result = reply.result();
             let sample = result
@@ -1306,7 +1370,9 @@ mod delegation {
     };
     use bombay::actors::ActorExt;
     use bombay::behavior::{Never, User};
-    use bombay::remote::{Attempt, Export, ExportLimits, RefusalRetention, reply};
+    use bombay::remote::{
+        Attempt, Export, ExportLimits, ExportPanics, ProducerPanics, RefusalRetention, reply,
+    };
     use bombay::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
     use core::ops::AsyncFn;
     use serde::{Deserialize, Serialize};
@@ -2096,7 +2162,7 @@ mod delegation {
             .iter()
             .zip(CASES)
             .map(|(row, case)| {
-                let native = match &row.4 {
+                let native = match &row.native {
                     None => NativeObservation::Absent,
                     Some((_, _, Attempt::Returned(Ok(())), Some(Some(original)), _)) => {
                         NativeObservation::Replied {
@@ -2144,16 +2210,16 @@ mod delegation {
             .enumerate()
         {
             let receipt = row
-                .2
+                .verified
                 .as_ref()
                 .expect("verification completed")
                 .as_ref()
                 .unwrap_or_else(|_| panic!("all fixture evidence is authentic"));
             let (request, chain) = projection(receipt);
-            assert_eq!(row.1.0, original.protected);
-            assert_eq!(row.1.1, original.proof);
+            assert_eq!(row.received.protected, original.protected);
+            assert_eq!(row.received.proof, original.proof);
             assert_eq!(
-                (row.1.0.as_ptr(), row.1.1.as_ptr()),
+                (row.received.protected.as_ptr(), row.received.proof.as_ptr()),
                 (before[position].0, before[position].1)
             );
             assert_eq!(serde_json::to_vec(request).unwrap(), before[position].2);
@@ -2165,8 +2231,22 @@ mod delegation {
                 request.bombay.request_sequence,
                 u64::try_from(position).unwrap() + 1
             );
-            assert!(row.8.1.is_none() && row.8.2.is_none());
-            assert!(matches!(row.9, (None, None, None, None, None, None)));
+            assert!(row.refusals.reply.is_none() && row.refusals.export.is_none());
+            assert!(matches!(
+                row.panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
             match case {
                 GrantCase::Permitted
                 | GrantCase::AuthorityRestored
@@ -2175,7 +2255,7 @@ mod delegation {
                 | GrantCase::BrokerRotated
                 | GrantCase::Progress => {
                     let (constructor, client, admission, received, tail) = row
-                        .4
+                        .native
                         .take()
                         .expect("a permitted delegated grant reaches the actual native request");
                     assert!(
@@ -2190,20 +2270,28 @@ mod delegation {
                     assert_eq!((original.from, original.message), (origin.address(), 0));
                     assert_ne!(client.address(), origin.address());
                     assert!(matches!(tail.as_slice(), [None]));
-                    assert!(row.8.0.is_none());
+                    assert!(row.refusals.request.is_none());
                     assert_eq!(replies.len(), 1);
-                    assert!(matches!(row.5, Some(Ok(_))) && matches!(row.6, Some(Ok(_))));
+                    assert!(
+                        matches!(row.encoding, Some(Ok(_)))
+                            && matches!(row.protection, Some(Ok(_)))
+                    );
                     admitted.push(request.bombay.request_sequence);
                 }
                 _ => {
                     // This independent native absence oracle must fail before
                     // an error-tag assertion when a grant check is removed.
-                    assert!(row.4.is_none(), "{case:?} reached native admission/reply");
-                    assert!(row.3.is_none() && row.5.is_none() && row.6.is_none());
-                    assert!(replies.is_empty() && row.7.is_empty());
+                    assert!(
+                        row.native.is_none(),
+                        "{case:?} reached native admission/reply"
+                    );
+                    assert!(
+                        row.decoded.is_none() && row.encoding.is_none() && row.protection.is_none()
+                    );
+                    assert!(replies.is_empty() && row.publications.is_empty());
                     let refusal = row
-                        .8
-                        .0
+                        .refusals
+                        .request
                         .as_ref()
                         .expect("the exact authorization refusal remains");
                     if let GrantRefusal::Borrow(cause) = refusal {
@@ -2243,8 +2331,8 @@ mod delegation {
                     }
                 }
             }
-            assert_eq!(row.7.len(), replies.len());
-            assert!(row.7.iter().all(Result::is_ok));
+            assert_eq!(row.publications.len(), replies.len());
+            assert!(row.publications.iter().all(Result::is_ok));
             for reply in replies {
                 let result = reply.result();
                 let reply = result
@@ -2624,8 +2712,9 @@ mod delegation {
         let mut observed = rows
             .iter()
             .map(|row| {
-                let request: DelegatedRequest = serde_json::from_slice(&row.1.0).unwrap();
-                let native = match &row.4 {
+                let request: DelegatedRequest =
+                    serde_json::from_slice(&row.received.protected).unwrap();
+                let native = match &row.native {
                     None => NativeObservation::Absent,
                     Some((_, _, Attempt::Returned(Ok(())), Some(Some(original)), _)) => {
                         NativeObservation::Replied {
@@ -2713,22 +2802,39 @@ mod delegation {
         assert_eq!(rows.len(), sequences.len());
         let authenticated_originals = authenticated_originals.into_inner();
         for row in &rows {
-            let declared: DelegatedRequest = serde_json::from_slice(&row.1.0).unwrap();
+            let declared: DelegatedRequest =
+                serde_json::from_slice(&row.received.protected).unwrap();
             let sequence = declared.bombay.request_sequence;
             let position = sequences
                 .iter()
                 .position(|actual| *actual == sequence)
                 .unwrap();
-            assert_eq!(row.1.0, originals[position].protected);
-            assert_eq!(row.1.1, originals[position].proof);
-            assert!(row.8.1.is_none() && row.8.2.is_none());
-            assert!(matches!(row.9, (None, None, None, None, None, None)));
+            assert_eq!(row.received.protected, originals[position].protected);
+            assert_eq!(row.received.proof, originals[position].proof);
+            assert!(row.refusals.reply.is_none() && row.refusals.export.is_none());
+            assert!(matches!(
+                row.panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
             if sequence == unavailable_sequence {
                 assert!(matches!(
-                    row.2,
+                    row.verified,
                     Some(Err(VerificationError::Unavailable(_)))
                 ));
-                assert!(row.3.is_none() && row.4.is_none() && row.8.0.is_none());
+                assert!(
+                    row.decoded.is_none() && row.native.is_none() && row.refusals.request.is_none()
+                );
                 let otherwise_authentic = authenticated(
                     &originals[position],
                     &evidence.borrow(),
@@ -2737,36 +2843,36 @@ mod delegation {
                 );
                 assert!(otherwise_authentic.is_ok());
             } else {
-                let receipt = row.2.as_ref().unwrap().as_ref().unwrap();
+                let receipt = row.verified.as_ref().unwrap().as_ref().unwrap();
                 let (request, chain) = scheduled::projection(receipt);
                 let original = authenticated_originals
                     .iter()
                     .find(|original| original.0 == sequence)
                     .unwrap();
                 assert_eq!(
-                    (row.1.0.as_ptr(), row.1.1.as_ptr()),
+                    (row.received.protected.as_ptr(), row.received.proof.as_ptr()),
                     (original.1, original.2)
                 );
                 assert_eq!(serde_json::to_vec(request).unwrap(), original.3);
                 assert_eq!(chain.as_ptr(), original.4);
                 match sequence {
                     actual if actual == retired_sequence => assert!(matches!(
-                        row.8.0,
+                        row.refusals.request,
                         Some(GrantRefusal::Generation(Principal::Authority))
                     )),
                     actual if actual == delayed_sequence => assert!(matches!(
-                        row.8.0,
+                        row.refusals.request,
                         Some(GrantRefusal::Revoked(Principal::Broker))
                     )),
-                    actual if actual == fresh_sequence => assert!(row.8.0.is_none()),
+                    actual if actual == fresh_sequence => assert!(row.refusals.request.is_none()),
                     _ => unreachable!("all authenticated requests belong to the fixed inventory"),
                 }
             }
-            assert_eq!(row.7.len(), replies[position].len());
-            assert!(row.7.iter().all(Result::is_ok));
+            assert_eq!(row.publications.len(), replies[position].len());
+            assert!(row.publications.iter().all(Result::is_ok));
             if sequence == fresh_sequence {
                 let (constructor, client, admission, received, tail) = row
-                    .4
+                    .native
                     .as_ref()
                     .expect("the permitted fresh query reaches the actual native request");
                 let Attempt::Returned(Ok(client)) = client else {
@@ -2777,10 +2883,17 @@ mod delegation {
                 assert_ne!(client.address(), origin.address());
                 assert_eq!((original.from, original.message), (origin.address(), 0));
                 assert!(matches!(tail.as_slice(), [None]));
-                assert!(matches!(row.5, Some(Ok(_))) && matches!(row.6, Some(Ok(_))));
+                assert!(
+                    matches!(row.encoding, Some(Ok(_))) && matches!(row.protection, Some(Ok(_)))
+                );
             } else {
-                assert!(row.3.is_none() && row.4.is_none() && row.5.is_none() && row.6.is_none());
-                assert_eq!(row.7.len(), 0);
+                assert!(
+                    row.decoded.is_none()
+                        && row.native.is_none()
+                        && row.encoding.is_none()
+                        && row.protection.is_none()
+                );
+                assert_eq!(row.publications.len(), 0);
             }
         }
         assert_eq!(authenticated_originals.len(), 3);

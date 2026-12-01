@@ -6,8 +6,8 @@ use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::lifecycle::{TaskResult, TaskState};
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, IngressError, Metadata, NodeCloseError, RefusalRetention, json,
-    reply, try_retain, verify,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, IngressError, Metadata,
+    NodeCloseError, ProducerPanics, RefusalRetention, json, reply, try_retain, verify,
 };
 use bombay::{
     ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, ApplicationCleanupError,
@@ -585,9 +585,9 @@ async fn read_counter<Receipt>(
     let second = second
         .try_into_parts()
         .unwrap_or_else(|_| panic!("the duplicate releases all producer loans"));
-    assert!(first.0.is_some());
-    assert_eq!(first.0, second.0);
-    assert_eq!(first.1, second.1);
+    assert!(first.key.is_some());
+    assert_eq!(first.key, second.key);
+    assert_eq!(first.received, second.received);
     let batch = exchange
         .batch
         .as_ref()
@@ -595,19 +595,28 @@ async fn read_counter<Receipt>(
     let TaskResult::Completed(originals) = &batch.message else {
         panic!("the actual Task completed its original request batch");
     };
-    for (raw, original) in [&first.1, &second.1].into_iter().zip(originals) {
-        assert_eq!(raw.0.as_ref(), original.protected.as_ref());
-        assert_eq!(raw.1.as_ref(), original.proof.as_ref());
+    for (raw, original) in [&first.received, &second.received]
+        .into_iter()
+        .zip(originals)
+    {
+        assert_eq!(raw.protected.as_ref(), original.protected.as_ref());
+        assert_eq!(raw.proof.as_ref(), original.proof.as_ref());
     }
     let allocations = allocations.borrow();
     assert_eq!(
         allocations.as_slice(),
         [
-            (first.1.0.as_ptr(), first.1.1.as_ptr()),
-            (second.1.0.as_ptr(), second.1.1.as_ptr())
+            (
+                first.received.protected.as_ptr(),
+                first.received.proof.as_ptr()
+            ),
+            (
+                second.received.protected.as_ptr(),
+                second.received.proof.as_ptr()
+            )
         ]
     );
-    for receipt in [&first.2, &second.2] {
+    for receipt in [&first.verified, &second.verified] {
         assert_verification(receipt.as_ref());
         let receipt = receipt.as_ref().unwrap().as_ref().unwrap();
         let scope = projection(receipt);
@@ -623,7 +632,7 @@ async fn read_counter<Receipt>(
         }
     }
     let (constructor, client, admission, received, tail) =
-        first.4.expect("the actual first native read remains");
+        first.native.expect("the actual first native read remains");
     assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
     let Attempt::Returned(Ok(client)) = client else {
         panic!("the original native reply client remains");
@@ -634,19 +643,74 @@ async fn read_counter<Receipt>(
     assert_eq!((received.from, received.message), (origin.address(), 1));
     assert_ne!(client.address(), origin.address());
     assert!(matches!(tail.as_slice(), [None]));
-    assert!(second.3.is_none() && second.4.is_none() && second.5.is_none() && second.6.is_none());
+    assert!(
+        second.decoded.is_none()
+            && second.native.is_none()
+            && second.encoding.is_none()
+            && second.protection.is_none()
+    );
     assert_eq!(
         (decoded.get(), constructors.get(), protected.get()),
         (1, 1, 1)
     );
     let encoded = encoded.borrow();
     assert_eq!(encoded.as_slice(), [(origin.address(), 1)]);
-    assert!(matches!(first.5, Some(Ok(_))) && matches!(first.6, Some(Ok(_))));
-    assert_eq!((first.7.len(), second.7.len()), (1, 1));
-    assert!(first.7.iter().all(Result::is_ok) && second.7.iter().all(Result::is_ok));
-    assert!(matches!(first.8, (None, None, None)) && matches!(second.8, (None, None, None)));
-    assert!(matches!(first.9, (None, None, None, None, None, None)));
-    assert!(matches!(second.9, (None, None, None, None, None, None)));
+    assert!(matches!(first.encoding, Some(Ok(_))) && matches!(first.protection, Some(Ok(_))));
+    assert_eq!(
+        (first.publications.len(), second.publications.len()),
+        (1, 1)
+    );
+    assert!(
+        first.publications.iter().all(Result::is_ok)
+            && second.publications.iter().all(Result::is_ok)
+    );
+    assert!(
+        matches!(
+            first.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ) && matches!(
+            second.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        )
+    );
+    assert!(matches!(
+        first.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
+    assert!(matches!(
+        second.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     assert_completed((origin, native), None);
     assert_completed(exchange.native.unwrap(), None);
 }
@@ -860,9 +924,9 @@ async fn read_ledger<Receipt>(
     let second = second
         .try_into_parts()
         .unwrap_or_else(|_| panic!("the duplicate releases all producer loans"));
-    assert!(first.0.is_some());
-    assert_eq!(first.0, second.0);
-    assert_eq!(first.1, second.1);
+    assert!(first.key.is_some());
+    assert_eq!(first.key, second.key);
+    assert_eq!(first.received, second.received);
     let batch = exchange
         .batch
         .as_ref()
@@ -870,19 +934,28 @@ async fn read_ledger<Receipt>(
     let TaskResult::Completed(originals) = &batch.message else {
         panic!("the actual Task completed its original request batch");
     };
-    for (raw, original) in [&first.1, &second.1].into_iter().zip(originals) {
-        assert_eq!(raw.0.as_ref(), original.protected.as_ref());
-        assert_eq!(raw.1.as_ref(), original.proof.as_ref());
+    for (raw, original) in [&first.received, &second.received]
+        .into_iter()
+        .zip(originals)
+    {
+        assert_eq!(raw.protected.as_ref(), original.protected.as_ref());
+        assert_eq!(raw.proof.as_ref(), original.proof.as_ref());
     }
     let allocations = allocations.borrow();
     assert_eq!(
         allocations.as_slice(),
         [
-            (first.1.0.as_ptr(), first.1.1.as_ptr()),
-            (second.1.0.as_ptr(), second.1.1.as_ptr())
+            (
+                first.received.protected.as_ptr(),
+                first.received.proof.as_ptr()
+            ),
+            (
+                second.received.protected.as_ptr(),
+                second.received.proof.as_ptr()
+            )
         ]
     );
-    for receipt in [&first.2, &second.2] {
+    for receipt in [&first.verified, &second.verified] {
         assert_verification(receipt.as_ref());
         let receipt = receipt.as_ref().unwrap().as_ref().unwrap();
         let scope = projection(receipt);
@@ -898,7 +971,7 @@ async fn read_ledger<Receipt>(
         }
     }
     let (constructor, client, admission, received, tail) =
-        first.4.expect("the actual first native read remains");
+        first.native.expect("the actual first native read remains");
     assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
     let Attempt::Returned(Ok(client)) = client else {
         panic!("the original native reply client remains");
@@ -910,19 +983,74 @@ async fn read_ledger<Receipt>(
     assert_eq!(received.message.as_slice(), [caller]);
     assert_ne!(client.address(), origin.address());
     assert!(matches!(tail.as_slice(), [None]));
-    assert!(second.3.is_none() && second.4.is_none() && second.5.is_none() && second.6.is_none());
+    assert!(
+        second.decoded.is_none()
+            && second.native.is_none()
+            && second.encoding.is_none()
+            && second.protection.is_none()
+    );
     assert_eq!(
         (decoded.get(), constructors.get(), protected.get()),
         (1, 1, 1)
     );
     let encoded = encoded.borrow();
     assert_eq!(encoded.as_slice(), [(origin.address(), vec![caller])]);
-    assert!(matches!(first.5, Some(Ok(_))) && matches!(first.6, Some(Ok(_))));
-    assert_eq!((first.7.len(), second.7.len()), (1, 1));
-    assert!(first.7.iter().all(Result::is_ok) && second.7.iter().all(Result::is_ok));
-    assert!(matches!(first.8, (None, None, None)) && matches!(second.8, (None, None, None)));
-    assert!(matches!(first.9, (None, None, None, None, None, None)));
-    assert!(matches!(second.9, (None, None, None, None, None, None)));
+    assert!(matches!(first.encoding, Some(Ok(_))) && matches!(first.protection, Some(Ok(_))));
+    assert_eq!(
+        (first.publications.len(), second.publications.len()),
+        (1, 1)
+    );
+    assert!(
+        first.publications.iter().all(Result::is_ok)
+            && second.publications.iter().all(Result::is_ok)
+    );
+    assert!(
+        matches!(
+            first.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ) && matches!(
+            second.refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        )
+    );
+    assert!(matches!(
+        first.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
+    assert!(matches!(
+        second.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     assert_completed((origin, native), None);
     assert_completed(exchange.native.unwrap(), None);
 }

@@ -9,7 +9,10 @@ use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
 use bombay::actors::ActorExt;
 use bombay::prelude::{Application, MailAddr};
-use bombay::remote::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, reply};
+use bombay::remote::{
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
+    RefusalRetention, RequestParts, reply,
+};
 use bombay::{ActorFailureAssessment, RetirementAssessment};
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, configuration, limits, listener_address,
@@ -314,13 +317,13 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     let observed = rows
         .iter()
         .map(|row| {
-            let sequence = row.2.as_ref().and_then(|result| {
+            let sequence = row.verified.as_ref().and_then(|result| {
                 result
                     .as_ref()
                     .ok()
                     .map(|receipt| recorded::identity(receipt).1)
             });
-            let observation = match row.4.as_ref() {
+            let observation = match row.native.as_ref() {
                 None => ReadObservation::Unselected,
                 Some((_, _, admission, received, _)) => {
                     let reply = received
@@ -335,7 +338,12 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
                     }
                 }
             };
-            (row.1.0.as_ref(), row.1.1.as_ref(), sequence, observation)
+            (
+                row.received.protected.as_ref(),
+                row.received.proof.as_ref(),
+                sequence,
+                observation,
+            )
         })
         .collect::<Vec<_>>();
     let expected = registered[..expected_rows]
@@ -401,7 +409,7 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
         )),
         QuotaRequests::DistinctRoom => {
             assert!(ingress.is_empty());
-            assert_ne!(rows[0].0.as_ref(), rows[1].0.as_ref());
+            assert_ne!(rows[0].key.as_ref(), rows[1].key.as_ref());
         }
     }
     assert_eq!(
@@ -447,29 +455,41 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     }
     for (
         index,
-        (
+        RequestParts {
             key,
-            original,
+            received: original,
             verified,
             decoded,
-            native_reply,
+            native: native_reply,
             encoding,
             protection,
             publications,
-            (request_refusal, reply_refusal, refusal),
-            (
-                verification_factory,
-                verification_poll,
-                verification_disposal,
-                protection_factory,
-                protection_poll,
-                protection_disposal,
-            ),
-        ),
+            refusals:
+                ExportRefusals {
+                    request: request_refusal,
+                    reply: reply_refusal,
+                    export: refusal,
+                },
+            panics:
+                ExportPanics {
+                    verification:
+                        ProducerPanics {
+                            factory: verification_factory,
+                            poll: verification_poll,
+                            disposal: verification_disposal,
+                        },
+                    protection:
+                        ProducerPanics {
+                            factory: protection_factory,
+                            poll: protection_poll,
+                            disposal: protection_disposal,
+                        },
+                },
+        },
     ) in rows.into_iter().enumerate()
     {
-        assert_eq!(original.0, registered[index].protected);
-        assert_eq!(original.1, registered[index].proof);
+        assert_eq!(original.protected, registered[index].protected);
+        assert_eq!(original.proof, registered[index].proof);
         assert!(
             decoded.is_none()
                 && request_refusal.is_none()

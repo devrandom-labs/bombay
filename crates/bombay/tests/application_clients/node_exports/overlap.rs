@@ -11,7 +11,10 @@ use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::Application;
-use bombay::remote::{Attempt, Export, ExportLimits, RefusalRetention, reply};
+use bombay::remote::{
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
+    RequestParts, reply,
+};
 use bombay::{ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment};
 use futures_util::future::Either;
 use protocol::{
@@ -397,28 +400,32 @@ async fn isolated_deployments() {
             .try_into()
             .unwrap_or_else(|_| panic!("both expected actual originals remain"));
         for (index, row) in [own, rejected].into_iter().enumerate() {
-            let (
+            let RequestParts {
                 key,
-                raw,
+                received: raw,
                 verified,
-                input,
+                decoded: input,
                 native,
                 encoding,
                 protection,
                 publications,
                 refusals,
                 panics,
-            ) = row;
-            assert_eq!(raw.0, requests[index].protected);
-            assert_eq!(raw.1, requests[index].proof);
-            assert_eq!((raw.0.as_ptr(), raw.1.as_ptr()), observed[index]);
-            assert_eq!(raw.0, catalog[index].1.protected);
-            assert_eq!(raw.1, catalog[index].1.proof);
+            } = row;
+            assert_eq!(raw.protected, requests[index].protected);
+            assert_eq!(raw.proof, requests[index].proof);
+            assert_eq!(
+                (raw.protected.as_ptr(), raw.proof.as_ptr()),
+                observed[index]
+            );
+            assert_eq!(raw.protected, catalog[index].1.protected);
+            assert_eq!(raw.proof, catalog[index].1.proof);
             let receipt = verified
                 .expect("both requests reached the actual verifier")
                 .unwrap_or_else(|_| panic!("both trusted exact pairs authenticate"));
             let scope = recorded::projection(&receipt);
-            let declared: wire::Request<CounterInput> = serde_json::from_slice(&raw.0).unwrap();
+            let declared: wire::Request<CounterInput> =
+                serde_json::from_slice(&raw.protected).unwrap();
             assert_eq!(scope.bombay, declared.bombay);
             assert_eq!(scope.kind, protocol::Purpose::Request);
             assert_eq!(scope.operation, declared.operation);
@@ -429,11 +436,36 @@ async fn isolated_deployments() {
             assert_eq!(scope.bombay.runtime_generation.as_ref(), runtime);
             assert_eq!(scope.bombay.actor_generation, actor.0);
             assert_eq!(scope.bombay.caller_session.as_ref(), caller);
-            assert!(matches!(panics, (None, None, None, None, None, None)));
+            assert!(matches!(
+                panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
             if index == 0 {
                 assert_eq!(catalog[index].0, local);
                 assert_eq!(scope.bombay.deployment.as_ref(), local.deployment);
-                assert!(key.is_some() && input.is_none() && matches!(refusals, (None, None, None)));
+                assert!(
+                    key.is_some()
+                        && input.is_none()
+                        && matches!(
+                            refusals,
+                            ExportRefusals {
+                                request: None,
+                                reply: None,
+                                export: None
+                            }
+                        )
+                );
                 let (constructor, client, admission, received, tail) =
                     native.expect("the own native increment remains");
                 assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
@@ -462,7 +494,14 @@ async fn isolated_deployments() {
                 assert_eq!(catalog[index].0, foreign);
                 assert_ne!(local.deployment, foreign.deployment);
                 assert_eq!(scope.bombay.deployment.as_ref(), foreign.deployment);
-                assert!(matches!(refusals, (Some(wire::Refusal::Scope), None, None)));
+                assert!(matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: Some(wire::Refusal::Scope),
+                        reply: None,
+                        export: None
+                    }
+                ));
                 assert!(
                     key.is_none()
                         && input.is_none()
@@ -1037,18 +1076,18 @@ async fn overlapping_counters() {
     let mut keys = Vec::new();
     let mut clients = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
-        let (
+        let RequestParts {
             key,
-            raw,
+            received: raw,
             verified,
-            input,
+            decoded: input,
             native,
             encoding,
             protection,
             publications,
             refusals,
             panics,
-        ) = row
+        } = row
             .try_into_parts()
             .unwrap_or_else(|_| panic!("assigned joined producers release original custody"));
         let receipt = verified
@@ -1058,10 +1097,10 @@ async fn overlapping_counters() {
         let expected: wire::Request<CounterInput> =
             serde_json::from_slice(&pair[index].protected).unwrap();
         let metadata = serde_json::to_vec(&scope.bombay).unwrap();
-        assert_eq!(raw.0, pair[index].protected);
-        assert_eq!(raw.1, pair[index].proof);
+        assert_eq!(raw.protected, pair[index].protected);
+        assert_eq!(raw.proof, pair[index].proof);
         assert_eq!(
-            (raw.0.as_ptr(), raw.1.as_ptr()),
+            (raw.protected.as_ptr(), raw.proof.as_ptr()),
             (originals[index].0, originals[index].1)
         );
         assert_eq!(originals[index].2.as_ref(), Some(&metadata));
@@ -1070,8 +1109,32 @@ async fn overlapping_counters() {
         assert_eq!(scope.operation, expected.operation);
         let identity = recorded::identity(&receipt);
         assert_eq!(identity, (&binding, scope.bombay.request_sequence));
-        assert!(input.is_none() && matches!(refusals, (None, None, None)));
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(
+            input.is_none()
+                && matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: None,
+                        reply: None,
+                        export: None
+                    }
+                )
+        );
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         keys.push(key.expect("a real admitted operation issued its own key"));
         match native.expect("assigned native operation remains") {
             Either::Left((constructor, client, admission, received, tail)) => {
@@ -1118,18 +1181,18 @@ async fn overlapping_counters() {
     assert_ne!(clients[0], clients[1]);
     assert!(clients.iter().all(|client| *client != actor));
     for (index, row) in other_rows.into_iter().enumerate() {
-        let (
+        let RequestParts {
             key,
-            raw,
+            received: raw,
             verified,
-            input,
+            decoded: input,
             native,
             encoding,
             protection,
             publications,
             refusals,
             panics,
-        ) = row
+        } = row
             .try_into_parts()
             .unwrap_or_else(|_| panic!("other joined producers release original custody"));
         let receipt = verified
@@ -1139,10 +1202,10 @@ async fn overlapping_counters() {
         let expected: wire::Request<CounterInput> =
             serde_json::from_slice(&pair[index].protected).unwrap();
         let metadata = serde_json::to_vec(&scope.bombay).unwrap();
-        assert_eq!(raw.0, pair[index].protected);
-        assert_eq!(raw.1, pair[index].proof);
+        assert_eq!(raw.protected, pair[index].protected);
+        assert_eq!(raw.proof, pair[index].proof);
         assert_eq!(
-            (raw.0.as_ptr(), raw.1.as_ptr()),
+            (raw.protected.as_ptr(), raw.proof.as_ptr()),
             (other_originals[index].0, other_originals[index].1)
         );
         assert_eq!(other_originals[index].2.as_ref(), Some(&metadata));
@@ -1152,7 +1215,14 @@ async fn overlapping_counters() {
         let identity = recorded::identity(&receipt);
         assert_eq!(identity, (&binding, scope.bombay.request_sequence));
         assert_ne!(scope.bombay.runtime_generation.as_ref(), other_runtime);
-        assert!(matches!(refusals, (Some(wire::Refusal::Scope), None, None)));
+        assert!(matches!(
+            refusals,
+            ExportRefusals {
+                request: Some(wire::Refusal::Scope),
+                reply: None,
+                export: None
+            }
+        ));
         assert!(
             key.is_none()
                 && input.is_none()
@@ -1161,7 +1231,21 @@ async fn overlapping_counters() {
                 && protection.is_none()
                 && publications.is_empty()
         );
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
     }
     assert_eq!((processed.len(), values.len()), (1, 1));
     for (index, replies) in [&processed, &values].into_iter().enumerate() {

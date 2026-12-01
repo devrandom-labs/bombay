@@ -10,8 +10,8 @@ use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
 use super::Exports;
 use crate::RetirementOutcome;
 use crate::actors::ActorExt;
-use crate::remote::json;
 use crate::remote::verification::poll_verification;
+use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics, RequestParts, json};
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, Completion, MailAddr,
     RetirementAssessment, TrySendError,
@@ -918,9 +918,9 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
     {
         assert_eq!(*row.custody.completed.borrow(), Some(()));
         assert!(row.custody.query.borrow().is_none());
-        let (
+        let RequestParts {
             key,
-            original,
+            received: original,
             verified,
             decoded,
             native,
@@ -929,25 +929,46 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
             publications,
             refusals,
             panics,
-        ) = row
+        } = row
             .try_into_parts()
             .unwrap_or_else(|_| panic!("every actual request producer has ended"));
-        assert_eq!(original.0.as_ptr(), protected_allocation);
-        assert_eq!(original.1.as_ptr(), proof_allocation);
+        assert_eq!(original.protected.as_ptr(), protected_allocation);
+        assert_eq!(original.proof.as_ptr(), proof_allocation);
         let expected = registered.get(&delivery.sequence()).unwrap();
         assert_eq!(
-            (original.0.as_ref(), original.1.as_ref()),
+            (original.protected.as_ref(), original.proof.as_ref()),
             (expected.0.as_ref(), expected.1.as_ref())
         );
         assert_eq!(verified, Some(Ok(delivery.sequence())));
         assert!(decoded.is_none() && publications.is_empty());
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         match delivery {
             Delivery::Initial | Delivery::Fresh => {
                 let key = key.expect("a real selected native attempt owns its canonical key");
                 let previous = keys.insert(delivery, key);
                 assert!(previous.is_none());
-                assert!(matches!(refusals, (None, None, None)));
+                assert!(matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: None,
+                        reply: None,
+                        export: None
+                    }
+                ));
                 let (command, sender, admission) =
                     native.expect("the actual native submission remains");
                 assert!(command.is_none());
@@ -967,7 +988,14 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                     .expect("Initial already owns its actual canonical key");
                 assert_eq!(key.as_ref(), Some(initial_key));
                 assert!(native.is_none() && encoding.is_none() && protection.is_none());
-                assert!(matches!(refusals, (None, None, None)));
+                assert!(matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: None,
+                        reply: None,
+                        export: None
+                    }
+                ));
             }
             Delivery::Expiring | Delivery::Revoked => {
                 assert!(
@@ -978,7 +1006,9 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 } else {
                     Refusal::Revoked
                 };
-                assert!(matches!(refusals, (Some(cause), None, None) if cause == expected));
+                assert!(
+                    matches!(refusals, ExportRefusals { request: Some(cause), reply: None, export: None } if cause == expected)
+                );
             }
             Delivery::ConstructorExpired => {
                 let key = key.expect("construction preserves its actual canonical key");
@@ -995,7 +1025,14 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                         && matches!(admission, Attempt::Unattempted)
                 );
                 assert!(encoding.is_none() && protection.is_none());
-                assert!(matches!(refusals, (Some(Refusal::Expired), None, None)));
+                assert!(matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: Some(Refusal::Expired),
+                        reply: None,
+                        export: None
+                    }
+                ));
             }
         }
     }

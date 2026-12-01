@@ -13,7 +13,8 @@ use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::Completion;
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, RefusalRetention, reply, stop, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
+    RefusalRetention, RequestParts, reply, stop, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationScope, MailAddr, RetirementAssessment,
@@ -395,12 +396,12 @@ async fn stop_permissions() {
     let owner_stop = rows
         .iter()
         .find(|row| {
-            row.2
+            row.verified
                 .as_ref()
                 .and_then(|result| result.as_ref().ok())
                 .is_some_and(|receipt| recorded::identity(receipt) == (&owner, 409))
         })
-        .and_then(|row| match &row.4 {
+        .and_then(|row| match &row.native {
             Some(Either::Right(Either::Right(original))) => Some(original),
             _ => None,
         });
@@ -513,15 +514,25 @@ async fn stop_permissions() {
     expected.sort_unstable();
     assert_eq!(retired.as_slice(), expected.as_slice());
     let catalog = catalog.borrow();
-    for (key, raw, verified, input, native, encoding, protection, publications, refusals, panics) in
-        rows
+    for RequestParts {
+        key,
+        received: raw,
+        verified,
+        decoded: input,
+        native,
+        encoding,
+        protection,
+        publications,
+        refusals,
+        panics,
+    } in rows
     {
         let receipt = verified
             .expect("each actual provider returns")
             .expect("each exact configured pair authenticates");
         let (principal, sequence) = recorded::identity(&receipt);
         let scope = recorded::projection(&receipt);
-        let declared: wire::Request<CounterInput> = serde_json::from_slice(&raw.0).unwrap();
+        let declared: wire::Request<CounterInput> = serde_json::from_slice(&raw.protected).unwrap();
         assert_eq!(
             (&scope.bombay, scope.kind, &scope.operation),
             (&declared.bombay, declared.kind, &declared.operation)
@@ -536,13 +547,37 @@ async fn stop_permissions() {
             catalog
                 .iter()
                 .any(|(principal, original)| principal == expected_principal
-                    && original.protected == raw.0
-                    && original.proof == raw.1)
+                    && original.protected == raw.protected
+                    && original.proof == raw.proof)
         );
-        assert!(input.is_none() && matches!(panics, (None, None, None, None, None, None)));
+        assert!(
+            input.is_none()
+                && matches!(
+                    panics,
+                    ExportPanics {
+                        verification: ProducerPanics {
+                            factory: None,
+                            poll: None,
+                            disposal: None
+                        },
+                        protection: ProducerPanics {
+                            factory: None,
+                            poll: None,
+                            disposal: None
+                        }
+                    }
+                )
+        );
         if sequence == 407 {
             assert_eq!(scope.operation, CounterInput::Stop);
-            assert!(matches!(refusals, (Some(Refusal::Scope), None, None)));
+            assert!(matches!(
+                refusals,
+                ExportRefusals {
+                    request: Some(Refusal::Scope),
+                    reply: None,
+                    export: None
+                }
+            ));
             assert!(
                 key.is_none()
                     && native.is_none()
@@ -552,7 +587,17 @@ async fn stop_permissions() {
             );
             continue;
         }
-        assert!(key.is_some() && matches!(refusals, (None, None, None)));
+        assert!(
+            key.is_some()
+                && matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: None,
+                        reply: None,
+                        export: None
+                    }
+                )
+        );
         match (
             sequence,
             native.expect("each permitted operation selects its actual native lane"),
@@ -1254,25 +1299,37 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     let mut reused = Vec::new();
     let mut conflicts = Vec::new();
     for request in counter_requests {
-        let (
+        let RequestParts {
             key,
-            original,
+            received: original,
             verified,
             decoded,
             native,
             encoding,
             protection,
             publications,
-            (request_refusal, reply_refusal, refusal),
-            (
-                verification_factory,
-                verification_poll,
-                verification_disposal,
-                protection_factory,
-                protection_poll,
-                protection_disposal,
-            ),
-        ) = request
+            refusals:
+                ExportRefusals {
+                    request: request_refusal,
+                    reply: reply_refusal,
+                    export: refusal,
+                },
+            panics:
+                ExportPanics {
+                    verification:
+                        ProducerPanics {
+                            factory: verification_factory,
+                            poll: verification_poll,
+                            disposal: verification_disposal,
+                        },
+                    protection:
+                        ProducerPanics {
+                            factory: protection_factory,
+                            poll: protection_poll,
+                            disposal: protection_disposal,
+                        },
+                },
+        } = request
             .try_into_parts()
             .unwrap_or_else(|_| panic!("joined cleanup releases every actual request loan"));
         assert!(
@@ -1290,10 +1347,11 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         assert!(
             registered
                 .iter()
-                .any(|registered| registered.protected == original.0
-                    && registered.proof == original.1)
+                .any(|registered| registered.protected == original.protected
+                    && registered.proof == original.proof)
         );
-        let declared: wire::Request<CounterInput> = serde_json::from_slice(&original.0).unwrap();
+        let declared: wire::Request<CounterInput> =
+            serde_json::from_slice(&original.protected).unwrap();
         let scope = recorded::projection(&receipt);
         assert_eq!(scope.bombay, declared.bombay);
         assert_eq!(scope.kind, declared.kind);
@@ -1350,7 +1408,7 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 Some(ExportError::Conflict) => {
                     assert!(encoding.is_none() && protection.is_none() && publications.is_empty());
                     assert_eq!(scope.bombay.request_sequence, 257);
-                    assert_eq!(original.0.last(), Some(&b' '));
+                    assert_eq!(original.protected.last(), Some(&b' '));
                     assert!(key.is_none());
                     conflicts.push((receipt, original));
                     continue;
@@ -1405,25 +1463,37 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     let mut append_key = None;
     let mut ledger_key = None;
     for request in ledger_requests {
-        let (
+        let RequestParts {
             key,
-            original,
+            received: original,
             verified,
             decoded,
             native,
             encoding,
             protection,
             publications,
-            (request_refusal, reply_refusal, refusal),
-            (
-                verification_factory,
-                verification_poll,
-                verification_disposal,
-                protection_factory,
-                protection_poll,
-                protection_disposal,
-            ),
-        ) = request
+            refusals:
+                ExportRefusals {
+                    request: request_refusal,
+                    reply: reply_refusal,
+                    export: refusal,
+                },
+            panics:
+                ExportPanics {
+                    verification:
+                        ProducerPanics {
+                            factory: verification_factory,
+                            poll: verification_poll,
+                            disposal: verification_disposal,
+                        },
+                    protection:
+                        ProducerPanics {
+                            factory: protection_factory,
+                            poll: protection_poll,
+                            disposal: protection_disposal,
+                        },
+                },
+        } = request
             .try_into_parts()
             .unwrap_or_else(|_| panic!("joined cleanup releases every actual request loan"));
         assert!(
@@ -1437,12 +1507,13 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         let receipt = verified
             .expect("Ledger verification attempted")
             .expect("actual nominal scheduled receipt");
-        let declared: wire::Request<LedgerInput> = serde_json::from_slice(&original.0).unwrap();
+        let declared: wire::Request<LedgerInput> =
+            serde_json::from_slice(&original.protected).unwrap();
         let scope = scheduled::projection(&receipt);
         assert_eq!(scope.bombay, declared.bombay);
         assert_eq!(scope.kind, declared.kind);
         assert_eq!(scope.operation, declared.operation);
-        assert_eq!(scheduled::proof(&receipt), original.1.as_ref());
+        assert_eq!(scheduled::proof(&receipt), original.proof.as_ref());
         assert!(
             decoded.is_none()
                 && request_refusal.is_none()
