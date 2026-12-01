@@ -4470,6 +4470,15 @@ for reason in 'no card' 'no #2 x' '#2x' '2 x' '#1 x' '#001 x' '#9 x'; do
   grep -q '^  #1 ' "$dir/out" || fail "$name: ineligible park left the summary"
 done
 
+for reason in 'no card' 'no #2 x' '#2x' '2 x' '#1 x' '#001 x'; do
+  name="an open card with block reason $reason stays parked"
+  before 2 'jq '\''(.items[1].status)="Merged" | (.items[0].labels)=["linux-owed"]'\'' items.json > items.new; mv items.new items.json'
+  run_case "$name" 1 "blocked $reason|blocked other|blocked again" RUN_ITEMS=items.json
+  sessions "$name" 2; order 1 2
+  ! grep -q 'returned #' "$dir/out" || fail "$name: invalid blocker returned a card"
+  grep -q '^  #1 ' "$dir/out" || fail "$name: open card left the summary"
+done
+
 name="a blocker merged during the lead still uses the last board read at the park"
 before 1 'jq '\''(.items[1].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
 before 2 'jq '\''(.items[0].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
@@ -4517,8 +4526,8 @@ dir=$work/case$((case_number + 1)); mkdir -p "$dir/.cache"
 cat > "$dir/.cache/old" <<'STATE'
 parked=1,3
 parked_text[1]='  #1 T1 card 1: blocked #9: waiting\n'
-parked_text[2]='  #2 T2 card 2: blocked #9: stale entry\n'
 parked_text[3]='  #3 T3 card 3: blocked #9: already done\n'
+parked_text[4]='  #4 T4 card 4: blocked #9: stale entry\n'
 parked_behind[3]=''
 parked_lines="${parked_text[1]}${parked_text[3]}"
 STATE
@@ -4527,7 +4536,7 @@ before 1 'jq '\''.items += [{content:{number:9},status:"Merged"}]'\'' items.json
 ITEMS="$dir/initial.json" run_case "$name" 1 'blocked other|blocked done' RUN_ITEMS=items.json RUN_STATE=.cache/old
 sessions "$name" 2; order 2 1
 expect "$name" '^run: returned #1: #9 is merged$'
-! grep -q 'returned #2:' "$dir/out" || fail "$name: a stale entry returned a card"
+! grep -q 'returned #4:' "$dir/out" || fail "$name: a stale entry returned a card"
 ! grep -q '^  #1 T1 card 1: blocked #9' "$dir/out" || fail "$name: recovered park stayed in the summary"
 expect "$name" '^  #3 T3 card 3: blocked #9: already done$'
 

@@ -968,7 +968,8 @@ if [ -n "${RUN_STATE:-}" ]; then
   fi
   if bash -n "$RUN_STATE" 2> /dev/null; then
     . "$RUN_STATE"
-    # Legacy text has no separate title and reason, so recover from its blocked marker.
+    # Legacy text cannot distinguish an unboarded blocker from one already done,
+    # or a blocked marker in the reason from one quoted in the title.
     for number in ${parked//,/ }; do
       [ "${parked_behind[number]+set}" != set ] || continue
       if [[ ${parked_text[number]:-} =~ :[[:space:]]$blocker_pattern ]] && [ "${BASH_REMATCH[1]}" != "$number" ]; then
