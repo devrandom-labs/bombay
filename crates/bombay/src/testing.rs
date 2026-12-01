@@ -62,3 +62,34 @@ mod tests {
         assert_eq!(value, 41);
     }
 }
+
+#[cfg(test)]
+use crate::{MailAddr, actor};
+#[cfg(test)]
+use behavior::{Actions, BehaviorActed, User};
+
+#[cfg(test)]
+pub(crate) struct ShutdownLedger {
+    pub(crate) entries: Vec<u64>,
+    pub(crate) received: Vec<User<MailAddr, Vec<u64>>>,
+}
+#[cfg(test)]
+#[actor]
+impl ShutdownLedger {
+    fn receive(&mut self, from: MailAddr, entries: Vec<u64>) -> BehaviorActed<Self> {
+        self.received.push(User::new(from, entries));
+        Ok(Actions::cont())
+    }
+}
+#[cfg(test)]
+pub(crate) type LedgerProtocol = ShutdownLedger;
+
+#[cfg(test)]
+pub(crate) fn bombay_source() -> std::path::PathBuf {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if cfg!(bombay_layer_check) {
+        manifest.join("../../../crates/bombay")
+    } else {
+        manifest.to_path_buf()
+    }
+}

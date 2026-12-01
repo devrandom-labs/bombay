@@ -62,15 +62,15 @@ help: the trait `ProjectTerminal<ChildOrigin<<ExecutedRoot as BehaviorBase>::Bas
    |
 87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `bombay::local::children::RuntimeChildBindings<Never, bombay::local::children::StructuralOrigins<Reporter>>` to implement `ChildOccurrenceMember<ChildHead, ExtraWorker, bombay::local::children::NoChildBindings>`
-   = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::local::effects::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
+   = note: required for `bombay::capabilities::children::RuntimeChildBindings<Never, bombay::capabilities::children::StructuralOrigins<Reporter>>` to implement `ChildOccurrenceMember<ChildHead, ExtraWorker, bombay::capabilities::children::NoChildBindings>`
+   = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::capabilities::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
    = note: required for `Topology<StopOnShutdown<Root>>` to implement `EstablishNativeChild<StopOnShutdown<Root>, Reporter, Never>`
 note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<StopOnShutdown<Root>, ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, Never>`
   --> tests/compile/fail/topology_inferred_extra_birth.rs:87:1
    |
 87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `bombay::local::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::local::children::StructuralOrigins<Root>, bombay::local::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::local::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
+   = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::capabilities::children::StructuralOrigins<Root>, bombay::capabilities::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::capabilities::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
 note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run_with`
   --> src/application/execution.rs
    |
@@ -87,8 +87,8 @@ error[E0277]: the trait bound `Never: From<ChildFailure<ChildOrigin<Reporter, Ch
 98 |     .run_with(|application| async move {
    |      ^^^^^^^^ the trait `From<ChildFailure<ChildOrigin<Reporter, ChildHead>, ExtraWorker>>` is not implemented for `Never`
    |
-help: the trait `bombay::local::children::ChildBindingsIn<Creator, Scope>` is conditionally implemented for `bombay::local::children::ChildBinding<Position, Child, Root, Origins, Tail, Descendants>`
-  --> src/local/children.rs
+help: the trait `bombay::capabilities::children::ChildBindingsIn<Creator, Scope>` is conditionally implemented for `bombay::capabilities::children::ChildBinding<Position, Child, Root, Origins, Tail, Descendants>`
+  --> src/capabilities/children.rs
    |
    | / impl<Creator, Scope, Position, Child, Root, Origins, Tail, Descendants>
    | |     ChildBindingsIn<Creator, Scope>
@@ -105,15 +105,15 @@ help: the trait `bombay::local::children::ChildBindingsIn<Creator, Scope>` is co
    | |            unsatisfied requirement introduced here: `Topology<StopOnShutdown<Root>>: NativeChild<StopOnShutdown<Root>, ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, Never>`
    | |     Tail: ChildBindingsIn<Creator, Scope>,
    | |__________________________________________^
-   = note: required for `bombay::local::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::local::children::StructuralOrigins<Reporter>, bombay::local::children::NoChildBindings, _>` to implement `bombay::local::children::RetireChildTasks`
-   = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::local::effects::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
+   = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::capabilities::children::StructuralOrigins<Reporter>, bombay::capabilities::children::NoChildBindings, _>` to implement `bombay::capabilities::children::RetireChildTasks`
+   = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::capabilities::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
    = note: required for `Topology<StopOnShutdown<Root>>` to implement `EstablishNativeChild<StopOnShutdown<Root>, Reporter, Never>`
 note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<StopOnShutdown<Root>, ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, Never>`
   --> tests/compile/fail/topology_inferred_extra_birth.rs:87:1
    |
 87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `bombay::local::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::local::children::StructuralOrigins<Root>, bombay::local::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::local::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
+   = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::capabilities::children::StructuralOrigins<Root>, bombay::capabilities::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::capabilities::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
 note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run_with`
   --> src/application/execution.rs
    |
@@ -140,8 +140,8 @@ help: the trait `NativeChild<ExecutedRoot, ChildHead, <<<ExecutedRoot as behavio
    |
 87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `bombay::local::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::local::children::StructuralOrigins<Reporter>, bombay::local::children::NoChildBindings, _>` to implement `bombay::local::children::ChildBindingsIn<Reporter, Topology<StopOnShutdown<Root>>>`
-   = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::local::effects::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
+   = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::capabilities::children::StructuralOrigins<Reporter>, bombay::capabilities::children::NoChildBindings, _>` to implement `bombay::capabilities::children::ChildBindingsIn<Reporter, Topology<StopOnShutdown<Root>>>`
+   = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::capabilities::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
    = note: required for `Topology<StopOnShutdown<Root>>` to implement `EstablishNativeChild<StopOnShutdown<Root>, Reporter, Never>`
 note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<StopOnShutdown<Root>, ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, Never>`
   --> tests/compile/fail/topology_inferred_extra_birth.rs:87:1
@@ -149,7 +149,7 @@ note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<St
 87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: 1 redundant requirement hidden
-   = note: required for `bombay::local::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::local::children::StructuralOrigins<Root>, bombay::local::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::local::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
+   = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::capabilities::children::StructuralOrigins<Root>, bombay::capabilities::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::capabilities::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
 note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run_with`
   --> src/application/execution.rs
    |
@@ -183,8 +183,8 @@ help: the trait `NativeChild<ExecutedRoot, ChildHead, <<<ExecutedRoot as behavio
     |
  87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    = note: required for `bombay::local::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::local::children::StructuralOrigins<Reporter>, bombay::local::children::NoChildBindings, _>` to implement `bombay::local::children::ChildBindingsIn<Reporter, Topology<StopOnShutdown<Root>>>`
-    = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::local::effects::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
+    = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::capabilities::children::StructuralOrigins<Reporter>, bombay::capabilities::children::NoChildBindings, _>` to implement `bombay::capabilities::children::ChildBindingsIn<Reporter, Topology<StopOnShutdown<Root>>>`
+    = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::capabilities::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
     = note: required for `Topology<StopOnShutdown<Root>>` to implement `EstablishNativeChild<StopOnShutdown<Root>, Reporter, Never>`
 note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<StopOnShutdown<Root>, ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, Never>`
    --> tests/compile/fail/topology_inferred_extra_birth.rs:87:1
@@ -192,7 +192,7 @@ note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<St
  87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     = note: 1 redundant requirement hidden
-    = note: required for `bombay::local::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::local::children::StructuralOrigins<Root>, bombay::local::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::local::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
+    = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::capabilities::children::StructuralOrigins<Root>, bombay::capabilities::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::capabilities::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
 note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run_with`
    --> src/application/execution.rs
     |
@@ -219,8 +219,8 @@ help: the trait `NativeChild<ExecutedRoot, ChildHead, <<<ExecutedRoot as behavio
     |
  87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    = note: required for `bombay::local::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::local::children::StructuralOrigins<Reporter>, bombay::local::children::NoChildBindings, _>` to implement `bombay::local::children::ChildBindingsIn<Reporter, Topology<StopOnShutdown<Root>>>`
-    = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::local::effects::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
+    = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, ExtraWorker, Never, bombay::capabilities::children::StructuralOrigins<Reporter>, bombay::capabilities::children::NoChildBindings, _>` to implement `bombay::capabilities::children::ChildBindingsIn<Reporter, Topology<StopOnShutdown<Root>>>`
+    = note: required for `Topology<StopOnShutdown<Root>>` to implement `bombay::capabilities::creation::NativeChildStartup<StopOnShutdown<Root>, Reporter, Never>`
     = note: required for `Topology<StopOnShutdown<Root>>` to implement `EstablishNativeChild<StopOnShutdown<Root>, Reporter, Never>`
 note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<StopOnShutdown<Root>, ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, Never>`
    --> tests/compile/fail/topology_inferred_extra_birth.rs:87:1
@@ -228,7 +228,7 @@ note: required for `Topology<StopOnShutdown<Root>>` to implement `NativeChild<St
  87 | bombay::topology! { reports { root { Reporter => reporter; } reporter {} } }
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     = note: 1 redundant requirement hidden
-    = note: required for `bombay::local::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::local::children::StructuralOrigins<Root>, bombay::local::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::local::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
+    = note: required for `bombay::capabilities::children::ChildBinding<ChildHead, Reporter, RootRetirements<StopOnShutdown<Root>>, bombay::capabilities::children::StructuralOrigins<Root>, bombay::capabilities::children::NoChildBindings<RootRetirements<StopOnShutdown<Root>>>, Never>` to implement `bombay::capabilities::children::ChildBindingsIn<StopOnShutdown<Root>, Topology<StopOnShutdown<Root>>>`
 note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run_with`
    --> src/application/execution.rs
     |

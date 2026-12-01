@@ -1,6 +1,6 @@
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{Application, ExternalActor, ExternalActorError, MailboxCapacity};
-use crate::launch::ActorSpace;
+use crate::local::endpoint::ActorSpace;
 use behavior::{Behavior, Protocol};
 use core::fmt;
 
@@ -124,3 +124,7 @@ mod tests {
         drop(scope);
     }
 }
+
+#[cfg(all(test, feature = "remote"))]
+#[path = "../../tests/application_whitebox/exports.rs"]
+mod exports;

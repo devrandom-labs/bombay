@@ -7,11 +7,11 @@ use crate::application::execution::{
     execute_application_with,
 };
 use crate::application::{Application, ApplicationHandle, ApplicationOutcome, WorkOutcome};
-use crate::local::children::{
+use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
-use crate::local::effects::CommitActions;
-use crate::local::effects::services::NativeConstruction;
+use crate::capabilities::interpreters::NativeConstruction;
+use crate::local::settlement::CommitActions;
 use crate::terminal::{ActorRetirement, RetirementSchema, RootOrigin};
 use crate::topology::{ApplicationTopology, RootRegistration};
 use behavior::{

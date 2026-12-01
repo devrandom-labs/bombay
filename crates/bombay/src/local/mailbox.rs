@@ -13,6 +13,8 @@ const MAX_CAPACITY: usize = 1 << 30;
 /// The validated representation cannot be forged:
 ///
 /// ```compile_fail,E0423
+/// # #[cfg(bombay_layer_check)]
+/// # extern crate bombay_runtime as bombay;
 /// let capacity = bombay::MailboxCapacity(core::num::NonZeroUsize::MIN);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

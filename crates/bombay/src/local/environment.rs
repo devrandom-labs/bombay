@@ -1,7 +1,4 @@
 use crate::address::MailAddr;
-use crate::local::effects::observation::TerminationObservations;
-use crate::local::effects::timers::LocalTimers;
-use crate::local::effects::{ActionSettlementOf, CapabilityRetirement, CommitActions};
 use crate::local::endpoint::ActorRef;
 #[cfg(test)]
 use crate::local::endpoint::request_actor_shutdown;
@@ -13,9 +10,13 @@ use crate::local::ingress::{
 };
 #[cfg(test)]
 use crate::local::ingress::{EndpointMailbox, EntityIngress, LocalIngress};
+use crate::local::observation::TerminationObservations;
+use crate::local::settlement::{ActionSettlementOf, CapabilityRetirement, CommitActions};
+use crate::local::timers::LocalTimers;
 use crate::observe::Observation;
-use crate::termination::Termination;
-use crate::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
+use crate::termination::{
+    ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
+};
 #[cfg(test)]
 use behavior::InjectEvent;
 use behavior::{
@@ -1256,12 +1257,12 @@ mod tests {
     use communication::{Config, mailbox_channel};
 
     use crate::address::ApplicationAddresses;
-    use crate::launch::ActorSpace;
-    use crate::local::children::NoChildBindings;
-    use crate::local::effects::ActionInterpreter;
-    use crate::local::effects::LocalTerminalReports;
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs};
+    use crate::capabilities::ActionInterpreter;
+    use crate::capabilities::children::NoChildBindings;
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
+    use crate::local::endpoint::ActorSpace;
     use crate::local::endpoint::InstalledActor;
+    use crate::local::reports::LocalTerminalReports;
     use crate::observe::{self, pair};
     use crate::{ActorExecutionOutcome, MailAddr};
     use bombay_engine::{Completion, Driver, DriverRetirement};
@@ -2760,7 +2761,7 @@ mod tests {
         .unwrap();
 
         let fence = actor.actor.fence().await;
-        assert_eq!(fence, Err(crate::entity::FenceFailure::Enqueue));
+        assert_eq!(fence, Err(crate::local::ingress::FenceFailure::Enqueue));
         actor
             .actor
             .send_from(actor.actor.address(), ())
@@ -2857,7 +2858,7 @@ mod tests {
         assert_eq!(termination, Ok(Exit::Normal));
 
         let fence = actor.actor.fence().await;
-        assert_eq!(fence, Err(crate::entity::FenceFailure::Enqueue));
+        assert_eq!(fence, Err(crate::local::ingress::FenceFailure::Enqueue));
     }
 
     #[tokio::test]
@@ -2878,7 +2879,10 @@ mod tests {
             .await
             .unwrap();
         let fence = actor.actor.fence().await;
-        assert_eq!(fence, Err(crate::entity::FenceFailure::Acknowledgement));
+        assert_eq!(
+            fence,
+            Err(crate::local::ingress::FenceFailure::Acknowledgement)
+        );
         let termination = actor.actor.termination().await;
         assert_eq!(termination, Err(Crash::Panicked));
     }
@@ -3540,11 +3544,11 @@ mod tests {
 #[cfg(test)]
 mod source_acquisition_custody {
     use crate::launch::{ActorSpace, InertCapabilities};
-    use crate::local::effects::ActionSettlementOf;
-    use crate::local::effects::{CapabilityRetirement, CommitActions};
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
+    use crate::local::settlement::ActionSettlementOf;
+    use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::observe;
     use crate::{ActorFailureAssessment, ActorRetirementReport, MailAddr, RetirementAssessment};
     use behavior::{

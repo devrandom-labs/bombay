@@ -6,12 +6,12 @@ use super::work::invoke;
 use super::{Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, WorkOutcome};
 use crate::NativeHost;
 use crate::address::MailAddr;
-use crate::entity::InstallEntityFamilies;
-use crate::local::children::{
+use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
-use crate::local::effects::CommitActions;
-use crate::local::effects::services::NativeConstruction;
+use crate::capabilities::interpreters::NativeConstruction;
+use crate::entity::InstallEntityFamilies;
+use crate::local::settlement::CommitActions;
 use crate::remote::{Exports as ActorExports, Network, NodeStartupRefusal};
 use crate::terminal::{ActorRetirement, RetirementSchema, RootOrigin};
 use crate::topology::{ApplicationTopology, RootRegistration};

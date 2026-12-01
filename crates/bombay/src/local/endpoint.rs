@@ -1,16 +1,20 @@
 #[cfg(feature = "remote")]
 use crate::address::ApplicationAddresses;
 use crate::address::MailAddr;
-use crate::local::ingress::{Admission, AdmissionClosure, EndpointMailbox, LocalIngress};
+use crate::local::ingress::{
+    Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress,
+};
 use crate::observe::{Observation, affine_pair};
-use crate::terminal::ActorRetirementReport;
+use crate::termination::ActorRetirementReport;
 use crate::termination::Termination;
 #[cfg(feature = "remote")]
 use behavior::InterpretInstalledActor;
 use behavior::{
-    Behavior, EstablishedRecipient, Ingress, InjectEvent, InterpretEstablished, Protocol, User,
+    Behavior, EndpointAddress, EstablishedRecipient, Ingress, InjectEvent, InterpretEstablished,
+    Protocol, User,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
+use bombay_address::AddressSpace;
 #[cfg(feature = "remote")]
 use communication::Capacity;
 use communication::{ControlSender, MailboxRef, TrySendError, UserClosed};
@@ -20,6 +24,29 @@ use core::marker::PhantomData;
 #[cfg(feature = "remote")]
 use core::sync::atomic::AtomicU64;
 use std::sync::Weak;
+
+/// The exact live actor references indexed by a protocol's address.
+#[doc(hidden)]
+pub type ActorSpace<P> = AddressSpace<<P as Protocol>::Addr, ActorRef<P>>;
+
+impl EndpointAddress for MailAddr {
+    type Established<P>
+        = ActorRef<P>
+    where
+        P: Protocol<Addr = Self>;
+
+    type Installed<B>
+        = InstalledActor<B>
+    where
+        B: Behavior<Protocol: Protocol<Addr = Self>>;
+
+    fn recipient<B>(installed: &Self::Installed<B>) -> Self::Established<B::Protocol>
+    where
+        B: Behavior<Protocol: Protocol<Addr = Self>>,
+    {
+        installed.recipient()
+    }
+}
 
 impl<P> fmt::Debug for ActorRef<P>
 where
@@ -297,13 +324,13 @@ impl<P: Protocol> ActorRef<P> {
         }
     }
 
-    pub(crate) async fn fence(&self) -> Result<(), crate::entity::FenceFailure> {
+    pub(crate) async fn fence(&self) -> Result<(), FenceFailure> {
         let (publisher, observation) = affine_pair();
         let EndpointMailbox::Entity { mailbox, .. } = &self.endpoint else {
-            return Err(crate::entity::FenceFailure::Enqueue);
+            return Err(FenceFailure::Enqueue);
         };
         if mailbox.send(LocalIngress::Fence(publisher)).await.is_err() {
-            return Err(crate::entity::FenceFailure::Enqueue);
+            return Err(FenceFailure::Enqueue);
         }
         observation.await
     }

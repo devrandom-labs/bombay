@@ -5,9 +5,7 @@ use std::sync::Arc;
 #[cfg(feature = "remote")]
 use std::sync::Weak;
 
-use behavior::{Address, AllocationRejection, Behavior, EndpointAddress, Protocol};
-
-use crate::local::endpoint::{ActorRef, InstalledActor};
+use behavior::{Address, AllocationRejection};
 
 /// One logical address in Bombay's standard local runtime.
 ///
@@ -40,25 +38,6 @@ impl From<MailAddr> for u64 {
 
 impl Address for MailAddr {
     type Nonce = u64;
-}
-
-impl EndpointAddress for MailAddr {
-    type Established<P>
-        = ActorRef<P>
-    where
-        P: Protocol<Addr = Self>;
-
-    type Installed<B>
-        = InstalledActor<B>
-    where
-        B: Behavior<Protocol: Protocol<Addr = Self>>;
-
-    fn recipient<B>(installed: &Self::Installed<B>) -> Self::Established<B::Protocol>
-    where
-        B: Behavior<Protocol: Protocol<Addr = Self>>,
-    {
-        installed.recipient()
-    }
 }
 
 /// One never-wrapping address source shared by a complete local application.

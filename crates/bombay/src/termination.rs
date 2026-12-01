@@ -136,6 +136,88 @@ impl<A: behavior::Address> TerminationPublication<A> {
 
 pub(crate) type Termination<A> = Result<Exit<A>, behavior_actors::Crash>;
 
+/// Whether the actor and its owned subtree finished retiring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetirementAssessment {
+    /// Actual joined owners established complete retirement of the subtree.
+    Established,
+    /// Available evidence does not establish complete subtree retirement.
+    NotEstablished,
+}
+
+/// Failure evidence preserved by the actor's runtime owners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActorFailureAssessment {
+    /// At least one recorded actor or runtime failure was found.
+    FailuresFound,
+    /// Complete checking found no recorded actor or runtime failure.
+    NoFailuresFound,
+    /// Checking was incomplete and no failure has yet been established.
+    Incomplete,
+}
+
+impl ActorFailureAssessment {
+    pub(crate) const fn combine(self, later: Self) -> Self {
+        match (self, later) {
+            (Self::FailuresFound, _) | (_, Self::FailuresFound) => Self::FailuresFound,
+            (Self::Incomplete, _) | (_, Self::Incomplete) => Self::Incomplete,
+            (Self::NoFailuresFound, Self::NoFailuresFound) => Self::NoFailuresFound,
+        }
+    }
+}
+
+/// A runtime-issued assessment of one joined actor's owned subtree.
+///
+/// Retirement and failure evidence are independent: an actor can finish all
+/// retirement while retaining an execution or cleanup failure. Original state
+/// and errors remain in the native result; this snapshot owns no stop authority.
+/// Later report-notification or parent-conversion failures do not rewrite it.
+#[must_use = "the actor retirement assessment must be inspected or explicitly discharged"]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActorRetirementReport {
+    retirement: RetirementAssessment,
+    failures: ActorFailureAssessment,
+}
+
+impl ActorRetirementReport {
+    /// Return whether complete retirement of the owned subtree was established.
+    #[must_use]
+    pub const fn retirement(&self) -> RetirementAssessment {
+        self.retirement
+    }
+
+    /// Return the independently retained failure assessment.
+    #[must_use]
+    pub const fn failures(&self) -> ActorFailureAssessment {
+        self.failures
+    }
+
+    pub(crate) const fn new(
+        retirement: RetirementAssessment,
+        failures: ActorFailureAssessment,
+    ) -> Self {
+        Self {
+            retirement,
+            failures,
+        }
+    }
+
+    pub(crate) const fn combine(self, later: Self) -> Self {
+        let retirement = match (self.retirement, later.retirement) {
+            (RetirementAssessment::Established, RetirementAssessment::Established) => {
+                RetirementAssessment::Established
+            }
+            (RetirementAssessment::NotEstablished, _)
+            | (_, RetirementAssessment::NotEstablished) => RetirementAssessment::NotEstablished,
+        };
+        Self::new(retirement, self.failures.combine(later.failures))
+    }
+
+    pub(crate) const fn with_failures(self, failures: ActorFailureAssessment) -> Self {
+        Self::new(self.retirement, self.failures.combine(failures))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,7 +8,7 @@ use crate::application::execution::{
 };
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::behavior::{Behavior, BehaviorBase, Never, User};
-use crate::local::children::StructuralOrigins;
+use crate::capabilities::children::StructuralOrigins;
 use crate::{ActorNotificationReceipts, Application, ApplicationHandle, WorkOutcome};
 use behavior_actors::StopOnShutdown;
 use core::future::Ready;

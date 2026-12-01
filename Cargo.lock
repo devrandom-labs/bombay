@@ -463,6 +463,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-runtime"
+version = "0.0.0"
+dependencies = [
+ "bombay-address",
+ "bombay-behavior",
+ "bombay-behavior-actors",
+ "bombay-behavior-macros",
+ "bombay-communication",
+ "bombay-engine",
+ "bombay-macros",
+ "bombay-timers",
+ "futures-util",
+ "loom",
+ "parking_lot",
+ "proptest",
+ "thiserror",
+ "tokio",
+ "triomphe",
+]
+
+[[package]]
 name = "bombay-timers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

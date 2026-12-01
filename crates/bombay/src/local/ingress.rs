@@ -28,6 +28,17 @@ impl<A, M> EndpointMailbox<A, M> {
     }
 }
 
+/// Stage at which an ordered fence operation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FenceFailure {
+    /// The fence was not enqueued.
+    #[error("fence was not enqueued")]
+    Enqueue,
+    /// The fence was enqueued but not acknowledged.
+    #[error("fence was enqueued but not acknowledged")]
+    Acknowledgement,
+}
+
 pub(crate) trait IngressMode<B: Behavior> {
     type Item: Send;
     type Retired;
@@ -97,7 +108,7 @@ where
         match item {
             LocalIngress::Message(user) => Some(user),
             LocalIngress::Fence(publisher) => {
-                publisher.complete(Err(crate::entity::FenceFailure::Acknowledgement));
+                publisher.complete(Err(FenceFailure::Acknowledgement));
                 None
             }
         }
@@ -191,7 +202,7 @@ pub(crate) enum AdmissionClosure {
 
 pub(crate) enum LocalIngress<A, M> {
     Message(User<A, M>),
-    Fence(Publisher<Result<(), crate::entity::FenceFailure>>),
+    Fence(Publisher<Result<(), FenceFailure>>),
 }
 
 pub(crate) struct StandardIngress;

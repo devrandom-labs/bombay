@@ -1,4 +1,3 @@
-use super::MailboxCapacity;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::{
     AdmissionFailure, EntityDefinition, EntityFamilyAt, EntityRef, EntityRetirementError,
@@ -6,11 +5,9 @@ use crate::entity::{
 };
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, SendError, request_actor_shutdown};
 use crate::local::ingress::{Admission, AdmissionClosure};
+use crate::local::mailbox::MailboxCapacity;
 use crate::observe::{Observation, Publisher, pair};
-#[cfg(feature = "remote")]
-use crate::remote::ExportError;
-use crate::terminal::ActorRetirementReport;
-use crate::termination::Termination;
+use crate::termination::{ActorRetirementReport, Termination};
 use behavior::{
     AllocationRejection, EstablishedRecipient, Ingress, InjectEvent, Never, Protocol, User,
 };
@@ -54,7 +51,7 @@ impl<P: Protocol, Event, Families: Clone> Clone for ApplicationHandle<P, Event, 
 }
 
 impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
-    pub(in crate::application) fn new(
+    pub(crate) fn new(
         root: ActorRef<P>,
         shutdown_control: Weak<ControlSender<Event>>,
         retirement: Observation<ActorRetirementReport>,
@@ -76,7 +73,7 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     }
 
     #[cfg(feature = "remote")]
-    pub(in crate::application) fn cleanup(&self) -> Option<Shared<oneshot::Receiver<()>>> {
+    pub(crate) fn cleanup(&self) -> Option<Shared<oneshot::Receiver<()>>> {
         self.cleanup.clone()
     }
 
@@ -121,66 +118,19 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         ApplicationClient::establish(target, &self.allocations, self.client_capacity)
     }
 
-    /// Read an actor's address after checking its association with this Application.
-    ///
-    /// Association survives actor retirement. This returns the address used in
-    /// metadata; operation permission remains the provider's separate policy.
-    ///
-    /// # Errors
-    /// Returns [`ExportError::UnownedTarget`] for a foreign actor or an external
-    /// reply endpoint, without allocating a new endpoint.
     #[cfg(feature = "remote")]
-    pub fn actor_address<TargetProtocol>(
+    pub(crate) fn owned_actor_address<TargetProtocol>(
         &self,
         target: &EstablishedRecipient<TargetProtocol>,
-    ) -> Result<MailAddr, ExportError>
+    ) -> Option<MailAddr>
     where
         TargetProtocol: Protocol<Addr = MailAddr>,
     {
         let mut interpreter = ExtractLocalEndpoint;
         let endpoint = target.clone().interpret(&mut interpreter);
-        if endpoint.belongs_to(&self.allocations) {
-            Ok(endpoint.address())
-        } else {
-            Err(ExportError::UnownedTarget)
-        }
-    }
-
-    /// Construct a reply client only for an actor owned by this Application.
-    ///
-    /// The exact root and any owned child use the same operation. Foreign actor
-    /// recipients and external reply endpoints are refused before allocation.
-    /// Known ownership survives target closure; a later send retains its actual
-    /// native closure result and original message.
-    ///
-    /// This checks association only. It does not publish a network endpoint,
-    /// establish readiness, authenticate a caller or grant operation permission.
-    /// Sending retains the existing awaited or nonwaiting mailbox contract.
-    ///
-    /// # Errors
-    /// Returns the complete original recipient with its association refusal or
-    /// the actual error establishing the existing native reply endpoint.
-    #[cfg(feature = "remote")]
-    pub fn export_client<TargetProtocol, Replies>(
-        &self,
-        target: EstablishedRecipient<TargetProtocol>,
-    ) -> Result<
-        ApplicationClient<EstablishedRecipient<TargetProtocol>, Replies>,
-        (EstablishedRecipient<TargetProtocol>, ExportError),
-    >
-    where
-        TargetProtocol: Protocol<Addr = MailAddr>,
-        TargetProtocol::Msg: Send + 'static,
-        Replies: Protocol<Addr = MailAddr>,
-        Replies::Msg: Send,
-    {
-        if let Err(cause) = self.actor_address(&target) {
-            return Err((target, cause));
-        }
-        match ApplicationClient::establish(target, &self.allocations, self.client_capacity) {
-            Ok(client) => Ok(client),
-            Err((target, cause)) => Err((target, ExportError::Endpoint { cause })),
-        }
+        endpoint
+            .belongs_to(&self.allocations)
+            .then(|| endpoint.address())
     }
 
     /// Bind one exact actor recipient or stable Entity reference to a one-way sender.
@@ -723,7 +673,7 @@ where
     P: Protocol<Addr = MailAddr>,
     P::Msg: Send,
 {
-    pub(super) fn establish(
+    pub(crate) fn establish(
         allocations: &ApplicationAddresses,
         capacity: MailboxCapacity,
     ) -> Result<Self, ExternalActorError> {
@@ -901,10 +851,10 @@ where
     termination: Option<Publisher<Termination<MailAddr>>>,
 }
 
-#[cfg(test)]
-#[path = "../../tests/interface_whitebox/mod.rs"]
-mod tests;
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../tests/interface_whitebox/mod.rs"]
+pub(crate) mod tests;
 
 #[cfg(test)]
-#[path = "../../tests/interface_whitebox/installed_shutdown_contract.rs"]
+#[path = "../tests/interface_whitebox/endpoints.rs"]
 mod installed_shutdown_contract;

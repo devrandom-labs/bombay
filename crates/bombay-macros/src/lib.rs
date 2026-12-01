@@ -29,16 +29,20 @@ fn crate_path(found: FoundCrate) -> TokenStream2 {
 }
 
 fn bombay_crate() -> syn::Result<TokenStream2> {
-    if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("bombay-rs") {
+    let package = std::env::var("CARGO_PKG_NAME");
+    if package.as_deref() == Ok("bombay-rs") {
         // The existing self alias also resolves in rustdoc's external crate.
         return Ok(quote!(::bombay));
     }
-    crate_name("bombay-rs").map(crate_path).map_err(|_| {
-        Error::new(
+    match crate_name("bombay-rs") {
+        Ok(found) => Ok(crate_path(found)),
+        // The Layer 2b check in tests/layers/runtime uses `extern crate self as bombay` without bombay-rs.
+        Err(_) if package.as_deref() == Ok("bombay-runtime") => Ok(quote!(::bombay)),
+        Err(_) => Err(Error::new(
             Span::call_site(),
             "could not resolve the `bombay-rs` facade crate",
-        )
-    })
+        )),
+    }
 }
 
 struct ActorArgs {

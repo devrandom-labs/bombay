@@ -1,33 +1,38 @@
 pub use creation::{EstablishNativeChild, NativeChild, PendingChild};
+pub(crate) mod children;
 mod creation;
 mod delivery;
+pub(crate) mod interpreters;
 pub(crate) mod observation;
 mod reports;
-pub(crate) mod services;
 pub(crate) mod timers;
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::MailboxCapacity;
-use crate::local::children::{NoChildBindings, RetireChildTasks, StructuralOrigins};
-use crate::local::effects::observation::TerminationObservations;
-use crate::local::effects::timers::LocalTimers;
+use crate::capabilities::children::{NoChildBindings, RetireChildTasks, StructuralOrigins};
 use crate::local::execution::ActivationTasks;
-use crate::termination::{TerminalReportDisposition, Termination};
-use crate::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
+use crate::local::mailbox::MailboxCapacity;
+use crate::local::observation::TerminationObservations;
+use crate::local::reports::LocalTerminalReports;
+use crate::local::settlement::{
+    ActionSettlementOf, CapabilityRetirement, CommitActions, InterpretedActionSettlement,
+};
+use crate::local::timers::LocalTimers;
+use crate::termination::{
+    ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, TerminalReportDisposition,
+};
 use behavior::{
-    ActionSettlement, ActionSettlements, Behavior, BehaviorAddr, BehaviorMessage,
-    BehaviorSettlements, ClassifySettlement, CreationSettlements, InjectEvent, InterpretCreations,
-    InterpretSends, InterpretationProgress, Never, Protocol, SendSettlements, SettlementStatus,
-    SourceProgress, SourceSettlementCustody, Step,
+    ActionSettlements, Behavior, BehaviorAddr, BehaviorMessage, BehaviorSettlements,
+    ClassifySettlement, CreationSettlements, InjectEvent, InterpretCreations, InterpretSends,
+    InterpretationProgress, Never, Protocol, SendSettlements, SettlementStatus, SourceProgress,
+    SourceSettlementCustody, Step,
 };
 use behavior_actors::ObservationId;
 use bombay_engine::ActionsOf;
 use communication::{ControlClosed, ControlSender};
-use core::future::Future;
 use core::marker::PhantomData;
-pub(crate) use reports::LocalTerminalReports;
+
+use interpreters::InterpreterStartup;
 use reports::TerminalReportTransaction;
-use services::InterpreterStartup;
 use std::any::Any;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -109,6 +114,10 @@ where
             parent_reports,
             origins: PhantomData,
         }
+    }
+
+    pub(crate) const fn address(&self) -> MailAddr {
+        self.address
     }
 
     /// Dispose separately owned services before their native construction owner.
@@ -314,50 +323,6 @@ where
         );
         received.expect("completed retirement acquires the exact original capability lanes")
     }
-}
-
-/// Commits one complete action value for the concrete local actor.
-///
-/// Product traversal and concrete runtime services remain behind this private
-/// seam. It is not an application extension API.
-pub(crate) trait CommitActions<B: BehaviorSettlements<Ph = Never>> {
-    type Retired;
-
-    /// Ensure actor-owned interpreters are ready before reservation or binding ACK.
-    /// Fully constructed interpreters already satisfy this operation.
-    fn initialize(&mut self) {}
-
-    fn commit(
-        &mut self,
-        interpretation: &mut Option<
-            InterpretationProgress<ActionsOf<B>, B::InterpretationCustody, ActionSettlementOf<B>>,
-        >,
-    ) -> impl Future<Output = ()> + Send;
-
-    fn offer_next(
-        &mut self,
-        source: &mut Option<SourceProgress<ActionSettlementOf<B>, B::SourceCustody>>,
-    ) -> impl Future<Output = ()> + Send;
-
-    fn next_local_event(&mut self) -> impl Future<Output = Result<B::Event, JoinError>> + Send;
-
-    fn next_deadline(&mut self) -> Option<Instant> {
-        None
-    }
-
-    fn pop_due(&mut self, _now: Instant) -> Option<B::Event> {
-        None
-    }
-
-    /// Receive actual capability/task/child custody outside the disposable retirement work.
-    fn receive_retirement(
-        interpreter: &mut Option<Self>,
-        received: &mut Option<CapabilityRetirement<B::Event, Self::Retired>>,
-    ) -> impl Future<Output = ()> + Send
-    where
-        Self: Sized + Send,
-        B::Event: Send,
-        Self::Retired: Send;
 }
 
 /// Affine retirement of actor-local runtime capability tasks.
@@ -603,24 +568,6 @@ pub(crate) struct ApplicationCapabilities<
 
 pub(crate) struct NoParent;
 
-/// Exact actor-local capability output transferred into environment retirement.
-pub(crate) struct CapabilityRetirement<E, Descendants> {
-    pub(crate) activation_tasks: ActivationTasks<E>,
-    pub(crate) descendants: Descendants,
-    pub(crate) operation_failures: ActorFailureAssessment,
-    pub(crate) descendant_report: ActorRetirementReport,
-    pub(crate) terminal_report: Option<Result<(), Termination<MailAddr>>>,
-    pub(crate) retirement_failures: Vec<Box<dyn Any + Send>>,
-}
-
-pub(crate) type ActionSettlementOf<B> = <B as BehaviorSettlements>::Settlements;
-
-pub(crate) type InterpretedActionSettlement<B> = ActionSettlement<
-    <<B as behavior::Behavior>::Birth as CreationSettlements<BehaviorAddr<B>>>::Settlements,
-    <<B as behavior::Behavior>::Sends as SendSettlements>::Settlements,
-    Never,
->;
-
 /// Actor-local capability product paired with the emitting actor's address.
 pub(crate) struct ActionInterpreter<Capabilities> {
     capabilities: Option<Capabilities>,
@@ -662,22 +609,22 @@ mod atomic_interpretation_contract {
 
     use crate::actor;
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::application::ActorInterface;
-    use crate::local::children::ChildBinding;
-    use crate::local::children::NoChildBindings;
-    use crate::local::children::StructuralOrigins;
-    use crate::local::effects::CommitActions;
-    use crate::local::effects::observation::EstablishedObservationInterpreter;
-    use crate::local::effects::observation::TerminationObservations;
-    use crate::local::effects::reports::LocalTerminalReports;
-    use crate::local::effects::timers::LocalTimers;
-    use crate::local::effects::{ActionInterpreter, RetireCapabilities};
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs};
+    use crate::capabilities::children::ChildBinding;
+    use crate::capabilities::children::NoChildBindings;
+    use crate::capabilities::children::StructuralOrigins;
+    use crate::capabilities::observation::EstablishedObservationInterpreter;
+    use crate::capabilities::{ActionInterpreter, RetireCapabilities};
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
+    use crate::interface::ActorInterface;
     use crate::local::endpoint::ActorRef;
     use crate::local::endpoint::ExtractLocalEndpoint;
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::ActivationTasks;
     use crate::local::ingress::{Admission, AdmissionClosure, StandardIngress};
+    use crate::local::observation::TerminationObservations;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::settlement::CommitActions;
+    use crate::local::timers::LocalTimers;
     use crate::observe::{self, pair};
     use crate::terminal::{ActorRetirement, LocalOutcome};
     use crate::topology::Hosts;
@@ -3215,17 +3162,17 @@ mod live_capability_retirement {
     use tokio::sync::oneshot;
 
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::application::ActorInterface;
-    use crate::launch::ActorSpace;
-    use crate::local::children::NoChildBindings;
-    use crate::local::effects::ActionInterpreter;
-    use crate::local::effects::observation::EstablishedObservationInterpreter;
-    use crate::local::effects::reports::LocalTerminalReports;
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs};
+    use crate::capabilities::ActionInterpreter;
+    use crate::capabilities::children::NoChildBindings;
+    use crate::capabilities::observation::EstablishedObservationInterpreter;
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
+    use crate::interface::ActorInterface;
+    use crate::local::endpoint::ActorSpace;
     use crate::local::endpoint::ExtractLocalEndpoint;
     use crate::local::environment::{LocalEnvironment, LocalResidual};
     use crate::local::execution::LocalRetirementRequest;
     use crate::local::ingress::StandardIngress;
+    use crate::local::reports::LocalTerminalReports;
     use crate::observe;
 
     type ObservedProtocol = MessageProtocol<MailAddr, Never>;
@@ -3420,14 +3367,14 @@ mod capability_task_retirement {
     use crate::RetirementOutcome;
 
     use crate::address::{ApplicationAddresses, MailAddr};
+    use crate::capabilities::children::StructuralOrigins;
+    use crate::capabilities::children::{ChildBindings, ChildBindingsIn};
+    use crate::capabilities::reports::TerminalReportTransaction;
+    use crate::capabilities::{ActionInterpreter, RetireCapabilities};
+    use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
     use crate::launch::{ActorSpace, spawn_local_execution};
-    use crate::local::children::StructuralOrigins;
-    use crate::local::children::{ChildBindings, ChildBindingsIn};
-    use crate::local::effects::CapabilityRetirement;
-    use crate::local::effects::reports::TerminalReportTransaction;
-    use crate::local::effects::{ActionInterpreter, RetireCapabilities};
-    use crate::local::effects::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
     use crate::local::ingress::StandardIngress;
+    use crate::local::settlement::CapabilityRetirement;
     use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
     use crate::termination::TerminalReportDisposition;
     use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};

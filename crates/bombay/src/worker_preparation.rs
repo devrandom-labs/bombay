@@ -231,11 +231,12 @@ mod tests {
     use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, TryAcquireError};
     use tokio::task::{AbortHandle, JoinError, JoinHandle, spawn_blocking};
 
+    use crate::capabilities::RetireCapabilities;
     use crate::launch::{OwnedTask, spawn_owned_with};
-    use crate::local::effects::{ActionSettlementOf, RetireCapabilities};
-    use crate::local::effects::{CapabilityRetirement, CommitActions};
     use crate::local::environment::LocalResidual;
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
+    use crate::local::settlement::ActionSettlementOf;
+    use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::{
         ActorExecutionOutcome, ActorFailureAssessment, ActorRetirementReport, ActorSpace, MailAddr,
         RetirementAssessment,

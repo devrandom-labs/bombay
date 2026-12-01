@@ -1,7 +1,6 @@
 use crate::address::MailAddr;
-use crate::entity::{EntityAdmission, EntityDefinition, NativeEntityHost};
-use crate::local::children::{ChildAuthority, ChildBindingAt};
-use crate::local::effects::ApplicationCapabilities;
+use crate::capabilities::ApplicationCapabilities;
+use crate::capabilities::children::{ChildAuthority, ChildBindingAt};
 use crate::local::endpoint::{ExtractLocalEndpoint, InstalledActor};
 use crate::topology::Hosts;
 use behavior::{
@@ -775,40 +774,6 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, D, Path, Services>
-    InterpretItem<EntityAdmission<D>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
-where
-    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    Self: Send,
-{
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "retain the original receiving-loan opaque future; an async function captures unused route tags and would require new lifetime bounds"
-    )]
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: <EntityAdmission<D> as ActionItem>::Input<'a>,
-        received: &'a mut Option<<EntityAdmission<D> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        EntityAdmission<D>: 'a,
-    {
-        async move {
-            if received.is_some() {
-                return;
-            }
-            if input.is_none() {
-                return;
-            }
-            EntityAdmission::interpret(input, self.address).await;
-            *received = Some(ItemSettlement::Accepted(()));
-        }
-    }
-}
-
 fn reunite_customer_delivery<Target, Leaf, Reason>(
     settlement: ItemSettlement<Leaf, (), Reason, Never>,
     restore: impl FnOnce(Leaf) -> CustomerDelivery<Target>,
@@ -861,17 +826,17 @@ mod child_input_custody {
 
     use crate::ShutdownLedger;
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::local::children::{
+    use crate::capabilities::children::{
         ChildAuthority, ChildBindingAt, ChildBindingAtCursor, ChildBindings, ChildBindingsIn,
         StructuralOrigins,
     };
-    use crate::local::effects::observation::TerminationObservations;
-    use crate::local::effects::reports::LocalTerminalReports;
-    use crate::local::effects::timers::LocalTimers;
-    use crate::local::effects::{
+    use crate::capabilities::{
         ApplicationCapabilities, ApplicationCapabilityInputs, NoParent, RetireCapabilities,
     };
     use crate::local::endpoint::ExtractLocalEndpoint;
+    use crate::local::observation::TerminationObservations;
+    use crate::local::reports::LocalTerminalReports;
+    use crate::local::timers::LocalTimers;
     use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
 
     type LedgerProxy = StableProxy<ShutdownLedger, ImmediateStartup>;

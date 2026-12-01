@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use behavior::Protocol;
 
-use crate::launch::ActorSpace;
+use crate::local::endpoint::ActorSpace;
 
 /// Static proof that a local actor system hosts protocol `P`.
 #[diagnostic::on_unimplemented(
