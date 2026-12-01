@@ -587,7 +587,8 @@ Work receives the same inferred Application handle as local execution and can
 return caller-local, non-`Send` values. The joined result is the ordinary
 `ApplicationOutcome`, including independent native retirement and both
 notification results. For the basic transport owner, finish receiving before
-`node.close().await`, retaining the independent close result.
+`node.close().await` or the consuming `node.into_closed().await`. Both return the
+same independent close result.
 Close now returns `Result<(), remote::NodeCloseError>`: `Native` owns the exact
 returned SDK error, while `PollPanic` owns the original polling unwind payload.
 The latter establishes no joined native cleanup. This source-breaking error is

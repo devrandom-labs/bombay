@@ -76,7 +76,7 @@ async fn stashed_ledger_reads<Receipt>(
         .open_node(network)
         .await
         .unwrap_or_else(|_| panic!("the actual cold Ledger Node opens"));
-    let connection = node.session.clone();
+    let connection = node.session.raw_session().clone();
     let runtime = node.runtime_id();
     let first = metadata(profile, "ledger", runtime.clone(), runtime.clone());
     let mut second = metadata(profile, "ledger", runtime.clone(), runtime.clone());

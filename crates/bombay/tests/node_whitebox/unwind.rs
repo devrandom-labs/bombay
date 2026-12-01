@@ -47,6 +47,10 @@ enum QueryCompletion {
     clippy::too_many_lines,
     reason = "one actual held callback preserves native close results and independent concurrent Node retirement"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 fn session_close_returns_native_timeout_while_query_callback_is_held() {
     Builder::new_multi_thread()
         .worker_threads(2)
@@ -57,7 +61,7 @@ fn session_close_returns_native_timeout_while_query_callback_is_held() {
             for completion in [QueryCompletion::BeforeClose, QueryCompletion::AfterTimeout] {
                 timeout(Duration::from_secs(40), async {
                     let config = configuration("tls/localhost:0", &EndpointRole::Receiver)
-                        .to_configuration()
+                        .raw_configuration()
                         .unwrap();
                     let session = zenoh::open(config).await.unwrap();
                     let queryable = session
@@ -215,6 +219,103 @@ enum SubscriptionRetirement {
     Panic(Box<u64>),
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn into_closed_explicitly_closes_a_shared_native_session() {
+    let node = Application::new(Counter::new().stop_on_shutdown())
+        .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+        .await
+        .unwrap_or_else(|_| panic!("the native listener opens"));
+    let observer = node.session.raw_session().clone();
+    assert!(!observer.is_closed());
+
+    node.into_closed()
+        .await
+        .expect("the native close completes");
+    assert!(observer.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn into_closed_keeps_the_native_timeout_when_it_drops_the_session() {
+    timeout(Duration::from_secs(40), async {
+        let node = Application::new(Counter::new().stop_on_shutdown())
+            .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+            .await
+            .unwrap_or_else(|_| panic!("the native listener opens"));
+        let session = node.session.raw_session();
+        let key = "bombay/close/consuming";
+        let queryable = session
+            .declare_queryable(key)
+            .allowed_origin(Locality::SessionLocal)
+            .await
+            .unwrap();
+        let (release, continuation) = mpsc::channel::<()>();
+        let continuation = Mutex::new(continuation);
+        let (entered, callback_entry) = oneshot::channel();
+        let entered = Mutex::new(Some(entered));
+        let (disposed, callback_disposal) = oneshot::channel();
+        let mut disposed = Some(disposed);
+        session
+            .get(key)
+            .allowed_destination(Locality::SessionLocal)
+            .consolidation(ConsolidationMode::None)
+            .with(CallbackDrop {
+                callback: move |reply: Reply| {
+                    let announcement = entered.lock().unwrap().take();
+                    if let Some(announcement) = announcement
+                        && announcement.send(reply).is_ok()
+                    {
+                        let _released =
+                            task::block_in_place(|| continuation.lock().unwrap().recv());
+                    }
+                },
+                drop: move || {
+                    if let Some(disposed) = disposed.take() {
+                        let _announced = disposed.send(());
+                    }
+                },
+            })
+            .await
+            .unwrap();
+        let query = queryable.recv_async().await.unwrap();
+        let reply = callback_entry
+            .await
+            .expect("the SDK timeout callback entered");
+
+        // Keep control of the blocked callback while dropping the sole Session owner.
+        let mut closing = task::spawn(node.into_closed());
+        let receipt = timeout(Duration::from_secs(20), &mut closing).await;
+        let released = release.send(());
+        drop(query);
+        drop(queryable);
+        let disposed = callback_disposal.await;
+        let closed = match receipt {
+            Ok(closed) => closed.expect("the consuming close returns without unwinding"),
+            Err(elapsed) => {
+                let completion = closing.await;
+                panic!(
+                    "the consuming close waited for callback release: {elapsed}: {completion:?}"
+                );
+            }
+        };
+        assert!(released.is_ok() && disposed.is_ok());
+        let timeout_reply = reply
+            .result()
+            .expect_err("the original timeout reply is an error");
+        assert_eq!(timeout_reply.payload().to_bytes().as_ref(), b"Timeout");
+        let failure = closed.expect_err("the actual native close timeout remains visible");
+        let NodeCloseError::Native { cause } = &failure else {
+            panic!("the native timeout must retain its actual source");
+        };
+        assert!(cause.to_string().starts_with("close operation timed out!"));
+        assert!(ptr::addr_eq(
+            failure.source().unwrap(),
+            cause.as_ref() as &dyn Error
+        ));
+    })
+    .await
+    .expect("the native timeout and callback disposal complete before the watchdog");
+}
+
 struct Subscription {
     received: Arc<Mutex<Vec<ZBytes>>>,
     disposed: Arc<AtomicUsize>,
@@ -242,6 +343,10 @@ impl Drop for Subscription {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn subscription_disposal_panics_in_actual_session_close() {
     timeout(Duration::from_secs(40), async {
         for disposition in [
@@ -256,7 +361,7 @@ async fn subscription_disposal_panics_in_actual_session_close() {
             let disposed = Arc::new(AtomicUsize::new(0));
             let retirement = Arc::new(Mutex::new(SubscriptionRetirement::Clean));
             let config = configuration("tls/localhost:0", &EndpointRole::Receiver)
-                .to_configuration()
+                .raw_configuration()
                 .unwrap();
             let session = zenoh::open(config).await.unwrap();
             let subscription = Subscription {
@@ -414,7 +519,7 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
                 .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
                 .await
                 .unwrap_or_else(|_| panic!("the real Counter Node opens before the close cut"));
-            let session = node.session.clone();
+            let session = node.session.raw_session().clone();
             let received = Arc::new(Mutex::new(Vec::new()));
             let disposed = Arc::new(AtomicUsize::new(0));
             let retirement = Arc::new(Mutex::new(SubscriptionRetirement::Clean));
@@ -654,7 +759,7 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
                         .await
                         .unwrap_or_else(|_| panic!("the real Counter Node opens before the close cut"));
-                    let session = node.session.clone();
+                    let session = node.session.raw_session().clone();
                     let queryable = session
                         .declare_queryable("bombay/native-close/query-timeout")
                         .allowed_origin(Locality::SessionLocal)
@@ -980,7 +1085,7 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
         .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
         let runtime = node.runtime_id();
         // Deliberate owning-test access, never an ordinary application port.
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let (configured, configured_request) = oneshot::channel();
         let mut node = node.exports(export, async |application| {
             let target = application.root().established_recipient();
@@ -1372,7 +1477,7 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                     .await
                     .unwrap_or_else(|_| panic!("the real bounded Counter Node opens"));
                 let runtime = node.runtime_id();
-                let session = node.session.clone();
+                let session = node.session.raw_session().clone();
                 let (configured, configured_request) = oneshot::channel();
                 let mut node = node.exports(export, async |application| {
                     let target = application.root().established_recipient();
@@ -1806,7 +1911,7 @@ async fn discharged_refusal_panic_preserves_joined_node_finalization() {
         .await
         .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let (configured, configured_request) = oneshot::channel();
         let mut node = node.exports(export, async |application| {
             let target = application.root().established_recipient();

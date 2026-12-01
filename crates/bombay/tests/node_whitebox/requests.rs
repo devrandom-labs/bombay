@@ -92,7 +92,7 @@ async fn live_read<Receipt>(
         .await
         .unwrap_or_else(|_| panic!("explicit receiver Node startup"));
     let address = listener_address(receiver.listen_addresses().await);
-    let receiver_connection = receiver.session.clone();
+    let receiver_connection = receiver.session.raw_session().clone();
     let receiver_session = &receiver_connection;
     let (execution, receiving) = receiver.execute_with(|receiver| async move {
         let target = receiver.root().established_recipient();
@@ -120,7 +120,7 @@ async fn live_read<Receipt>(
             .unwrap_or_else(|_| panic!("explicit caller Node startup"));
         let service_requests = &mut requests;
         let query_receiving = &mut queries;
-        let caller_connection = caller.session.clone();
+        let caller_connection = caller.session.raw_session().clone();
         let caller_session = &caller_connection;
         let (caller_execution, caller_receiving) = caller.execute_with(|caller| async move {
             let requester = caller.root().established_recipient();
@@ -596,7 +596,7 @@ async fn cold_pending_protection<Receipt>(
         .await
         .unwrap_or_else(|_| panic!("actual cold Counter opens"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let current = |receipt: &Rc<Receipt>, actual: &str, target: MailAddr| {
         let (claims, _) = projection(receipt);
         let configured = configured.borrow();

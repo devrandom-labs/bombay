@@ -40,6 +40,10 @@ async fn refused_nested_suffix_withdraws_each_declared_prefix_before_returning()
     clippy::too_many_lines,
     reason = "one nested prefix trace snapshots native facts before rescue, then checks repeated recovery after real cleanup"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn failed_startups_restore_the_declared_prefix(declarations: Declarations) {
     timeout(Duration::from_secs(30), async {
         let session = zenoh::open(

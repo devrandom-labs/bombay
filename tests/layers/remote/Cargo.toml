@@ -1,0 +1,46 @@
+[package]
+name = "bombay-remote"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["remote"]
+remote = ["dep:futures-util", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol"]
+
+[dependencies]
+behavior = { workspace = true }
+behavior-actors = { workspace = true }
+bombay-address = { workspace = true }
+bombay-engine = { workspace = true }
+bombay-macros = { version = "0.2.0", path = "../../../crates/bombay-macros" }
+communication = { workspace = true }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+json-event-parser = { workspace = true, optional = true }
+parking_lot = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true }
+timers = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+triomphe = { workspace = true }
+zenoh = { workspace = true, optional = true }
+zenoh_config = { workspace = true, optional = true }
+zenoh_protocol = { workspace = true, optional = true }
+
+[dev-dependencies]
+behavior-macros = { package = "bombay-behavior-macros", version = "=0.16.0" }
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["net"] }
+
+[target.'cfg(bombay_entity_loom)'.dependencies]
+loom = "0.7.2"
+
+[target.'cfg(loom)'.dependencies]
+loom = { version = "0.7.2", features = ["futures"] }

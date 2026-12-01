@@ -41,13 +41,29 @@ confidence-threshold = 0.8
 ignore = true
 
 # Exact archive/lock custody also remains required: these ranges guard stable versions.
-# Wave 1 card ADP-02 tightens wrappers so only bombay-remote and bombay-rs wrap bombay-zenoh*.
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
   { name = "axum", wrappers = ["bombay-rs", "bombay-axum"], reason = "Isolate Axum HTTP adapter in Layer 3 bombay::http (ADR 0001)" },
+  { name = "bombay-zenoh", wrappers = ["bombay-rs", "bombay-remote"], reason = "Isolate the Zenoh SDK in Layer 3 bombay::remote (ADR 0001)" },
+  { name = "bombay-zenoh-config", wrappers = [
+    "bombay-rs", "bombay-remote", "bombay-zenoh", "bombay-zenoh-link",
+    "bombay-zenoh-link-tls", "bombay-zenoh-plugin-trait", "bombay-zenoh-transport",
+  ], reason = "Only the remote adapter and audited SDK configuration owners" },
+  { name = "bombay-zenoh-link", wrappers = ["bombay-zenoh", "bombay-zenoh-transport"], reason = "Private SDK link implementation" },
+  { name = "bombay-zenoh-link-commons", wrappers = [
+    "bombay-zenoh", "bombay-zenoh-link", "bombay-zenoh-link-tls", "bombay-zenoh-transport",
+  ], reason = "Private SDK link primitives" },
+  { name = "bombay-zenoh-link-tls", wrappers = ["bombay-zenoh-link"], reason = "Private SDK TLS transport" },
+  { name = "bombay-zenoh-plugin-trait", wrappers = ["bombay-zenoh"], reason = "Private SDK plugin contract" },
+  { name = "bombay-zenoh-transport", wrappers = ["bombay-zenoh"], reason = "Private SDK transport implementation" },
+  { name = "zenoh-protocol", wrappers = [
+    "bombay-rs", "bombay-remote", "bombay-zenoh", "bombay-zenoh-config",
+    "bombay-zenoh-link", "bombay-zenoh-link-commons", "bombay-zenoh-link-tls",
+    "bombay-zenoh-transport", "zenoh-codec",
+  ], reason = "Only the remote adapter and audited SDK protocol owners" },
   # Stable-version and immediate-parent guards; exact source custody is in the PRD.
   { name = "humantime", wrappers = ["uhlc", "zenoh-util"], reason = "Only the two audited timestamp owners" },
   { name = "humantime", version = "<2.4.0", reason = "Only the audited timestamp version" },

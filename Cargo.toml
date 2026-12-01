@@ -17,6 +17,7 @@ members = [
     "tests/layers/axum",
     "tests/layers/domain-auth",
     "tests/layers/domain-wire",
+    "tests/layers/remote",
     "tests/layers/runtime",
     "tests/observe-tests",
     "tests/observe-perf",
@@ -55,6 +56,9 @@ quote = "1"
 syn = { version = "3", features = ["full"] }
 proc-macro-crate = "3"
 axum = "0.8.9"
+zenoh = { package = "bombay-zenoh", version = "=1.10.16", default-features = false, features = ["transport_tls", "unstable"] }
+zenoh_config = { package = "bombay-zenoh-config", version = "=1.10.5", default-features = false }
+zenoh_protocol = { package = "zenoh-protocol", version = "=1.10.1", default-features = false }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -64,4 +68,4 @@ disallowed_methods = "deny"
 disallowed_macros = "deny"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(bombay_layer_check)', 'cfg(bombay_entity_loom)', 'cfg(tokio_unstable)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(bombay_layer_check)', 'cfg(bombay_runtime_layer_check)', 'cfg(bombay_entity_loom)', 'cfg(tokio_unstable)'] }

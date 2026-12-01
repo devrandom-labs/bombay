@@ -131,7 +131,7 @@ async fn borrowed_permission() {
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Node opens"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let (configured, request) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -519,7 +519,7 @@ async fn counter_permissions<Receipt>(
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Node opens"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let (configured, request) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -933,7 +933,7 @@ async fn ledger_permissions<Receipt>(
     .await
     .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let (configured, request) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -1919,7 +1919,7 @@ mod delegation {
             .await
             .unwrap_or_else(|_| panic!("the actual tenant Counter Node opens"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let (configured, receiving) = oneshot::channel();
         let mut node = node.exports(export, async |application| {
             let target = application.root().established_recipient();
@@ -2447,7 +2447,7 @@ mod delegation {
             .await
             .unwrap_or_else(|_| panic!("the current Counter Node opens"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let (configured, receiving) = oneshot::channel();
         let mut node = node.exports(export, async |application| {
             let target = application.root().established_recipient();

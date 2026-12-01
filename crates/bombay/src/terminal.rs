@@ -785,8 +785,10 @@ where
     /// Presence does not certify success; the exact outcome remains in `self`.
     ///
     /// ```
-    /// # #[cfg(bombay_layer_check)]
+    /// # #[cfg(bombay_runtime_layer_check)]
     /// # extern crate bombay_runtime as bombay;
+    /// # #[cfg(all(bombay_layer_check, not(bombay_runtime_layer_check)))]
+    /// # extern crate bombay_remote as bombay;
     /// struct Total(u32);
     /// #[bombay::actor]
     /// impl Total {

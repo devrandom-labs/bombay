@@ -6,6 +6,7 @@
 mod export;
 mod ingress;
 mod network;
+mod session;
 pub(crate) mod startup;
 mod verification;
 
@@ -19,8 +20,10 @@ pub use export::{
 };
 pub use ingress::{IngressError, try_retain};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
-pub use startup::NodeStartupRefusal;
+pub(crate) use session::TransportSession;
+pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::verify;
 
-pub use crate::application::node::{Node, NodeCloseError, NodeExecutionRefusal};
+#[cfg(not(bombay_layer_check))]
+pub use crate::application::node::{Node, NodeExecutionRefusal};
 pub use crate::domain::wire::{Metadata, json};

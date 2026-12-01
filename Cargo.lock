@@ -447,6 +447,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-remote"
+version = "0.0.0"
+dependencies = [
+ "bombay-address",
+ "bombay-behavior",
+ "bombay-behavior-actors",
+ "bombay-behavior-macros",
+ "bombay-communication",
+ "bombay-engine",
+ "bombay-macros",
+ "bombay-timers",
+ "bombay-zenoh",
+ "bombay-zenoh-config",
+ "futures-util",
+ "json-event-parser",
+ "loom",
+ "parking_lot",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "triomphe",
+ "zenoh-protocol",
+]
+
+[[package]]
 name = "bombay-renamed-downstream"
 version = "0.0.0"
 dependencies = [

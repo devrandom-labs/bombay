@@ -170,6 +170,10 @@ async fn request_keys_preserve_declarations_across_reply_protocols() {
     clippy::result_large_err,
     reason = "one redeclaration trace preserves complete original request refusals and native cleanup before its independent key comparisons"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn redeclared_counter() {
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     // All five native Queries may retain timeout captures beyond reply EOF.
@@ -1049,6 +1053,10 @@ async fn later_expiry_preserves_the_admitted_increment() {
     clippy::result_large_err,
     reason = "one concrete expiry trace retains original provider, decoded input, native facts and all cleanup before independent admission oracles"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn first_attempt_expiry(expiry: Expiry) {
     let clock = Cell::new(Duration::ZERO);
     let deadline = Duration::from_secs(1);
@@ -1501,6 +1509,10 @@ fn legal_fragmented_request_reaches_its_actual_actor() {
     clippy::result_large_err,
     reason = "one native ingress trace retains original fragments, measured serving poll, typed refusals, actor results and complete cleanup"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn fragmented_ingress(refusal: Option<json::Error>) {
     // This trace checks input carriage. Its deterministic reply protection
     // proves exact policy output, not authenticated reply acceptance.
@@ -1895,6 +1907,10 @@ async fn native_get_and_export_refuse_beyond_three_retained_queries() {
 #[expect(
     clippy::too_many_lines,
     reason = "one TLS exchange retains all acquired queries and both classified excess attempts through exact cleanup"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn retained_tls_queries() {
     const PATH: &str = "bombay/counter/retained-queries";

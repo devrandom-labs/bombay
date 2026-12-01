@@ -92,6 +92,10 @@ async fn router_owns_its_listener() {
     assert_eq!(refusal.kind(), ErrorKind::AddrInUse);
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn open_router(permission: Permission) -> (Session, String) {
     let mut router_network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -105,7 +109,7 @@ async fn open_router(permission: Permission) -> (Session, String) {
     };
     endpoint.certificate = CredentialSource::File(certificates.join("router-certificate.pem"));
     endpoint.private_key = CredentialSource::File(certificates.join("router-private-key.pem"));
-    let mut router_config = router_network.to_configuration().unwrap();
+    let mut router_config = router_network.raw_configuration().unwrap();
     router_config.set_mode(Some(WhatAmI::Router)).unwrap();
     router_config
         .insert_json5(
@@ -149,6 +153,10 @@ async fn open_router(permission: Permission) -> (Session, String) {
     clippy::too_many_lines,
     reason = "one finite secure crossing acquires complete connection, query, actor and retirement facts before independent policy oracles"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn crossing(permission: Permission, grant: Option<Binding>) {
     timeout(
         Duration::from_secs(15),
@@ -181,13 +189,13 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 panic!("the actual caller identity is supplied");
             };
             outgoing.layout = NetworkLayout::RouterClient { connect };
-            let caller = zenoh::open(outgoing.to_configuration().unwrap())
+            let caller = zenoh::open(outgoing.raw_configuration().unwrap())
                 .await
                 .expect("the same native caller connects securely to the Router");
             let caller_id = caller.zid().to_string();
             let router_id = router.zid().to_string();
             let health =
-                node.session.declare_queryable(HEALTH).await.expect(
+                node.session.raw_session().declare_queryable(HEALTH).await.expect(
                     "the actual receiving connection declares its independent health endpoint",
                 );
             let records = RefCell::new(Vec::<ProtectedMessage>::new());

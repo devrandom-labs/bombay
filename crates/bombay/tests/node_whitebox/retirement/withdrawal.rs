@@ -163,7 +163,7 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await.unwrap_or_else(|_| panic!("the public Node opens its shared connection"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let withdraw = first.take_withdrawal()
             .expect("the first export retains one exact withdrawal authority");
         let second_authority = first.take_withdrawal();

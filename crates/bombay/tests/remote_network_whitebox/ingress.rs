@@ -33,9 +33,19 @@ enum Transfer {
     },
 }
 
+fn certificates() -> PathBuf {
+    let tests = if cfg!(bombay_layer_check) {
+        "../.."
+    } else {
+        "../../tests"
+    };
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(tests)
+        .join("transport-custody/certificates")
+}
+
 fn credentials(address: String, certificate: &str) -> ConnectionEndpoints {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
+    let directory = certificates();
     ConnectionEndpoints {
         addresses: vec![address],
         certificate: CredentialSource::File(
@@ -50,10 +60,7 @@ fn credentials(address: String, certificate: &str) -> ConnectionEndpoints {
 fn network(layout: NetworkLayout) -> Network {
     Network {
         layout,
-        deployment_roots: CredentialSource::File(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/transport-custody/certificates/root-ca.pem"),
-        ),
+        deployment_roots: CredentialSource::File(certificates().join("root-ca.pem")),
         max_retained_queries: NonZeroUsize::new(16).unwrap(),
         max_sessions: NonZeroUsize::new(1_000).unwrap(),
         max_pending_links: NonZeroUsize::new(100).unwrap(),
@@ -65,6 +72,10 @@ fn network(layout: NetworkLayout) -> Network {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity() {
     for limit in [1, 2] {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -172,6 +183,10 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn tls_connection_limit_refuses_an_extra_client_and_preserves_the_original_link() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut listening = network(NetworkLayout::Peer {
@@ -251,6 +266,10 @@ async fn submit_query(
 #[expect(
     clippy::too_many_lines,
     reason = "one finite native transfer trace acquires all EOF and cleanup results before its oracles"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn refused_queries_complete_while_accepted_queries_remain_retained() {
     let observations = tokio::time::timeout(Duration::from_secs(10), async {

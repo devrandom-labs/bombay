@@ -31,6 +31,10 @@ async fn unmatched_request_stays_unattempted_until_joined() {
     clippy::too_many_lines,
     reason = "the complete native trace retains originals and cleanup before its independent query oracle"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn unmatched() {
     let session = zenoh::open(configuration())
         .await
@@ -273,6 +277,10 @@ async fn no_get_completes_beside_a_request_waiting_for_visibility_and_capacity()
 #[expect(
     clippy::too_many_lines,
     reason = "both source originals and native cleanup precede the independent sibling-progress oracle"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn no_get() {
     let session = zenoh::open(configuration())
@@ -526,6 +534,10 @@ async fn accepted_get_waits_for_a_later_queryable_then_delivers_the_checked_orig
 #[expect(
     clippy::too_many_lines,
     reason = "the late native route, complete reply and original custody form one observable trace"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn later_queryable() {
     let session = zenoh::open(configuration())
@@ -841,6 +853,10 @@ async fn closed_native_listener_refuses_get_after_shared_wait_completes() {
 #[expect(
     clippy::too_many_lines,
     reason = "actual native error identity and cleanup precede the unattempted-query oracle"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
 )]
 async fn closed_session() {
     let session = zenoh::open(configuration())

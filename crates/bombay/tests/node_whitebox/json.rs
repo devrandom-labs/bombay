@@ -98,7 +98,7 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
             .open_node(listening_configuration())
             .await
             .unwrap_or_else(|_| panic!("Node opens"));
-        let connection = node.session.clone();
+        let connection = node.session.raw_session().clone();
         let session = &connection;
         let (
             observations,
@@ -350,7 +350,7 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
         .open_node(listening_configuration())
         .await
         .unwrap_or_else(|_| panic!("Node opens"));
-        let connection = node.session.clone();
+        let connection = node.session.raw_session().clone();
         let session = &connection;
         let (
             observations,

@@ -55,6 +55,10 @@ async fn exhausted_endpoint_keeps_the_unused_original_append_constructor() {
     clippy::await_holding_refcell_ref,
     reason = "one complete constructor trace retains all native originals; the immutable provider table remains borrowed through its actual verification"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn constructor_refusal() {
     let address = "tls/localhost:0".to_owned();
     let scope = ApplicationScope {
@@ -589,7 +593,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("the actual native refusal Node opens"));
-            let connection = node.session.clone();
+            let connection = node.session.raw_session().clone();
             let initially_closed = connection.is_closed();
             let mut node = node.exports(declaration(key, export_limits), async |application| {
                 let target = application.root().established_recipient();

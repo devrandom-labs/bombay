@@ -92,7 +92,7 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
             .unwrap_or_else(|_| panic!("the actual public Node opens before binding"));
-        let connection = node.session.clone();
+        let connection = node.session.raw_session().clone();
         let initially_closed = connection.is_closed();
         let (entered, binding_pending) = oneshot::channel();
         let (release, permitted) = oneshot::channel::<()>();
@@ -272,10 +272,10 @@ async fn surrender_binding(retention: NodeRetention) {
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
             .unwrap_or_else(|_| panic!("the actual public Node opens before pending binding"));
         // Both native owners retain WeakSession; neither prevents last-Session Drop.
-        let publisher = node.session.declare_publisher("bombay/binding/ownership").await
+        let publisher = node.session.raw_session().declare_publisher("bombay/binding/ownership").await
             .expect("the actual Node Session owns native publication admission");
         let native_before = publisher.put("before-node-drop").await;
-        let locators = node.session.info().locators().await;
+        let locators = node.session.raw_session().info().locators().await;
         let locator = locators.iter().find(|locator| locator.protocol().as_str() == "tls")
             .expect("the configured Node has an actual TLS listener");
         let listener = lookup_host(locator.address().as_str()).await
@@ -283,7 +283,7 @@ async fn surrender_binding(retention: NodeRetention) {
             .expect("the actual native listener has a socket address");
         let listener_before = TcpListener::bind(listener).map(drop);
         // Constructing this builder does not poll close or retain a counted Session.
-        let rescue_close = node.session.close();
+        let rescue_close = node.session.raw_session().close();
         let (entered, binding_pending) = oneshot::channel();
         let (permission, permitted) = oneshot::channel::<()>();
         let mut node = Some(node.exports(export, async move |application: &CounterHandle| {

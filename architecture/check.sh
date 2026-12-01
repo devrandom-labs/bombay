@@ -33,7 +33,7 @@ run_rules() (
   ceiling=15
   ignore_host_git_config
   ast-grep scan --config architecture/sgconfig.yml "${scope[@]}"
-  ast-grep scan --config architecture/sgconfig.yml --filter '^no-(axum|tokio-listener)-outside-http$' crates examples tests
+  ast-grep scan --config architecture/sgconfig.yml --filter '^no-((axum|tokio-listener)-outside-http|zenoh-outside-remote)$' crates examples tests
 
   if command -v rust-code-analysis-cli >/dev/null 2>&1; then
     local complexity_scope=(

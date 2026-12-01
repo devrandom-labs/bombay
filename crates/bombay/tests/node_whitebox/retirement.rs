@@ -179,7 +179,7 @@ async fn saturated_counter_shutdown() {
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|(_, _, cause)| panic!("the actual Node opens: {cause:?}"));
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let outcome = node
         .run_with(|application| async move {
             let startup = startups.receive().await;
@@ -457,7 +457,7 @@ async fn startup_exports(initializations: u64) {
         .await
         .unwrap_or_else(|(_, _, cause)| panic!("the actual Node opens: {cause:?}"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let binding = Binding {
         deployment: "two-node-read-study",
         caller: "caller",
@@ -841,6 +841,10 @@ fn router_client(address: &str, role: &EndpointRole) -> Network {
     network
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn reconnect_router(address: &str) -> (Session, String) {
     let mut network = configuration(address, &EndpointRole::Receiver);
     let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -854,7 +858,7 @@ async fn reconnect_router(address: &str) -> (Session, String) {
     };
     endpoint.certificate = CredentialSource::File(certificates.join("router-certificate.pem"));
     endpoint.private_key = CredentialSource::File(certificates.join("router-private-key.pem"));
-    let mut configuration = network.to_configuration().unwrap();
+    let mut configuration = network.raw_configuration().unwrap();
     configuration.set_mode(Some(WhatAmI::Router)).unwrap();
     let router = zenoh::open(configuration)
         .await
@@ -893,12 +897,16 @@ fn automatic_router_reconnect_preserves_initialization_and_acknowledged_replay()
     clippy::large_futures,
     reason = "one finite trace retains the measured 20728-byte Node future, original requests, typed results and native cleanup on the test stack; its proof table stays immutable during verification"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn reconnect_counter() {
     let (router, address) = reconnect_router("tls/localhost:0").await;
     let old_router = router.zid().to_string();
     let caller = zenoh::open(
         router_client(&address, &EndpointRole::Caller)
-            .to_configuration()
+            .raw_configuration()
             .unwrap(),
     )
     .await
@@ -919,7 +927,7 @@ async fn reconnect_counter() {
         .await
         .unwrap_or_else(|_| panic!("the one receiving Node connects to the Router"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let events = session
         .info()
         .transport_events_listener()
@@ -1968,7 +1976,7 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
     .await
     .unwrap_or_else(|_| panic!("the target owns its actual native Node"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let (configured, input) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
         let mut receiver = application.client::<CounterExports>().unwrap();
@@ -2510,7 +2518,7 @@ async fn replay_after_retirement() {
         .await
         .unwrap_or_else(|_| panic!("the actual cold Node opens"));
     let runtime = node.runtime_id();
-    let session = node.session.clone();
+    let session = node.session.raw_session().clone();
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();
         let mut claims = metadata(
@@ -2831,6 +2839,10 @@ mod campaign {
         clippy::result_large_err,
         reason = "the standard reply selector returns the original typed request on refusal"
     )]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "exercise the native transport with a directly owned test session"
+    )]
     async fn combined_failures(stage: &Cell<&str>) {
         const COUNTER: &str = "bombay/campaign/draining-counter";
         let sequences = [607_u64, 613, 617, 619];
@@ -2839,7 +2851,7 @@ mod campaign {
         stage.set("open caller Session");
         let caller = zenoh::open(
             router_client(&address, &EndpointRole::Caller)
-                .to_configuration()
+                .raw_configuration()
                 .unwrap(),
         )
         .await
@@ -2909,7 +2921,7 @@ mod campaign {
             .await
             .unwrap_or_else(|_| panic!("the real supervisor Node connects to the Router"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let receiver_events = session
             .info()
             .transport_events_listener()

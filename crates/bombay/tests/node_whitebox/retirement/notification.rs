@@ -334,7 +334,7 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         let node = application.open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await.unwrap_or_else(|_| panic!("the actual two-export Node opens"));
         let runtime = node.runtime_id();
-        let session = node.session.clone();
+        let session = node.session.raw_session().clone();
         let (configured, configuration_received) = oneshot::channel();
         let mut node = node.exports((first, sibling), async |application| {
             let admitted = exports.send(

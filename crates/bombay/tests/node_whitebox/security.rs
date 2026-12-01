@@ -30,6 +30,10 @@ use protocol::{
     clippy::result_large_err,
     reason = "one listener trace retains both matched controls, the original foreign open result and complete cleanup"
 )]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
 async fn foreign_client_is_refused_while_the_listener_remains_usable() {
     timeout(Duration::from_secs(10), async {
         let address = "tls/localhost:0".to_owned();
@@ -91,7 +95,7 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         let foreign_originals = originals(&foreign_connection);
         let wrong_roots_originals = originals(&wrong_roots_connection);
         let connect = async |network: &Network| {
-            let mut native_configuration = network.to_configuration().unwrap();
+            let mut native_configuration = network.raw_configuration().unwrap();
             // Private fixture policy: await one actual Peer connection attempt.
             // Public Peer startup/retry policy and every TLS input stay unchanged.
             native_configuration
