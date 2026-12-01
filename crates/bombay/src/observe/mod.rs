@@ -301,30 +301,29 @@ impl<O> Slot<O> {
         }
     }
 
-    /// Borrow the outcome cell.
+    /// Clone the shared outcome while the cell read is tracked under Loom.
     ///
     /// # Safety
     /// The caller must have observed the COMPLETED bit (Acquire or stronger);
     /// the single write happens-before that bit is set (Release RMW), so the
-    /// cell holds a valid outcome.
-    #[cfg(not(loom))]
-    unsafe fn outcome_ref(&self) -> &O {
-        // SAFETY: gated by the caller via the COMPLETED bit (invariant 2).
-        unsafe { (*self.outcome.get()).assume_init_ref() }
-    }
-
-    /// Borrow the outcome cell (loom-checked access).
-    ///
-    /// # Safety
-    /// Same gating as the non-loom branch; loom additionally verifies the
-    /// access against its scheduling model.
-    #[cfg(loom)]
-    unsafe fn outcome_ref(&self) -> &O {
-        self.outcome.with(|ptr| {
-            // SAFETY: same gating as the non-loom branch; loom additionally
-            // verifies the access against its scheduling model.
-            unsafe { (*ptr).assume_init_ref() }
-        })
+    /// cell holds a valid outcome while the shared observation is live.
+    /// The waiter lock must be released because `O::clone` can reenter Observe.
+    unsafe fn clone_outcome(&self) -> O
+    where
+        O: Clone,
+    {
+        #[cfg(not(loom))]
+        {
+            // SAFETY: gated by the caller via the COMPLETED bit (invariant 2).
+            unsafe { (*self.outcome.get()).assume_init_ref() }.clone()
+        }
+        #[cfg(loom)]
+        {
+            self.outcome.with(|ptr| {
+                // SAFETY: same contract as the non-loom branch.
+                unsafe { (*ptr).assume_init_ref() }.clone()
+            })
+        }
     }
 
     /// Write the outcome cell.
@@ -944,7 +943,7 @@ impl<O: Clone> Observation<O> {
     pub fn try_get(&self) -> Option<O> {
         if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // SAFETY: COMPLETED observed with Acquire (invariant 2).
-            Some(unsafe { self.slot.outcome_ref() }.clone())
+            Some(unsafe { self.slot.clone_outcome() })
         } else {
             None
         }
@@ -991,7 +990,7 @@ impl<O: Clone> Observation<O> {
         // Cloning may re-enter the waiter registry.
         drop(waiters);
         // SAFETY: COMPLETED observed with Acquire (invariant 2).
-        Some(unsafe { self.slot.outcome_ref() }.clone())
+        Some(unsafe { self.slot.clone_outcome() })
     }
 
     /// Block the current thread until completion or `timeout` elapses.
@@ -1168,13 +1167,13 @@ impl<O: Clone> Future for ObservationFuture<O> {
         let this = self.get_mut();
         if this.registration.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // SAFETY: COMPLETED observed with Acquire.
-            let outcome = unsafe { this.registration.slot.outcome_ref() }.clone();
+            let outcome = unsafe { this.registration.slot.clone_outcome() };
             return Poll::Ready(outcome);
         }
         this.registration.update(cx);
         if this.registration.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // SAFETY: COMPLETED observed with Acquire.
-            let outcome = unsafe { this.registration.slot.outcome_ref() }.clone();
+            let outcome = unsafe { this.registration.slot.clone_outcome() };
             return Poll::Ready(outcome);
         }
         Poll::Pending
