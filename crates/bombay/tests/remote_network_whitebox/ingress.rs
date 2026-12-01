@@ -90,14 +90,33 @@ fn abandoning_charged_queue_drops_original_before_its_permit() {
     assert_eq!(capacity.available_permits(), 1);
 }
 
+#[derive(Debug)]
+enum Queue {
+    Full,
+    Closed,
+}
+
+fn assert_charged_refusal(error: &IngressError<Counted>, refusal: &Queue, allocation: *const u8) {
+    let native = error
+        .source()
+        .unwrap()
+        .downcast_ref()
+        .expect("the native Tokio queue error");
+    let IngressError::Queue { cause } = error else {
+        panic!("queue refusal retains the actual native cause");
+    };
+    assert!(std::ptr::eq(native, cause));
+    let retained = match (refusal, cause) {
+        (Queue::Full, TrySendError::Full((original, _)))
+        | (Queue::Closed, TrySendError::Closed((original, _))) => original,
+        other => panic!("queue refusal changed its variant: {other:?}"),
+    };
+    assert_eq!(retained.bytes.as_ptr(), allocation);
+    assert_eq!(retained.bytes.as_ref(), [53]);
+}
+
 #[test]
 fn charged_queue_refusals_keep_the_native_variant_original_and_permit() {
-    #[derive(Debug)]
-    enum Queue {
-        Full,
-        Closed,
-    }
-
     for refusal in [Queue::Full, Queue::Closed] {
         let capacity = Arc::new(Semaphore::new(match refusal {
             Queue::Full => 2,
@@ -119,22 +138,7 @@ fn charged_queue_refusals_keep_the_native_variant_original_and_permit() {
         let allocation = refused.bytes.as_ptr();
         let error = try_retain_charged(&ingress, &capacity, refused)
             .expect_err("the native queue refused the charged original");
-        let native = error
-            .source()
-            .unwrap()
-            .downcast_ref()
-            .expect("the native Tokio queue error");
-        let IngressError::Queue { cause } = &error else {
-            panic!("queue refusal retains the actual native cause");
-        };
-        assert!(std::ptr::eq(native, cause));
-        let retained = match (&refusal, cause) {
-            (Queue::Full, TrySendError::Full((original, _)))
-            | (Queue::Closed, TrySendError::Closed((original, _))) => original,
-            other => panic!("queue refusal changed its variant: {other:?}"),
-        };
-        assert_eq!(retained.bytes.as_ptr(), allocation);
-        assert_eq!(retained.bytes.as_ref(), [53]);
+        assert_charged_refusal(&error, &refusal, allocation);
         assert_eq!(capacity.available_permits(), 0);
         drop(error);
         assert_eq!(*disposed.lock().unwrap(), [0], "refused original");
