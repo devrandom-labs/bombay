@@ -17,7 +17,9 @@ pub use declaration::{
     OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
 };
 pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
-pub use request::ExportRequest;
+pub use request::{
+    ExportPanics, ExportRefusals, ExportRequest, ProducerPanics, ReceivedPair, RequestParts,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::TryReserveError;
 use std::error::Error;

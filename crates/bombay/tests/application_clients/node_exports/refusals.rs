@@ -15,8 +15,10 @@ use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
-use bombay::remote::{Attempt, Export, ExportError, ExportLimits, RefusalRetention};
-use bombay::remote::{reply, stop, submission};
+use bombay::remote::{
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
+    RefusalRetention, RequestParts, reply, stop, submission,
+};
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationScope, Completion, MailAddr,
     RetirementAssessment, WorkOutcome,
@@ -973,33 +975,45 @@ async fn refused(stage: RefusalStage) {
                 .expect("Ledger withdrawal succeeded");
             let [request] = <[_; 1]>::try_from(counter_requests)
                 .unwrap_or_else(|_| panic!("one actual refused request"));
-            let (
+            let RequestParts {
                 key,
-                original,
+                received: original,
                 verified,
                 decoded,
                 native,
                 encoding,
                 protection,
                 publications,
-                (request_refusal, reply_refusal, refusal),
-                (
-                    verification_factory,
-                    verification_poll,
-                    verification_disposal,
-                    protection_factory,
-                    protection_poll,
-                    protection_disposal,
-                ),
-            ) = request
+                refusals:
+                    ExportRefusals {
+                        request: request_refusal,
+                        reply: reply_refusal,
+                        export: refusal,
+                    },
+                panics:
+                    ExportPanics {
+                        verification:
+                            ProducerPanics {
+                                factory: verification_factory,
+                                poll: verification_poll,
+                                disposal: verification_disposal,
+                            },
+                        protection:
+                            ProducerPanics {
+                                factory: protection_factory,
+                                poll: protection_poll,
+                                disposal: protection_disposal,
+                            },
+                    },
+            } = request
                 .try_into_parts()
                 .unwrap_or_else(|_| panic!("joined cleanup releases every actual request loan"));
             let registered = requests.borrow();
             assert_eq!(registered.len(), 1);
-            assert_eq!(original.0, registered[0].protected);
-            assert_eq!(original.1, registered[0].proof);
+            assert_eq!(original.protected, registered[0].protected);
+            assert_eq!(original.proof, registered[0].proof);
             let declared: wire::Request<CounterInput> =
-                serde_json::from_slice(&original.0).unwrap();
+                serde_json::from_slice(&original.protected).unwrap();
             assert_eq!(declared.bombay.actor_generation, addresses.0.0);
             assert_eq!(declared.bombay.request_sequence, 293);
             assert_eq!(declared.kind, protocol::Purpose::Request);
@@ -1233,32 +1247,45 @@ async fn refused(stage: RefusalStage) {
             assert_eq!(disposals.as_slice(), [()]);
             let [request] = <[_; 1]>::try_from(ledger_rows)
                 .unwrap_or_else(|_| panic!("one acquired sibling request is retained"));
-            let (
+            let RequestParts {
                 key,
-                original,
+                received: original,
                 verified,
                 decoded,
                 native,
                 encoding,
                 protection,
                 publications,
-                (request_refusal, reply_refusal, refusal),
-                (
-                    verification_factory,
-                    verification_poll,
-                    verification_disposal,
-                    protection_factory,
-                    protection_poll,
-                    protection_disposal,
-                ),
-            ) = request
+                refusals:
+                    ExportRefusals {
+                        request: request_refusal,
+                        reply: reply_refusal,
+                        export: refusal,
+                    },
+                panics:
+                    ExportPanics {
+                        verification:
+                            ProducerPanics {
+                                factory: verification_factory,
+                                poll: verification_poll,
+                                disposal: verification_disposal,
+                            },
+                        protection:
+                            ProducerPanics {
+                                factory: protection_factory,
+                                poll: protection_poll,
+                                disposal: protection_disposal,
+                            },
+                    },
+            } = request
                 .try_into_parts()
                 .unwrap_or_else(|_| panic!("joined cleanup releases every actual request loan"));
             let registered = ledger_requests.borrow();
             assert_eq!(registered.len(), 1);
-            assert_eq!(original.0, registered[0].protected);
-            assert_eq!(original.1, registered[0].proof);
-            let declared: wire::Request<LedgerInput> = serde_json::from_slice(&original.0).unwrap();
+            assert_eq!(original.protected, registered[0].protected);
+            assert_eq!(original.proof, registered[0].proof);
+            let declared: wire::Request<LedgerInput> =
+                serde_json::from_slice(&original.protected).unwrap();
             assert_eq!(declared.bombay.actor_generation, addresses.2.0);
             assert_eq!(declared.bombay.request_sequence, 317);
             assert_eq!(declared.kind, protocol::Purpose::Request);
@@ -1272,7 +1299,7 @@ async fn refused(stage: RefusalStage) {
             assert_eq!(scope.bombay, declared.bombay);
             assert_eq!(scope.kind, declared.kind);
             assert_eq!(scope.operation, declared.operation);
-            assert_eq!(proof, original.1.as_ref());
+            assert_eq!(proof, original.proof.as_ref());
             assert!(
                 key.is_some()
                     && decoded.is_none()

@@ -17,8 +17,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, Metadata, RefusalRetention, json, reply,
-    try_retain, verify,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, Metadata, ProducerPanics,
+    RefusalRetention, RequestParts, json, reply, try_retain, verify,
 };
 use bombay::{ActorFailureAssessment, RetirementAssessment};
 use core::ops::AsyncFn;
@@ -1035,7 +1035,7 @@ async fn cold_pending_protection<Receipt>(
     assert!(diagnostics.is_empty() && primed.is_ok() && advanced.is_ok() && stopped.is_ok());
     let second_native = rows
         .get(1)
-        .and_then(|row| row.4.as_ref())
+        .and_then(|row| row.native.as_ref())
         .and_then(|native| native.3.as_ref())
         .and_then(Option::as_ref)
         .map(|original| (original.from, original.message));
@@ -1070,29 +1070,32 @@ async fn cold_pending_protection<Receipt>(
     assert!(endings.0.is_err() && endings.1.is_err() && endings.2.is_err() && endings.3.is_err());
     assert_eq!(rows.len(), 4);
     assert_eq!(snapshots.len(), 4);
-    let first_key = rows[0].0.as_ref().expect("actual A canonical key");
-    let second_key = rows[1].0.as_ref().expect("actual B canonical key");
+    let first_key = rows[0].key.as_ref().expect("actual A canonical key");
+    let second_key = rows[1].key.as_ref().expect("actual B canonical key");
     let duplicate_key = rows[2]
-        .0
+        .key
         .as_ref()
         .expect("actual duplicate canonical identity");
     assert_eq!(first_key, duplicate_key);
     assert_ne!(first_key, second_key);
-    assert!(rows[3].0.is_none());
-    assert!(matches!(&rows[3].8.2, Some(ExportError::Conflict)));
+    assert!(rows[3].key.is_none());
+    assert!(matches!(
+        &rows[3].refusals.export,
+        Some(ExportError::Conflict)
+    ));
     for (index, row) in rows.into_iter().enumerate() {
-        let (
+        let RequestParts {
             key,
-            raw,
-            receipt,
+            received: raw,
+            verified: receipt,
             decoded,
             native,
             encoding,
-            reply_protection,
+            protection: reply_protection,
             publications,
             refusals,
             panics,
-        ) = row;
+        } = row;
         let receipt = receipt
             .expect("the actual provider result is retained")
             .unwrap_or_else(|_| panic!("configured provider accepts the original"));
@@ -1117,9 +1120,9 @@ async fn cold_pending_protection<Receipt>(
         assert_eq!(count, 1);
         assert_eq!(pointer, snapshot.1);
         assert_eq!(pointer, same_receipts[index]);
-        assert_eq!((raw.0.as_ptr(), raw.1.as_ptr()), snapshot.0);
-        assert_eq!(raw.0, originals[index].protected);
-        assert_eq!(raw.1, originals[index].proof);
+        assert_eq!((raw.protected.as_ptr(), raw.proof.as_ptr()), snapshot.0);
+        assert_eq!(raw.protected, originals[index].protected);
+        assert_eq!(raw.proof, originals[index].proof);
         assert_eq!(observed_metadata, snapshot.4);
         assert_eq!(logical, expected_scope);
         assert_eq!(
@@ -1131,8 +1134,22 @@ async fn cold_pending_protection<Receipt>(
         if let Some(proof) = receipt_proof {
             assert_eq!(proof, [7, 11]);
         }
-        assert!(matches!(&panics, (None, None, None, None, None, None)));
-        assert!(refusals.0.is_none() && refusals.1.is_none());
+        assert!(matches!(
+            &panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
+        assert!(refusals.request.is_none() && refusals.reply.is_none());
         if index < 2 {
             let (constructor, client, admission, received, tail) =
                 native.expect("real native Read owner");
@@ -1163,7 +1180,7 @@ async fn cold_pending_protection<Receipt>(
             assert!(matches!(tail.as_slice(), [None]));
             assert!(matches!(&reply_protection, Some(Ok(proof)) if proof.as_ref() == [13, 17]));
             assert_eq!(publications.len(), 1);
-            assert!(publications.iter().all(Result::is_ok) && refusals.2.is_none());
+            assert!(publications.iter().all(Result::is_ok) && refusals.export.is_none());
             drop(client);
         } else {
             assert!(
@@ -1173,7 +1190,7 @@ async fn cold_pending_protection<Receipt>(
                     && reply_protection.is_none()
             );
             if index == 2 {
-                assert!(refusals.2.is_none());
+                assert!(refusals.export.is_none());
             }
             assert_eq!(
                 logical.authority_generation,

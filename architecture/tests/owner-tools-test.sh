@@ -238,6 +238,9 @@ case "${0##*/}" in
     fi ;;
   build.sh) echo 'fixture graph' ;;
   close-merged.sh) echo 'fixture open issue' ;;
+  open-prs.sh)
+    [ "$*" = --check ]
+    echo 'fixture stalled pull request' ;;
   harness.sh)
     [ "$*" = doctor ] && [ -d "$HARNESS_STATE" ] && [ -d "$HARNESS_WORKTREES" ]
     echo "fixture doctor: $HARNESS_STATE $HARNESS_WORKTREES" ;;
@@ -248,7 +251,7 @@ case "${0##*/}" in
   *) exit 98 ;;
 esac
 STUB
-for path in owner/facts-snapshot.sh graph/build.sh graph/q.sh host-series.sh gate-times.sh harness.sh owner/session.sh; do
+for path in owner/facts-snapshot.sh graph/build.sh graph/q.sh open-prs.sh host-series.sh gate-times.sh harness.sh owner/session.sh; do
   cp "$work/check" "$tree/$path"
 done
 export CALLS="$work/calls" INPUT="$work/stdin" CHILD="$work/child"
@@ -268,6 +271,7 @@ blockers|check|Open cards by the number of open cards that wait for them, throug
 oracle|check|Removed and added assertions by card (which work touched the tests the wrong way round)|tool graph/q.sh "$state" oracle | tail -n +2
 hot-design|check|Files with a design signal, by the number of cards that changed them|tool graph/q.sh "$state" hot-design | tail -n +2
 merged-open|check|Cards that are Merged with an open issue|tool cards/close-merged.sh
+open-prs|check|Open pull requests that are conflicting, failing checks, missing auto-merge or past the merge age limit|tool open-prs.sh --check
 recorders|check|The host recorder and the gate time recorder are alive|status=0; tool host-series.sh status "$state" || status=$?; tool gate-times.sh status "$state" "$worktrees" || status=$?; exit "$status"
 doctor|check|The machine can start the harness|HARNESS_STATE="$state" HARNESS_WORKTREES="$worktrees" tool harness.sh doctor
 owner-loop|check|The owner check loop is running|HARNESS_STATE="$state" HARNESS_WORKTREES="$worktrees" tool owner/session.sh loop status
@@ -326,6 +330,8 @@ diff -u - "$work/check-output" <<EXPECTED
   none
 == tool: merged-open — Cards that are Merged with an open issue ==
   not in this tree (architecture/cards/close-merged.sh)
+== tool: open-prs — Open pull requests that are conflicting, failing checks, missing auto-merge or past the merge age limit ==
+  fixture stalled pull request
 == tool: recorders — The host recorder and the gate time recorder are alive ==
   host-series is stopped
   gate-times is stopped
@@ -333,13 +339,14 @@ diff -u - "$work/check-output" <<EXPECTED
   fixture doctor: $state $worktrees
 == tool: owner-loop — The owner check loop is running ==
   fixture owner loop
-== tools run: 9 of 10; passed: 9; failed: 0; absent: 1 (merged-open) ==
+== tools run: 10 of 11; passed: 10; failed: 0; absent: 1 (merged-open) ==
 EXPECTED
 {
   printf '%s\t%s\n' facts-snapshot.sh "$state" build.sh "$state"
   printf '%s\t%s\t%s\n' q.sh "$state" loops
   printf '%s\t%s\t%s\t%s\n' q.sh "$state" blockers 8
   printf '%s\t%s\t%s\n' q.sh "$state" oracle q.sh "$state" hot-design
+  printf 'open-prs.sh\t--check\n'
   printf '%s\t%s\t%s\n' host-series.sh status "$state"
   printf '%s\t%s\t%s\t%s\n' gate-times.sh status "$state" "$worktrees"
   printf 'harness.sh\tdoctor\nsession.sh\tloop\tstatus\n'
@@ -350,7 +357,7 @@ diff -u "$work/expected-calls" "$CALLS"
 cp "$work/check" "$tree/cards/close-merged.sh"
 awk 'NR == 7 { printf "close-merged.sh\t\n" } { print }' "$work/expected-calls" > "$work/all-calls"
 sed -e 's@  not in this tree (architecture/cards/close-merged.sh)@  fixture open issue@' \
-  -e 's/== tools run:.*/== tools run: 10 of 10; passed: 10; failed: 0; absent: 0 ==/' \
+  -e 's/== tools run:.*/== tools run: 11 of 11; passed: 11; failed: 0; absent: 0 ==/' \
   "$work/check-output" > "$work/passed"
 expect_error 0 '' bash "$registry" check "$state" "$worktrees"
 diff -u "$work/passed" "$work/out"
@@ -365,7 +372,7 @@ sed -e "s@$state@$default_state@g" -e "s@$worktrees@$root-worktrees@g" "$work/al
 [ -n "$(find "$default_state" -prune -perm 700 -print)" ]
 
 expect_error 1 '' env REGISTRY_FAIL=loop bash "$registry" check "$state" "$worktrees"
-sed 's/== tools run:.*/== tools run: 10 of 10; passed: 9; failed: 1 (owner-loop); absent: 0 ==/' \
+sed 's/== tools run:.*/== tools run: 11 of 11; passed: 10; failed: 1 (owner-loop); absent: 0 ==/' \
   "$work/passed" | diff -u - "$work/out"
 
 export REAL_AWK
@@ -373,34 +380,34 @@ REAL_AWK=$(command -v awk)
 printf "#!%s\n" "$BASH" > "$work/bin/awk"
 cat >> "$work/bin/awk" <<'STUB'
 if [ "${REGISTRY_COUNT_MISMATCH:-0}" = 1 ]; then
-  "$REAL_AWK" '{ next } END { print 11 }'
+  "$REAL_AWK" '{ next } END { print 12 }'
 else
   exec "$REAL_AWK" "$@"
 fi
 STUB
 chmod +x "$work/bin/awk"
 expect_error 1 '' env REGISTRY_COUNT_MISMATCH=1 bash "$registry" check "$state" "$worktrees"
-sed 's/tools run: 10 of 10/tools run: 10 of 11/' "$work/passed" | diff -u - "$work/out"
+sed 's/tools run: 11 of 11/tools run: 11 of 12/' "$work/passed" | diff -u - "$work/out"
 
 : > "$CALLS"
 expect_error 1 '' env REGISTRY_FAIL=1 bash "$registry" check "$state" "$worktrees"
 sed -e 's/  loops row/  fixture loops error/' \
   -e 's/  host-series is stopped/  fixture host error/' \
-  -e 's/== tools run:.*/== tools run: 10 of 10; passed: 8; failed: 2 (loops recorders); absent: 0 ==/' "$work/passed" |
+  -e 's/== tools run:.*/== tools run: 11 of 11; passed: 9; failed: 2 (loops recorders); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 
 : > "$CALLS"
 expect_error 1 '' env REGISTRY_FAIL=gate bash "$registry" check "$state" "$worktrees"
 sed -e 's/  gate-times is stopped/  fixture gate recorder error/' \
-  -e 's/== tools run:.*/== tools run: 10 of 10; passed: 9; failed: 1 (recorders); absent: 0 ==/' "$work/passed" |
+  -e 's/== tools run:.*/== tools run: 11 of 11; passed: 10; failed: 1 (recorders); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 
 : > "$CALLS"
 expect_error 1 '' env REGISTRY_HANG=1 OWNER_TOOL_TIMEOUT=2 bash "$registry" check "$state" "$worktrees"
 sed -e 's/  fixture facts/  timeout/' \
-  -e 's/== tools run:.*/== tools run: 10 of 10; passed: 9; failed: 1 (facts); absent: 0 ==/' "$work/passed" |
+  -e 's/== tools run:.*/== tools run: 11 of 11; passed: 10; failed: 1 (facts); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 sleep 1.2

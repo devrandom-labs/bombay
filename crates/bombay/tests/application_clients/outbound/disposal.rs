@@ -8,7 +8,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Client, ClientLimits, Export, ExportLimits, Metadata, RefusalRetention, reply,
+    Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{ActorFailureAssessment, ApplicationScope, MailAddr, RetirementAssessment};
 use futures_util::future::Either;
@@ -770,18 +771,18 @@ async fn read(fault: ProviderFault) {
                 assert_eq!(registry.len(), 2);
                 let [receiver_row] = <[_; 1]>::try_from(receiver_rows)
                     .unwrap_or_else(|_| panic!("one complete original incoming Request remains"));
-                let (
+                let RequestParts {
                     key,
-                    raw,
+                    received: raw,
                     verified,
-                    input,
+                    decoded: input,
                     native,
                     encoding,
                     protection,
                     publications,
                     refusals,
                     panics,
-                ) = receiver_row;
+                } = receiver_row;
                 let verified = verified
                     .expect("original incoming verification result")
                     .unwrap_or_else(|_| panic!("actual finite incoming verification succeeds"));
@@ -790,12 +791,32 @@ async fn read(fault: ProviderFault) {
                     (receiver_scope.1, receiver_scope.0.kind),
                     (reader.scope, Purpose::Request)
                 );
-                assert_eq!(raw.0.as_ref(), request_bytes.as_ref());
-                assert_eq!(raw.1.as_ref(), request_proof.as_ref());
+                assert_eq!(raw.protected.as_ref(), request_bytes.as_ref());
+                assert_eq!(raw.proof.as_ref(), request_proof.as_ref());
                 assert!(key.is_some() && input.is_none());
                 assert!(
-                    matches!(refusals, (None, None, None))
-                        && matches!(panics, (None, None, None, None, None, None))
+                    matches!(
+                        refusals,
+                        ExportRefusals {
+                            request: None,
+                            reply: None,
+                            export: None
+                        }
+                    ) && matches!(
+                        panics,
+                        ExportPanics {
+                            verification: ProducerPanics {
+                                factory: None,
+                                poll: None,
+                                disposal: None
+                            },
+                            protection: ProducerPanics {
+                                factory: None,
+                                poll: None,
+                                disposal: None
+                            }
+                        }
+                    )
                 );
                 let (constructor, client, admission, counter_reply, tail) =
                     native.expect("actual native read custody");

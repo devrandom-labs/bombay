@@ -58,6 +58,12 @@ github_list() {
   fi
 }
 echo
+echo '== open pull requests =='
+if ! bash "$here/open-prs.sh"; then
+  echo 'open pull requests: unavailable'
+  result=1
+fi
+echo
 echo '== closed and merged in the window =='
 github_list 'pull requests merged' pr list -R "$repo" --state merged \
   --search "merged:$window_utc" --limit 100 --json number,title

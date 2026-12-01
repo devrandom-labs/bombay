@@ -10,7 +10,10 @@ use super::{peer, protocol, same_counter, wire};
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
-use bombay::remote::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, json, reply};
+use bombay::remote::{
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
+    RefusalRetention, RequestParts, json, reply,
+};
 use bombay::{ActorFailureAssessment, RetirementAssessment};
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, VerificationError, configuration, limits,
@@ -360,21 +363,21 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
     let registered = requests.borrow();
     assert_eq!(registered.len(), 2);
     for valid in rows {
-        let (
+        let RequestParts {
             key,
-            raw,
+            received: raw,
             verified,
             decoded,
-            native_reply,
+            native: native_reply,
             encoding,
             protection,
             publications,
             refusals,
             panics,
-        ) = valid
+        } = valid
             .try_into_parts()
             .unwrap_or_else(|_| panic!("valid producer has joined"));
-        if raw.0 != registered[1].protected {
+        if raw.protected != registered[1].protected {
             // A no-discharge inverse may retain the actual first refusal.
             // Observe that original; do not synthesize a replacement cause or
             // require its absence before the independent progress oracle.
@@ -383,24 +386,31 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
                     let Some(Err(cause)) = verified.as_ref() else {
                         panic!("the actual transmitted proof is unregistered");
                     };
-                    assert_eq!(raw.0, registered[0].protected);
-                    assert_eq!(raw.1.as_ref(), [181, 193]);
+                    assert_eq!(raw.protected, registered[0].protected);
+                    assert_eq!(raw.proof.as_ref(), [181, 193]);
                     assert!(matches!(&cause.source, VerificationError::Invalid));
-                    assert!(matches!(&refusals, (None, None, None)));
+                    assert!(matches!(
+                        &refusals,
+                        ExportRefusals {
+                            request: None,
+                            reply: None,
+                            export: None
+                        }
+                    ));
                 }
                 InvalidRequest::Framing => {
-                    assert_eq!(raw.0.as_ref(), b"[]");
-                    assert_eq!(raw.1, registered[0].proof);
+                    assert_eq!(raw.protected.as_ref(), b"[]");
+                    assert_eq!(raw.proof, registered[0].proof);
                     assert!(verified.is_none());
                     assert!(matches!(
                         &refusals,
-                        (
-                            None,
-                            None,
-                            Some(ExportError::Json {
+                        ExportRefusals {
+                            request: None,
+                            reply: None,
+                            export: Some(ExportError::Json {
                                 cause: json::Error::OuterObject
                             })
-                        )
+                        }
                     ));
                 }
                 InvalidRequest::Scope => {
@@ -411,14 +421,14 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
                         .unwrap_or_else(|_| panic!("the actual registered pair verifies"));
                     let scope = recorded::projection(receipt);
                     let cause = refusals
-                        .0
+                        .request
                         .as_ref()
                         .expect("actual current-request refusal remains");
-                    assert_eq!(raw.0, registered[0].protected);
-                    assert_eq!(raw.1, registered[0].proof);
+                    assert_eq!(raw.protected, registered[0].protected);
+                    assert_eq!(raw.proof, registered[0].proof);
                     assert_ne!(scope.bombay.actor_generation, target.0);
                     assert!(matches!(&cause.source, VerificationError::Invalid));
-                    assert!(refusals.1.is_none() && refusals.2.is_none());
+                    assert!(refusals.reply.is_none() && refusals.export.is_none());
                 }
             }
             assert!(
@@ -429,12 +439,26 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
                     && protection.is_none()
                     && publications.is_empty()
             );
-            assert!(matches!(panics, (None, None, None, None, None, None)));
+            assert!(matches!(
+                panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
             continue;
         }
-        assert_eq!(raw.0, registered[1].protected);
+        assert_eq!(raw.protected, registered[1].protected);
 
-        assert_eq!(raw.1, registered[1].proof);
+        assert_eq!(raw.proof, registered[1].proof);
         let receipt = verified
             .expect("actual valid provider result")
             .expect("registered pair verifies");
@@ -464,8 +488,29 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
         let [publication] =
             <[_; 1]>::try_from(publications).unwrap_or_else(|_| panic!("one actual publication"));
         publication.expect("actual native publication succeeds");
-        assert!(matches!(refusals, (None, None, None)));
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(matches!(
+            refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ));
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         let [reply] = peer.additional.as_slice() else {
             panic!("one actual valid native reply")
         };
@@ -828,16 +873,18 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
         let registered = requests.borrow();
         let canonical = originals
             .iter()
-            .find(|original| original.1.0 == registered[1].protected && original.4.is_some())
+            .find(|original| {
+                original.received.protected == registered[1].protected && original.native.is_some()
+            })
             .expect("B's actual canonical operation remains independently retained");
-        let duplicate = originals
-            .iter()
-            .find(|original| original.1.0 == registered[1].protected && original.4.is_none());
+        let duplicate = originals.iter().find(|original| {
+            original.received.protected == registered[1].protected && original.native.is_none()
+        });
         let canonical_key = canonical
-            .0
+            .key
             .as_ref()
             .expect("B actually issued its key before A returned");
-        let duplicate_key = duplicate.and_then(|original| original.0.as_ref());
+        let duplicate_key = duplicate.and_then(|original| original.key.as_ref());
         let expected_key = Some(canonical_key);
         // FIRST key oracle: the compaction cut may discharge the duplicate as
         // Conflict. Keep that absence observable instead of unwrapping it early.
@@ -848,10 +895,12 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
 
         let neighbor = originals
             .iter()
-            .find(|original| original.1.0 == registered[2].protected && original.4.is_some())
+            .find(|original| {
+                original.received.protected == registered[2].protected && original.native.is_some()
+            })
             .expect("C's actual canonical operation remains independently retained");
         let neighbor_key = neighbor
-            .0
+            .key
             .as_ref()
             .expect("C's real operation has its own key");
         assert_ne!(canonical_key, neighbor_key);
@@ -869,30 +918,54 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
         ] {
             let expected_operation = CounterInput::Increment(sequence);
             let receipt = original
-                .2
+                .verified
                 .as_ref()
                 .expect("actual provider result")
                 .as_ref()
                 .expect("the complete actual pair verifies");
             let scope = recorded::projection(receipt);
-            let pointers = (original.1.0.as_ptr(), original.1.1.as_ptr());
-            assert_eq!(original.1.0, registered.protected);
-            assert_eq!(original.1.1, registered.proof);
+            let pointers = (
+                original.received.protected.as_ptr(),
+                original.received.proof.as_ptr(),
+            );
+            assert_eq!(original.received.protected, registered.protected);
+            assert_eq!(original.received.proof, registered.proof);
             assert_eq!(pointers, allocation);
             assert_eq!(scope.bombay.request_sequence, sequence);
             assert_eq!(scope.operation, expected_operation);
             assert_eq!(scope.kind, protocol::Purpose::Request);
-            assert!(original.3.is_none());
-            assert!(matches!(&original.8, (None, None, None)));
-            assert!(matches!(&original.9, (None, None, None, None, None, None)));
-            let [publication] = original.7.as_slice() else {
+            assert!(original.decoded.is_none());
+            assert!(matches!(
+                &original.refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            ));
+            assert!(matches!(
+                &original.panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
+            let [publication] = original.publications.as_slice() else {
                 panic!("one actual publication per retained query");
             };
             assert!(publication.is_ok());
         }
         for (original, sequence) in [(canonical, 431), (neighbor, 432)] {
             let (unsent, client, admission, received, tail) = original
-                .4
+                .native
                 .as_ref()
                 .expect("the actual native increment operation remains");
             let expected = Some(Some(User::new(
@@ -907,27 +980,31 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
             assert_eq!(received, &expected);
             assert!(matches!(tail.as_slice(), [None]));
         }
-        assert!(duplicate.4.is_none() && duplicate.5.is_none() && duplicate.6.is_none());
+        assert!(
+            duplicate.native.is_none()
+                && duplicate.encoding.is_none()
+                && duplicate.protection.is_none()
+        );
         let canonical_encoding = canonical
-            .5
+            .encoding
             .as_ref()
             .expect("actual B encoding")
             .as_ref()
             .expect("B encoding succeeded");
         let canonical_proof = canonical
-            .6
+            .protection
             .as_ref()
             .expect("actual B protection")
             .as_ref()
             .expect("B protection succeeded");
         let neighbor_encoding = neighbor
-            .5
+            .encoding
             .as_ref()
             .expect("actual C encoding")
             .as_ref()
             .expect("C encoding succeeded");
         let neighbor_proof = neighbor
-            .6
+            .protection
             .as_ref()
             .expect("actual C protection")
             .as_ref()
@@ -961,7 +1038,7 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
                     .expect("the whole actual received pair is registered");
             let received_scope = recorded::projection(&receipt);
             let request_receipt = request
-                .2
+                .verified
                 .as_ref()
                 .expect("actual request verification")
                 .as_ref()

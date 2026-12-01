@@ -10,7 +10,10 @@ use super::{
 };
 use bombay::actors::ActorExt;
 use bombay::prelude::*;
-use bombay::remote::{Attempt, Export, ExportLimits, RefusalRetention, json, reply, stop};
+use bombay::remote::{
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair,
+    RefusalRetention, RequestParts, json, reply, stop,
+};
 use bombay::{ActorFailureAssessment, RetirementAssessment};
 use counter::{Counter, CounterMessage, CounterValue};
 use deployment::{Binding, Deployment, Operation, Purpose, Receipt, Role};
@@ -198,18 +201,18 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     let mut rows = rows.into_iter();
     let row = rows.next().expect("one actual received Increment");
     let extra = rows.next();
-    let (
+    let RequestParts {
         key,
-        raw,
+        received: raw,
         verified,
         decoded,
-        native_reply,
+        native: native_reply,
         encoding,
         protection,
         publications,
         refusals,
         panics,
-    ) = row
+    } = row
         .try_into_parts()
         .unwrap_or_else(|_| panic!("joined providers surrender original request custody"));
     let acknowledged =
@@ -261,7 +264,13 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     assert_eq!(row_count, 1);
     assert!(extra.is_none());
     assert!(key.is_some() && decoded.is_none());
-    assert_eq!(raw, (expected_request, expected_proof));
+    assert_eq!(
+        raw,
+        ReceivedPair {
+            protected: expected_request,
+            proof: expected_proof
+        }
+    );
     assert_eq!(verified.operation(), Operation::Increment);
     assert_eq!(verified.metadata(), grant);
     assert_eq!(encoding, expected_encoding);
@@ -270,8 +279,29 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     assert_eq!(acknowledged.0.value, protocol::Value::Processed(101));
     assert_eq!(acknowledged.1, expected_reply_proof);
     assert!(protection.is_none() && publications.is_empty());
-    assert!(matches!(refusals, (None, None, None)));
-    assert!(matches!(panics, (None, None, None, None, None, None)));
+    assert!(matches!(
+        refusals,
+        ExportRefusals {
+            request: None,
+            reply: None,
+            export: None
+        }
+    ));
+    assert!(matches!(
+        panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     match native_reply.expect("the complete native Increment remains owned") {
         Either::Left((constructor, client, admission, received, tail)) => {
             let received = received
@@ -636,28 +666,55 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
     assert_eq!(count, 3);
     let mut rows = rows.into_iter();
     for operation in [Operation::Increment, Operation::Read, Operation::Stop] {
-        let (
+        let RequestParts {
             key,
-            raw,
+            received: raw,
             verified,
             decoded,
-            native_reply,
+            native: native_reply,
             encoding,
             protection,
             publications,
             refusals,
             panics,
-        ) = rows.next().expect("one complete row per actual operation");
+        } = rows.next().expect("one complete row per actual operation");
         let grant = configured
             .metadata(operation)
             .expect("original operation grant");
         let expected_request =
             protocol::request(grant, operation).expect("original request encoding");
         let expected_proof: Box<[u8]> = vec![operation as u8, 0].into_boxed_slice();
-        assert_eq!(raw, (expected_request, expected_proof));
+        assert_eq!(
+            raw,
+            ReceivedPair {
+                protected: expected_request,
+                proof: expected_proof
+            }
+        );
         assert!(decoded.is_none());
-        assert!(matches!(refusals, (None, None, None)));
-        assert!(matches!(panics, (None, None, None, None, None, None)));
+        assert!(matches!(
+            refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ));
+        assert!(matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         if let (Operation::Stop, StopProof::Different) = (operation, expectation) {
             // Primary denial oracle precedes any denied-only Work unwrap.
             assert!(matches!(verified, Some(Err(deployment::Refusal::Proof))));

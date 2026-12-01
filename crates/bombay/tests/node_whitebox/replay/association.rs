@@ -9,7 +9,10 @@ use super::super::protocol::{
 use super::super::{Counter, CounterMessage};
 use bombay::actors::ActorExt;
 use bombay::behavior::{EstablishedRecipient, Never, User};
-use bombay::remote::{Attempt, Export, ExportLimits, Metadata, RefusalRetention, reply};
+use bombay::remote::{
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, ProducerPanics,
+    RefusalRetention, reply,
+};
 use bombay::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
@@ -340,9 +343,9 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
             .iter()
             .map(|row| {
                 originals(
-                    &row.1.0,
-                    &row.1.1,
-                    row.2.as_ref().unwrap().as_ref().unwrap(),
+                    &row.received.protected,
+                    &row.received.proof,
+                    row.verified.as_ref().unwrap().as_ref().unwrap(),
                 )
             })
             .collect::<Vec<_>>();
@@ -376,25 +379,46 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
         assert_eq!(rows.len(), 2);
         assert_eq!(recipients.len(), 2);
         assert_eq!(before, after);
-        assert!(rows[0].0.is_some() && rows[1].0.is_some());
-        assert_ne!(rows[0].0, rows[1].0);
+        assert!(rows[0].key.is_some() && rows[1].key.is_some());
+        assert_ne!(rows[0].key, rows[1].key);
         assert_ne!(recipients[0], recipients[1]);
         assert_eq!(first_recipient.as_ref(), Some(&recipients[0]));
         for (index, row) in rows.iter().enumerate() {
-            let receipt = row.2.as_ref().unwrap().as_ref().unwrap();
+            let receipt = row.verified.as_ref().unwrap().as_ref().unwrap();
             let scope = recorded::projection(receipt);
             let expected = &claims[index];
             assert_eq!(scope.bombay, *expected);
             assert_eq!(scope.kind, Purpose::Request);
             assert_eq!(scope.operation, CounterOperation::Read);
             assert_eq!(recorded::identity(receipt).0, &binding);
-            assert_eq!(row.1.0, requests[index].protected);
-            assert_eq!(row.1.1, requests[index].proof);
-            assert!(row.3.is_none());
-            assert!(matches!(row.8, (None, None, None)));
-            assert!(matches!(row.9, (None, None, None, None, None, None)));
+            assert_eq!(row.received.protected, requests[index].protected);
+            assert_eq!(row.received.proof, requests[index].proof);
+            assert!(row.decoded.is_none());
+            assert!(matches!(
+                row.refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            ));
+            assert!(matches!(
+                row.panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            ));
             let (constructor, client, admission, received, tail) = row
-                .4
+                .native
                 .as_ref()
                 .expect("each real native operation remains in its own row");
             let Attempt::Returned(Ok(client)) = client else {
@@ -419,10 +443,16 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
             } else {
                 b"2".as_slice()
             };
-            assert_eq!(row.5.as_ref().unwrap().as_ref().unwrap().as_ref(), expected);
-            assert_eq!(row.6.as_ref().unwrap().as_ref().unwrap().as_ref(), [13, 17]);
-            assert_eq!(row.7.len(), 1);
-            assert!(row.7.iter().all(Result::is_ok));
+            assert_eq!(
+                row.encoding.as_ref().unwrap().as_ref().unwrap().as_ref(),
+                expected
+            );
+            assert_eq!(
+                row.protection.as_ref().unwrap().as_ref().unwrap().as_ref(),
+                [13, 17]
+            );
+            assert_eq!(row.publications.len(), 1);
+            assert!(row.publications.iter().all(Result::is_ok));
         }
         for (replies, expected) in [(&first_replies, b"1"), (&second_replies, b"2")] {
             let [reply] = replies.as_slice() else {

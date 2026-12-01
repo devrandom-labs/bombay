@@ -973,20 +973,20 @@ async fn typed_attempts() {
                 .pop()
                 .expect("the in-flight epoch rotation was the final arrival");
             let permitted = entries.remove(8);
-            assert!(permitted.0.is_some());
-            assert!(permitted.8.0.is_none());
+            assert!(permitted.key.is_some());
+            assert!(permitted.refusals.request.is_none());
             assert!(matches!(
-                &permitted.4,
+                &permitted.native,
                 Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
             ));
-            assert!(matches!(&permitted.7[..], [Ok(())]));
-            assert!(rotated.0.is_none());
+            assert!(matches!(&permitted.publications[..], [Ok(())]));
+            assert!(rotated.key.is_none());
             assert!(
-                matches!(&rotated.2, Some(Ok(evidence)) if evidence.epoch() == VerificationEpoch(2))
+                matches!(&rotated.verified, Some(Ok(evidence)) if evidence.epoch() == VerificationEpoch(2))
             );
-            assert!(matches!(rotated.8.0, Some(AuthorizationRefusal::Stale)));
+            assert!(matches!(rotated.refusals.request, Some(AuthorizationRefusal::Stale)));
             assert!(matches!(
-                rotated.4,
+                rotated.native,
                 Some(Either::Left((
                     _,
                     Attempt::Unattempted,
@@ -994,25 +994,25 @@ async fn typed_attempts() {
                 )))
             ));
             assert!(matches!(
-                &entries[0].4,
+                &entries[0].native,
                 Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
             ));
-            assert_eq!(entries[0].0, entries[1].0);
-            assert!(matches!(&entries[2].8.2, Some(ExportError::Conflict)));
+            assert_eq!(entries[0].key, entries[1].key);
+            assert!(matches!(&entries[2].refusals.export, Some(ExportError::Conflict)));
             assert!(matches!(
-                &entries[3].8.0,
+                &entries[3].refusals.request,
                 Some(AuthorizationRefusal::Binding)
             ));
-            assert!(entries[3].0.is_none());
-            assert!(entries[6].8.0.is_none());
+            assert!(entries[3].key.is_none());
+            assert!(entries[6].refusals.request.is_none());
             assert!(matches!(
-                &entries[6].8.1,
+                &entries[6].refusals.reply,
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
-            assert!(entries[6].7.is_empty());
-            assert!(entries[7].0.is_some());
+            assert!(entries[6].publications.is_empty());
+            assert!(entries[7].key.is_some());
             assert!(matches!(
-                &entries[7].4,
+                &entries[7].native,
                 Some(Either::Left((
                     _,
                     _,
@@ -1020,52 +1020,48 @@ async fn typed_attempts() {
                 )))
             ));
             assert!(matches!(
-                &entries[7].8.0,
+                &entries[7].refusals.request,
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
             assert!(matches!(
-                &entries[8].2,
+                &entries[8].verified,
                 Some(Err(IdentityVerificationFailure::Provider(
                     VerificationFailure::Stale(None)
                 )))
             ));
-            assert!(entries[8].4.is_none());
-            assert!(entries[8].9.1.is_none());
-            let verification_panic = entries[8]
-                .9
-                .2
+            assert!(entries[8].native.is_none());
+            assert!(entries[8].panics.verification.poll.is_none());
+            let verification_panic = entries[8].panics.verification.disposal
                 .as_ref()
                 .unwrap()
                 .downcast_ref::<[u8; 2]>()
                 .unwrap();
             assert_eq!(verification_panic.as_ptr(), verification_original);
             assert!(matches!(
-                &entries[9].4,
+                &entries[9].native,
                 Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
             ));
-            let protection = entries[9].6.as_ref().unwrap().as_ref().unwrap();
+            let protection = entries[9].protection.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(protection.as_ptr(), proof_original);
-            assert!(entries[9].7.is_empty());
-            assert!(entries[9].9.4.is_none());
-            let protection_panic = entries[9]
-                .9
-                .5
+            assert!(entries[9].publications.is_empty());
+            assert!(entries[9].panics.protection.poll.is_none());
+            let protection_panic = entries[9].panics.protection.disposal
                 .as_ref()
                 .unwrap()
                 .downcast_ref::<[u8; 2]>()
                 .unwrap();
             assert_eq!(protection_panic.as_ptr(), protection_original);
-            assert!(entries[10].0.is_none());
-            assert!(entries[10].4.is_none());
+            assert!(entries[10].key.is_none());
+            assert!(entries[10].native.is_none());
             assert!(matches!(
-                &entries[10].8.0,
+                &entries[10].refusals.request,
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
-            assert!(matches!(&entries[10].7[..], [Ok(())]));
-            assert!(matches!(&entries[11].6, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
-            assert!(entries[11].7.is_empty());
+            assert!(matches!(&entries[10].publications[..], [Ok(())]));
+            assert!(matches!(&entries[11].protection, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
+            assert!(entries[11].publications.is_empty());
             assert!(matches!(
-                &entries[11].8.1,
+                &entries[11].refusals.reply,
                 Some(AuthorizationRefusal::Stale)
             ));
             let signatures = signed.borrow();
@@ -1307,7 +1303,7 @@ async fn verify_issuance_custody(
     let Some(Err(IdentityVerificationFailure::Unissued {
         claims,
         issuance: EvidenceIssuance::Panicked(original),
-    })) = row.2
+    })) = row.verified
     else {
         panic!("only the issuance panic and its claims survive ordinary refusal discharge");
     };
@@ -1317,9 +1313,9 @@ async fn verify_issuance_custody(
         original.downcast_ref::<[u8; 2]>().unwrap().as_ptr(),
         panic_pointer
     );
-    assert!(row.0.is_none());
-    assert!(row.4.is_none());
-    assert!(row.9.1.is_none() && row.9.2.is_none());
+    assert!(row.key.is_none());
+    assert!(row.native.is_none());
+    assert!(row.panics.verification.poll.is_none() && row.panics.verification.disposal.is_none());
     assert_eq!((decoded.get(), constructed.get()), (0, 0));
     assert!(signed.borrow().is_empty());
     application.shutdown().expect("the running root shuts down");
@@ -1495,14 +1491,14 @@ async fn shared_replay() {
             assert_eq!(requests.len(), 1);
             let refused = requests.pop().unwrap().try_into_parts().unwrap_or_else(|_| panic!("producer retired"));
             assert!(matches!(
-                refused.8.0,
+                refused.refusals.request,
                 Some(AuthorizationRefusal::Replay(ReplayRefusal::Replayed))
             ));
             assert!(matches!(
-                refused.4,
+                refused.native,
                 Some((_, Attempt::Unattempted, Attempt::Unattempted))
             ));
-            assert!(refused.0.is_none());
+            assert!(refused.key.is_none());
             assert_eq!(decoded.get(), 2);
             assert_eq!(constructed.get(), 1);
             let requested = application.shutdown();
