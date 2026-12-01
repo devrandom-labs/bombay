@@ -41,14 +41,18 @@ mod launch;
 mod local;
 #[path = "../../../../crates/bombay/src/observe/mod.rs"]
 mod observe;
+#[path = "../../../../crates/bombay/src/ports/mod.rs"]
+pub mod ports;
 #[path = "../../../../crates/bombay/src/retirement.rs"]
 mod retirement;
+#[path = "../../../../crates/bombay/src/sim/mod.rs"]
+pub(crate) mod sim;
 #[path = "../../../../crates/bombay/src/terminal.rs"]
 mod terminal;
 #[path = "../../../../crates/bombay/src/termination.rs"]
 mod termination;
 #[cfg(test)]
-#[path = "../../../../crates/bombay/src/testing.rs"]
+#[path = "../../../../crates/bombay/src/testing/mod.rs"]
 pub mod testing;
 #[path = "../../../../crates/bombay/src/topology.rs"]
 mod topology;

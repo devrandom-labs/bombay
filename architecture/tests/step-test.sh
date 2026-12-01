@@ -109,6 +109,28 @@ branch; lines 150 production >> app/src/edge.rs
 git add . && git commit --quiet --message edge
 expect 0 "production code at the note threshold passes"
 
+branch; mkdir -p .cargo
+lines 5 domain >> "$domain_src"
+printf '%s\n' '{}' > .cargo/domain-mutants-baseline.json
+git add . && git commit --quiet --message 'Change domain code and its baseline' \
+  --trailer "Skills: $bombay_skill $adr_doc"
+expect 0 "domain code and its mutation baseline stay in one lane" '^step: '
+
+branch; mkdir -p .cargo
+printf '%s\n' '{}' > .cargo/domain-mutants-baseline.json
+touch .cargo/config.toml
+git add . && git commit --quiet --message 'Change the domain baseline and Cargo config'
+expect 1 "the domain mutation baseline and Cargo config change two lanes" '^error\[one-lane\]'
+
+for cargo_path in .cargo/config.toml .cargo/mutants-baseline.json; do
+  branch; mkdir -p .cargo
+  lines 5 domain >> "$domain_src"
+  touch "$cargo_path"
+  git add . && git commit --quiet --message "Change domain code and $cargo_path" \
+    --trailer "Skills: $bombay_skill $adr_doc"
+  expect 1 "domain code and $cargo_path change two lanes" '^error\[one-lane\]'
+done
+
 branch; lines 5 wire >> "$domain_src"; lines 5 zenoh >> "$zenoh_src"
 git add . && git commit --quiet --message both --trailer "Skills: $bombay_skill $adr_doc $sec_skill"
 expect 1 "a step in two lanes fails" 'error\[one-lane\]'
@@ -527,4 +549,4 @@ expect 1 "fitness ratchet blocks new Ordering::SeqCst in crates/" 'error\[design
 git commit --quiet --allow-empty --message $'justify\n\nDesign: linearizable hardware fence proof in ADR'
 expect 0 "Design trailer admits an explicit fitness exception"
 
-echo "step-test: 90 cases pass"
+echo "step-test: 94 cases pass"

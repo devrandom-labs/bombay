@@ -13,7 +13,8 @@ def src: "<urn:harness:\($project):source:pulls>";
 def lit: tojson;
 def lane($p):
   ($p | split("/")) as [$root, $area, $entry, $module, $child]
-  | if ($p | IN("flake.nix", "flake.lock", "justfile")) or
+  | if $p == ".cargo/domain-mutants-baseline.json" then "domain"
+    elif ($p | IN("flake.nix", "flake.lock", "justfile")) or
        ($root | IN("nix", "tools", ".githooks", ".github", ".cargo", ".config", "ops")) then "nix"
     elif $root == "crates" and ($area | IN("bombay-engine", "bombay-macros")) then "runtime"
     elif $root == "crates" and $area == "bombay" then

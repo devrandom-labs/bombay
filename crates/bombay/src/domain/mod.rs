@@ -5,5 +5,7 @@
     allow(dead_code, reason = "the remote adapter consumes the replay decision")
 )]
 pub(crate) mod auth;
+pub(crate) mod durable;
+pub(crate) mod placement;
 #[cfg(all(feature = "remote", not(bombay_runtime_layer_check)))]
 pub(crate) mod wire;

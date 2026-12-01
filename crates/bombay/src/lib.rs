@@ -57,9 +57,11 @@ pub use capabilities::interpreters::{ExternalRequest, InterpreterFactory, Native
     reason = "Bombay uses pair publication while this same private source retains the separately verified keyed Observe API"
 )]
 mod observe;
+pub mod ports;
 #[cfg(feature = "remote")]
 pub mod remote;
 mod retirement;
+pub(crate) mod sim;
 mod terminal;
 mod termination;
 pub mod testing;
