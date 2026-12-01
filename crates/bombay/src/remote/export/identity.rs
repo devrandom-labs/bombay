@@ -282,10 +282,11 @@ where
     fn authorize_reply(
         &self,
         receipt: &VerifiedEvidence,
+        original: &VerifiedEvidence,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<Self::ReplyGuard<'_>, Self::ReplyError> {
         <Self as ExportInputs<Target, Declarations>>::authorize_request(
-            self, receipt, receipt, endpoint,
+            self, receipt, original, endpoint,
         )
     }
 

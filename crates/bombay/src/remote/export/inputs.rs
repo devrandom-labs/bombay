@@ -78,6 +78,7 @@ pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
     fn authorize_reply(
         &self,
         receipt: &Self::Receipt,
+        original: &Self::Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<Self::ReplyGuard<'_>, Self::ReplyError>;
     fn protect<'a>(
@@ -232,10 +233,11 @@ where
 
     fn authorize_reply(
         &self,
-        receipt: &Receipt,
+        _: &Receipt,
+        original: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<ReplyGuard, ReplyError> {
-        (self.8)(receipt, endpoint.runtime, endpoint.address)
+        (self.8)(original, endpoint.runtime, endpoint.address)
     }
 
     fn protect<'a>(

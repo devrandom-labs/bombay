@@ -309,7 +309,10 @@ where
                 receiving.await;
             }
         }
-        let permission = match self.inputs.authorize_reply(receipt, &route.endpoint) {
+        let permission = match self
+            .inputs
+            .authorize_reply(receipt, receipt, &route.endpoint)
+        {
             Ok(permission) => permission,
             Err(cause) => {
                 *custody.reply_refusal.borrow_mut() = Some(cause);
@@ -350,20 +353,17 @@ where
             *custody.refusal.borrow_mut() = Some(ExportError::Conflict);
             return;
         }
-        let refusal = match early {
-            Some(permission) => {
-                drop(permission);
-                None
-            }
-            None => {
-                let verified = original.verified.borrow();
-                let Some(Ok(original_receipt)) = verified.as_ref() else {
-                    return;
-                };
-                self.inputs
-                    .authorize_request(receipt, original_receipt, endpoint)
-                    .err()
-            }
+        let refusal = if let Some(permission) = early {
+            drop(permission);
+            None
+        } else {
+            let verified = original.verified.borrow();
+            let Some(Ok(original_receipt)) = verified.as_ref() else {
+                return;
+            };
+            self.inputs
+                .authorize_request(receipt, original_receipt, endpoint)
+                .err()
         };
         if let Some(cause) = refusal {
             self.deny(custody, receipt, cause, joined).await;
@@ -374,7 +374,9 @@ where
         if matches!(Inputs::CANONICAL, CanonicalTime::Construction) {
             let verified = original.verified.borrow();
             if let Some(Ok(original_receipt)) = verified.as_ref()
-                && let Err(cause) = self.inputs.authorize_reply(original_receipt, endpoint)
+                && let Err(cause) =
+                    self.inputs
+                        .authorize_reply(original_receipt, original_receipt, endpoint)
             {
                 *custody.reply_refusal.borrow_mut() = Some(cause);
                 return;
@@ -597,15 +599,28 @@ where
                 continue;
             }
             let verified = original.verified.borrow();
+            let arrival = custody.verified.borrow();
             let encoded = original.encoding.borrow();
             let protected = original.protection.borrow();
             if original.protection_factory.borrow().is_none()
                 && original.protection_poll.borrow().is_none()
                 && original.protection_disposal.borrow().is_none()
-                && let (Some(Ok(receipt)), Some(Ok(encoded)), Some(Ok(proof))) =
-                    (verified.as_ref(), encoded.as_ref(), protected.as_ref())
+                && let (
+                    Some(Ok(original_receipt)),
+                    Some(Ok(arrival_receipt)),
+                    Some(Ok(encoded)),
+                    Some(Ok(proof)),
+                ) = (
+                    verified.as_ref(),
+                    arrival.as_ref(),
+                    encoded.as_ref(),
+                    protected.as_ref(),
+                )
             {
-                match self.inputs.authorize_reply(receipt, &endpoint) {
+                match self
+                    .inputs
+                    .authorize_reply(arrival_receipt, original_receipt, &endpoint)
+                {
                     Ok(permission) => {
                         self.publish_payload(custody, encoded, proof);
                         drop(permission);
