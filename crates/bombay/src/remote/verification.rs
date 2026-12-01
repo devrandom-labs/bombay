@@ -5,37 +5,48 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-type Panic = Box<dyn Any + Send>;
+pub(super) type Panic = Box<dyn Any + Send>;
 
-#[derive(Default)]
-pub(super) struct Panics {
-    construction: RefCell<Option<Panic>>,
-    polling: RefCell<Option<Panic>>,
-    disposal: RefCell<Option<Panic>>,
+/// Original panic payloads retained independently from one producer.
+pub struct ProducerPanics {
+    /// Panic while constructing the producer future, if retained.
+    pub factory: Option<Panic>,
+    /// Panic while polling the producer future, if retained.
+    pub poll: Option<Panic>,
+    /// Panic while dropping the producer future, if retained.
+    pub disposal: Option<Panic>,
+}
+
+pub(super) struct Panics(RefCell<ProducerPanics>);
+
+impl Default for Panics {
+    fn default() -> Self {
+        Self(RefCell::new(ProducerPanics {
+            factory: None,
+            poll: None,
+            disposal: None,
+        }))
+    }
 }
 
 impl Panics {
     pub(super) fn is_empty(&self) -> bool {
-        self.construction.borrow().is_none()
-            && self.polling.borrow().is_none()
-            && self.disposal.borrow().is_none()
+        let receipts = self.0.borrow();
+        receipts.factory.is_none() && receipts.poll.is_none() && receipts.disposal.is_none()
     }
 
     // Retain any lower-priority cause when the first panic resumes unwinding.
     pub(super) fn take_first(&self) -> Option<Panic> {
-        self.construction
-            .borrow_mut()
+        let mut receipts = self.0.borrow_mut();
+        receipts
+            .factory
             .take()
-            .or_else(|| self.polling.borrow_mut().take())
-            .or_else(|| self.disposal.borrow_mut().take())
+            .or_else(|| receipts.poll.take())
+            .or_else(|| receipts.disposal.take())
     }
 
-    pub(super) fn into_parts(self) -> (Option<Panic>, Option<Panic>, Option<Panic>) {
-        (
-            self.construction.into_inner(),
-            self.polling.into_inner(),
-            self.disposal.into_inner(),
-        )
+    pub(super) fn into_receipts(self) -> ProducerPanics {
+        self.0.into_inner()
     }
 }
 
@@ -114,7 +125,7 @@ impl<Production: Future> Future for Provider<'_, Production> {
         match result {
             Ok(original) => original,
             Err(original) => {
-                *panics.polling.borrow_mut() = Some(original);
+                panics.0.borrow_mut().poll = Some(original);
                 Poll::Ready(())
             }
         }
@@ -125,7 +136,7 @@ impl<Production: Future> Drop for Provider<'_, Production> {
         if let Some(production) = self.production.take()
             && let Err(original) = catch_unwind(AssertUnwindSafe(|| drop(production)))
         {
-            *self.panics.disposal.borrow_mut() = Some(original);
+            self.panics.0.borrow_mut().disposal = Some(original);
         }
     }
 }
@@ -148,7 +159,7 @@ pub(super) async fn provide<Production: Future>(
                 _ = joined => {},
             }
         }
-        Err(original) => *panics.construction.borrow_mut() = Some(original),
+        Err(original) => panics.0.borrow_mut().factory = Some(original),
     }
 }
 

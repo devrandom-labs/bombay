@@ -1,4 +1,4 @@
-use super::{Panics, poll_verification, provide};
+use super::{Panics, ProducerPanics, poll_verification, provide};
 use core::future::{Future, pending};
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -199,7 +199,11 @@ async fn producer_takes_poll_panic_first_and_keeps_original_disposal() {
     let polling = panics.take_first().expect("poll panic has priority");
     let polling = polling.downcast_ref::<[u8; 2]>().expect("poll payload");
     assert_eq!(polling.as_ptr(), polling_allocation);
-    let (construction, polling, disposal) = panics.into_parts();
+    let ProducerPanics {
+        factory: construction,
+        poll: polling,
+        disposal,
+    } = panics.into_receipts();
     assert!(construction.is_none());
     assert!(polling.is_none());
     let disposal = disposal.expect("taking poll leaves disposal");

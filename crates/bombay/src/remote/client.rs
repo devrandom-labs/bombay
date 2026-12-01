@@ -3,8 +3,9 @@
 //! unused envelopes while preserving original typed results and charged errors.
 
 use super::export::Exports;
-use super::verification::{Panics, provide};
-use super::{Attempt, ExportError, IngressError, json, try_retain};
+use super::ingress::{Charged, try_retain_charged};
+use super::verification::{Panic, Panics, ProducerPanics, provide};
+use super::{Attempt, ExportError, IngressError, ReceivedPair, json};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
@@ -13,7 +14,6 @@ use communication::TrySendError;
 use futures_util::FutureExt;
 use futures_util::future::{Either, Shared};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::any::Any;
 use std::cell::RefCell;
 use std::error::Error as StdError;
 use std::fmt;
@@ -39,6 +39,107 @@ use zenoh::sample::Locality;
 pub(crate) struct ClientRoute<Target: Protocol<Addr = MailAddr>> {
     endpoint: ActorRef<Target>,
     address: MailAddr,
+}
+
+struct OutboundRoute<'route, Target: Protocol<Addr = MailAddr>> {
+    target: &'route ClientRoute<Target>,
+    source: MailAddr,
+    runtime: &'route str,
+}
+
+struct RequestTransport<'route, Visibility> {
+    querier: &'route Querier<'static>,
+    capacity: Arc<Semaphore>,
+    visible: Visibility,
+}
+
+type NativeResult = Result<(), Box<dyn StdError + Send + Sync>>;
+type Encoding<Error> = Result<Option<Box<[u8]>>, Error>;
+type ReplySubmission<Message> = Either<Message, Attempt<Result<(), TrySendError<Message>>>>;
+type Replies<Receipt, Message, VerificationError, DecodingError, ReplyError> =
+    Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>;
+
+// Public callers still destructure the terminal projection in its original order.
+type PanicParts = (Option<Panic>, Option<Panic>, Option<Panic>);
+type ResponseParts<Receipt, Message, VerificationError, DecodingError, ReplyError> = (
+    Option<Box<dyn StdError + Send + Sync>>,
+    Option<(Box<[u8]>, Box<[u8]>)>,
+    Option<Result<(), ClientError>>,
+    Option<Result<Receipt, VerificationError>>,
+    Option<Result<ReplySubmission<Message>, DecodingError>>,
+    Option<ReplyError>,
+    PanicParts,
+);
+type OutboundParts<
+    Requests,
+    Receipt,
+    Message,
+    EncodingError,
+    ProtectionError,
+    VerificationError,
+    DecodingError,
+    RequestError,
+    ReplyError,
+> = (
+    User<MailAddr, <Requests as Protocol>::Msg>,
+    Option<ClientError>,
+    Option<Encoding<EncodingError>>,
+    Option<Result<Box<[u8]>, ProtectionError>>,
+    Option<RequestError>,
+    Option<AcquireError>,
+    Attempt<NativeResult>,
+    Option<Box<dyn StdError + Send + Sync>>,
+    Replies<Receipt, Message, VerificationError, DecodingError, ReplyError>,
+    Option<()>,
+    PanicParts,
+    PanicParts,
+    Option<()>,
+);
+type ClientParts<
+    Requests,
+    Inputs,
+    Receipt,
+    Message,
+    EncodingError,
+    ProtectionError,
+    VerificationError,
+    DecodingError,
+    RequestError,
+    ReplyError,
+> = (
+    ExternalActor<Requests>,
+    Inputs,
+    Option<Result<(), ExportError>>,
+    Option<NativeResult>,
+    Option<Result<(), RecvError>>,
+    Option<()>,
+    Vec<
+        OutboundParts<
+            Requests,
+            Receipt,
+            Message,
+            EncodingError,
+            ProtectionError,
+            VerificationError,
+            DecodingError,
+            RequestError,
+            ReplyError,
+        >,
+    >,
+    (
+        Option<NativeResult>,
+        Option<NativeResult>,
+        Option<NativeResult>,
+    ),
+);
+
+fn panic_parts(panics: Panics) -> PanicParts {
+    let ProducerPanics {
+        factory,
+        poll,
+        disposal,
+    } = panics.into_receipts();
+    (factory, poll, disposal)
 }
 
 /// A local outgoing boundary refusal; originals remain in their owning row.
@@ -73,22 +174,11 @@ impl fmt::Debug for ClientError {
 /// The native envelope and count charge remain private. Borrowed raw inspection
 /// does not authenticate the payload or claim successful verification/admission.
 pub struct ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError> {
-    // Exact native object and its count charge stay together, in this order.
-    original: (NativeReply, OwnedSemaphorePermit),
-    #[expect(
-        clippy::type_complexity,
-        reason = "the original protected bytes and separate proof coexist without another owner"
-    )]
-    wire: RefCell<Option<(Box<[u8]>, Box<[u8]>)>>,
+    original: Charged<NativeReply>,
+    wire: RefCell<Option<ReceivedPair>>,
     shape: RefCell<Option<Result<(), ClientError>>>,
     verified: RefCell<Option<Result<Receipt, VerificationError>>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "one concrete slot retains the decoded message or its exact native return and the original decode cause"
-    )]
-    decoded: RefCell<
-        Option<Result<Either<Message, Attempt<Result<(), TrySendError<Message>>>>, DecodingError>>,
-    >,
+    decoded: RefCell<Option<Result<ReplySubmission<Message>, DecodingError>>>,
     permission: RefCell<Option<ReplyError>>,
     verification_panics: Panics,
 }
@@ -104,7 +194,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError> fmt::Debug
 impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
     ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>
 {
-    fn new(original: (NativeReply, OwnedSemaphorePermit)) -> Self {
+    fn new(original: Charged<NativeReply>) -> Self {
         Self {
             original,
             wire: RefCell::new(None),
@@ -118,7 +208,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
 
     /// Borrow the exact received payload fragments without copying them.
     pub fn payload(&self) -> impl Iterator<Item = &[u8]> {
-        match self.original.0.result() {
+        match self.original.original.result() {
             Ok(sample) => sample.payload().slices(),
             Err(cause) => cause.payload().slices(),
         }
@@ -127,7 +217,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
     /// Borrow the actual optional success attachment, retaining empty versus absent.
     pub fn proof(&self) -> Option<impl Iterator<Item = &[u8]>> {
         self.original
-            .0
+            .original
             .result()
             .ok()
             .and_then(|sample| sample.attachment())
@@ -137,7 +227,7 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
     /// Borrow the exact native error; its private payload remains owned here.
     pub fn cause(&self) -> Option<&(dyn StdError + Send + Sync + 'static)> {
         self.original
-            .0
+            .original
             .result()
             .err()
             .map(|cause| cause as &(dyn StdError + Send + Sync + 'static))
@@ -151,26 +241,10 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
     /// payload is materialized by this handoff. Inspect borrowed fragments first
     /// when those original bytes are needed. Native metadata is deliberately
     /// discharged, not projected as protected or authenticated evidence.
-    #[expect(
-        clippy::type_complexity,
-        reason = "consuming handoff preserves every independent typed response result and original cause"
-    )]
     pub fn into_parts(
         self,
-    ) -> (
-        Option<Box<dyn StdError + Send + Sync>>,
-        Option<(Box<[u8]>, Box<[u8]>)>,
-        Option<Result<(), ClientError>>,
-        Option<Result<Receipt, VerificationError>>,
-        Option<Result<Either<Message, Attempt<Result<(), TrySendError<Message>>>>, DecodingError>>,
-        Option<ReplyError>,
-        (
-            Option<Box<dyn Any + Send>>,
-            Option<Box<dyn Any + Send>>,
-            Option<Box<dyn Any + Send>>,
-        ),
-    ) {
-        let (original, permit) = self.original;
+    ) -> ResponseParts<Receipt, Message, VerificationError, DecodingError, ReplyError> {
+        let Charged { original, permit } = self.original;
         let cause: Option<Box<dyn StdError + Send + Sync>> = match original.into_result() {
             Ok(sample) => {
                 drop(sample);
@@ -184,12 +258,14 @@ impl<Receipt, Message, VerificationError, DecodingError, ReplyError>
         };
         (
             cause,
-            self.wire.into_inner(),
+            self.wire
+                .into_inner()
+                .map(|ReceivedPair { protected, proof }| (protected, proof)),
             self.shape.into_inner(),
             self.verified.into_inner(),
             self.decoded.into_inner(),
             self.permission.into_inner(),
-            self.verification_panics.into_parts(),
+            panic_parts(self.verification_panics),
         )
     }
 }
@@ -227,24 +303,14 @@ struct OutboundRequest<
 {
     original: User<MailAddr, Requests::Msg>,
     refusal: RefCell<Option<ClientError>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "encoder failure, the protocol no-Get choice and actual owned bytes remain distinct"
-    )]
-    encoded: RefCell<Option<Result<Option<Box<[u8]>>, EncodingError>>>,
+    encoded: RefCell<Option<Encoding<EncodingError>>>,
     protected: RefCell<Option<Result<Box<[u8]>, ProtectionError>>>,
     permission: RefCell<Option<RequestError>>,
     capacity: RefCell<Option<AcquireError>>,
-    query: RefCell<Attempt<Result<(), Box<dyn StdError + Send + Sync>>>>,
-    incoming: RefCell<Option<mpsc::Receiver<(NativeReply, OwnedSemaphorePermit)>>>,
+    query: RefCell<Attempt<NativeResult>>,
+    incoming: RefCell<Option<mpsc::Receiver<Charged<NativeReply>>>>,
     callback_refusal: Arc<Mutex<Option<IngressError<NativeReply>>>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "each response retains its concrete receipt, message and independent verification and permission causes"
-    )]
-    replies: RefCell<
-        Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
-    >,
+    replies: RefCell<Replies<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
     // Acquired ONLY from actual receiver None. Native timeout Reply is not EOF.
     callback_eof: RefCell<Option<()>>,
     protection_panics: Panics,
@@ -569,11 +635,10 @@ where
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::await_holding_refcell_ref,
         reason = "immutable original encoding and proof and the sole native receiver stay outside producers; authority guards end before suspending waits, while Get enters and returns synchronously through the selected Ready future"
     )]
-    async fn request<'visibility, Target>(
+    async fn request<'visibility, Target, Visibility>(
         inputs: &(
             String,
             ClientLimits,
@@ -597,24 +662,18 @@ where
             RequestError,
             ReplyError,
         >,
-        querier: &Querier<'static>,
-        endpoint: &ActorRef<Target>,
-        source: MailAddr,
-        target: MailAddr,
-        runtime: &str,
-        capacity: Arc<Semaphore>,
-        visible: impl Future<
-            Output = &'visibility RefCell<Option<Result<(), Box<dyn StdError + Send + Sync>>>>,
-        >,
+        route: &OutboundRoute<'_, Target>,
+        transport: RequestTransport<'_, Visibility>,
         joined: Shared<oneshot::Receiver<()>>,
     ) where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
+        Visibility: Future<Output = &'visibility RefCell<Option<NativeResult>>>,
     {
         let encoding = request.encoded.borrow();
         let Some(Ok(Some(encoded))) = encoding.as_ref() else {
             return;
         };
-        let _permit = match capacity.acquire_owned().await {
+        let _permit = match transport.capacity.acquire_owned().await {
             Ok(permit) => permit,
             Err(cause) => {
                 *request.capacity.borrow_mut() = Some(cause);
@@ -641,7 +700,7 @@ where
         }
         // Only real Gets wait. No-Get rows and pending sibling operations retain
         // their existing progress; joined cancellation is owned by provide.
-        let visibility = visible.await;
+        let visibility = transport.visible.await;
         let observed = visibility.borrow();
         match observed.as_ref() {
             Some(Ok(())) => {}
@@ -649,7 +708,7 @@ where
         }
         drop(observed);
         // The original provider output is already outside its disposed future.
-        let permission = match (inputs.8)(&request.original, runtime, target) {
+        let permission = match (inputs.8)(&request.original, route.runtime, route.target.address) {
             Ok(permission) => permission,
             Err(cause) => {
                 *request.permission.borrow_mut() = Some(cause);
@@ -667,12 +726,13 @@ where
         *request.query.borrow_mut() = Attempt::Uncertain;
         // IntoFuture performs actual synchronous native entry; state above
         // precedes it. Only native Send owners enter this callback.
-        let returned = querier
+        let returned = transport
+            .querier
             .get()
             .payload(encoded.to_vec())
             .attachment(proof.to_vec())
             .callback(move |reply| {
-                if let Err(original) = try_retain(&publication, &replies, reply) {
+                if let Err(original) = try_retain_charged(&publication, &replies, reply) {
                     let mut refused = refused.lock().unwrap_or_else(PoisonError::into_inner);
                     match refused.as_ref() {
                         None => *refused = Some(original),
@@ -707,22 +767,11 @@ where
             let position = request.replies.borrow().len();
             request.replies.borrow_mut().push(reply);
             let replies = request.replies.borrow();
-            Self::reply(
-                inputs,
-                request,
-                &replies[position],
-                endpoint,
-                source,
-                target,
-                runtime,
-                joined.clone(),
-            )
-            .await;
+            Self::reply(inputs, request, &replies[position], route, joined.clone()).await;
         }
     }
 
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::await_holding_refcell_ref,
         reason = "one response operation retains immutable wire and receipt facts beside native returns; fresh authority and mutable message loans end before capacity waits"
@@ -752,16 +801,13 @@ where
             ReplyError,
         >,
         reply: &ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>,
-        endpoint: &ActorRef<Target>,
-        source: MailAddr,
-        target: MailAddr,
-        runtime: &str,
+        route: &OutboundRoute<'_, Target>,
         joined: Shared<oneshot::Receiver<()>>,
     ) where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
     {
         // The exact native Err remains in original, not a fake checked message.
-        let Ok(sample) = reply.original.0.result() else {
+        let Ok(sample) = reply.original.original.result() else {
             return;
         };
         let Some(proof) = sample.attachment() else {
@@ -780,11 +826,11 @@ where
             }));
             return;
         }
-        let original = (
-            sample.payload().to_bytes().into_owned().into_boxed_slice(),
-            proof.to_bytes().into_owned().into_boxed_slice(),
-        );
-        let shape = json::check(&original.0, &original.1, &inputs.2)
+        let original = ReceivedPair {
+            protected: sample.payload().to_bytes().into_owned().into_boxed_slice(),
+            proof: proof.to_bytes().into_owned().into_boxed_slice(),
+        };
+        let shape = json::check(&original.protected, &original.proof, &inputs.2)
             .map_err(|cause| ClientError::Json { cause });
         *reply.wire.borrow_mut() = Some(original);
         *reply.shape.borrow_mut() = Some(shape);
@@ -796,7 +842,7 @@ where
             return;
         };
         provide(
-            || (inputs.6)(&wire.0, &wire.1),
+            || (inputs.6)(&wire.protected, &wire.proof),
             &reply.verified,
             &reply.verification_panics,
             joined.clone(),
@@ -809,6 +855,9 @@ where
         let Some(Ok(receipt)) = verified.as_ref() else {
             return;
         };
+        let target = route.target.address;
+        let runtime = route.runtime;
+        let endpoint = &route.target.endpoint;
         let permission = match (inputs.9)(receipt, &request.original, runtime, target) {
             Ok(permission) => permission,
             Err(cause) => {
@@ -819,7 +868,7 @@ where
         // Preserve the actual constructed message before ending this loan and
         // requesting fresh authority. A refusal cannot erase the message.
         *reply.decoded.borrow_mut() =
-            Some((inputs.7)(receipt, &wire.0, &request.original).map(Either::Left));
+            Some((inputs.7)(receipt, &wire.protected, &request.original).map(Either::Left));
         drop(permission);
         loop {
             let permission = match (inputs.9)(receipt, &request.original, runtime, target) {
@@ -847,7 +896,7 @@ where
                 else {
                     unreachable!("the exact eligible original was checked without an await")
                 };
-                let returned = endpoint.try_send_from(source, message);
+                let returned = endpoint.try_send_from(route.source, message);
                 *decoded = Some(Ok(Either::Right(Attempt::Returned(returned))));
             }
             drop(permission);
@@ -1087,10 +1136,6 @@ where
         runtime: String,
         mut joined: Shared<oneshot::Receiver<()>>,
     ) {
-        let ClientRoute {
-            endpoint,
-            address: target,
-        } = route;
         {
             let inputs = &self.inputs;
             let querier = self
@@ -1098,7 +1143,11 @@ where
                 .as_ref()
                 .expect("successful native startup owns its actual Querier");
             let source = &mut self.source;
-            let source_address = source.address();
+            let outbound = OutboundRoute {
+                target: &route,
+                source: source.address(),
+                runtime: &runtime,
+            };
             let retained = &self.requests;
             let listener = self.listener.as_ref();
             let visibility = &self.visibility;
@@ -1148,17 +1197,24 @@ where
                         }
                         // Selection belongs to acquisition: joined may win
                         // before the queued operation receives its first poll.
-                        Self::select(inputs, &request, &runtime, target);
-                        let endpoint = &endpoint;
-                        let runtime = &runtime;
+                        Self::select(inputs, &request, outbound.runtime, outbound.target.address);
+                        let outbound = &outbound;
                         let capacity = Arc::clone(&capacity);
                         let ending = joined.clone();
                         let visible = visible.clone();
                         requests.push(async move {
                             provide(
-                                || Self::request(inputs, &request, querier, endpoint,
-                                    source_address, target, runtime, capacity,
-                                    async move { visible.await; visibility }, ending.clone()),
+                                || Self::request(
+                                    inputs,
+                                    &request,
+                                    outbound,
+                                    RequestTransport {
+                                        querier,
+                                        capacity,
+                                        visible: async move { visible.await; visibility },
+                                    },
+                                    ending.clone(),
+                                ),
                                 &request.completed,
                                 &request.operation_panics,
                                 ending.clone(),
@@ -1191,7 +1247,7 @@ where
                 self.requests.borrow_mut().push(Rc::clone(&request));
                 // This can observe the genuine terminal ACK/no-Get message;
                 // it starts no provider, native query or actor delivery.
-                Self::select(&self.inputs, &request, &runtime, target);
+                Self::select(&self.inputs, &request, &runtime, route.address);
             }
         }
         self.retire().await;
@@ -1223,35 +1279,19 @@ impl<
 where
     Requests: Protocol<Addr = MailAddr>,
 {
-    #[expect(
-        clippy::type_complexity,
-        reason = "the source row transfers each independent original, typed response, native result and producer cause"
-    )]
     fn into_parts(
         self,
-    ) -> (
-        User<MailAddr, Requests::Msg>,
-        Option<ClientError>,
-        Option<Result<Option<Box<[u8]>>, EncodingError>>,
-        Option<Result<Box<[u8]>, ProtectionError>>,
-        Option<RequestError>,
-        Option<AcquireError>,
-        Attempt<Result<(), Box<dyn StdError + Send + Sync>>>,
-        Option<Box<dyn StdError + Send + Sync>>,
-        Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
-        Option<()>,
-        (
-            Option<Box<dyn Any + Send>>,
-            Option<Box<dyn Any + Send>>,
-            Option<Box<dyn Any + Send>>,
-        ),
-        (
-            Option<Box<dyn Any + Send>>,
-            Option<Box<dyn Any + Send>>,
-            Option<Box<dyn Any + Send>>,
-        ),
-        Option<()>,
-    ) {
+    ) -> OutboundParts<
+        Requests,
+        Receipt,
+        Message,
+        EncodingError,
+        ProtectionError,
+        VerificationError,
+        DecodingError,
+        RequestError,
+        ReplyError,
+    > {
         // Actual callback EOF precedes successful Node extraction. The original
         // IngressError is boxed intact, including any refused reply count charge.
         let refused: Option<Box<dyn StdError + Send + Sync>> = self
@@ -1271,8 +1311,8 @@ where
             refused,
             self.replies.into_inner(),
             self.callback_eof.into_inner(),
-            self.protection_panics.into_parts(),
-            self.operation_panics.into_parts(),
+            panic_parts(self.protection_panics),
+            panic_parts(self.operation_panics),
             self.completed.into_inner(),
         )
     }
@@ -1320,48 +1360,20 @@ where
     /// Panics if an internal request producer still owns a row at terminal handoff.
     /// This violates the ownership invariant: cold owners have no rows, and Node
     /// extraction follows producer disposal and native withdrawal.
-    #[expect(
-        clippy::type_complexity,
-        reason = "consuming extraction preserves every original input, request result and independent native cleanup fact"
-    )]
     pub fn into_parts(
         self,
-    ) -> (
-        ExternalActor<Requests>,
+    ) -> ClientParts<
+        Requests,
         Inputs,
-        Option<Result<(), ExportError>>,
-        Option<Result<(), Box<dyn StdError + Send + Sync>>>,
-        Option<Result<(), RecvError>>,
-        Option<()>,
-        Vec<(
-            User<MailAddr, Requests::Msg>,
-            Option<ClientError>,
-            Option<Result<Option<Box<[u8]>>, EncodingError>>,
-            Option<Result<Box<[u8]>, ProtectionError>>,
-            Option<RequestError>,
-            Option<AcquireError>,
-            Attempt<Result<(), Box<dyn StdError + Send + Sync>>>,
-            Option<Box<dyn StdError + Send + Sync>>,
-            Vec<ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>>,
-            Option<()>,
-            (
-                Option<Box<dyn Any + Send>>,
-                Option<Box<dyn Any + Send>>,
-                Option<Box<dyn Any + Send>>,
-            ),
-            (
-                Option<Box<dyn Any + Send>>,
-                Option<Box<dyn Any + Send>>,
-                Option<Box<dyn Any + Send>>,
-            ),
-            Option<()>,
-        )>,
-        (
-            Option<Result<(), Box<dyn StdError + Send + Sync>>>,
-            Option<Result<(), Box<dyn StdError + Send + Sync>>>,
-            Option<Result<(), Box<dyn StdError + Send + Sync>>>,
-        ),
-    ) {
+        Receipt,
+        Message,
+        EncodingError,
+        ProtectionError,
+        VerificationError,
+        DecodingError,
+        RequestError,
+        ReplyError,
+    > {
         // The native owner is private even on the advanced consuming path.
         drop(self.listener);
         drop(self.querier);

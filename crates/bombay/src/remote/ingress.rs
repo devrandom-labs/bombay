@@ -75,11 +75,43 @@ pub fn try_retain<Original: 'static>(
     capacity: &Arc<Semaphore>,
     original: Original,
 ) -> Result<(), IngressError<Original>> {
-    let permit = match Arc::clone(capacity).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(cause) => return Err(IngressError::Capacity { original, cause }),
-    };
+    let Charged { original, permit } = charge(capacity, original)?;
     ingress
         .try_send((original, permit))
         .map_err(|cause| IngressError::Queue { cause })
+}
+
+pub(super) struct Charged<Original> {
+    // Field order keeps the charge through disposal of the original.
+    pub(super) original: Original,
+    pub(super) permit: OwnedSemaphorePermit,
+}
+
+fn charge<Original: 'static>(
+    capacity: &Arc<Semaphore>,
+    original: Original,
+) -> Result<Charged<Original>, IngressError<Original>> {
+    match Arc::clone(capacity).try_acquire_owned() {
+        Ok(permit) => Ok(Charged { original, permit }),
+        Err(cause) => Err(IngressError::Capacity { original, cause }),
+    }
+}
+
+pub(super) fn try_retain_charged<Original: 'static>(
+    ingress: &Sender<Charged<Original>>,
+    capacity: &Arc<Semaphore>,
+    original: Original,
+) -> Result<(), IngressError<Original>> {
+    ingress
+        .try_send(charge(capacity, original)?)
+        .map_err(|cause| IngressError::Queue {
+            cause: match cause {
+                TrySendError::Full(Charged { original, permit }) => {
+                    TrySendError::Full((original, permit))
+                }
+                TrySendError::Closed(Charged { original, permit }) => {
+                    TrySendError::Closed((original, permit))
+                }
+            },
+        })
 }

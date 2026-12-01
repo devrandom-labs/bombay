@@ -1,16 +1,13 @@
 use super::{ExportError, RequestKey};
 use crate::address::MailAddr;
-use crate::remote::verification::Panics;
+use crate::remote::ingress::Charged;
+use crate::remote::verification::{Panics, ProducerPanics};
 use behavior::Protocol;
-use std::any::Any;
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
-use tokio::sync::OwnedSemaphorePermit;
 use zenoh::query::Query;
-
-type Panic = Box<dyn Any + Send>;
 
 /// Original payload and proof attachment as received by the adapter.
 ///
@@ -39,27 +36,6 @@ pub struct ExportRefusals<RequestError, ReplyError> {
     pub reply: Option<ReplyError>,
     /// Refusal reported by the export adapter, if retained.
     pub export: Option<ExportError>,
-}
-
-/// Original panic payloads retained independently from one producer.
-pub struct ProducerPanics {
-    /// Panic while constructing the producer future, if retained.
-    pub factory: Option<Panic>,
-    /// Panic while polling the producer future, if retained.
-    pub poll: Option<Panic>,
-    /// Panic while dropping the producer future, if retained.
-    pub disposal: Option<Panic>,
-}
-
-impl From<Panics> for ProducerPanics {
-    fn from(panics: Panics) -> Self {
-        let (factory, poll, disposal) = panics.into_parts();
-        Self {
-            factory,
-            poll,
-            disposal,
-        }
-    }
 }
 
 /// Panic payloads from the verification and protection producers.
@@ -231,8 +207,8 @@ pub(super) struct Custody<
     ReplyError,
 > {
     pub identity: RefCell<Identity<Target>>,
-    pub original: (Box<[u8]>, Box<[u8]>),
-    pub query: RefCell<Option<(Query, OwnedSemaphorePermit)>>,
+    pub original: ReceivedPair,
+    pub query: RefCell<Option<Charged<Query>>>,
     pub verified: RefCell<Option<Result<Receipt, VerificationError>>>,
     pub decoded: RefCell<Option<Result<Input, DecodingError>>>,
     pub native: RefCell<Option<Native>>,
@@ -273,10 +249,7 @@ impl<
         ReplyError,
     >
 {
-    pub(super) fn new(
-        original: (Box<[u8]>, Box<[u8]>),
-        query: (Query, OwnedSemaphorePermit),
-    ) -> Self {
+    pub(super) fn new(original: ReceivedPair, query: Charged<Query>) -> Self {
         Self {
             custody: Rc::new(Custody {
                 identity: RefCell::new(Identity::Unassigned),
@@ -322,15 +295,14 @@ impl<
             Ok(custody) => custody,
             Err(custody) => return Err(Self { custody }),
         };
-        discard_query(custody.query.into_inner());
+        drop(custody.query.into_inner());
         let key = match custody.identity.into_inner() {
             Identity::Unassigned => None,
             Identity::Canonical(key) | Identity::Duplicate(key) => Some(key),
         };
-        let (protected, proof) = custody.original;
         Ok(RequestParts {
             key,
-            received: ReceivedPair { protected, proof },
+            received: custody.original,
             verified: custody.verified.into_inner(),
             decoded: custody.decoded.into_inner(),
             native: custody.native.into_inner(),
@@ -343,16 +315,9 @@ impl<
                 export: custody.refusal.into_inner(),
             },
             panics: ExportPanics {
-                verification: custody.verification_panics.into(),
-                protection: custody.protection_panics.into(),
+                verification: custody.verification_panics.into_receipts(),
+                protection: custody.protection_panics.into_receipts(),
             },
         })
-    }
-}
-
-pub(super) fn discard_query(original: Option<(Query, OwnedSemaphorePermit)>) {
-    if let Some((query, permit)) = original {
-        drop(query);
-        drop(permit);
     }
 }

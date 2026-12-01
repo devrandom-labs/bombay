@@ -1,7 +1,9 @@
 //! Finite native count/disposal controls; no actor, flood or stalled-egress claim.
 use super::super::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+use crate::remote::ingress::try_retain_charged;
 use crate::remote::{IngressError, try_retain};
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::net::TcpListener;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -31,6 +33,131 @@ enum Transfer {
         available_after_query: usize,
         available_after_permit: Option<usize>,
     },
+}
+
+struct Counted {
+    bytes: Box<[u8]>,
+    capacity: Arc<Semaphore>,
+    disposed: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.disposed
+            .lock()
+            .unwrap()
+            .push(self.capacity.available_permits());
+    }
+}
+
+#[test]
+fn charged_original_drops_before_its_permit() {
+    let capacity = Arc::new(Semaphore::new(1));
+    let disposed = Arc::new(Mutex::new(Vec::new()));
+    let (ingress, mut incoming) = mpsc::channel(1);
+    let original = Counted {
+        bytes: Box::from([41_u8]),
+        capacity: Arc::clone(&capacity),
+        disposed: Arc::clone(&disposed),
+    };
+
+    try_retain_charged(&ingress, &capacity, original).unwrap();
+    let charged = incoming.try_recv().expect("the charged original");
+    assert_eq!(capacity.available_permits(), 0);
+    drop(charged);
+    assert_eq!(*disposed.lock().unwrap(), [0], "direct drop");
+    assert_eq!(capacity.available_permits(), 1);
+}
+
+#[test]
+fn abandoning_charged_queue_drops_original_before_its_permit() {
+    let capacity = Arc::new(Semaphore::new(1));
+    let disposed = Arc::new(Mutex::new(Vec::new()));
+    let (ingress, incoming) = mpsc::channel(1);
+    try_retain_charged(
+        &ingress,
+        &capacity,
+        Counted {
+            bytes: Box::from([43_u8]),
+            capacity: Arc::clone(&capacity),
+            disposed: Arc::clone(&disposed),
+        },
+    )
+    .unwrap();
+    assert_eq!(capacity.available_permits(), 0);
+    drop(incoming);
+    assert_eq!(*disposed.lock().unwrap(), [0], "abandoned receiver");
+    assert_eq!(capacity.available_permits(), 1);
+}
+
+#[test]
+fn charged_queue_refusals_keep_the_native_variant_original_and_permit() {
+    #[derive(Debug)]
+    enum Queue {
+        Full,
+        Closed,
+    }
+
+    for refusal in [Queue::Full, Queue::Closed] {
+        let capacity = Arc::new(Semaphore::new(match refusal {
+            Queue::Full => 2,
+            Queue::Closed => 1,
+        }));
+        let disposed = Arc::new(Mutex::new(Vec::new()));
+        let (ingress, mut incoming) = mpsc::channel(1);
+        let original = |byte| Counted {
+            bytes: Box::from([byte]),
+            capacity: Arc::clone(&capacity),
+            disposed: Arc::clone(&disposed),
+        };
+        match refusal {
+            Queue::Full => try_retain_charged(&ingress, &capacity, original(47)).unwrap(),
+            Queue::Closed => incoming.close(),
+        }
+
+        let refused = original(53);
+        let allocation = refused.bytes.as_ptr();
+        let error = try_retain_charged(&ingress, &capacity, refused)
+            .expect_err("the native queue refused the charged original");
+        let native = error
+            .source()
+            .unwrap()
+            .downcast_ref()
+            .expect("the native Tokio queue error");
+        let IngressError::Queue { cause } = &error else {
+            panic!("queue refusal retains the actual native cause");
+        };
+        assert!(std::ptr::eq(native, cause));
+        let retained = match (&refusal, cause) {
+            (Queue::Full, TrySendError::Full((original, _)))
+            | (Queue::Closed, TrySendError::Closed((original, _))) => original,
+            other => panic!("queue refusal changed its variant: {other:?}"),
+        };
+        assert_eq!(retained.bytes.as_ptr(), allocation);
+        assert_eq!(retained.bytes.as_ref(), [53]);
+        assert_eq!(capacity.available_permits(), 0);
+        drop(error);
+        assert_eq!(*disposed.lock().unwrap(), [0], "refused original");
+        assert_eq!(capacity.available_permits(), 1);
+        match refusal {
+            Queue::Full => {
+                let queued = incoming
+                    .try_recv()
+                    .expect("the first original stays queued");
+                assert_eq!(queued.original.bytes.as_ref(), [47]);
+                drop(queued);
+                assert_eq!(*disposed.lock().unwrap(), [0, 1], "queued original");
+                assert_eq!(capacity.available_permits(), 2);
+            }
+            Queue::Closed => {
+                let closed = incoming.try_recv();
+                assert!(matches!(
+                    closed,
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                ));
+            }
+        }
+    }
 }
 
 fn certificates() -> PathBuf {

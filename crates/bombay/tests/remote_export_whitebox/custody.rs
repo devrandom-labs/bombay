@@ -1,6 +1,6 @@
 //! Private sole-custody law; this does not claim native completion or Node cleanup.
 use super::super::request::{Custody, ExportRequest, Identity};
-use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
+use super::super::{Attempt, Export, ExportLimits, ReceivedPair, RefusalRetention, submission};
 use crate::remote::json;
 use crate::remote::verification::Panics;
 use crate::{MailAddr, TrySendError};
@@ -54,7 +54,10 @@ fn discharge_preserves_a_request_until_its_last_producer_ends() {
     let request = ExportRequest {
         custody: Rc::new(Custody {
             identity: RefCell::new(Identity::Unassigned),
-            original: (Box::from([3_u8]), Box::from([5_u8])),
+            original: ReceivedPair {
+                protected: Box::from([3_u8]),
+                proof: Box::from([5_u8]),
+            },
             query: RefCell::new(None),
             verified: RefCell::new(Some(Err(Refusal(&disposed)))),
             decoded: RefCell::new(None),
