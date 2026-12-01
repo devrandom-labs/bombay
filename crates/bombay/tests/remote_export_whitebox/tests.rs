@@ -71,6 +71,9 @@ enum Command {
 #[path = "comparison.rs"]
 mod comparison;
 
+#[path = "identity.rs"]
+mod identity;
+
 #[path = "withdrawal.rs"]
 mod withdrawal;
 

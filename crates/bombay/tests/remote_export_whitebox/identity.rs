@@ -1,0 +1,708 @@
+//! Typed proof routing through native Export and the actor mailbox.
+use super::{
+    Application, Counter, CounterMessage, CounterValue, EndpointRole, Export, ExportError,
+    ExportLimits, Exports, MailAddr, RefusalRetention, TrySendError, User, configuration, limits,
+};
+use crate::actors::ActorExt;
+use crate::ports::identity::{
+    ActorHost, ActorName, AuthoritySnapshot, AuthorityTime, AuthorizationPolicy,
+    AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
+    DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
+    EvidenceClaims, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
+    IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid, Operation,
+    OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
+    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    VerifiedEvidence,
+};
+use crate::remote::export::{
+    Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
+};
+use crate::remote::identity::{FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity};
+use behavior::EstablishedRecipient;
+use core::ops::Deref;
+use core::pin::pin;
+use futures_util::FutureExt;
+use futures_util::future::Either;
+use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use zenoh::Session;
+use zenoh::query::{ConsolidationMode, Reply};
+use zenoh::sample::Locality;
+
+const REQUEST_PROOF: &[u8] = b"recorded request";
+const ALTERNATE_PROOF: &[u8] = b"recorded alternate delegation";
+const REPLY_PROOF: &[u8] = b"recorded reply";
+const DENIAL_PROOF: &[u8] = b"recorded denial";
+const SUBMITTED: &[u8] = br#"{"submitted":true}"#;
+const KEY: &str = "bombay/identity/typed-export";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum Action {
+    Increment,
+    Read,
+}
+
+impl Action {
+    fn operation(self) -> Operation {
+        let name = match self {
+            Self::Increment => "increment",
+            Self::Read => "read",
+        };
+        Operation {
+            name: OperationName::try_from(Box::<str>::from(name)).unwrap(),
+            permission: OperationPermission::Send,
+        }
+    }
+}
+
+// Deliberately non-Clone: command selection moves the decoded request.
+#[derive(Deserialize, Serialize)]
+struct Envelope {
+    sequence: u64,
+    claimed: Action,
+    selected: Action,
+    marker: u8,
+}
+
+impl Envelope {
+    fn binding(&self, template: &RequestBinding) -> RequestBinding {
+        let mut binding = template.clone();
+        binding.sequence = self.sequence;
+        binding.scope.operation = self.claimed.operation();
+        binding
+    }
+}
+
+struct Codec<'fixture> {
+    template: &'fixture RequestBinding,
+    decoded: &'fixture Cell<usize>,
+}
+
+impl ExportProtocol for Codec<'_> {
+    type Input = Envelope;
+    type DecodeError = serde_json::Error;
+
+    fn decode(&self, protected: &[u8]) -> Result<Envelope, Self::DecodeError> {
+        self.decoded.set(self.decoded.get() + 1);
+        serde_json::from_slice(protected)
+    }
+
+    fn binding(&self, input: &Envelope) -> Result<RequestBinding, AuthorizationRefusal> {
+        Ok(input.binding(self.template))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GrantRoute {
+    Primary,
+    Alternate,
+}
+
+impl GrantRoute {
+    fn issuer(self) -> PrincipalAid {
+        let name = match self {
+            Self::Primary => "primary-intermediate",
+            Self::Alternate => "alternate-intermediate",
+        };
+        PrincipalAid::try_from(Box::<str>::from(name)).unwrap()
+    }
+
+    fn proof(self) -> &'static [u8] {
+        match self {
+            Self::Primary => REQUEST_PROOF,
+            Self::Alternate => ALTERNATE_PROOF,
+        }
+    }
+}
+
+struct Record {
+    proof: &'static [u8],
+
+    protected: Box<[u8]>,
+    claims: Arc<EvidenceClaims>,
+}
+
+impl Record {
+    fn new(
+        envelope: &Envelope,
+        template: &RequestBinding,
+        scopes: &BTreeSet<RequestScope>,
+        route: GrantRoute,
+    ) -> Self {
+        let binding = envelope.binding(template);
+        let root = PrincipalAid::try_from(Box::<str>::from("test-root")).unwrap();
+        let middle = route.issuer();
+        let root_grant = GrantId::try_from(Box::<str>::from("root-grant")).unwrap();
+        let middle_grant = GrantId::try_from(Box::<str>::from("middle-grant")).unwrap();
+        let leaf_grant = GrantId::try_from(Box::<str>::from("leaf-grant")).unwrap();
+        let delegation = DelegationChain::new(
+            [
+                (root_grant.clone(), GrantParent::Root, root, middle.clone()),
+                (
+                    middle_grant.clone(),
+                    GrantParent::Delegated(root_grant),
+                    middle,
+                    binding.grant_issuer.clone(),
+                ),
+                (
+                    leaf_grant,
+                    GrantParent::Delegated(middle_grant),
+                    binding.grant_issuer.clone(),
+                    binding.caller.principal.clone(),
+                ),
+            ]
+            .into_iter()
+            .map(|(id, parent, issuer, subject)| DelegationGrant {
+                id,
+                deployment: binding.deployment.clone(),
+                parent,
+                issuer,
+                subject,
+                issuer_revision: binding.authority_revision,
+                expires_at: AuthorityTime(100),
+                scopes: scopes.clone(),
+            })
+            .collect(),
+            DelegationLimits {
+                depth: NonZeroUsize::new(3).unwrap(),
+                scopes_per_grant: NonZeroUsize::new(scopes.len()).unwrap(),
+            },
+        )
+        .unwrap();
+        Self {
+            protected: serde_json::to_vec(envelope).unwrap().into_boxed_slice(),
+            proof: route.proof(),
+            claims: Arc::new(EvidenceClaims {
+                binding,
+                epoch: VerificationEpoch(1),
+                expires_at: AuthorityTime(100),
+                proof: ProofEvidence::Request(delegation),
+            }),
+        }
+    }
+}
+
+struct Signature {
+    purpose: ProofPurpose,
+    sequence: u64,
+}
+
+struct Provider<'fixture> {
+    records: &'fixture [Record],
+    signed: &'fixture RefCell<Vec<Signature>>,
+    rotate_during: Option<u64>,
+    authority: &'fixture Mutex<AuthoritySnapshot>,
+}
+
+impl IdentityPort for Provider<'_> {
+    type Error = Infallible;
+
+    fn assurance(&self) -> IdentityAssurance {
+        IdentityAssurance::SimulatedTestOnly
+    }
+
+    async fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>> {
+        let VerificationContext::InboundRequest { deployment } = input.context else {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
+        };
+        self.records
+            .iter()
+            .find(|record| {
+                record.proof == input.proof
+                    && record.protected.as_ref() == input.protected
+                    && record.claims.binding.deployment == *deployment
+            })
+            .map(|record| Arc::clone(&record.claims))
+            .ok_or(VerificationFailure::Invalid(InvalidEvidence::Proof(None)))
+    }
+
+    async fn protect<'a>(&'a self, input: ProtectionInput<'a>) -> Result<Box<[u8]>, Self::Error> {
+        let sequence = input.binding.request.sequence;
+        if self.rotate_during == Some(sequence) && input.binding.purpose == ProofPurpose::Denial {
+            tokio::task::yield_now().await;
+            let mut authority = self
+                .authority
+                .try_lock()
+                .expect("no authority loan during protection");
+            authority.epoch = VerificationEpoch(2);
+        }
+        self.signed.borrow_mut().push(Signature {
+            sequence,
+            purpose: input.binding.purpose,
+        });
+        Ok(match input.binding.purpose {
+            ProofPurpose::Reply => REPLY_PROOF.into(),
+            ProofPurpose::Denial => {
+                assert_eq!(input.protected, FORBIDDEN);
+                DENIAL_PROOF.into()
+            }
+            ProofPurpose::Request => panic!("Export never signs the caller's request"),
+        })
+    }
+}
+
+struct Policy<'fixture> {
+    authority: &'fixture Mutex<AuthoritySnapshot>,
+    revoke_after_loan: &'fixture Cell<Option<PrincipalAid>>,
+}
+
+struct Loan<'authority> {
+    current: Option<MutexGuard<'authority, AuthoritySnapshot>>,
+    authority: &'authority Mutex<AuthoritySnapshot>,
+    revocation: Option<PrincipalAid>,
+}
+
+impl Deref for Loan<'_> {
+    type Target = AuthoritySnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.current.as_deref().unwrap()
+    }
+}
+
+impl Drop for Loan<'_> {
+    fn drop(&mut self) {
+        drop(self.current.take());
+        if let Some(issuer) = self.revocation.take() {
+            let mut authority = self
+                .authority
+                .try_lock()
+                .expect("the current loan has ended");
+            authority.issuers.insert(issuer, IssuerAuthority::Revoked);
+        }
+    }
+}
+
+impl AuthorizationPolicy for Policy<'_> {
+    type Error = Infallible;
+    type Guard<'a>
+        = Loan<'a>
+    where
+        Self: 'a;
+
+    fn current<'a>(&'a self, _: &RequestBinding) -> Result<Self::Guard<'a>, AuthorizationRefusal> {
+        Ok(Loan {
+            current: Some(self.authority.try_lock().expect("no other loan is held")),
+            authority: self.authority,
+            revocation: self.revoke_after_loan.take(),
+        })
+    }
+}
+
+fn request(runtime: &RuntimeSessionId, generation: MailAddr) -> RequestBinding {
+    RequestBinding {
+        caller: CallerSession {
+            principal: PrincipalAid::try_from(Box::<str>::from("test-caller")).unwrap(),
+            runtime: RuntimeSessionId::try_from(Box::<str>::from("test-caller-runtime")).unwrap(),
+        },
+        deployment: DeploymentId::try_from(Box::<str>::from("test-deployment")).unwrap(),
+        scope: RequestScope {
+            tenant: TenantId::try_from(Box::<str>::from("test-tenant")).unwrap(),
+            actor: ScopedActorId {
+                controller: PrincipalAid::try_from(Box::<str>::from("private-controller")).unwrap(),
+                name: ActorName::try_from(Box::<str>::from("private-actor")).unwrap(),
+            },
+            protocol: ProtocolName::try_from(Box::<str>::from("counter-protocol")).unwrap(),
+            operation: Action::Increment.operation(),
+        },
+        target: ActorHost {
+            node: NodeAid::try_from(Box::<str>::from("test-node")).unwrap(),
+            runtime: runtime.clone(),
+            generation: generation.0,
+        },
+        sequence: 0,
+        grant_issuer: PrincipalAid::try_from(Box::<str>::from("private-delegate")).unwrap(),
+        authority_revision: 1,
+    }
+}
+
+fn policy(request: &RequestBinding, scopes: BTreeSet<RequestScope>) -> AuthoritySnapshot {
+    let root = PrincipalAid::try_from(Box::<str>::from("test-root")).unwrap();
+    AuthoritySnapshot {
+        epoch: VerificationEpoch(1),
+        now: AuthorityTime(1),
+        caller: CallerAuthority::Current,
+        hosting: HostingGrant {
+            deployment: request.deployment.clone(),
+            target: HostedActor {
+                actor: request.scope.actor.clone(),
+                placement: request.target.clone(),
+            },
+            controller_revision: 1,
+            expires_at: AuthorityTime(100),
+        },
+        root: DelegationRoot {
+            deployment: request.deployment.clone(),
+            issuer: root.clone(),
+            expires_at: AuthorityTime(100),
+            depth: DelegationDepth::Exactly(NonZeroUsize::new(3).unwrap()),
+            scopes,
+        },
+        issuers: BTreeMap::from([
+            (root, IssuerAuthority::Active { revision: 1 }),
+            (
+                GrantRoute::Primary.issuer(),
+                IssuerAuthority::Active { revision: 1 },
+            ),
+            (
+                GrantRoute::Alternate.issuer(),
+                IssuerAuthority::Active { revision: 1 },
+            ),
+            (
+                request.scope.actor.controller.clone(),
+                IssuerAuthority::Active { revision: 1 },
+            ),
+            (
+                request.grant_issuer.clone(),
+                IssuerAuthority::Active { revision: 1 },
+            ),
+        ]),
+        local_delegation: None,
+    }
+}
+
+async fn deliver(session: &Session, record: &Record) -> Vec<Reply> {
+    let receiving = session
+        .get(KEY)
+        .allowed_destination(Locality::SessionLocal)
+        .consolidation(ConsolidationMode::None)
+        .timeout(Duration::from_secs(5))
+        .payload(record.protected.to_vec())
+        .attachment(record.proof.to_vec())
+        .await
+        .unwrap();
+    let mut responses = Vec::new();
+    while let Ok(response) = receiving.recv_async().await {
+        responses.push(response);
+    }
+    responses
+}
+
+fn assert_reply(responses: Vec<Reply>, protected: &[u8], proof: &[u8]) {
+    let [response]: [Reply; 1] = responses
+        .try_into()
+        .unwrap_or_else(|responses: Vec<Reply>| {
+            panic!("expected one acquired response, got {}", responses.len());
+        });
+    let sample = response.into_result().unwrap();
+    assert_eq!(sample.payload().to_bytes().as_ref(), protected);
+    assert_eq!(sample.attachment().unwrap().to_bytes().as_ref(), proof);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_typed_attempts_distinguish_duplicates_conflicts_and_revocation() {
+    timeout(Duration::from_secs(45), typed_attempts())
+        .await
+        .expect("all actual queries and Application cleanup finish");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one native exchange retains both original and repeated arrivals through authority changes"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise directly owned native test exchange"
+)]
+async fn typed_attempts() {
+    let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
+    let maximum = NonZeroUsize::new(9).unwrap();
+    network.max_retained_queries = maximum;
+    let session = zenoh::open(network.to_configuration().unwrap())
+        .await
+        .unwrap();
+    let runtime = RuntimeSessionId::try_from(session.zid().to_string().into_boxed_str()).unwrap();
+    let session = &session;
+    let runtime = &runtime;
+    let outcome = Application::new(Counter::new().stop_on_shutdown())
+        .run_with(|application| async move {
+            let template = request(runtime, application.root().address());
+            let scopes = [Action::Increment, Action::Read]
+                .into_iter()
+                .map(|operation| RequestScope {
+                    operation: operation.operation(),
+                    ..template.scope.clone()
+                })
+                .collect::<BTreeSet<_>>();
+            let authority = Mutex::new(policy(&template, scopes.clone()));
+            let records = [
+                (
+                    9,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
+                (
+                    9,
+                    Action::Increment,
+                    Action::Increment,
+                    1,
+                    GrantRoute::Primary,
+                ),
+                (10, Action::Increment, Action::Read, 0, GrantRoute::Primary),
+                (
+                    10,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
+                (11, Action::Read, Action::Read, 0, GrantRoute::Primary),
+                (
+                    12,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Primary,
+                ),
+                (
+                    9,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Alternate,
+                ),
+            ]
+            .map(|(sequence, claimed, selected, marker, route)| {
+                Record::new(
+                    &Envelope {
+                        sequence,
+                        claimed,
+                        selected,
+                        marker,
+                    },
+                    &template,
+                    &scopes,
+                    route,
+                )
+            });
+            let constructed = &Cell::new(0);
+            let decoded = &Cell::new(0);
+            let signed = &RefCell::new(Vec::new());
+            let revoke_after_loan = &Cell::new(None);
+            let declaring = Identity::new(
+                DeploymentMode::ExplicitTest,
+                template.deployment.clone(),
+                Provider {
+                    records: &records,
+                    signed,
+                    rotate_during: Some(12),
+                    authority: &authority,
+                },
+                Policy {
+                    authority: &authority,
+                    revoke_after_loan,
+                },
+            )
+            .unwrap();
+            let node = NodeIdentity::new(
+                IdentityDeployment {
+                    mode: DeploymentMode::ExplicitTest,
+                    deployment: template.deployment.clone(),
+                    host: template.target.node.clone(),
+                    replay_sessions: NonZeroUsize::MIN,
+                },
+                runtime.clone(),
+            );
+            let increment = submission::<_, Counter, _, _>(
+                |request: Envelope| match request.selected {
+                    Action::Increment => Ok(|| {
+                        constructed.set(constructed.get() + 1);
+                        CounterMessage::Increment
+                    }),
+                    Action::Read => Err(request),
+                },
+                |_: &VerifiedEvidence,
+                 attempt: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
+                    assert!(matches!(attempt, Attempt::Returned(Ok(()))));
+                    Ok::<_, Infallible>(SUBMITTED.into())
+                },
+            )
+            .with_operation(
+                Action::Increment.operation().name,
+                SubmissionPermission::Send,
+            );
+            let read = reply::<_, Counter, CounterValue, _, _>(
+                |request: Envelope| match request.selected {
+                    Action::Read => Ok(|reply_to| {
+                        constructed.set(constructed.get() + 1);
+                        CounterMessage::Read(reply_to)
+                    }),
+                    Action::Increment => Err(request),
+                },
+                |_: &VerifiedEvidence, original: &User<MailAddr, u64>| {
+                    Ok::<_, Infallible>(
+                        format!(r#"{{"value":{}}}"#, original.message)
+                            .into_bytes()
+                            .into_boxed_slice(),
+                    )
+                },
+            )
+            .with_operation(Action::Read.operation().name);
+            let mut export = Export::with_identity(
+                IdentityExportConfig {
+                    key: KEY.to_owned(),
+                    limits: ExportLimits {
+                        queued_queries: maximum,
+                        retained_queries: maximum,
+                        retained_requests: maximum,
+                        diagnostics: maximum,
+                        refusals: RefusalRetention::Retain,
+                    },
+                    json: limits(),
+                    actor: template.scope.actor.clone(),
+                    tenant: template.scope.tenant.clone(),
+                    protocol: template.scope.protocol.clone(),
+                },
+                (increment, read),
+                Codec {
+                    template: &template,
+                    decoded,
+                },
+                declaring,
+            );
+            let target = application.root().established_recipient();
+            let controls = export
+                .preflight(
+                    &application,
+                    &target,
+                    &mut Vec::new(),
+                    &mut IdentityPreflight::new(Some(&node)),
+                )
+                .unwrap();
+            <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::declare(
+                &mut export,
+                session,
+            )
+            .await
+            .unwrap();
+            let (unused, joined) = oneshot::channel();
+            {
+                let serving = <_ as Exports<
+                    Counter,
+                    super::Event,
+                    (),
+                    EstablishedRecipient<Counter>,
+                >>::serve(
+                    &mut export,
+                    controls,
+                    runtime.as_str().to_owned(),
+                    joined.shared(),
+                );
+                let mut serving = pin!(serving);
+                let exchange = async {
+                    assert_reply(deliver(session, &records[0]).await, SUBMITTED, REPLY_PROOF);
+                    assert_reply(deliver(session, &records[0]).await, SUBMITTED, REPLY_PROOF);
+                    let conflict = deliver(session, &records[1]).await;
+                    assert!(conflict.is_empty());
+                    let mismatched = deliver(session, &records[2]).await;
+                    assert!(mismatched.is_empty());
+                    assert_reply(deliver(session, &records[3]).await, SUBMITTED, REPLY_PROOF);
+                    assert_reply(
+                        deliver(session, &records[4]).await,
+                        br#"{"value":2}"#,
+                        REPLY_PROOF,
+                    );
+                    revoke_after_loan.set(Some(GrantRoute::Alternate.issuer()));
+                    let refused_duplicate = deliver(session, &records[6]).await;
+                    assert!(refused_duplicate.is_empty());
+                    {
+                        let mut authority = authority.try_lock().expect("authorization ended");
+                        authority
+                            .issuers
+                            .insert(template.grant_issuer.clone(), IssuerAuthority::Revoked);
+                    }
+                    assert_reply(deliver(session, &records[0]).await, FORBIDDEN, DENIAL_PROOF);
+                    let suppressed = deliver(session, &records[5]).await;
+                    assert!(suppressed.is_empty());
+                };
+                tokio::select! {
+                    () = exchange => {}
+                    () = serving.as_mut() => panic!("the export outlives its test exchange"),
+                }
+            }
+            <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::withdraw(
+                &mut export,
+            )
+            .await;
+            drop(unused);
+            let (_, _, startup, withdrawal, diagnostics, entries) = export.into_parts();
+            assert!(matches!(startup, Some(Ok(()))));
+            assert!(matches!(withdrawal, Some(Ok(()))));
+            assert!(diagnostics.is_empty());
+            let entries = entries
+                .into_iter()
+                .map(|request| {
+                    request
+                        .try_into_parts()
+                        .unwrap_or_else(|_| panic!("all producers have retired"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), maximum.get());
+            assert!(matches!(
+                &entries[0].4,
+                Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
+            ));
+            assert_eq!(entries[0].0, entries[1].0);
+            assert!(matches!(&entries[2].8.2, Some(ExportError::Conflict)));
+            assert!(matches!(
+                &entries[3].8.0,
+                Some(AuthorizationRefusal::Binding)
+            ));
+            assert!(entries[3].0.is_none());
+            assert!(entries[6].8.0.is_none());
+            assert!(matches!(
+                &entries[6].8.1,
+                Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
+            ));
+            assert!(entries[6].7.is_empty());
+            assert!(entries[7].0.is_none());
+            assert!(entries[7].4.is_none());
+            assert!(matches!(
+                &entries[7].8.0,
+                Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
+            ));
+            assert!(matches!(&entries[7].7[..], [Ok(())]));
+            assert!(matches!(&entries[8].6, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
+            assert!(entries[8].7.is_empty());
+            assert!(matches!(&entries[8].8.1, Some(AuthorizationRefusal::Stale)));
+            let signatures = signed.borrow();
+            let purposes = signatures
+                .iter()
+                .map(|signed| (signed.sequence, signed.purpose))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                purposes,
+                [
+                    (9, ProofPurpose::Reply),
+                    (10, ProofPurpose::Reply),
+                    (11, ProofPurpose::Reply),
+                    (9, ProofPurpose::Denial),
+                    (12, ProofPurpose::Denial)
+                ]
+            );
+            assert_eq!(decoded.get(), 5);
+            assert_eq!(constructed.get(), 3);
+            let shutdown = application.shutdown();
+            assert!(shutdown.is_ok());
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
+    let (work, ..) = outcome.into_parts();
+    let (_, joined) = work
+        .try_into_completed()
+        .unwrap_or_else(|_| panic!("the actual Work returns"));
+    joined.expect("the actual Counter Application cleanup joins");
+}
