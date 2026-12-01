@@ -6,6 +6,7 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Doc
    |
    = help: the trait `InterpretItem<OpenFile, behavior::User<bombay::MailAddr, Never>, Here>` is not implemented for `bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>`
    = help: the following other types implement trait `InterpretItem<Item, RootEvent, Path>`:
+             `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Option<Services>>` implements `InterpretItem<AsyncRequest<Operation, Uncertainty>, <Actor as behavior::Behavior>::Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Option<S>>` implements `InterpretItem<Request, Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildDelivery<Target, Occurrence>, RootEvent, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>`
@@ -13,7 +14,6 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Doc
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<Delivery<Target>, RootEvent, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EntityAdmission<D>, <C as behavior::Behavior>::Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EstablishedDelivery<Target>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<PrepareWorkers<Source, Role, Worker, Plan>, RootEvent, Path>`
            and $N others
    = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>, behavior::User<bombay::MailAddr, Never>, Here>`
    = note: 1 redundant requirement hidden
@@ -43,6 +43,7 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Doc
    |
    = help: the trait `InterpretItem<OpenFile, behavior::User<bombay::MailAddr, Never>, Here>` is not implemented for `bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>`
    = help: the following other types implement trait `InterpretItem<Item, RootEvent, Path>`:
+             `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Option<Services>>` implements `InterpretItem<AsyncRequest<Operation, Uncertainty>, <Actor as behavior::Behavior>::Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Option<S>>` implements `InterpretItem<Request, Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildDelivery<Target, Occurrence>, RootEvent, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>`
@@ -50,7 +51,6 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Doc
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<Delivery<Target>, RootEvent, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EntityAdmission<D>, <C as behavior::Behavior>::Event, Path>`
              `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EstablishedDelivery<Target>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<PrepareWorkers<Source, Role, Worker, Plan>, RootEvent, Path>`
            and $N others
    = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>, behavior::User<bombay::MailAddr, Never>, Here>`
    = note: 1 redundant requirement hidden
