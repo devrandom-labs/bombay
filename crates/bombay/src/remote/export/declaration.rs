@@ -96,6 +96,35 @@ type StopOriginal = (
     Option<ActorRetirementReport>,
 );
 
+impl<Message> Attempt<Result<(), TrySendError<Message>>> {
+    fn is_full(&self) -> bool {
+        matches!(self, Self::Returned(Err(TrySendError::Full(_))))
+    }
+
+    pub(super) fn prepare_send<'native, Constructor: 'native>(
+        &'native mut self,
+        construction: &'native mut Option<Either<Constructor, Message>>,
+        send: impl FnOnce(Message) -> Result<(), TrySendError<Message>> + 'native,
+    ) -> Option<impl FnOnce() + 'native> {
+        match construction {
+            Some(Either::Right(_)) if matches!(self, Self::Unattempted) => {}
+            None if self.is_full() => {}
+            _ => return None,
+        }
+
+        // Keep custody until the caller checks permission and invokes the send.
+        Some(move || {
+            let ((Some(Either::Right(command)), Self::Unattempted)
+            | (None, Self::Returned(Err(TrySendError::Full(command))))) =
+                (construction.take(), mem::replace(self, Self::Uncertain))
+            else {
+                unreachable!("only a staged command or native Full enters admission");
+            };
+            *self = Self::Returned(send(command));
+        })
+    }
+}
+
 pub(super) trait Commands<Input, Receipt, Target: Protocol<Addr = MailAddr>> {
     type Native;
     type EncodingError;
@@ -147,7 +176,7 @@ where
     type Native = ReplyOriginal<Target, Replies, Constructor>;
     type EncodingError = EncodingError;
     fn is_full(&self, native: &Self::Native) -> bool {
-        matches!(native.2, Attempt::Returned(Err(TrySendError::Full(_))))
+        native.2.is_full()
     }
     fn select(&self, input: Input) -> Result<Self::Native, Input> {
         (self.projection)(input).map(|constructor| {
@@ -203,37 +232,19 @@ where
         canonical: impl FnOnce() + 'native,
     ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
         let (construction, client, admission, _, _) = native;
-        if let Attempt::Returned(Ok(client)) = client {
-            if let Some(original) = construction.take() {
-                *construction = Some(Either::Right(match original {
-                    Either::Left(constructor) => {
-                        canonical();
-                        constructor(client.recipient())
-                    }
-                    Either::Right(command) => command,
-                }));
-            }
-            if construction.is_none()
-                && !matches!(admission, Attempt::Returned(Err(TrySendError::Full(_))))
-            {
-                return Ok(None);
-            }
-            return Ok(Some(move || {
-                let command = if let Some(Either::Right(command)) = construction.take() {
-                    command
-                } else {
-                    let Attempt::Returned(Err(TrySendError::Full(command))) =
-                        mem::replace(admission, Attempt::Uncertain)
-                    else {
-                        unreachable!("only the retained native Full enters retry")
-                    };
-                    command
-                };
-                *admission = Attempt::Uncertain;
-                *admission = Attempt::Returned(client.try_send(command));
+        let Attempt::Returned(Ok(client)) = client else {
+            return Ok(None);
+        };
+        if let Some(original) = construction.take() {
+            *construction = Some(Either::Right(match original {
+                Either::Left(constructor) => {
+                    canonical();
+                    constructor(client.recipient())
+                }
+                Either::Right(command) => command,
             }));
         }
-        Ok(None)
+        Ok(admission.prepare_send(construction, |command| client.try_send(command)))
     }
     fn receive<'native>(
         &'native self,
@@ -319,7 +330,7 @@ where
     type Native = SubmissionOriginal<Target, Constructor>;
     type EncodingError = EncodingError;
     fn is_full(&self, native: &Self::Native) -> bool {
-        matches!(native.2, Attempt::Returned(Err(TrySendError::Full(_))))
+        native.2.is_full()
     }
     fn select(&self, input: Input) -> Result<Self::Native, Input> {
         (self.projection)(input).map(|constructor| {
@@ -366,37 +377,19 @@ where
         canonical: impl FnOnce() + 'native,
     ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
         let (construction, sender, admission) = native;
-        if let Attempt::Returned(Ok(sender)) = sender {
-            if let Some(original) = construction.take() {
-                *construction = Some(Either::Right(match original {
-                    Either::Left(constructor) => {
-                        canonical();
-                        constructor()
-                    }
-                    Either::Right(command) => command,
-                }));
-            }
-            if construction.is_none()
-                && !matches!(admission, Attempt::Returned(Err(TrySendError::Full(_))))
-            {
-                return Ok(None);
-            }
-            return Ok(Some(move || {
-                let command = if let Some(Either::Right(command)) = construction.take() {
-                    command
-                } else {
-                    let Attempt::Returned(Err(TrySendError::Full(command))) =
-                        mem::replace(admission, Attempt::Uncertain)
-                    else {
-                        unreachable!("only the retained native Full enters retry")
-                    };
-                    command
-                };
-                *admission = Attempt::Uncertain;
-                *admission = Attempt::Returned(sender.try_send(command));
+        let Attempt::Returned(Ok(sender)) = sender else {
+            return Ok(None);
+        };
+        if let Some(original) = construction.take() {
+            *construction = Some(Either::Right(match original {
+                Either::Left(constructor) => {
+                    canonical();
+                    constructor()
+                }
+                Either::Right(command) => command,
             }));
         }
-        Ok(None)
+        Ok(admission.prepare_send(construction, |command| sender.try_send(command)))
     }
     fn receive<'native>(
         &'native self,
