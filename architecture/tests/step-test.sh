@@ -365,6 +365,24 @@ pub fn turbofish() -> Result::<(u8, u8), Err> { todo!() }
 pub fn qualified_turbofish() -> ::core::result::Result::<(u8, u8), Err> { todo!() }
 pub fn grouped_turbofish() -> (Result::<(u8, u8), Err>) { todo!() }
 pub fn non_execute_pair() -> Result<(impl core::future::Future<Output = ()>, impl core::future::Future<Output = u8>), Err> { Ok((async {}, async { 1 })) }
+pub fn execute() -> Result<(impl core::future::Future<Output = ()>, impl core::future::Future<Output = u8>), Err> { todo!() }
+impl App {
+    pub fn execute() -> Result<(impl Copy, impl Clone), Err> { todo!() }
+    pub fn execute_with() -> Result<(u8, u8), Err> { todo!() }
+    pub fn execute_axum() -> Result<(impl core::future::Future<Output = ()>, impl core::future::Future<Output = ()>, impl core::future::Future<Output = ()>), Err> { todo!() }
+}
+impl OtherApp {
+    pub fn execute() -> Result<(impl Future<Output = ()>, impl AsRef<dyn Future<Output = u8>>), Err> { todo!() }
+    pub fn execute_with() -> Result<(impl app::future::Future<Output = ()> + Send, impl Future<Output = u8>), Err> { todo!() }
+    fn start() {
+        pub fn execute_axum() -> Result<(impl Future<Output = ()>, impl Future<Output = u8>), Err> { todo!() }
+    }
+}
+use core::iter::Iterator as Future;
+impl AliasApp {
+    pub fn execute() -> Result<(impl Future<Item = u8>, impl Future<Item = u8>), Err> { Ok((0..1, 0..1)) }
+    pub fn execute_with() -> Result<(impl Future<Item: Copy>, impl Future<Item: Copy>), Err> { Ok((0..1, 0..1)) }
+}
 RUST
 git add . && git commit --quiet --message 'Return public result tuples' --trailer "Skills: $bombay_skill"
 expect 1 "an Ok tuple fails in a public function" "^error\[signature-design\]: pub-result-tuple at $session:1 (plain)$"
@@ -374,6 +392,15 @@ expect 1 "a turbofish leaves the public tuple unchanged" "^error\[signature-desi
 expect 1 "a qualified turbofish leaves the public tuple unchanged" "^error\[signature-design\]: pub-result-tuple at $session:5 (qualified_turbofish)$"
 expect 1 "parentheses around a turbofish leave the public tuple unchanged" "^error\[signature-design\]: pub-result-tuple at $session:6 (grouped_turbofish)$"
 expect 1 "non-execute impl Future tuple still fails" "^error\[signature-design\]: pub-result-tuple at $session:7 (non_execute_pair)$"
+expect 1 "a free execute function cannot return an execution pair" "^error\[signature-design\]: pub-result-tuple at $session:8 (execute)$"
+expect 1 "opaque non-Future types cannot form an execution pair" "^error\[signature-design\]: pub-result-tuple at $session:10 (execute)$"
+expect 1 "concrete types cannot form an execution pair" "^error\[signature-design\]: pub-result-tuple at $session:11 (execute_with)$"
+expect 1 "three futures cannot form an execution pair" "^error\[signature-design\]: pub-result-tuple at $session:12 (execute_axum)$"
+expect 1 "a Future nested in another trait bound does not count" "^error\[signature-design\]: pub-result-tuple at $session:15 (execute)$"
+expect 1 "a qualified Future outside core and std does not count" "^error\[signature-design\]: pub-result-tuple at $session:16 (execute_with)$"
+expect 1 "a function nested inside a method is still a free function" "^error\[signature-design\]: pub-result-tuple at $session:18 (execute_axum)$"
+expect 1 "an unrelated trait renamed Future does not count" "^error\[signature-design\]: pub-result-tuple at $session:23 (execute)$"
+expect 1 "an Item bound does not describe Future's Output" "^error\[signature-design\]: pub-result-tuple at $session:24 (execute_with)$"
 
 cat > "$session" <<'RUST'
 pub fn ok_unit() -> Result<(), Err> { todo!() }
@@ -384,11 +411,15 @@ pub(crate) fn crate_tuple() -> Result<(u8, u8), Err> { todo!() }
 pub fn named() -> Result<Admitted, Err> { todo!() }
 pub fn error_tuple() -> Result<u8, (u8, u8)> { todo!() }
 pub fn turbofish_unit() -> Result::<(), Err> { todo!() }
-pub fn execute_axum() -> Result<(impl core::future::Future<Output = ()>, impl core::future::Future<Output = u8>), Err> { Ok((async {}, async { 1 })) }
+impl App {
+    pub fn execute_axum() -> Result<(impl core::future::Future<Output = ()>, impl Future<Output = u8>), Err> { Ok((async {}, async { 1 })) }
+    pub fn execute_with() -> Result<(impl ::std::future::Future<Output = ()> + Send, impl Send + (Future<Output = u8>)), Err> { Ok((async {}, async { 1 })) }
+    pub fn execute() -> Result<((impl (Future<Output = ()>) + Send), impl std::future::Future<Output: Copy>), Err> { Ok((async {}, async { 1u8 })) }
+}
 RUST
 git add . && git commit --quiet --message 'Keep named and local results' --trailer "Skills: $bombay_skill"
-expect_exact 0 "only plain pub functions with two or more Ok fields fail" \
-  'step: 9 changed Rust lines, 9 added production lines'
+expect_exact 0 "execution methods may return exactly two Future implementations" \
+  'step: 13 changed Rust lines, 13 added production lines'
 
 git checkout --quiet main
 mkdir -p "$(dirname "$session")" "$(dirname "$admission")"
@@ -496,4 +527,4 @@ expect 1 "fitness ratchet blocks new Ordering::SeqCst in crates/" 'error\[design
 git commit --quiet --allow-empty --message $'justify\n\nDesign: linearizable hardware fence proof in ADR'
 expect 0 "Design trailer admits an explicit fitness exception"
 
-echo "step-test: 80 cases pass"
+echo "step-test: 90 cases pass"

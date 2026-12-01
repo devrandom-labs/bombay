@@ -1,5 +1,10 @@
 //! Axum routing and listener operations for Bombay applications.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "Layer 3 bombay::http owns TcpListener::bind and axum::serve"
+)]
+
 use core::future::Future;
 use std::io;
 use std::net::SocketAddr;

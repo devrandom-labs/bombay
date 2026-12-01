@@ -78,6 +78,23 @@ rule:
                 follows:
                   regex: '^use$'
                   stopBy: *next-token
+            - all:
+                - any:
+                    - follows: {regex: '^[{,]$', stopBy: *next-token}
+                    - follows:
+                        matches: path-separator
+                        stopBy: *next-token
+                        follows: {regex: '^[{,]$', stopBy: *next-token}
+                - inside:
+                    kind: token_tree
+                    regex: '^\{'
+                    stopBy: {not: {kind: token_tree, regex: '^\{'}}
+                    follows:
+                      stopBy: *next-token
+                      any:
+                        - regex: '^use$'
+                        - matches: path-separator
+                          follows: {regex: '^use$', stopBy: *next-token}
           not:
             any:
               - follows:

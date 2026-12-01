@@ -243,23 +243,83 @@ utils:
             position: 2
             ofRule: {not: {kind: 'line_comment, block_comment'}}
       - not: {matches: paired-execution-futures}
+  future-bound:
+    kind: generic_type
+    # Future has a single associated type, Output.
+    not:
+      has:
+        field: type_arguments
+        has:
+          any:
+            - kind: type_binding
+              has: {field: name, not: {regex: &output-name '^(r#)?Output$'}}
+            - kind: type_identifier
+              not: {regex: *output-name}
+              precedes:
+                kind: trait_bounds
+                stopBy: {kind: 'type_identifier, type_binding'}
+    has:
+      field: type
+      any:
+        - {kind: type_identifier, regex: &future-name '^(r#)?Future$'}
+        - kind: scoped_type_identifier
+          all:
+            - has: {field: name, regex: *future-name}
+            - has:
+                field: path
+                kind: scoped_identifier
+                all:
+                  - has: {field: name, regex: '^(r#)?future$'}
+                  - has:
+                      field: path
+                      any:
+                        - {kind: identifier, regex: &future-root '^(r#)?(core|std)$'}
+                        - kind: scoped_identifier
+                          all:
+                            - has: {field: name, regex: *future-root}
+                            - not: {has: {field: path, regex: '.'}}
+  # Rust parses `impl Future + Send` as a bounded_type around the abstract_type.
+  opaque-future:
+    all:
+      - any:
+          - kind: abstract_type
+          - kind: bounded_type
+            has:
+              kind: abstract_type
+              stopBy: {not: {kind: bounded_type}}
+      - has:
+          matches: future-bound
+          stopBy:
+            not:
+              any:
+                - {kind: 'abstract_type, bounded_type, trait_bounds'}
+                - {matches: parentheses}
+  future-slot:
+    any:
+      - matches: opaque-future
+      - matches: parentheses
+        has:
+          matches: opaque-future
+          stopBy: {not: {matches: parentheses}}
   paired-execution-futures:
     kind: tuple_type
     all:
       - inside:
           kind: function_item
           stopBy: {kind: function_item}
-          has: {field: name, regex: '^execute(_with|_axum)?$'}
+          all:
+            - has: {field: name, regex: '^execute(_with|_axum)?$'}
+            - inside: {kind: declaration_list, inside: {kind: impl_item}}
       - has:
           nthChild:
             position: 1
             ofRule: {not: {kind: 'line_comment, block_comment'}}
-          kind: abstract_type
+          matches: future-slot
       - has:
           nthChild:
             position: 2
             ofRule: {not: {kind: 'line_comment, block_comment'}}
-          kind: abstract_type
+          matches: future-slot
       - not:
           has:
             nthChild:
