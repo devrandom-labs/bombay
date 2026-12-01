@@ -2905,7 +2905,6 @@ mod campaign {
             readiness: [41, 43].into(),
             completion: StartupCompletion::Ready,
         });
-        let released_serving = serving_release.send(());
         let supervisor: Supervisor = roster::new(
             move |role: &CounterRole| {
                 let startup = match role {
@@ -3081,6 +3080,8 @@ mod campaign {
         let mut node = node.exports(export, async |application| {
             stage.set("serving startup signal");
             let serving_started = serving_observed.await;
+            // The Driver settles initialization before publishing the root and starting binding.
+            let released_serving = serving_release.send(());
             stage.set("held startup signal");
             let held_started = held_observed.await;
             stage.set("serving lifecycle notification");
@@ -3132,7 +3133,12 @@ mod campaign {
                 .set(configured_records)
                 .unwrap_or_else(|_| panic!("the one binding publishes one original request table"));
             *prepared.borrow_mut() = Some((serving, originals));
-            *readiness.borrow_mut() = Some((serving_started, held_started, original_notice));
+            *readiness.borrow_mut() = Some((
+                serving_started,
+                held_started,
+                released_serving,
+                original_notice,
+            ));
             Ok::<_, Never>(target)
         });
         let outcome = node
@@ -3366,7 +3372,8 @@ mod campaign {
         while let Some(original) = lifecycle.receive().await {
             remaining_notices.push(original);
         }
-        let (serving_started, held_started, original_notice) = readiness.into_inner().unwrap();
+        let (serving_started, held_started, released_serving, original_notice) =
+            readiness.into_inner().unwrap();
         let mut started_roles = Vec::new();
         let mut restarted_roles = Vec::new();
         for original in iter::once(&original_notice).chain(&remaining_notices) {
