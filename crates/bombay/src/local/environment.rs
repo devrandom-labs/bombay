@@ -455,7 +455,6 @@ where
                         publication_notice,
                         endpoint,
                     }),
-                    lease: None,
                     interpretation: None,
                     source: None,
                     received_interpretation: None,
@@ -781,14 +780,14 @@ where
                 publication_notice,
                 endpoint,
             }) => {
-                self.lease = Some(reservation.publish(endpoint.clone()));
-                self.publication = Some(Publication::Published);
+                let lease = reservation.publish(endpoint.clone());
+                self.publication = Some(Publication::Published(lease));
                 if let PublicationNotice::Notify(notice) = publication_notice {
                     notice(endpoint);
                 }
             }
-            Some(Publication::Published) => {
-                self.publication = Some(Publication::Published);
+            Some(Publication::Published(lease)) => {
+                self.publication = Some(Publication::Published(lease));
                 unreachable!("the Driver publishes one installed incarnation exactly once")
             }
             None => unreachable!("publication requires its original pending or published fact"),
@@ -855,7 +854,6 @@ where
         }
         // These concrete standard owners retire before the semantic result.
         drop(owner.control_liveness.take());
-        drop(owner.lease.take());
         drop(owner.publication.take());
         let Some(owner) = environment.take() else {
             return;
@@ -1175,7 +1173,7 @@ enum Publication<P, A: Eq + Hash, Endpoint> {
         publication_notice: PublicationNotice<P>,
         endpoint: Endpoint,
     },
-    Published,
+    Published(Lease<A, Endpoint>),
 }
 
 /// Next service entitlement; pending polls never advance it.
@@ -1233,7 +1231,6 @@ pub(crate) struct ActiveLocalEnvironment<
     interpreter: Option<I>,
     owner_cancellation: Option<oneshot::Receiver<OwnerCancellation>>,
     publication: Option<Publication<P, BehaviorAddr<B>, ActorRef<B::Protocol>>>,
-    lease: Option<Lease<BehaviorAddr<B>, ActorRef<B::Protocol>>>,
     interpretation:
         Option<InterpretationProgress<ActionsOf<B>, B::InterpretationCustody, B::Settlements>>,
     source: Option<SourceProgress<B::Settlements, B::SourceCustody>>,
@@ -1252,6 +1249,7 @@ mod tests {
     use core::task::{Context, Waker};
     use std::convert::Infallible;
     use std::mem::size_of;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
     use std::time::Duration;
@@ -2559,6 +2557,66 @@ mod tests {
         assert_eq!(status, SettlementStatus::Accepted);
         assert_eq!(retired_visibility, AddressVisibility::Absent);
         assert_retired_initialization(residual, SettlementStatus::Accepted);
+    }
+
+    #[tokio::test]
+    async fn panicking_publication_notice_keeps_address_until_retirement() {
+        let address = MailAddr(23);
+        let GatedActivation {
+            environment,
+            initialization,
+            addresses,
+            commit_entered,
+            release_commit,
+        } = prepare_gated_activation(InitializationDisposition::Accepted);
+        let mut environment = Some(environment.publish_with(|_| panic!("publication notice")));
+        let mut initialization = Some(initialization);
+        let mut activated = None;
+        release_commit.send(()).expect("the commit gate is owned");
+        <_ as Environment<ActivationProbe>>::activate(
+            &mut environment,
+            &mut initialization,
+            &mut activated,
+        )
+        .await;
+        commit_entered
+            .await
+            .expect("initialization reached the commit gate");
+        let Some(Ok((mut active, interpretation))) = activated else {
+            panic!("accepted initialization must return its active owner");
+        };
+
+        let publication = catch_unwind(AssertUnwindSafe(|| active.publish()));
+        let visible_after_panic = address_visibility(&addresses, address);
+        let mut retiring = Some(active);
+        let mut settlements = Some(vec![interpretation.into_settlement()]);
+        let mut retired = None;
+        <_ as ActiveEnvironment<ActivationProbe>>::retire(
+            &mut retiring,
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut None,
+            &mut settlements,
+            &mut retired,
+        )
+        .await;
+
+        let Err(payload) = publication else {
+            panic!("the publication notice must panic");
+        };
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"publication notice"));
+        assert_eq!(visible_after_panic, AddressVisibility::Present);
+        assert!(retiring.is_none());
+        assert_eq!(
+            address_visibility(&addresses, address),
+            AddressVisibility::Absent
+        );
+        assert_retired_initialization(
+            retired.expect("retirement must return the original residual"),
+            SettlementStatus::Accepted,
+        );
     }
 
     #[allow(
