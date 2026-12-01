@@ -1,4 +1,5 @@
-use super::declaration::{Commands, Delivery, Reception, Target as ActorTarget};
+use super::declaration::{Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget};
+use super::identity::{ExportProtocol, IdentityExport};
 use super::inputs::{CanonicalTime, ExportEndpoint, ExportInputs, LegacyInputs, Selection};
 use super::request::{Custody, ExportRequest, Identity, discard_query};
 use super::{Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
@@ -6,7 +7,9 @@ use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
-use crate::ports::identity::{AuthorizationDenial, ProofPurpose};
+use crate::ports::identity::{
+    AuthorizationDenial, AuthorizationPolicy, IdentityPort, ProofPurpose,
+};
 use crate::remote::identity::{FORBIDDEN, IdentityPreflight};
 use crate::remote::verification::{poll_verification, provide};
 use crate::remote::{IngressError, json, try_retain};
@@ -908,14 +911,16 @@ impl<P: Protocol<Addr = MailAddr>, Event> Retirement for Option<ApplicationLifec
     }
 }
 
-impl<Root, Event, Families, Endpoint, Target, Inputs, Declarations>
-    Exports<Root, Event, Families, Endpoint>
-    for Export<Inputs, Declarations, ExportEntry<Target, Inputs, Declarations>>
+type BoundExport<Root, Event, Target, Control> = (
+    ActorInterface<EstablishedRecipient<Target>>,
+    Control,
+    ApplicationLifecycle<Root, Event>,
+);
+
+impl<Target, Inputs, Declarations>
+    Export<Inputs, Declarations, ExportEntry<Target, Inputs, Declarations>>
 where
-    Root: Protocol<Addr = MailAddr>,
     Target: Protocol<Addr = MailAddr>,
-    Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
-    Endpoint::Control: Retirement,
     Inputs: ExportInputs<Target, Declarations>,
     Declarations: Commands<
             Inputs::Input,
@@ -923,21 +928,19 @@ where
             Target,
             Native = Inputs::Native,
             EncodingError = Inputs::EncodingError,
-        > + Reception<Inputs::Native>
-        + Delivery<Inputs::Native, Endpoint::Control>,
+        > + Reception<Inputs::Native>,
 {
-    type Controls = (
-        ActorInterface<EstablishedRecipient<Target>>,
-        Endpoint::Control,
-        ApplicationLifecycle<Root, Event>,
-    );
-    fn preflight(
+    fn bind_target<Root, Event, Families, Endpoint>(
         &mut self,
         application: &ApplicationHandle<Root, Event, Families>,
         target: &Endpoint,
         addresses: &mut Vec<MailAddr>,
         identity: &mut IdentityPreflight<'_>,
-    ) -> Result<Self::Controls, ()> {
+    ) -> Result<BoundExport<Root, Event, Target, Endpoint::Control>, ()>
+    where
+        Root: Protocol<Addr = MailAddr>,
+        Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
+    {
         let result = target.bind(application).and_then(|controls| {
             let address = application.actor_address(controls.0.api())?;
             if addresses.contains(&address) {
@@ -953,7 +956,7 @@ where
         self.inputs.preflight(identity, address)?;
         Ok((interface, control, application.lifecycle()))
     }
-    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+    async fn declare_queryable(&mut self, session: &Session) -> Result<(), ()> {
         let limits = self.inputs.limits();
         let preparation = if limits.queued_queries.get() > Semaphore::MAX_PERMITS
             || limits.retained_queries.get() > Semaphore::MAX_PERMITS
@@ -1013,7 +1016,7 @@ where
             }
         }
     }
-    async fn withdraw(&mut self) {
+    async fn withdraw_queryable(&mut self) {
         self.undeclare().await;
         if let Some((mut incoming, _)) = self.active.take() {
             incoming.close();
@@ -1024,15 +1027,161 @@ where
         self.complete_withdrawal();
         self.drain().await;
     }
+}
+
+impl<
+    Root,
+    Event,
+    Families,
+    Endpoint,
+    Target,
+    Receipt,
+    Input,
+    Native,
+    VerificationError,
+    DecodingError,
+    EncodingError,
+    ProtectionError,
+    RequestError,
+    ReplyError,
+    Decode,
+    Declarations,
+    Verify,
+    Protect,
+    CurrentRequest,
+    CurrentReply,
+    RequestGuard,
+    ReplyGuard,
+> Exports<Root, Event, Families, Endpoint>
+    for Export<
+        (
+            String,
+            ExportLimits,
+            json::Limits,
+            Decode,
+            Verify,
+            Protect,
+            fn(&Receipt, &Receipt) -> bool,
+            CurrentRequest,
+            CurrentReply,
+        ),
+        Declarations,
+        ExportRequest<
+            Target,
+            Receipt,
+            Input,
+            Native,
+            VerificationError,
+            DecodingError,
+            EncodingError,
+            ProtectionError,
+            RequestError,
+            ReplyError,
+        >,
+    >
+where
+    Root: Protocol<Addr = MailAddr>,
+    Target: Protocol<Addr = MailAddr>,
+    Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
+    Endpoint::Control: Retirement,
+    Decode: Fn(&[u8]) -> Result<Input, DecodingError>,
+    Declarations: Commands<Input, Receipt, Target, Native = Native, EncodingError = EncodingError>
+        + Reception<Native>
+        + Delivery<Native, Endpoint::Control>,
+    Verify: AsyncFn(&[u8], &[u8]) -> Result<Receipt, VerificationError>,
+    Protect: AsyncFn(&[u8], &Receipt) -> Result<Box<[u8]>, ProtectionError>,
+    CurrentRequest: Fn(&Receipt, &str, MailAddr) -> Result<RequestGuard, RequestError>,
+    CurrentReply: Fn(&Receipt, &str, MailAddr) -> Result<ReplyGuard, ReplyError>,
+{
+    type Controls = BoundExport<Root, Event, Target, Endpoint::Control>;
+    fn preflight(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &Endpoint,
+        addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<Self::Controls, ()> {
+        self.bind_target(application, target, addresses, identity)
+    }
+
+    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+        self.declare_queryable(session).await
+    }
+
+    async fn withdraw(&mut self) {
+        self.withdraw_queryable().await;
+    }
+
     fn serve(
         &mut self,
-        (interface, control, application): Self::Controls,
+        controls: Self::Controls,
         runtime: String,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()> {
+        let (interface, control, application) = controls;
         self.serving(interface, control, runtime, application, joined)
     }
 }
+
+// Diagnostics for a missing legacy declaration should point to its
+// callback contract.
+#[diagnostic::do_not_recommend]
+impl<
+    Root,
+    Event,
+    Families,
+    Endpoint,
+    Target,
+    Provider,
+    Policy,
+    Codec,
+    Declarations,
+    Native,
+    EncodingError,
+> Exports<Root, Event, Families, Endpoint>
+    for IdentityExport<Target, Provider, Policy, Codec, Declarations, Native, EncodingError>
+where
+    Root: Protocol<Addr = MailAddr>,
+    Target: Protocol<Addr = MailAddr>,
+    Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
+    Endpoint::Control: Retirement,
+    Provider: IdentityPort,
+    Policy: AuthorizationPolicy,
+    Codec: ExportProtocol,
+    Declarations: IdentityCommands<Codec::Input, Target, Native = Native, EncodingError = EncodingError>
+        + Reception<Native>
+        + Delivery<Native, Endpoint::Control>,
+{
+    type Controls = BoundExport<Root, Event, Target, Endpoint::Control>;
+    fn preflight(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &Endpoint,
+        addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<Self::Controls, ()> {
+        self.bind_target(application, target, addresses, identity)
+    }
+
+    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+        self.declare_queryable(session).await
+    }
+
+    async fn withdraw(&mut self) {
+        self.withdraw_queryable().await;
+    }
+
+    fn serve(
+        &mut self,
+        controls: Self::Controls,
+        runtime: String,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) -> impl Future<Output = ()> {
+        let (interface, control, application) = controls;
+        self.serving(interface, control, runtime, application, joined)
+    }
+}
+
 impl<Root: Protocol<Addr = MailAddr>, Event, Families, LeftTargets, RightTargets, Left, Right>
     Exports<Root, Event, Families, (LeftTargets, RightTargets)> for (Left, Right)
 where
