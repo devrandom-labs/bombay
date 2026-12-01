@@ -18,8 +18,8 @@ note: required by a bound in `bombay::application::http::<impl bombay::Applicati
    |     pub async fn run_axum<Router>(
    |                  -------- required by a bound in this associated function
 ...
-   |         Router: FnOnce(ApplicationHandle<Root::Protocol, Actor::Event>) -> axum::Router,
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::http::<impl Application<Root, Spaces, Members>>::run_axum`
+   |         Router: FnOnce(ApplicationHandle<Root::Protocol, Actor::Event>) -> AxumRouter,
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::http::<impl Application<Root, Spaces, Members>>::run_axum`
 help: consider wrapping the function in a closure
    |
 30 |         |arg0: bombay::ApplicationHandle<Root, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, behavior::Never>>>| wrong_router(/* bombay::ApplicationHandle<Other, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, behavior::Never>>> */),

@@ -14,6 +14,7 @@ members = [
     "crates/bombay",
     "crates/bombay-macros",
     "crates/bombay-engine",
+    "tests/layers/axum",
     "tests/layers/runtime",
     "tests/observe-tests",
     "tests/observe-perf",

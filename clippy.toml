@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "axum::serve", reason = "Use Layer 3 bombay::http::serve_until_shutdown" },
+    { path = "tokio::net::TcpListener::bind", reason = "Use Layer 3 bombay::http::bind_listener" },
+]

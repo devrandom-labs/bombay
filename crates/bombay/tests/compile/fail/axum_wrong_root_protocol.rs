@@ -1,5 +1,5 @@
-use axum::Router;
 use bombay::behavior::Behavior;
+use bombay::http::Router;
 use bombay::prelude::*;
 
 type RootEvent = <StopOnShutdown<Root> as Behavior>::Event;

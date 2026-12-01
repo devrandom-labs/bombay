@@ -1,13 +1,13 @@
 #![cfg(test)]
 
-#[cfg(feature = "axum")]
-use axum::{Router, routing::get};
 use bombay::RetirementOutcome;
 use bombay::WorkOutcome;
 use bombay::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement,
 };
+#[cfg(feature = "axum")]
+use bombay::http::{Router, routing::get};
 use bombay::{ActorRetirement, ActorRetirementReport};
 use core::future::{Future, ready};
 use core::num::NonZeroUsize;

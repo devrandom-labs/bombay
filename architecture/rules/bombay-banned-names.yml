@@ -10,6 +10,7 @@ files:
   - crates/bombay-macros/src/**/*.rs
   - crates/bombay/src/observe/**/*.rs
   - crates/bombay/src/domain/**/*.rs
+  - crates/bombay/src/http/**/*.rs
 rule:
   any:
     - any:

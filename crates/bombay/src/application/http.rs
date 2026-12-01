@@ -11,6 +11,7 @@ use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
 use crate::capabilities::interpreters::NativeConstruction;
+use crate::http::{Router as AxumRouter, TcpListener, bind_listener, serve_until_shutdown};
 use crate::local::settlement::CommitActions;
 use crate::terminal::{ActorRetirement, RetirementSchema, RootOrigin};
 use crate::topology::{ApplicationTopology, RootRegistration};
@@ -21,7 +22,6 @@ use behavior::{
 use core::future::{Future, Ready};
 use std::io;
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
 use tokio::runtime::{Handle, TryCurrentError};
 
 #[allow(
@@ -148,7 +148,7 @@ where
         <Spaces as ApplicationTopology<Root, Members>>::Descendants:
             RetirementSchema + Send + 'static,
         Vec<<Spaces::Descendants as RetirementSchema>::Failure>: Send + 'static,
-        Router: FnOnce(ApplicationHandle<Root::Protocol, Actor::Event>) -> axum::Router,
+        Router: FnOnce(ApplicationHandle<Root::Protocol, Actor::Event>) -> AxumRouter,
     {
         let executor = match Handle::try_current() {
             Ok(executor) => executor,
@@ -189,7 +189,7 @@ where
             (self, router, address),
             (),
             async |(application, _, address): &(Self, Router, SocketAddr)| {
-                (TcpListener::bind(*address).await, application.allocations())
+                (bind_listener(*address).await, application.allocations())
             },
             |original_work: ApplicationWorkPublication<_, _, _, _, _, _>,
              startup_inputs,
@@ -227,13 +227,16 @@ where
                                         async move {
                                             let lifecycle = application.lifecycle();
                                             let server_shutdown = lifecycle.termination();
-                                            axum::serve(listener, router(application.clone()))
-                                                .with_graceful_shutdown(async move {
+                                            serve_until_shutdown(
+                                                listener,
+                                                router(application.clone()),
+                                                async move {
                                                     match server_shutdown.await {
                                                         Ok(_) | Err(_) => {}
                                                     }
-                                                })
-                                                .await
+                                                },
+                                            )
+                                            .await
                                         }
                                     },
                                 )),
@@ -389,7 +392,7 @@ where
         <Spaces as ApplicationTopology<Root, Members>>::Descendants:
             RetirementSchema + Send + 'static,
         Vec<<Spaces::Descendants as RetirementSchema>::Failure>: Send + 'static,
-        Router: FnOnce(ApplicationHandle<Root::Protocol, Actor::Event>) -> axum::Router,
+        Router: FnOnce(ApplicationHandle<Root::Protocol, Actor::Event>) -> AxumRouter,
     {
         let (execution, receiving) = self.execute_axum(address, router)?;
         execution.await;

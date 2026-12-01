@@ -1,0 +1,248 @@
+id: no-tokio-listener-outside-http
+language: Rust
+severity: error
+message: Access Tokio TCP listeners through Bombay's HTTP adapter.
+note: |-
+  Source: docs/adr/0001-layer-bombay-crates.md.
+  Fix: Use bombay::http (or crate::http) for listeners. Import other Tokio networking items by name.
+files:
+  - crates/**/*.rs
+  - examples/**/*.rs
+  - tests/**/*.rs
+ignores:
+  - crates/bombay/src/http/**/*.rs
+utils:
+  tokio-name:
+    regex: '^(r#)?tokio$'
+  tokio-root:
+    any:
+      - kind: identifier
+        matches: tokio-name
+      - kind: scoped_identifier
+        has:
+          field: name
+          matches: tokio-name
+        not:
+          has:
+            field: path
+            regex: '.'
+  net-name:
+    regex: '^(r#)?net$'
+  alias-binding:
+    kind: use_as_clause
+    has: {field: alias, pattern: $TOKIO_ALIAS}
+  tokio-rename:
+    any:
+      - matches: alias-binding
+        has: {field: path, matches: tokio-root}
+      - kind: scoped_use_list
+        all:
+          - has: {field: path, matches: tokio-root}
+          - has:
+              field: list
+              has:
+                matches: alias-binding
+                has: {field: path, regex: '^self$'}
+                stopBy: {not: {kind: use_list}}
+  tokio-import:
+    kind: use_declaration
+    has:
+      field: argument
+      any:
+        - matches: tokio-rename
+        - kind: use_list
+          has:
+            matches: tokio-rename
+            stopBy: {not: {kind: use_list}}
+  same-name-import:
+    kind: use_declaration
+    has:
+      any:
+        - matches: alias-binding
+        - all:
+            - any:
+                - {kind: identifier, pattern: $TOKIO_ALIAS}
+                - {kind: scoped_identifier, has: {field: name, pattern: $TOKIO_ALIAS}}
+            - inside: {kind: 'use_declaration, use_list'}
+      stopBy: {not: {kind: 'use_list, scoped_use_list'}}
+  use-group:
+    kind: use_list
+  tokio-alias:
+    kind: identifier
+    pattern: $TOKIO_ALIAS
+    any:
+      - inside:
+          kind: &import-scope 'source_file, declaration_list, block'
+          stopBy: {kind: *import-scope}
+          has: {matches: tokio-import}
+      # Leave ambiguous inherited paths to type resolution.
+      - all:
+          - inside:
+              kind: *import-scope
+              stopBy: &module-scope {kind: declaration_list, inside: {kind: mod_item}}
+              has: {matches: tokio-import}
+          - not:
+              inside:
+                kind: *import-scope
+                stopBy: *module-scope
+                has:
+                  matches: same-name-import
+                  not: {matches: tokio-import}
+  tokio-path:
+    any:
+      - matches: tokio-root
+      - matches: tokio-alias
+  tokio-net:
+    kind: scoped_identifier
+    all:
+      - has: {field: path, matches: tokio-path}
+      - has:
+          field: name
+          matches: net-name
+  listener-name:
+    regex: '^(r#)?TcpListener$'
+  listener-path:
+    any:
+      - kind: scoped_identifier
+      - kind: scoped_type_identifier
+    has:
+      field: name
+      matches: listener-name
+  listener-import:
+    any:
+      - regex: '^(self|(r#)?TcpListener)$'
+      - {kind: use_wildcard, regex: '^\*$'}
+      - kind: use_as_clause
+        has:
+          field: path
+          regex: '^(self|(r#)?TcpListener)$'
+  listener-group:
+    kind: scoped_use_list
+    has:
+      field: list
+      has:
+        matches: listener-import
+        stopBy:
+          not:
+            matches: use-group
+  # In macro input a glob at the start of an import entry inherits the group's path.
+  token-group:
+    kind: token_tree
+    regex: '^\{'
+  token-path-segment:
+    any:
+      - kind: identifier
+      - kind: metavariable
+      - regex: '^(crate|self|super|>)$'
+  entry-start:
+    follows:
+      regex: '^[{,]$'
+      stopBy: &next-token
+        not:
+          any:
+            - kind: block_comment
+            - kind: line_comment
+  listener-tokens:
+    precedes:
+      any:
+        - regex: '^(as|;|,|\})$'
+        - regex: '^::$'
+          precedes:
+            any:
+              - matches: listener-name
+              - regex: '^\*$'
+              - matches: token-group
+                has:
+                  matches: entry-start
+                  any:
+                    - matches: listener-name
+                    - regex: '^(self|\*)$'
+            stopBy: *next-token
+      stopBy: *next-token
+rule:
+  # Match Tokio only at the root of an import.
+  not:
+    inside:
+      kind: scoped_use_list
+      has:
+        field: path
+        regex: '.'
+      stopBy: end
+  any:
+    - matches: listener-path
+      has:
+        field: path
+        matches: tokio-net
+    - matches: tokio-net
+      inside:
+        kind: 'use_declaration, use_list, use_as_clause'
+    - matches: listener-group
+      has:
+        field: path
+        matches: tokio-net
+    - kind: use_wildcard
+      has:
+        matches: tokio-net
+    - kind: scoped_use_list
+      has:
+        field: path
+        matches: tokio-path
+      all:
+        - has:
+            field: list
+            has:
+              any:
+                - matches: net-name
+                - kind: use_as_clause
+                  has:
+                    field: path
+                    matches: net-name
+                - matches: listener-path
+                  has:
+                    field: path
+                    matches: net-name
+                - matches: listener-group
+                  has:
+                    field: path
+                    matches: net-name
+                - kind: use_as_clause
+                  has:
+                    field: path
+                    matches: listener-path
+                    has:
+                      field: path
+                      matches: net-name
+                - kind: use_wildcard
+                  has:
+                    matches: net-name
+              stopBy:
+                not:
+                  matches: use-group
+    # In macro arguments imports and paths are sequences of tokens.
+    - kind: identifier
+      inside:
+        kind: token_tree
+      all:
+        - matches: net-name
+        - matches: listener-tokens
+      any:
+        - follows: &after-tokio
+            regex: '^::$'
+            stopBy: *next-token
+            follows:
+              matches: tokio-path
+              stopBy: *next-token
+              not:
+                any:
+                  - follows: &after-prefix
+                      regex: '^::$'
+                      stopBy: *next-token
+                      follows: {matches: token-path-segment, stopBy: *next-token}
+                  - inside:
+                      matches: token-group
+                      follows: *after-prefix
+                      stopBy: end
+        - matches: entry-start
+          inside:
+            matches: token-group
+            follows: *after-tokio

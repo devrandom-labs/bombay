@@ -15,11 +15,9 @@ mod order_book {
     mod tests {
         use super::*;
         use crate::{assert_application_stopped, http::router};
-        use axum::{
-            body::Body,
-            http::{Request, StatusCode, header},
-        };
         use bombay::behavior::BehaviorBase;
+        use bombay::http::axum::body::Body;
+        use bombay::http::types::{Request, StatusCode, header};
         use bombay::testing::InfallibleResultExt;
         use http_body_util::BodyExt;
         use std::sync::Arc;
@@ -232,10 +230,8 @@ mod http {
         use std::time::Duration;
         use tokio::runtime::Builder;
 
-        use axum::{
-            body::Body,
-            http::{Request, header},
-        };
+        use bombay::http::axum::body::Body;
+        use bombay::http::types::{Request, header};
         use http_body_util::BodyExt;
         use tower::ServiceExt;
 

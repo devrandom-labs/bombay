@@ -20,7 +20,7 @@ use std::task::Wake;
 use tokio::sync::oneshot;
 
 #[cfg(feature = "axum")]
-use axum::Router;
+use bombay::http::Router;
 #[cfg(feature = "axum")]
 use std::net::TcpListener;
 
