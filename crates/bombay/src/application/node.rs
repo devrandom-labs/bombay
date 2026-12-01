@@ -119,7 +119,7 @@ pub struct Node<
 > {
     application: Option<Application<Root, Spaces, Members, Families>>,
     session: TransportSession,
-    identity: Option<NodeIdentity>,
+    identity: Option<Box<NodeIdentity>>,
     identity_startup: Option<Result<(), IdentityStartupError>>,
     exports: Exports,
     binding: Option<Binding<BindingFn, BindResult>>,
@@ -208,6 +208,18 @@ pub struct IdentityNodeOpenError<App> {
     pub cause: NodeStartupRefusal,
 }
 
+impl<App> fmt::Display for IdentityNodeOpenError<App> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.cause, formatter)
+    }
+}
+
+impl<App> Error for IdentityNodeOpenError<App> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 impl<App> fmt::Debug for IdentityNodeOpenError<App> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -275,9 +287,10 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
         };
         let native_runtime = session.runtime_id().into_boxed_str();
         match RuntimeSessionId::try_from(native_runtime) {
-            Ok(runtime) => {
-                Ok(self.with_session(session, Some(NodeIdentity::new(deployment, runtime))))
-            }
+            Ok(runtime) => Ok(self.with_session(
+                session,
+                Some(Box::new(NodeIdentity::new(deployment, runtime))),
+            )),
             Err(_) => Err(IdentityNodeOpenError {
                 application: self,
                 network,
@@ -292,7 +305,7 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     fn with_session(
         self,
         session: TransportSession,
-        identity: Option<NodeIdentity>,
+        identity: Option<Box<NodeIdentity>>,
     ) -> Node<Root, Spaces, Members, Families> {
         Node {
             application: Some(self),
@@ -888,7 +901,7 @@ where
         let exports = &mut self.exports;
         let session = &self.session;
         let identity = IdentityStartup {
-            configured: self.identity.as_ref(),
+            configured: self.identity.as_deref(),
             outcome: &mut self.identity_startup,
         };
         let startup = async move |application: &ApplicationHandle<_, _, _>| {
@@ -1038,7 +1051,7 @@ where
         let exports = &mut self.exports;
         let session = &self.session;
         let identity = IdentityStartup {
-            configured: self.identity.as_ref(),
+            configured: self.identity.as_deref(),
             outcome: &mut self.identity_startup,
         };
         let startup = async move |application: &ApplicationHandle<_, _, _>| {

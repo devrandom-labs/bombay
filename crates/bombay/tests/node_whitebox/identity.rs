@@ -148,8 +148,8 @@ async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
 async fn identity_node_owns_the_actual_fresh_runtime() {
     let deployment = IdentityDeployment {
         mode: DeploymentMode::ExplicitTest,
-        deployment: DeploymentId::try_from("warehouse".into()).unwrap(),
-        host: NodeAid::try_from("listener".into()).unwrap(),
+        deployment: DeploymentId::try_from(Box::<str>::from("warehouse")).unwrap(),
+        host: NodeAid::try_from(Box::<str>::from("listener")).unwrap(),
         replay_sessions: NonZeroUsize::MIN,
     };
     let configuration = configuration("tls/localhost:0", &EndpointRole::Receiver);
@@ -170,8 +170,8 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let deployment = IdentityDeployment {
             mode: DeploymentMode::ExplicitTest,
-            deployment: DeploymentId::try_from("warehouse".into()).unwrap(),
-            host: NodeAid::try_from("listener".into()).unwrap(),
+            deployment: DeploymentId::try_from(Box::<str>::from("warehouse")).unwrap(),
+            host: NodeAid::try_from(Box::<str>::from("listener")).unwrap(),
             replay_sessions: NonZeroUsize::MIN,
         };
         let node = Application::new(Counter::new().stop_on_shutdown())

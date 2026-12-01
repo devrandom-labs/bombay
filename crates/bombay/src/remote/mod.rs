@@ -12,12 +12,18 @@ pub(crate) mod startup;
 mod verification;
 
 mod client;
-pub use client::{Client, ClientError, ClientLimits, ClientResponse as Response};
+pub use client::{
+    Client, ClientError, ClientLimits, ClientProtocol, ClientResponse as Response, IdentityClient,
+    IdentityClientConfig, IdentityClientInputs, IdentityReplyRefusal, IdentityRequestRefusal,
+    OutgoingOperation,
+};
 
 pub(crate) use export::Exports;
 pub use export::{
-    Attempt, Export, ExportError, ExportLimits, ExportRequest as Request, RefusalRetention, Reply,
-    RequestKey, Stop, Submission, reply, stop, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportProtocol, ExportRequest as Request,
+    IdentityExport, IdentityExportConfig, IdentityExportInputs, OperationDeclaration,
+    RefusalRetention, Reply, RequestKey, Stop, Submission, SubmissionPermission, reply, stop,
+    submission,
 };
 pub use identity::IdentityDeployment;
 pub use ingress::{IngressError, try_retain};

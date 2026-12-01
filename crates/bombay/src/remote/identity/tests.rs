@@ -42,11 +42,11 @@ fn node(mode: DeploymentMode, runtime: &str) -> NodeIdentity {
     NodeIdentity::new(
         IdentityDeployment {
             mode,
-            deployment: DeploymentId::try_from("deployment".into()).unwrap(),
-            host: NodeAid::try_from("host".into()).unwrap(),
+            deployment: DeploymentId::try_from(Box::<str>::from("deployment")).unwrap(),
+            host: NodeAid::try_from(Box::<str>::from("host")).unwrap(),
             replay_sessions: NonZeroUsize::MIN,
         },
-        RuntimeSessionId::try_from(runtime.into()).unwrap(),
+        RuntimeSessionId::try_from(Box::<str>::from(runtime)).unwrap(),
     )
 }
 
@@ -92,8 +92,8 @@ fn authenticated_preflight_enforces_the_nodes_assurance_and_endpoint_mode() {
 fn repeated_principals_share_sequences_until_the_native_runtime_changes() {
     let first_node = node(DeploymentMode::ExplicitTest, "first");
     let second_node = node(DeploymentMode::ExplicitTest, "second");
-    let principal = PrincipalAid::try_from("caller".into()).unwrap();
-    let other = PrincipalAid::try_from("other".into()).unwrap();
+    let principal = PrincipalAid::try_from(Box::<str>::from("caller")).unwrap();
+    let other = PrincipalAid::try_from(Box::<str>::from("other")).unwrap();
     let first = first_node.sequence(&principal);
     let second = first_node.sequence(&principal);
     let independent = first_node.sequence(&other);
@@ -113,8 +113,8 @@ fn repeated_exports_share_replay_until_the_native_runtime_changes() {
     let first = node(DeploymentMode::ExplicitTest, "first");
     let second = node(DeploymentMode::ExplicitTest, "second");
     let caller = CallerSession {
-        principal: PrincipalAid::try_from("caller".into()).unwrap(),
-        runtime: RuntimeSessionId::try_from("caller-runtime".into()).unwrap(),
+        principal: PrincipalAid::try_from(Box::<str>::from("caller")).unwrap(),
+        runtime: RuntimeSessionId::try_from(Box::<str>::from("caller-runtime")).unwrap(),
     };
     let reservation = first.replay().lock().unwrap().reserve(&caller, 0);
     let duplicate = first.replay().lock().unwrap().inspect(&caller, 0);
