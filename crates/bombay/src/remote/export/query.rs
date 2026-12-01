@@ -888,48 +888,7 @@ where
             }
         }
     }
-}
 
-fn retain_diagnostic(ingress: &Mutex<Vec<ExportError>>, maximum: usize, cause: ExportError) {
-    let mut ingress = ingress.lock().unwrap_or_else(PoisonError::into_inner);
-    if ingress.len() < maximum {
-        ingress.push(cause);
-    }
-}
-
-pub(super) trait Retirement {
-    fn retirement(&self) -> Option<impl Future<Output = ActorRetirementReport>>;
-}
-impl<B: behavior::Behavior<Protocol: Protocol<Addr = MailAddr>>> Retirement for InstalledActor<B> {
-    fn retirement(&self) -> Option<impl Future<Output = ActorRetirementReport>> {
-        Some(self.retirement())
-    }
-}
-impl<P: Protocol<Addr = MailAddr>, Event> Retirement for Option<ApplicationLifecycle<P, Event>> {
-    fn retirement(&self) -> Option<impl Future<Output = ActorRetirementReport>> {
-        self.as_ref().map(ApplicationLifecycle::retirement)
-    }
-}
-
-type BoundExport<Root, Event, Target, Control> = (
-    ActorInterface<EstablishedRecipient<Target>>,
-    Control,
-    ApplicationLifecycle<Root, Event>,
-);
-
-impl<Target, Inputs, Declarations>
-    Export<Inputs, Declarations, ExportEntry<Target, Inputs, Declarations>>
-where
-    Target: Protocol<Addr = MailAddr>,
-    Inputs: ExportInputs<Target, Declarations>,
-    Declarations: Commands<
-            Inputs::Input,
-            Inputs::Receipt,
-            Target,
-            Native = Inputs::Native,
-            EncodingError = Inputs::EncodingError,
-        > + Reception<Inputs::Native>,
-{
     fn bind_target<Root, Event, Families, Endpoint>(
         &mut self,
         application: &ApplicationHandle<Root, Event, Families>,
@@ -1028,6 +987,33 @@ where
         self.drain().await;
     }
 }
+
+fn retain_diagnostic(ingress: &Mutex<Vec<ExportError>>, maximum: usize, cause: ExportError) {
+    let mut ingress = ingress.lock().unwrap_or_else(PoisonError::into_inner);
+    if ingress.len() < maximum {
+        ingress.push(cause);
+    }
+}
+
+pub(super) trait Retirement {
+    fn retirement(&self) -> Option<impl Future<Output = ActorRetirementReport>>;
+}
+impl<B: behavior::Behavior<Protocol: Protocol<Addr = MailAddr>>> Retirement for InstalledActor<B> {
+    fn retirement(&self) -> Option<impl Future<Output = ActorRetirementReport>> {
+        Some(self.retirement())
+    }
+}
+impl<P: Protocol<Addr = MailAddr>, Event> Retirement for Option<ApplicationLifecycle<P, Event>> {
+    fn retirement(&self) -> Option<impl Future<Output = ActorRetirementReport>> {
+        self.as_ref().map(ApplicationLifecycle::retirement)
+    }
+}
+
+type BoundExport<Root, Event, Target, Control> = (
+    ActorInterface<EstablishedRecipient<Target>>,
+    Control,
+    ApplicationLifecycle<Root, Event>,
+);
 
 impl<
     Root,
