@@ -4,3 +4,8 @@ inherits = "default"
 # that individual test as a failure so cargo-mutants records CaughtMutant;
 # its outer timeout remains a hard gate for harness-wide deadlock.
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.domain-mutants]
+# Dropping the parser's EOF arm leaves a test looping. Fail that test before
+# cargo-mutants reaches its campaign timeout.
+slow-timeout = { period = "5s", terminate-after = 1 }
