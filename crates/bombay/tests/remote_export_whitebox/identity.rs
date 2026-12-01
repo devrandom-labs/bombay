@@ -11,16 +11,17 @@ use crate::ports::identity::{
     EvidenceClaims, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
     IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid, Operation,
     OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
-    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
-    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    ProtocolName, ReplayRefusal, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
+    TenantId, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
     VerifiedEvidence,
 };
 use crate::remote::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
 };
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity};
-use crate::{ApplicationHandle, MailboxCapacity};
-use behavior::EstablishedRecipient;
+use crate::{ApplicationHandle, ApplicationScope, MailboxCapacity};
+use behavior::{Behavior, EstablishedActor, EstablishedRecipient};
+use behavior_actors::StopOnShutdown;
 use core::ops::Deref;
 use core::pin::pin;
 use futures_util::FutureExt;
@@ -37,6 +38,13 @@ use tokio::time::timeout;
 use zenoh::Session;
 use zenoh::query::{ConsolidationMode, Reply};
 use zenoh::sample::Locality;
+
+#[path = "../application_clients/node_exports/actors.rs"]
+#[allow(
+    dead_code,
+    reason = "reuse the native Counter topology without its separate entity suite"
+)]
+mod actors;
 
 const REQUEST_PROOF: &[u8] = b"recorded request";
 const ALTERNATE_PROOF: &[u8] = b"recorded alternate delegation";
@@ -381,8 +389,12 @@ fn policy(request: &RequestBinding, scopes: BTreeSet<RequestScope>) -> Authority
 }
 
 async fn deliver(session: &Session, record: &Record) -> Vec<Reply> {
+    deliver_to(session, KEY, record).await
+}
+
+async fn deliver_to(session: &Session, key: &str, record: &Record) -> Vec<Reply> {
     let receiving = session
-        .get(KEY)
+        .get(key)
         .allowed_destination(Locality::SessionLocal)
         .consolidation(ConsolidationMode::None)
         .timeout(Duration::from_secs(5))
@@ -812,4 +824,178 @@ async fn typed_attempts() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work returns"));
     joined.expect("the actual Counter Application cleanup joins");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_typed_exports_share_the_current_node_replay_window() {
+    timeout(Duration::from_secs(30), shared_replay())
+        .await
+        .expect("the two real declarations and both actors finish");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one native exchange traces both independent target bindings through a single replay window"
+)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise directly owned native test exchange"
+)]
+async fn shared_replay() {
+    type RootEvent = <StopOnShutdown<actors::Creator> as Behavior>::Event;
+    type CounterTarget = EstablishedActor<actors::ManagedCounter>;
+
+    const FIRST: &str = "bombay/identity/replay/first";
+    const SECOND: &str = "bombay/identity/replay/second";
+    let maximum = NonZeroUsize::new(2).unwrap();
+    let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
+    network.max_retained_queries = maximum;
+    let session = zenoh::open(network.to_configuration().unwrap())
+        .await
+        .unwrap();
+    let runtime = RuntimeSessionId::try_from(session.zid().to_string().into_boxed_str()).unwrap();
+
+    let scope = ApplicationScope::new();
+    let mut children = scope.external::<actors::Exports>().unwrap();
+    let session = &session;
+    let runtime = &runtime;
+    let outcome = scope
+        .with_topology(
+            actors::Creator::default().stop_on_shutdown(),
+            actors::topology::Topology::new(),
+        )
+        .run_with(|application| async move {
+            let sent = children
+                .send(&application.root().established_recipient(), children.recipient())
+                .await;
+            assert!(sent.is_ok());
+            let children = children.receive().await.expect("the two owned counters are established");
+            let actors::ActorExports { counter, sibling, .. } = children.message;
+            let first = request(runtime, application.actor_address(&counter.recipient()).unwrap());
+            let mut second = request(runtime, application.actor_address(&sibling.recipient()).unwrap());
+            second.scope.actor.name = ActorName::try_from(Box::<str>::from("sibling-actor")).unwrap();
+            let bindings = [first, second];
+            let [first, second] = &bindings;
+            assert_ne!(first.target, second.target);
+            let scopes = [&first.scope, &second.scope].map(|scope| BTreeSet::from([scope.clone()]));
+            let envelope = Envelope {
+                sequence: 31,
+                claimed: Action::Increment,
+                selected: Action::Increment,
+                marker: 0,
+            };
+            let records = [
+                [Record::new(&envelope, first, &scopes[0], GrantRoute::Primary)],
+                [Record::new(&envelope, second, &scopes[1], GrantRoute::Primary)],
+            ];
+            let [first_scope, second_scope] = scopes;
+            let authorities = [Mutex::new(policy(first, first_scope)), Mutex::new(policy(second, second_scope))];
+            let node = NodeIdentity::new(
+                IdentityDeployment {
+                    mode: DeploymentMode::ExplicitTest,
+                    deployment: first.deployment.clone(),
+                    host: first.target.node.clone(),
+                    replay_sessions: NonZeroUsize::MIN,
+                },
+                runtime.clone(),
+            );
+            let constructed = &Cell::new(0);
+            let signed = &RefCell::new(Vec::new());
+            let revoke_after_loan = &Cell::new(None);
+            let decoded = &Cell::new(0);
+            let [one, two] = [0, 1].map(|index| {
+                let binding = &bindings[index];
+                let authority = &authorities[index];
+                Export::with_identity(
+                    IdentityExportConfig {
+                        key: [FIRST, SECOND][index].to_owned(),
+                        limits: ExportLimits {
+                            queued_queries: maximum,
+                            retained_queries: maximum,
+                            retained_requests: maximum,
+                            diagnostics: maximum,
+                            refusals: RefusalRetention::Retain,
+                        },
+                        json: limits(),
+                        actor: binding.scope.actor.clone(),
+                        tenant: binding.scope.tenant.clone(),
+                        protocol: binding.scope.protocol.clone(),
+                    },
+                    submission::<_, Counter, _, _>(
+                        |_: Envelope| Ok::<_, Envelope>(|| {
+                            constructed.set(constructed.get() + 1);
+                            CounterMessage::Increment
+                        }),
+                        |_: &VerifiedEvidence, attempt: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
+                            assert!(matches!(attempt, Attempt::Returned(Ok(()))));
+                            Ok::<_, Infallible>(SUBMITTED.into())
+                        }
+                    )
+                    .with_operation(Action::Increment.operation().name, SubmissionPermission::Send),
+                    Codec { template: binding, decoded },
+                    Identity::new(
+                        DeploymentMode::ExplicitTest,
+                        binding.deployment.clone(),
+                        Provider {
+                            records: &records[index],
+                            signed,
+                            rotate_during: None,
+                            authority,
+                        },
+                        Policy { authority, revoke_after_loan },
+                    )
+                    .unwrap(),
+                )
+            });
+            let mut exports = (one, two);
+            let controls = exports.preflight(
+                &application,
+                &(counter, sibling),
+                &mut Vec::new(),
+                &mut IdentityPreflight::new(Some(&node)),
+            ).unwrap();
+            <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::declare(&mut exports, session).await.unwrap();
+            let (unused, joined) = oneshot::channel();
+            {
+                let serving = <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::serve(
+                    &mut exports, controls, runtime.as_str().to_owned(), joined.shared(),
+                );
+                let mut serving = pin!(serving);
+                let exchange = async {
+                    assert_reply(deliver_to(session, FIRST, &records[0][0]).await, SUBMITTED, REPLY_PROOF);
+                    let repeated = deliver_to(session, SECOND, &records[1][0]).await;
+                    assert!(repeated.is_empty());
+                };
+                tokio::select! {
+                    () = exchange => {}
+                    () = serving.as_mut() => panic!("both exports outlive their exchange"),
+                }
+            }
+            <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::withdraw(&mut exports).await;
+            drop(unused);
+            let (_, _, _, _, diagnostics, mut requests) = exports.1.into_parts();
+            assert!(diagnostics.is_empty());
+            assert_eq!(requests.len(), 1);
+            let refused = requests.pop().unwrap().try_into_parts().unwrap_or_else(|_| panic!("producer retired"));
+            assert!(matches!(
+                refused.8.0,
+                Some(AuthorizationRefusal::Replay(ReplayRefusal::Replayed))
+            ));
+            assert!(matches!(
+                refused.4,
+                Some((_, Attempt::Unattempted, Attempt::Unattempted))
+            ));
+            assert!(refused.0.is_none());
+            assert_eq!(decoded.get(), 2);
+            assert_eq!(constructed.get(), 1);
+            let requested = application.shutdown();
+            assert!(requested.is_ok());
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the actual Creator Application starts"));
+    let (work, ..) = outcome.into_parts();
+    let (_, joined) = work
+        .try_into_completed()
+        .unwrap_or_else(|_| panic!("the actual Work returns"));
+    joined.expect("the actual Creator Application cleanup joins");
 }
