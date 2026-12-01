@@ -27,6 +27,14 @@ GH
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
 
+# Exercise both multi-line definitions without changing the selector's values.
+awk '
+  /^def streams:/ { print; print "  # Bombay workstreams;"; next }
+  /^  runtime:/ { $0 = $0 " # One lane reads two workstreams;" }
+  /^def phases:/ { sub(/\[/, "[\n  "); $0 = $0 " # Phase order" }
+  { print }
+' "$tree/backlog.jq" > "$work/backlog.jq"
+mv -- "$work/backlog.jq" "$tree/backlog.jq"
 jq -n --arg assignee "$HARNESS_ASSIGNEE" '
   def card($n; $stream): {
     content: {number: $n}, title: "Card \($n)", workstream: $stream,
@@ -34,21 +42,22 @@ jq -n --arg assignee "$HARNESS_ASSIGNEE" '
   };
   def dep($n): .content.body = "## Dependencies\n/issues/\($n)";
   {items: [
-    (card(1; "Server") | dep(99)),
-    (card(2; "Server") | del(.phase)),
-    (card(3; "Server") | .assignees = ["someone-else"]),
-    (card(4; "Server") | .labels = ["needs-joel"]),
-    (card(5; "Server") | .labels = ["linux-owed"] | dep(2)),
+    (card(1; "Runtime") | dep(99)),
+    (card(2; "Runtime") | del(.phase)),
+    (card(3; "Runtime") | .assignees = ["someone-else"]),
+    (card(4; "Runtime") | .labels = ["needs-joel"]),
+    (card(5; "Runtime") | .labels = ["linux-owed"] | dep(2)),
     (card(6; "Shared") | .status = "Merged"),
-    (card(8; "Server") | dep(6)),
-    (card(7; "Server") | dep(5)),
+    (card(8; "Runtime") | dep(6)),
+    (card(7; "Runtime") | dep(5)),
     (card(9; "Shared") | .phase = "Phase 2" | .sequence = 0),
-    (card(10; "Server") | del(.sequence)),
-    (card(11; "Studio") | .labels = ["linux-owed"]),
-    (card(12; "Studio") | .phase = "Phase 3"),
-    (card(13; "Studio") | dep(2)),
-    (card(14; "Studio") | .sequence = -1),
-    (card(15; "DevOps") | dep(6))
+    (card(10; "Runtime") | del(.sequence)),
+    (card(11; "Domain") | .labels = ["linux-owed"]),
+    (card(12; "Domain") | .phase = "Phase 3"),
+    (card(13; "Adapters") | dep(2)),
+    (card(14; "Adapters") | .sequence = -1),
+    (card(15; "DevOps") | dep(6)),
+    (card(16; "Runtime") | .phase = "Phase 2" | .sequence = -1)
   ]}' > "$BOARD"
 
 bash "$tree/graph/build.sh" "$data" > /dev/null
@@ -64,9 +73,26 @@ while read -r lane stream; do
   bash "$tree/graph/q.sh" "$data" ready "$stream" | awk -F '\t' 'NR > 1 {print $1 "\t" $4}' |
     diff -u "$work/backlog" -
 done <<'LANES'
-server Server
-server Shared
-studio Studio
+runtime Runtime
+runtime Shared
+domain Domain
+adapters Adapters
 nix DevOps
 LANES
-echo 'graph-ready-test: ready matches backlog status for every fixture workstream'
+
+cp "$tree/backlog.jq" "$work/complete.jq"
+for definition in streams phases; do
+  # Keep only the header of the selected definition, like the old extraction.
+  awk -v header="def $definition:" '
+    /^def / { truncated = 0 }
+    index($0, header) == 1 { print; truncated = 1; next }
+    !truncated { print }
+  ' "$work/complete.jq" > "$tree/backlog.jq"
+  if bash "$tree/graph/q.sh" "$data" ready Runtime > "$work/out" 2> "$work/error"; then
+    echo "graph-ready-test: accepted truncated $definition definition" >&2
+    exit 1
+  fi
+  [ ! -s "$work/out" ]
+  grep -q '^jq: error: syntax error' "$work/error"
+done
+echo 'graph-ready-test: ready matches backlog status for every fixture workstream and rejects truncated definitions'

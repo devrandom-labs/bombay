@@ -80,6 +80,8 @@ snapshot() {
 }
 
 result=0
-snapshot design-facts design/facts.sh apps/server/src apps/studio crates || result=1
-snapshot quality-facts quality/facts.sh apps/server apps/studio crates || result=1
+read -ra design_scopes <<< "$HARNESS_DESIGN_SCOPES"
+read -ra quality_scopes <<< "$HARNESS_QUALITY_SCOPES"
+snapshot design-facts design/facts.sh "${design_scopes[@]}" || result=1
+snapshot quality-facts quality/facts.sh "${quality_scopes[@]}" || result=1
 exit "$result"

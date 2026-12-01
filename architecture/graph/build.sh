@@ -155,7 +155,9 @@ for facts in "$data/design-facts.nq" "$data/quality-facts.nq"; do
     files+=("$facts")
   fi
 done
-if ! oxigraph load --location "$work/store" --file "${files[@]}" 2> "$work/load.log"; then
+# Oxigraph can report a per-file load error on stderr and still exit zero.
+if ! oxigraph load --location "$work/store" --file "${files[@]}" 2> "$work/load.log" ||
+    grep -q '^Error while loading file ' "$work/load.log"; then
   cat "$work/load.log" >&2
   exit 1
 fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: bash architecture/measure.sh <worktree parent> <card assignee> [hours]
-# The parent contains server/, studio/ and nix/ on this machine.
+# The parent contains the worktrees for HARNESS_LANES in project.env.
 # The assignee filters missing board fields.
 # GH_TOKEN is the token for a GitHub account with access to the project board
 # and repository. When unset, gh uses its active login.
@@ -21,7 +21,8 @@ hours=$((10#$hours))
 
 here=$(cd -- "$(dirname -- "$0")" > /dev/null && pwd) || exit 1
 worktrees=$(cd -- "$worktrees" > /dev/null && pwd) || exit 1
-if [ -f "$(dirname "$0")/project.env" ]; then . "$(dirname "$0")/project.env"; fi
+# shellcheck source=architecture/project.env
+if [ -f "$here/project.env" ]; then . "$here/project.env"; fi
 repo=${HARNESS_REPO:-devrandom-labs/bombay}
 format_time() { # epoch, format, optional -u
   local epoch=$1 format=$2
@@ -130,7 +131,8 @@ history() {
 }
 echo
 echo '== lanes (from run.history) =='
-for lane in server studio nix; do history "$lane"; done
+read -ra lanes <<< "$HARNESS_LANES"
+for lane in "${lanes[@]}"; do history "$lane"; done
 
 echo
 echo '== host =='
