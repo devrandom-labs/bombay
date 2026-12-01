@@ -53,6 +53,7 @@ const REPLY_PROOF: &[u8] = b"recorded reply";
 const DENIAL_PROOF: &[u8] = b"recorded denial";
 const SUBMITTED: &[u8] = br#"{"submitted":true}"#;
 const KEY: &str = "bombay/identity/typed-export";
+const MAILBOX_SLOTS: usize = 2;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 enum Action {
@@ -430,8 +431,10 @@ async fn deliver_while_full(
     let mut ordinary = application
         .client::<CounterValue>()
         .unwrap_or_else(|_| panic!("an independent actor client allocates"));
-    let filler = ordinary.try_send(CounterMessage::Increment);
-    assert!(filler.is_ok());
+    for _ in 0..MAILBOX_SLOTS {
+        let filler = ordinary.try_send(CounterMessage::Increment);
+        assert!(filler.is_ok());
+    }
     let full = ordinary.try_send(CounterMessage::Increment);
     assert!(matches!(
         full,
@@ -472,9 +475,9 @@ async fn deliver_while_full(
         .receive()
         .await
         .expect("the actor returns its value");
-    // Two earlier exported increments and one filler. The retried Export's
+    // Two earlier exported increments and two fillers. The retried Export's
     // increment was refused before a further native mailbox entry.
-    assert_eq!(observed.message, 3);
+    assert_eq!(observed.message, 2 + u64::try_from(MAILBOX_SLOTS).unwrap());
     replies
 }
 
@@ -515,7 +518,7 @@ async fn typed_attempts() {
     let session = &session;
     let runtime = &runtime;
     let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .mailbox_capacity(MailboxCapacity::new(1).unwrap())
+        .mailbox_capacity(MailboxCapacity::new(MAILBOX_SLOTS).unwrap())
         .run_with(|application| async move {
             let template = request(runtime, application.root().address());
             let scopes = [Action::Increment, Action::Read]
