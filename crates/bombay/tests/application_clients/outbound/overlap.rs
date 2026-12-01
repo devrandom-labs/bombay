@@ -329,7 +329,7 @@ fn generated_delivery_orders_preserve_processed_increments() {
 }
 
 async fn increments(deliveries: &[Delivery]) {
-    counter_trace(deliveries, None).await;
+    Box::pin(counter_trace(deliveries, None)).await;
 }
 
 #[expect(

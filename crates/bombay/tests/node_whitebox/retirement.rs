@@ -51,6 +51,10 @@ use zenoh::sample::{Locality, SampleKind};
 use zenoh_config::WhatAmI;
 
 #[path = "../application_clients/node_exports/actors.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "the typed Export trace and Node retirement reuse this topology source"
+)]
 #[expect(
     dead_code,
     reason = "reuse the pure Creator and topology without installing their separate Entity-family fixture"

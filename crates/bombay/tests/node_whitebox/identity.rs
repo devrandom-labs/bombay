@@ -194,15 +194,15 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
             |_: &[u8]| Ok::<_, Infallible>(()),
             submission(
                 |()| Ok::<_, ()>(|| CounterMessage::Increment),
-                |_: &(), _: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
+                |(): &(), _: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
                     Ok::<_, Infallible>(b"{}".to_vec().into_boxed_slice())
                 },
             ),
             async |_: &[u8], _: &[u8]| Ok::<_, Infallible>(()),
-            async |_: &[u8], _: &()| Ok::<_, Infallible>(Box::default()),
+            async |_: &[u8], (): &()| Ok::<_, Infallible>(Box::default()),
             |(): &(), (): &()| true,
-            |_: &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
-            |_: &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
+            |(): &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
+            |(): &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
         );
         let mut node = node.exports(export, async |application| {
             Ok::<_, Infallible>(application.root().established_recipient())
