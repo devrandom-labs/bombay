@@ -44,7 +44,7 @@ Follow the 5-layer pyramid in [ADR 0001](docs/adr/0001-layer-bombay-crates.md) a
 ```text
 Layer 0: bombay-behavior (pure Behavior -> Actions algebra, published)
 Layer 1: bombay-behavior-actors | bombay-engine | bombay-address | bombay-communication | bombay-timers + src/observe (tests/observe-tests)
-Layer 2a: src/domain/{auth,wire,placement,durable} (tests/layers/domain-*, 100% sans-IO: clippy.toml + domain-is-pure.yml)
+Layer 2a: src/domain/{auth,wire,placement,durable} (tests/layers/domain-*, sans-IO: Cargo manifests + clippy.toml)
 Layer 2b: src/{local,entity,interface,ports,sim} (tests/layers/runtime: Local Env, Entity Dir, Narrow Ports, SIM Host)
 Layer 3: src/remote (tests/layers/remote) | src/http (tests/layers/axum)
 Layer 4: bombay-rs (published: src/application + src/testing/conformance) | examples/* | ops/k8s

@@ -78,10 +78,10 @@
                 || file.hasExt "json"
                 || file.hasExt "yml"
                 || file.hasExt "yaml"
+                || file.name == "clippy.toml"
               ) ./.)
               ./.cargo/mutants.toml
               ./.config/nextest.toml
-              ./clippy.toml
               ./tests/transport-custody/certificates
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/application_clients/outbound/overlap.proptest-regressions)
