@@ -44,9 +44,9 @@
       "fixture_sha256": "1517738a69e4bfc32d7dfdcb121593db9723a75af570c1bd91a3eeffdc0b14dc"
     },
     "crates/bombay/tests/compile/fail/axum_wrong_root_protocol.stderr": {
-      "canonical_sha256": "887ca7cfa0e44842be8429b65f9a58f82e967ffe3aafe5282d11751b69013b01",
-      "minimum_sha256": "326a0e21873f5ece46ffff49bf8d09e7b19c0f8f30daa01a2a90d0f3f1c9c25a",
-      "fixture_sha256": "90c6c3f3987b27f8ce4282d974604f840b13150854f33276b27c1df301a4eb59"
+      "canonical_sha256": "6ae13f7bbaf85dc1252f1ce002869af4a40cfe59c49621a198845baea258805c",
+      "minimum_sha256": "d867f3780c2ea4eb61d18e221eefec44c4089b5bbf91644d485739c6e775065e",
+      "fixture_sha256": "96fd653d844fefd02c926d58584ef9bb2c598d8054170c159ecc7ed99ca00be2"
     },
     "crates/bombay/tests/compile/fail/entity_lifecycle_representation_is_private.stderr": {
       "canonical_sha256": "5bbcf40359567a7f76fd41dd62cab12ef55de853a905efd3c0035a3e8e63f2b6",

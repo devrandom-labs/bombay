@@ -249,6 +249,8 @@
                   fileset = pkgs.lib.fileset.unions [
                     ./architecture
                     ./crates
+                    ./examples
+                    ./tests
                   ];
                 };
               }

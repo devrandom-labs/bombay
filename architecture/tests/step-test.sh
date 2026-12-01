@@ -364,6 +364,7 @@ pub fn parenthesized() -> (Result<((u8, u8) /* group */), Err>) { todo!() }
 pub fn turbofish() -> Result::<(u8, u8), Err> { todo!() }
 pub fn qualified_turbofish() -> ::core::result::Result::<(u8, u8), Err> { todo!() }
 pub fn grouped_turbofish() -> (Result::<(u8, u8), Err>) { todo!() }
+pub fn non_execute_pair() -> Result<(impl core::future::Future<Output = ()>, impl core::future::Future<Output = u8>), Err> { Ok((async {}, async { 1 })) }
 RUST
 git add . && git commit --quiet --message 'Return public result tuples' --trailer "Skills: $bombay_skill"
 expect 1 "an Ok tuple fails in a public function" "^error\[signature-design\]: pub-result-tuple at $session:1 (plain)$"
@@ -372,6 +373,7 @@ expect 1 "extra parentheses leave the public tuple unchanged" "^error\[signature
 expect 1 "a turbofish leaves the public tuple unchanged" "^error\[signature-design\]: pub-result-tuple at $session:4 (turbofish)$"
 expect 1 "a qualified turbofish leaves the public tuple unchanged" "^error\[signature-design\]: pub-result-tuple at $session:5 (qualified_turbofish)$"
 expect 1 "parentheses around a turbofish leave the public tuple unchanged" "^error\[signature-design\]: pub-result-tuple at $session:6 (grouped_turbofish)$"
+expect 1 "non-execute impl Future tuple still fails" "^error\[signature-design\]: pub-result-tuple at $session:7 (non_execute_pair)$"
 
 cat > "$session" <<'RUST'
 pub fn ok_unit() -> Result<(), Err> { todo!() }
@@ -382,10 +384,11 @@ pub(crate) fn crate_tuple() -> Result<(u8, u8), Err> { todo!() }
 pub fn named() -> Result<Admitted, Err> { todo!() }
 pub fn error_tuple() -> Result<u8, (u8, u8)> { todo!() }
 pub fn turbofish_unit() -> Result::<(), Err> { todo!() }
+pub fn execute_axum() -> Result<(impl core::future::Future<Output = ()>, impl core::future::Future<Output = u8>), Err> { Ok((async {}, async { 1 })) }
 RUST
 git add . && git commit --quiet --message 'Keep named and local results' --trailer "Skills: $bombay_skill"
 expect_exact 0 "only plain pub functions with two or more Ok fields fail" \
-  'step: 8 changed Rust lines, 8 added production lines'
+  'step: 9 changed Rust lines, 9 added production lines'
 
 git checkout --quiet main
 mkdir -p "$(dirname "$session")" "$(dirname "$admission")"

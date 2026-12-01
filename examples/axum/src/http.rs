@@ -1,8 +1,8 @@
-use axum::{
+use bombay::http::{
     Json, Router,
     extract::State,
-    http::StatusCode,
     routing::{delete, post},
+    types::StatusCode,
 };
 use bombay::prelude::*;
 

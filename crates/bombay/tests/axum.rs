@@ -1,6 +1,5 @@
 #![cfg(feature = "axum")]
 
-use axum::routing::get;
 use behavior_actors::ShutdownRequested;
 use bombay::RetirementOutcome;
 use bombay::behavior::{
@@ -8,6 +7,7 @@ use bombay::behavior::{
     CreationSettlement, Creations, EventLayer, ItemSettlement, MessageProtocol, NoSends, SendLayer,
     SettledItem, Step, Stopped, User,
 };
+use bombay::http::{Router, bind_listener, routing::get};
 use bombay::{ActorCustody, ActorNotificationReceipts};
 use core::pin::pin;
 use std::io::{self, Read, Write};
@@ -15,7 +15,6 @@ use std::net::{TcpListener, TcpStream};
 use std::panic::resume_unwind;
 use std::ptr;
 use std::time::Duration;
-use tokio::net::TcpListener as TokioTcpListener;
 use tokio::runtime::Builder as TokioBuilder;
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn};
@@ -25,7 +24,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use axum::Router;
 use bombay::prelude::*;
 
 use bombay::{ApplicationScope, WorkOutcome};
@@ -648,7 +646,7 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
         assert!(native.is_err());
         assert!(notifications.is_err());
         let bound_address = listener.local_addr().expect("original bound listener");
-        let blocked = TokioTcpListener::bind(bound_address).await;
+        let blocked = bind_listener(bound_address).await;
         let blocked = blocked.expect_err("the returned listener still owns its socket");
         assert_eq!(blocked.kind(), io::ErrorKind::AddrInUse);
         let bombay::ApplicationStagingError::RoleDisposalPanicked {
@@ -728,13 +726,13 @@ fn failed_work_owned_retirement_preserves_completed_serving_result() {
         .build()
         .expect("the test owns its explicit application host");
     let returned = caller.block_on(async {
-        let listener = TokioTcpListener::bind("127.0.0.1:0")
+        let listener = bind_listener("127.0.0.1:0".parse().expect("a test socket address"))
             .await
             .expect("the test owns one genuine occupied listener");
         let address = listener
             .local_addr()
             .expect("the listener has its actual address");
-        let rejected = TokioTcpListener::bind(address).await;
+        let rejected = bind_listener(address).await;
         let Err(source) = rejected else {
             panic!("the second actual bind is rejected while the first listener lives");
         };

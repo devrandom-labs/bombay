@@ -1,6 +1,8 @@
 use bombay::ActorNotificationReceipts;
 use bombay::RetirementOutcome;
 use bombay::behavior::{BehaviorSettlements, ClassifySettlement, Protocol, SettlementStatus};
+#[cfg(feature = "axum")]
+use bombay::http::Router;
 use bombay::prelude::*;
 use bombay::{ActorSpace, ApplicationLifecycle};
 use core::time::Duration;
@@ -267,7 +269,7 @@ async fn http_ends_with_the_domain_session_without_a_shutdown_lane() {
                 customer_publication
                     .send(customer)
                     .expect("outside customer custody");
-                axum::Router::new()
+                Router::new()
             },
         )
         .await

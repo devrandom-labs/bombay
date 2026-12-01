@@ -1,0 +1,164 @@
+id: no-tokio-listener-outside-http
+language: Rust
+severity: error
+message: Access Tokio TCP listeners through Bombay's HTTP adapter.
+note: |-
+  Source: docs/adr/0001-layer-bombay-crates.md.
+  Fix: Use bombay::http (or crate::http) for listeners. Import other Tokio networking items by name.
+files:
+  - crates/**/*.rs
+  - examples/**/*.rs
+  - tests/**/*.rs
+ignores:
+  - crates/bombay/src/http/**/*.rs
+utils:
+  tokio-name:
+    regex: '^(r#)?tokio$'
+  tokio-root:
+    any:
+      - kind: identifier
+        matches: tokio-name
+      - kind: scoped_identifier
+        has:
+          field: name
+          matches: tokio-name
+        not:
+          has:
+            field: path
+            regex: '.'
+  net-name:
+    regex: '^(r#)?net$'
+  tokio-net:
+    kind: scoped_identifier
+    all:
+      - has:
+          field: path
+          matches: tokio-root
+      - has:
+          field: name
+          matches: net-name
+  listener-name:
+    regex: '^(r#)?TcpListener$'
+  listener-path:
+    any:
+      - kind: scoped_identifier
+      - kind: scoped_type_identifier
+    has:
+      field: name
+      matches: listener-name
+  listener-import:
+    any:
+      - regex: '^(self|(r#)?TcpListener)$'
+      - kind: use_as_clause
+        has:
+          field: path
+          regex: '^(self|(r#)?TcpListener)$'
+  listener-group:
+    kind: scoped_use_list
+    has:
+      field: list
+      has:
+        matches: listener-import
+        stopBy:
+          not:
+            kind: use_list
+rule:
+  # Match Tokio only at the root of an import.
+  not:
+    inside:
+      kind: scoped_use_list
+      has:
+        field: path
+        regex: '.'
+      stopBy: end
+  any:
+    - matches: listener-path
+      has:
+        field: path
+        matches: tokio-net
+    - matches: tokio-net
+      inside:
+        kind: 'use_declaration, use_list, use_as_clause'
+    - matches: listener-group
+      has:
+        field: path
+        matches: tokio-net
+    - kind: use_wildcard
+      has:
+        matches: tokio-net
+    - kind: scoped_use_list
+      has:
+        field: path
+        matches: tokio-root
+      all:
+        - has:
+            field: list
+            has:
+              any:
+                - matches: net-name
+                - kind: use_as_clause
+                  has:
+                    field: path
+                    matches: net-name
+                - matches: listener-path
+                  has:
+                    field: path
+                    matches: net-name
+                - matches: listener-group
+                  has:
+                    field: path
+                    matches: net-name
+                - kind: use_as_clause
+                  has:
+                    field: path
+                    matches: listener-path
+                    has:
+                      field: path
+                      matches: net-name
+                - kind: use_wildcard
+                  has:
+                    matches: net-name
+              stopBy:
+                not:
+                  kind: use_list
+    # In macro arguments imports and paths are sequences of tokens.
+    - kind: identifier
+      matches: net-name
+      inside:
+        kind: token_tree
+      follows:
+        regex: '^::$'
+        stopBy: &next-token
+          not:
+            any:
+              - kind: block_comment
+              - kind: line_comment
+        follows:
+          matches: tokio-name
+          stopBy: *next-token
+          not:
+            follows:
+              regex: '^::$'
+              stopBy: *next-token
+              follows:
+                any:
+                  - kind: identifier
+                  - kind: metavariable
+                  - regex: '^(crate|self|super|>)$'
+                stopBy: *next-token
+      precedes:
+        any:
+          - regex: '^(as|;|,)$'
+          - regex: '^::$'
+            precedes:
+              any:
+                - matches: listener-name
+                - regex: '^\*$'
+                - kind: token_tree
+                  regex: '^\{'
+                  has:
+                    any:
+                      - matches: listener-name
+                      - regex: '^self$'
+              stopBy: *next-token
+        stopBy: *next-token

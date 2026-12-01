@@ -46,6 +46,8 @@ mod application;
 mod capabilities;
 pub(crate) mod domain;
 pub mod entity;
+#[cfg(feature = "axum")]
+pub mod http;
 mod interface;
 mod launch;
 mod local;

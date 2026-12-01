@@ -10,5 +10,6 @@ files:
   - crates/bombay-engine/src/**/*.rs
   - crates/bombay/src/observe/**/*.rs
   - crates/bombay/src/domain/**/*.rs
+  - crates/bombay/src/http/**/*.rs
 rule:
   pattern: $X.map_err(|_| $$$)

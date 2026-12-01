@@ -1,0 +1,107 @@
+id: no-axum-outside-http
+language: Rust
+severity: error
+message: Access Axum through Bombay's HTTP adapter.
+note: |-
+  Source: docs/adr/0001-layer-bombay-crates.md.
+  Fix: Import from bombay::http (or crate::http inside Bombay).
+files:
+  - crates/**/*.rs
+  - examples/**/*.rs
+  - tests/**/*.rs
+ignores:
+  - crates/bombay/src/http/**/*.rs
+utils:
+  axum-name:
+    kind: identifier
+    regex: '^(r#)?axum$'
+  axum-root:
+    any:
+      - matches: axum-name
+      - kind: scoped_identifier
+        has:
+          field: name
+          matches: axum-name
+        not:
+          has:
+            field: path
+            regex: '.'
+  path-separator:
+    regex: '^::$'
+  path-segment:
+    any:
+      - kind: identifier
+      - kind: metavariable
+      - regex: '^(crate|self|super|>)$'
+rule:
+  all:
+    - any:
+        - any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+            - kind: scoped_use_list
+            - kind: use_as_clause
+          has:
+            field: path
+            matches: axum-root
+        - kind: use_declaration
+          has:
+            field: argument
+            matches: axum-root
+        - any:
+            - kind: use_list
+            - kind: use_wildcard
+          has:
+            matches: axum-root
+        - kind: extern_crate_declaration
+          has:
+            field: name
+            matches: axum-name
+        # Macro arguments contain tokens instead of parsed Rust paths.
+        - matches: axum-name
+          inside:
+            kind: token_tree
+          any:
+            - precedes:
+                matches: path-separator
+                stopBy: &next-token
+                  not:
+                    any:
+                      - kind: block_comment
+                      - kind: line_comment
+            - follows:
+                regex: '^(use|crate)$'
+                stopBy: *next-token
+            - follows:
+                matches: path-separator
+                stopBy: *next-token
+                follows:
+                  regex: '^use$'
+                  stopBy: *next-token
+          not:
+            any:
+              - follows:
+                  matches: path-separator
+                  stopBy: *next-token
+                  follows:
+                    matches: path-segment
+                    stopBy: *next-token
+              # An import group following a path separator inherits its prefix.
+              - inside:
+                  kind: token_tree
+                  regex: '^\{'
+                  follows:
+                    matches: path-separator
+                    stopBy: *next-token
+                    follows:
+                      matches: path-segment
+                      stopBy: *next-token
+                  stopBy: end
+    # A name inside a prefixed import group is relative to that prefix.
+    - not:
+        inside:
+          kind: scoped_use_list
+          has:
+            field: path
+            regex: '.'
+          stopBy: end

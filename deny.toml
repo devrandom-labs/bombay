@@ -41,13 +41,13 @@ confidence-threshold = 0.8
 ignore = true
 
 # Exact archive/lock custody also remains required: these ranges guard stable versions.
-# Wave 1 cards ADP-01 and ADP-02 additionally tighten wrappers so only bombay-axum
-# + bombay-rs wrap axum and only bombay-remote + bombay-rs wrap bombay-zenoh*.
+# Wave 1 card ADP-02 tightens wrappers so only bombay-remote and bombay-rs wrap bombay-zenoh*.
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
+  { name = "axum", wrappers = ["bombay-rs", "bombay-axum"], reason = "Isolate Axum HTTP adapter in Layer 3 bombay::http (ADR 0001)" },
   # Stable-version and immediate-parent guards; exact source custody is in the PRD.
   { name = "humantime", wrappers = ["uhlc", "zenoh-util"], reason = "Only the two audited timestamp owners" },
   { name = "humantime", version = "<2.4.0", reason = "Only the audited timestamp version" },

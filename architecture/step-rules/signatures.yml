@@ -237,10 +237,34 @@ utils:
     not: {has: {regex: '^,$'}}
   many-fields:
     kind: tuple_type
-    has:
-      nthChild:
-        position: 2
-        ofRule: {not: {kind: 'line_comment, block_comment'}}
+    all:
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {not: {kind: 'line_comment, block_comment'}}
+      - not: {matches: paired-execution-futures}
+  paired-execution-futures:
+    kind: tuple_type
+    all:
+      - inside:
+          kind: function_item
+          stopBy: {kind: function_item}
+          has: {field: name, regex: '^execute(_with|_axum)?$'}
+      - has:
+          nthChild:
+            position: 1
+            ofRule: {not: {kind: 'line_comment, block_comment'}}
+          kind: abstract_type
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {not: {kind: 'line_comment, block_comment'}}
+          kind: abstract_type
+      - not:
+          has:
+            nthChild:
+              position: 3
+              ofRule: {not: {kind: 'line_comment, block_comment'}}
   result-name:
     any:
       - {kind: 'type_identifier, identifier', regex: &result '^(r#)?Result$'}
