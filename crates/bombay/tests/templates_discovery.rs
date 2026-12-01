@@ -7,7 +7,7 @@ use bombay::discovery::{
     PresenceReply, PresenceReport, PresenceVersion, PubSub, PubSubMessage, Registry, RegistryError,
     RegistryMessage, RegistryResult, Resolution, Resolver, ResolverMessage, Topic, TopicMessage,
 };
-use bombay::prelude::{ActorExt as _, Application, MailAddr, TimerId};
+use bombay::prelude::{ActorExt as _, Application, Crash, MailAddr, TimerId};
 use bombay::{ActorRetirement, ApplicationScope, Completion, RetirementOutcome};
 use core::time::Duration;
 
@@ -136,10 +136,8 @@ async fn pub_sub_removes_a_closed_subscriber_without_disturbing_other_subscripti
             value,
         };
         admit(&live, &target, news(10)).await;
-        let before = reply(&mut live).await;
-        let departed = reply(&mut closed).await;
-        assert_eq!(before, 10);
-        assert_eq!(departed, 10);
+        let initial = [reply(&mut live).await, reply(&mut closed).await];
+        assert_eq!(initial, [10, 10]);
         closed.close_admission();
 
         admit(&live, &target, news(20)).await;
@@ -175,6 +173,7 @@ async fn pub_sub_removes_a_closed_subscriber_without_disturbing_other_subscripti
     let ((mut live, mut other, closed_route), (_, retirement)) = joined(run).await;
 
     let ActorRetirement::Retained {
+        custody,
         outcome:
             RetirementOutcome::Completed {
                 completion: Completion::Stopped,
@@ -186,6 +185,11 @@ async fn pub_sub_removes_a_closed_subscriber_without_disturbing_other_subscripti
     else {
         panic!("the closed subscriber must not prevent ordinary retirement");
     };
+    assert!(custody.user.is_empty());
+    assert!(custody.control.is_empty());
+    assert!(custody.capability_failures.is_empty());
+    assert_eq!(custody.descendants, []);
+    assert_eq!(custody.child_failures, []);
     let mut refused = settlements
         .into_iter()
         .flat_map(|action| action.sends.inner);
@@ -256,7 +260,7 @@ async fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
         )
         .await;
         let termination = application.termination().await;
-        assert!(termination.is_err());
+        assert_eq!(termination, Err(Crash::Failed));
         (recipient, stale)
     });
     let ((recipient, stale), (_, retirement)) = joined(run).await;

@@ -5,7 +5,7 @@ use bombay::operations::{
     ObservationVersion, Readiness, ReadinessEvidence, ReadinessMessage, ReadinessReport,
     ReadinessStatus,
 };
-use bombay::prelude::{ActorExt as _, Application, MailAddr};
+use bombay::prelude::{ActorExt as _, Application, Crash, MailAddr};
 use bombay::{ActorRetirement, RetirementOutcome};
 
 mod application_support;
@@ -59,10 +59,7 @@ async fn stale_configuration_returns_the_candidate_and_retains_the_committed_ver
         )
         .await;
         let termination = application.termination().await;
-        assert!(
-            termination.is_err(),
-            "a rejected transition stops this root"
-        );
+        assert_eq!(termination, Err(Crash::Failed));
     });
     let ((), (_, retirement)) = joined(run).await;
 

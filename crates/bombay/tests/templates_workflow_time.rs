@@ -175,7 +175,7 @@ async fn renewed_lease_expires_at_the_new_generation_and_fences_the_old_holder()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn workflow_cancellation_rejects_late_completion_and_leaves_dependents_blocked() {
+async fn workflow_cancellation_rejects_late_completion_and_prevents_further_activation() {
     type Outcome = WorkflowOutcome<&'static str>;
     let root = Workflow::<MailAddr, _, Route<Outcome>>::new(WorkflowDefinition {
         steps: vec!["reserve", "ship", "notify"],
@@ -288,10 +288,6 @@ struct Ledger {
 }
 
 #[bombay::actor(sends = { notices: Vec<EstablishedDelivery<Inbox<LedgerNotice>>> })]
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "the actor contract returns a typed success"
-)]
 impl Ledger {
     fn receive(&mut self, from: MailAddr, command: LedgerCommand) -> BehaviorActed<Self> {
         let notice = match command {

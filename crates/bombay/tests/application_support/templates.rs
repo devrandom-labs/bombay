@@ -9,6 +9,7 @@ use bombay::{
     ActorNotificationReceipts, ApplicationOutcome, ExternalActor, ExternalTarget, MailAddr,
     WorkOutcome,
 };
+use core::fmt::Display;
 use core::future::Future;
 use core::time::Duration;
 
@@ -22,9 +23,12 @@ pub(crate) async fn admit<Replies, Target>(
 ) where
     Replies: Send,
     Target: ExternalTarget,
+    Target::Error: Display,
 {
-    let admission = caller.send(target, message).await;
-    assert!(admission.is_ok(), "the live root must admit the command");
+    caller
+        .send(target, message)
+        .await
+        .unwrap_or_else(|error| panic!("the live root refused the command: {error}"));
 }
 
 pub(crate) async fn reply<Message: Send>(caller: &mut ExternalActor<Inbox<Message>>) -> Message {
@@ -41,6 +45,7 @@ pub(crate) async fn exchange<Replies, Target>(
 where
     Replies: Send,
     Target: ExternalTarget,
+    Target::Error: Display,
 {
     admit(caller, target, message).await;
     reply(caller).await

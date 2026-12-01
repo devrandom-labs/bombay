@@ -1,6 +1,8 @@
 use behavior_actors::TimerGeneration;
 use bombay::behavior::BehaviorBase as _;
-use bombay::prelude::{ActorExt as _, Application, MailAddr, TimerId};
+use bombay::prelude::{
+    ActorExt as _, Application, Crash, EstablishedRecipient, ExternalActor, MailAddr, TimerId,
+};
 use bombay::routing::{
     AcknowledgementError, AcknowledgementMessage, AcknowledgementOutcome, Acknowledgements,
     BreakerAttempt, BreakerMessage, BreakerOutcome, BreakerRejection, Buffer, BufferConfiguration,
@@ -149,15 +151,75 @@ async fn buffer_returns_overflow_and_releases_the_original_fifo_prefix() {
     assert_drained(&mut destination).await;
 }
 
+type Breaker = CircuitBreaker<MailAddr, Route<BreakerOutcome>>;
+
+async fn open_breaker(
+    caller: &mut ExternalActor<Inbox<BreakerOutcome>>,
+    target: &EstablishedRecipient<Breaker>,
+) {
+    let request = BreakerMessage::Admit {
+        reply_to: caller.recipient(),
+    };
+    let admitted = exchange(caller, target, request).await;
+    assert_eq!(
+        admitted,
+        BreakerOutcome::Admitted {
+            attempt: BreakerAttempt(0)
+        }
+    );
+    let opened = exchange(
+        caller,
+        target,
+        BreakerMessage::Failed {
+            attempt: BreakerAttempt(0),
+        },
+    )
+    .await;
+    assert_eq!(
+        opened,
+        BreakerOutcome::Opened {
+            attempt: BreakerAttempt(0),
+            generation: TimerGeneration(0)
+        }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn circuit_breaker_rejects_admission_before_its_reset_is_due() {
+    // The reset deadline is beyond the five-second application test window.
+    let root = Breaker::new(NonZeroU32::MIN, Duration::from_secs(60), TimerId(3))
+        .expect("positive reset delay")
+        .stop_on_shutdown();
+    let run = Application::new(root).run_with(|application| async move {
+        let target = application.root().established_recipient();
+        let mut caller = application
+            .external::<Inbox<BreakerOutcome>>()
+            .expect("breaker client");
+        open_breaker(&mut caller, &target).await;
+        let request = BreakerMessage::Admit {
+            reply_to: caller.recipient(),
+        };
+        let rejected = exchange(&mut caller, &target, request).await;
+        assert_eq!(
+            rejected,
+            BreakerOutcome::Rejected(BreakerRejection::Open {
+                generation: TimerGeneration(0)
+            })
+        );
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
+        caller
+    });
+    let (mut caller, terminal) = joined(run).await;
+    assert_completed(terminal, None);
+    assert_drained(&mut caller).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn circuit_breaker_admits_one_half_open_probe_and_rejects_a_second() {
-    let root = CircuitBreaker::<MailAddr, Route<BreakerOutcome>>::new(
-        NonZeroU32::MIN,
-        Duration::from_millis(10),
-        TimerId(3),
-    )
-    .expect("positive reset delay")
-    .stop_on_shutdown();
+    let root = Breaker::new(NonZeroU32::MIN, Duration::from_millis(1), TimerId(3))
+        .expect("positive reset delay")
+        .stop_on_shutdown();
     let run = Application::new(root).run_with(|application| async move {
         let target = application.root().established_recipient();
         let mut caller = application
@@ -167,28 +229,7 @@ async fn circuit_breaker_admits_one_half_open_probe_and_rejects_a_second() {
         let request = || BreakerMessage::Admit {
             reply_to: route.clone(),
         };
-        let admitted = exchange(&mut caller, &target, request()).await;
-        assert_eq!(
-            admitted,
-            BreakerOutcome::Admitted {
-                attempt: BreakerAttempt(0)
-            }
-        );
-        let opened = exchange(
-            &mut caller,
-            &target,
-            BreakerMessage::Failed {
-                attempt: BreakerAttempt(0),
-            },
-        )
-        .await;
-        assert_eq!(
-            opened,
-            BreakerOutcome::Opened {
-                attempt: BreakerAttempt(0),
-                generation: TimerGeneration(0)
-            }
-        );
+        open_breaker(&mut caller, &target).await;
 
         // There is no reset notification. Retry admission until the live timer opens the probe slot.
         loop {
@@ -199,7 +240,7 @@ async fn circuit_breaker_admits_one_half_open_probe_and_rejects_a_second() {
                 BreakerOutcome::Rejected(BreakerRejection::Open {
                     generation: TimerGeneration(0),
                 }) => {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
                 }
                 other => {
                     panic!("unexpected outcome while waiting for the reset timer: {other:?}")
@@ -299,7 +340,7 @@ async fn correlator_does_not_resolve_a_pending_customer_with_an_unmatched_reply(
         )
         .await;
         let termination = application.termination().await;
-        assert!(termination.is_err());
+        assert_eq!(termination, Err(Crash::Failed));
         caller
     });
     let (mut caller, (_, retirement)) = joined(run).await;
@@ -590,7 +631,7 @@ async fn round_robin_router_skips_a_removed_destination() {
         let target = application.root().established_recipient();
         let mut first = application.external::<Inbox<&str>>().expect("first route");
         let mut second = application.external::<Inbox<&str>>().expect("second route");
-        for route in [first.recipient(), second.recipient(), first.recipient()] {
+        for route in [first.recipient(), second.recipient()] {
             admit(&first, &target, RouterMessage::Add(route)).await;
         }
         for message in ["one", "two", "three"] {
