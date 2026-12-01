@@ -18,13 +18,18 @@ use crate::ports::identity::{
 use std::error::Error;
 use std::fmt;
 
-/// The local endpoint's role in the transcript.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IdentityRole {
-    /// Protect requests and verify replies or denials.
-    Caller,
-    /// Verify requests and protect replies or denials.
-    Host,
+/// The endpoint selected by the conformance suite.
+///
+/// The caller protects requests and verifies replies or denials. The host
+/// verifies requests and protects replies or denials.
+pub type IdentityRole = role::IdentityRole;
+
+mod role {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum IdentityRole {
+        Caller,
+        Host,
+    }
 }
 
 /// Independent downstream implementations for one endpoint.
