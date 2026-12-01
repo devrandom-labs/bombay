@@ -2,7 +2,7 @@ use super::{
     ClientProtocol, ClientSession, IdentityClient, IdentityClientConfig, IdentityReplyRefusal,
     IdentityRequestRefusal, OutgoingOperation,
 };
-use crate::MailAddr;
+use crate::actors::ActorExt;
 use crate::address::ApplicationAddresses;
 use crate::interface::ExternalActor;
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
@@ -12,16 +12,18 @@ use crate::ports::identity::{
     AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
     EvidenceClaims, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
-    IdentityAssurance, IdentityNameError, IdentityPort, InvalidEvidence, IssuerAuthority,
-    Operation, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
-    RequestBinding, RequestScope, ScopedActorId, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerifiedEvidence,
+    IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError, InvalidEvidence,
+    IssuerAuthority, Operation, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose,
+    ProtectionInput, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    VerifiedEvidence,
 };
 use crate::remote::client::tests::routes::configuration;
 use crate::remote::client::{Client, ClientLimits, OutboundRequest};
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, NodeIdentity};
 use crate::remote::{Attempt, Exports, json};
-use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
+use crate::{ApplicationScope, MailAddr, WorkOutcome};
+use behavior::{Actions, BehaviorActed, EstablishedRecipient, MessageProtocol, Never, User};
 use communication::TrySendError;
 use futures_util::FutureExt;
 use futures_util::future::Either;
@@ -37,6 +39,14 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::timeout;
 use zenoh::Session;
 use zenoh::sample::Locality;
+
+#[path = "../application_clients/network.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    dead_code,
+    reason = "reuse the established TLS fixture's listener configuration in this test owner"
+)]
+mod network;
 
 const KEY: &str = "bombay/test/identity-client";
 const MESSAGE: &[u8] = br#"{"value":7}"#;
@@ -172,22 +182,39 @@ impl Fixture {
         }
     }
 
+    fn deployment(&self) -> IdentityDeployment {
+        IdentityDeployment {
+            mode: DeploymentMode::ExplicitTest,
+            deployment: self.deployment.clone(),
+            host: name("local-node"),
+            replay_sessions: bounded(4),
+        }
+    }
+
     fn node(&self, runtime: &str) -> NodeIdentity {
-        NodeIdentity::new(
-            IdentityDeployment {
-                mode: DeploymentMode::ExplicitTest,
-                deployment: self.deployment.clone(),
-                host: name("local-node"),
-                replay_sessions: bounded(4),
-            },
-            name(runtime),
-        )
+        NodeIdentity::new(self.deployment(), name(runtime))
     }
 
     fn client(
         &self,
         allocations: &ApplicationAddresses,
         node: &NodeIdentity,
+        decoded: Option<oneshot::Sender<()>>,
+    ) -> BoundClient {
+        let source = ExternalActor::establish(
+            allocations,
+            MailboxCapacity::new(2).expect("two mailbox slots are valid"),
+        )
+        .expect("the fixture source allocates");
+        let mut client = self.cold_client(source, node.runtime().clone(), decoded);
+        client.inputs.session = Some(ClientSession::register(node, &self.caller));
+        client
+    }
+
+    fn cold_client(
+        &self,
+        source: ExternalActor<Requests>,
+        runtime: RuntimeSessionId,
         decoded: Option<oneshot::Sender<()>>,
     ) -> BoundClient {
         let config = IdentityClientConfig {
@@ -214,12 +241,8 @@ impl Fixture {
             tenant: self.scope.tenant.clone(),
             protocol: self.scope.protocol.clone(),
         };
-        let mut client = Client::with_identity(
-            ExternalActor::establish(
-                allocations,
-                MailboxCapacity::new(2).expect("two mailbox slots are valid"),
-            )
-            .expect("the fixture source allocates"),
+        Client::with_identity(
+            source,
             config,
             Codec {
                 grant_issuer: self.leaf.clone(),
@@ -235,7 +258,7 @@ impl Fixture {
                     expected: RequestBinding {
                         caller: CallerSession {
                             principal: self.caller.clone(),
-                            runtime: node.runtime().clone(),
+                            runtime,
                         },
                         deployment: self.deployment.clone(),
                         scope: self.scope.clone(),
@@ -248,9 +271,7 @@ impl Fixture {
                 Policy(Rc::clone(&self.authority)),
             )
             .expect("the explicit test deployment accepts the fixture provider"),
-        );
-        client.inputs.session = Some(ClientSession::register(node, &self.caller));
-        client
+        )
     }
 }
 
@@ -685,4 +706,84 @@ async fn identity_reply_capacity_retry_checks_revoked_intermediate_grant() {
     })
     .await
     .expect("the actual native retry releases its capacity wait");
+}
+
+struct ReturnActor;
+
+#[crate::actor]
+impl ReturnActor {
+    fn receive(&mut self, _reply: u64) -> BehaviorActed<Self> {
+        Ok(Actions::cont())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
+    timeout(Duration::from_secs(10), async {
+        for expected in [Err(IdentityStartupError::Runtime), Ok(())] {
+            let fixture = Fixture::new();
+            let scope = ApplicationScope::new();
+            let other = ApplicationScope::new();
+            let local = scope.external::<Requests>().expect("local source");
+            let foreign = other.external::<Requests>().expect("foreign source");
+            assert_eq!(local.address(), foreign.address());
+            let source = if expected.is_ok() { local } else { foreign };
+            let sibling = scope.external::<Requests>().expect("second local source");
+
+            let node = scope
+                .with_root(ReturnActor.stop_on_shutdown())
+                .open_identity_node(
+                    network::configuration("tls/localhost:0", &network::EndpointRole::Receiver),
+                    fixture.deployment(),
+                )
+                .await
+                .expect("the identity Node opens");
+            let runtime = name::<RuntimeSessionId>(&node.runtime_id());
+            let first = fixture.cold_client(source, runtime.clone(), None);
+            let second = fixture.cold_client(sibling, runtime.clone(), None);
+            let mut node = node.exports((first, second), async |application| {
+                let target = application.root().established_recipient();
+                Ok::<_, Infallible>((target.clone(), target))
+            });
+            let work = Cell::new(0);
+            let outcome = node
+                .run_with(async |_| work.set(work.get() + 1))
+                .await
+                .expect("the Node retains joined startup and Work");
+            assert_eq!(node.identity_startup(), Some(&expected));
+            let ((first, second), _, close, ..) = node.into_parts().expect("joined Node");
+            close.expect("the native session closes");
+            match expected {
+                Ok(()) => {
+                    assert_eq!(work.get(), 1);
+                    assert!(matches!(
+                        outcome.into_parts().0,
+                        WorkOutcome::Completed { .. }
+                    ));
+                    for client in [&first, &second] {
+                        assert!(matches!(&client.startup, Some(Ok(()))));
+                        assert!(matches!(&client.listener_creation, Some(Ok(()))));
+                    }
+                    let first = first.inputs.session.expect("first route is registered");
+                    let second = second.inputs.session.expect("second route is registered");
+                    assert_eq!(first.caller.runtime, runtime);
+                    assert_eq!(first.caller, second.caller);
+                    assert!(Arc::ptr_eq(&first.sequence, &second.sequence));
+                }
+                Err(_) => {
+                    assert_eq!(work.get(), 0);
+                    assert!(matches!(
+                        outcome.into_parts().0,
+                        WorkOutcome::NotInvoked { .. }
+                    ));
+                    for client in [&first, &second] {
+                        assert!(client.startup.is_none());
+                        assert!(client.listener_creation.is_none());
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("both startup results join");
 }
