@@ -9,11 +9,11 @@ use crate::ports::identity::{
     AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
     EvidenceClaims, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant, Identity,
-    IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid, Operation,
-    OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
-    ProtocolName, ReplayRefusal, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    TenantId, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
-    VerifiedEvidence,
+    IdentityAssurance, IdentityPort, IdentityVerificationFailure, InvalidEvidence, IssuerAuthority,
+    NodeAid, Operation, OperationName, OperationPermission, PrincipalAid, ProofEvidence,
+    ProofPurpose, ProtectionInput, ProtocolName, ReplayRefusal, RequestBinding, RequestScope,
+    RuntimeSessionId, ScopedActorId, TenantId, VerificationContext, VerificationEpoch,
+    VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use crate::remote::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
@@ -1011,7 +1011,9 @@ async fn typed_attempts() {
             ));
             assert!(matches!(
                 &entries[8].2,
-                Some(Err(VerificationFailure::Stale(None)))
+                Some(Err(IdentityVerificationFailure::Provider(
+                    VerificationFailure::Stale(None)
+                )))
             ));
             assert!(entries[8].4.is_none());
             assert!(entries[8].9.1.is_none());

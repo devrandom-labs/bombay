@@ -151,3 +151,124 @@ fn reserved_denial_member_requires_the_fixed_complete_frame() {
         assert!(matches!(result, Ok(ReplyFrame::MalformedDenial)));
     }
 }
+
+#[cfg(feature = "conformance")]
+mod issuance {
+    use super::{
+        Arc, DeploymentMode, EvidenceClaims, Future, Identity, IdentityAssurance, IdentityPort,
+        ProtectionInput, VerificationFailure, VerificationInput,
+    };
+    use crate::ports::identity::{
+        EvidenceIssuance, IdentityVerificationFailure, InvalidEvidence, ProofBinding, ProofPurpose,
+        VerificationContext,
+    };
+    use crate::testing::conformance::identity::{
+        FakeIdentityFixture, GrantScenario, IdentityFixture, IdentityRole,
+    };
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    enum Assurance {
+        Configured,
+        Changed,
+        Panicked,
+    }
+
+    struct Provider<'a, Actual> {
+        actual: Actual,
+        assurance: &'a Cell<Assurance>,
+    }
+
+    impl<Actual: IdentityPort> IdentityPort for Provider<'_, Actual> {
+        type Error = Actual::Error;
+
+        fn assurance(&self) -> IdentityAssurance {
+            match self.assurance.get() {
+                Assurance::Configured => self.actual.assurance(),
+                Assurance::Changed => IdentityAssurance::Cryptographic,
+                Assurance::Panicked => panic!("the fixture issuance panicked"),
+            }
+        }
+
+        fn verify<'a>(
+            &'a self,
+            input: VerificationInput<'a>,
+        ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + 'a
+        {
+            self.actual.verify(input)
+        }
+
+        fn protect<'a>(
+            &'a self,
+            input: ProtectionInput<'a>,
+        ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a {
+            self.actual.protect(input)
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_provider_claims_survive_issuance_refusal_and_unwind() {
+        let fixture = FakeIdentityFixture::default();
+        let transcript = fixture.transcript(GrantScenario::Permitted).unwrap();
+        let caller = fixture.open(IdentityRole::Caller).unwrap();
+        let host = fixture.open(IdentityRole::Host).unwrap();
+        let assurance = Cell::new(Assurance::Configured);
+        let identity = Identity::new(
+            DeploymentMode::ExplicitTest,
+            transcript.binding.deployment.clone(),
+            Provider {
+                actual: host.provider,
+                assurance: &assurance,
+            },
+            host.policy,
+        )
+        .unwrap();
+        let proof = caller
+            .provider
+            .protect(ProtectionInput {
+                protected: &transcript.request,
+                binding: ProofBinding {
+                    purpose: ProofPurpose::Request,
+                    request: &transcript.binding,
+                },
+            })
+            .await
+            .unwrap();
+        let context = VerificationContext::InboundRequest {
+            deployment: &transcript.binding.deployment,
+        };
+        for outcome in [Assurance::Changed, Assurance::Panicked] {
+            assurance.set(Assurance::Configured);
+            let acquired = identity
+                .verification(VerificationInput {
+                    protected: &transcript.request,
+                    proof: &proof,
+                    context,
+                })
+                .await
+                .unwrap();
+            let original = Arc::as_ptr(&acquired);
+            assurance.set(outcome);
+            let result = identity.record_verification(Ok(acquired), context);
+            let Err(IdentityVerificationFailure::Unissued { claims, issuance }) = result else {
+                panic!("the verified claim remains outside receipt authority");
+            };
+            assert_eq!(Arc::as_ptr(&claims), original);
+            match (outcome, issuance) {
+                (
+                    Assurance::Changed,
+                    EvidenceIssuance::Refused(VerificationFailure::Invalid(
+                        InvalidEvidence::Assurance,
+                    )),
+                ) => {}
+                (Assurance::Panicked, EvidenceIssuance::Panicked(cause)) => {
+                    assert_eq!(
+                        cause.downcast_ref::<&'static str>(),
+                        Some(&"the fixture issuance panicked")
+                    );
+                }
+                _ => panic!("the exact issuance result is retained"),
+            }
+        }
+    }
+}

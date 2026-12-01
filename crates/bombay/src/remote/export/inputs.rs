@@ -25,7 +25,7 @@ pub(crate) enum Selection<Native, Input, Refusal> {
 }
 
 pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
-    type Claims;
+    type Verification;
     type Receipt;
     type Input;
     type Native;
@@ -56,8 +56,9 @@ pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
         &'a self,
         protected: &'a [u8],
         proof: &'a [u8],
-    ) -> impl Future<Output = Result<Self::Claims, Self::VerificationError>> + 'a;
-    fn issue(&self, claims: Self::Claims) -> Result<Self::Receipt, Self::VerificationError>;
+    ) -> impl Future<Output = Self::Verification> + 'a;
+    fn issue(&self, observed: Self::Verification)
+    -> Result<Self::Receipt, Self::VerificationError>;
     fn decode(&self, protected: &[u8]) -> Result<Self::Input, Self::DecodingError>;
     fn select(
         &self,
@@ -152,7 +153,7 @@ where
     CurrentRequest: Fn(&Receipt, &str, MailAddr) -> Result<RequestGuard, RequestError>,
     CurrentReply: Fn(&Receipt, &str, MailAddr) -> Result<ReplyGuard, ReplyError>,
 {
-    type Claims = Receipt;
+    type Verification = Result<Receipt, VerificationError>;
     type Receipt = Receipt;
     type Input = Input;
     type Native = Native;
@@ -197,8 +198,8 @@ where
         (self.4)(protected, proof)
     }
 
-    fn issue(&self, claims: Receipt) -> Result<Receipt, VerificationError> {
-        Ok(claims)
+    fn issue(&self, observed: Self::Verification) -> Result<Receipt, VerificationError> {
+        observed
     }
 
     fn decode(&self, protected: &[u8]) -> Result<Input, DecodingError> {

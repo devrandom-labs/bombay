@@ -35,11 +35,15 @@ pub use crate::domain::auth::{
     VerificationInput, VerificationKey, VerifiedEvidence,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::error::Error;
+use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
+#[cfg(feature = "remote")]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 /// An exact operation name and the local permission it requires.
@@ -47,6 +51,49 @@ pub type Operation = crate::domain::auth::Operation;
 
 /// The native permission required by a selected operation.
 pub type OperationPermission = crate::domain::auth::OperationPermission;
+
+/// What prevented native verification from yielding a receipt.
+#[must_use]
+pub enum IdentityVerificationFailure<Cause> {
+    /// The verifier returned its original typed failure.
+    Provider(VerificationFailure<Cause>),
+    /// The verifier returned these claims before receipt issuance was refused.
+    Unissued {
+        /// The exact verified claims remain available for local custody.
+        claims: Arc<EvidenceClaims>,
+        /// The receipt issuance outcome, independent of provider disposal.
+        issuance: EvidenceIssuance<Cause>,
+    },
+}
+
+/// Why the receiving Identity could not issue an authorizable receipt.
+pub enum EvidenceIssuance<Cause> {
+    /// The receiving Identity refused the claims' context or assurance.
+    Refused(VerificationFailure<Cause>),
+    /// Receipt issuance unwound with this exact cause.
+    Panicked(Box<dyn Any + Send>),
+}
+
+impl<Cause: fmt::Debug> fmt::Debug for IdentityVerificationFailure<Cause> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Provider(cause) => formatter.debug_tuple("Provider").field(cause).finish(),
+            Self::Unissued { issuance, .. } => formatter
+                .debug_struct("Unissued")
+                .field("issuance", issuance)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl<Cause: fmt::Debug> fmt::Debug for EvidenceIssuance<Cause> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(cause) => formatter.debug_tuple("Refused").field(cause).finish(),
+            Self::Panicked(_) => formatter.debug_struct("Panicked").finish_non_exhaustive(),
+        }
+    }
+}
 
 /// Independently selected assurance policy for a deployment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,7 +260,8 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         input: VerificationInput<'_>,
     ) -> Result<VerifiedEvidence, VerificationFailure<Provider::Error>> {
         let claims = self.verification(input).await?;
-        self.issue(claims, input.context)
+        self.check_claims(&claims, input.context)?;
+        Ok(self.issuer.issue(claims))
     }
 
     pub(crate) fn verification<'a>(
@@ -224,11 +272,27 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.provider.verify(input)
     }
 
-    pub(crate) fn issue(
+    #[cfg(feature = "remote")]
+    pub(crate) fn record_verification(
         &self,
-        claims: Arc<EvidenceClaims>,
+        observed: Result<Arc<EvidenceClaims>, VerificationFailure<Provider::Error>>,
         context: VerificationContext<'_>,
-    ) -> Result<VerifiedEvidence, VerificationFailure<Provider::Error>> {
+    ) -> Result<VerifiedEvidence, IdentityVerificationFailure<Provider::Error>> {
+        let claims = observed.map_err(IdentityVerificationFailure::Provider)?;
+        let issuance = match catch_unwind(AssertUnwindSafe(|| self.check_claims(&claims, context)))
+        {
+            Ok(Ok(())) => return Ok(self.issuer.issue(claims)),
+            Ok(Err(cause)) => EvidenceIssuance::Refused(cause),
+            Err(cause) => EvidenceIssuance::Panicked(cause),
+        };
+        Err(IdentityVerificationFailure::Unissued { claims, issuance })
+    }
+
+    fn check_claims(
+        &self,
+        claims: &EvidenceClaims,
+        context: VerificationContext<'_>,
+    ) -> Result<(), VerificationFailure<Provider::Error>> {
         if !self.has_assurance() {
             return Err(VerificationFailure::Invalid(InvalidEvidence::Assurance));
         }
@@ -249,7 +313,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         match (&claims.proof, purpose) {
             (ProofEvidence::Request(_), ProofPurpose::Request)
             | (ProofEvidence::Reply, ProofPurpose::Reply)
-            | (ProofEvidence::Denial, ProofPurpose::Denial) => Ok(self.issuer.issue(claims)),
+            | (ProofEvidence::Denial, ProofPurpose::Denial) => Ok(()),
             _ => Err(VerificationFailure::Invalid(InvalidEvidence::Purpose)),
         }
     }

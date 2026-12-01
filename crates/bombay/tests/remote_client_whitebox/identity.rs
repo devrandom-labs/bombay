@@ -402,7 +402,7 @@ type Row = OutboundRequest<
     u64,
     Infallible,
     Infallible,
-    VerificationFailure<Infallible>,
+    IdentityVerificationFailure<Infallible>,
     Infallible,
     IdentityRequestRefusal<Infallible>,
     IdentityReplyRefusal<Infallible>,
@@ -581,9 +581,9 @@ async fn identity_denial_requires_exact_frame_proof_and_binding() {
         let (_, _, _, unsigned_verification, _, unsigned_permission, _) = unsigned.into_parts();
         assert!(matches!(
             unsigned_verification,
-            Some(Err(VerificationFailure::Invalid(InvalidEvidence::Proof(
-                None
-            ))))
+            Some(Err(IdentityVerificationFailure::Provider(
+                VerificationFailure::Invalid(InvalidEvidence::Proof(None))
+            )))
         ));
         assert!(unsigned_permission.is_none());
 
@@ -592,7 +592,12 @@ async fn identity_denial_requires_exact_frame_proof_and_binding() {
             mismatched.into_parts();
         assert!(matches!(
             mismatched_verification,
-            Some(Err(VerificationFailure::Invalid(InvalidEvidence::Binding)))
+            Some(Err(IdentityVerificationFailure::Unissued {
+                issuance: crate::ports::identity::EvidenceIssuance::Refused(
+                    VerificationFailure::Invalid(InvalidEvidence::Binding)
+                ),
+                ..
+            }))
         ));
         assert!(mismatched_permission.is_none());
 

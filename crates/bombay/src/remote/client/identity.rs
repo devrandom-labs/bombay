@@ -6,10 +6,10 @@ use crate::domain::auth::RequestSequence;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, CallerSession, DeploymentId,
-    EvidenceClaims, HostedActor, Identity, IdentityPort, IdentityStartupError, Operation,
-    PrincipalAid, ProofBinding, ProofPurpose, ProtectionInput, ProtocolName, RequestBinding,
-    RequestScope, ScopedActorId, SequenceExhausted, TenantId, VerificationContext,
-    VerificationFailure, VerificationInput, VerifiedEvidence,
+    EvidenceClaims, HostedActor, Identity, IdentityPort, IdentityStartupError,
+    IdentityVerificationFailure, Operation, PrincipalAid, ProofBinding, ProofPurpose,
+    ProtectionInput, ProtocolName, RequestBinding, RequestScope, ScopedActorId, SequenceExhausted,
+    TenantId, VerificationContext, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use behavior::{EstablishedRecipient, Protocol, User};
 use futures_util::future::Shared;
@@ -153,7 +153,7 @@ pub type IdentityClient<Requests, Provider, Policy, Codec> = Client<
     <Codec as ClientProtocol<Requests>>::Message,
     <Codec as ClientProtocol<Requests>>::EncodeError,
     <Provider as IdentityPort>::Error,
-    VerificationFailure<<Provider as IdentityPort>::Error>,
+    IdentityVerificationFailure<<Provider as IdentityPort>::Error>,
     <Codec as ClientProtocol<Requests>>::DecodeError,
     IdentityRequestRefusal<<Policy as AuthorizationPolicy>::Error>,
     IdentityReplyRefusal<<Policy as AuthorizationPolicy>::Error>,
@@ -231,12 +231,12 @@ where
     Policy: AuthorizationPolicy,
     Codec: ClientProtocol<Requests>,
 {
-    type Claims = Arc<EvidenceClaims>;
+    type Verification = Result<Arc<EvidenceClaims>, VerificationFailure<Provider::Error>>;
     type Receipt = VerifiedEvidence;
     type Message = Codec::Message;
     type EncodeError = Codec::EncodeError;
     type ProtectError = Provider::Error;
-    type VerifyError = VerificationFailure<Provider::Error>;
+    type VerifyError = IdentityVerificationFailure<Provider::Error>;
     type DecodeError = Codec::DecodeError;
     type RequestError = IdentityRequestRefusal<Policy::Error>;
     type ReplyError = IdentityReplyRefusal<Policy::Error>;
@@ -389,7 +389,7 @@ where
         proof: &'wire [u8],
         denial: Option<AuthorizationDenial>,
         origin: &ClientOrigin<'wire, Requests>,
-    ) -> impl Future<Output = Result<Self::Claims, Self::VerifyError>> + 'wire {
+    ) -> impl Future<Output = Self::Verification> + 'wire {
         self.identity.verification(VerificationInput {
             protected,
             proof,
@@ -399,12 +399,12 @@ where
 
     fn issue(
         &self,
-        claims: Self::Claims,
+        observed: Self::Verification,
         denial: Option<AuthorizationDenial>,
         origin: &ClientOrigin<'_, Requests>,
     ) -> Result<VerifiedEvidence, Self::VerifyError> {
         self.identity
-            .issue(claims, reply_context(origin.binding, denial))
+            .record_verification(observed, reply_context(origin.binding, denial))
     }
 
     fn reply_permission(
