@@ -7,9 +7,20 @@ on:
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
   push:
     branches:
       - main
+    paths:
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
   schedule:
     # Weekly, so newly-published advisories flag the locked dependency tree
     # even when nothing changes. (Fixed time; Mondays 05:37 UTC.)
@@ -22,6 +33,7 @@ concurrency:
 jobs:
   deny:
     name: Deny check
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
