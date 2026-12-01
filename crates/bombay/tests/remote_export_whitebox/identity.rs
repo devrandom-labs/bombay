@@ -19,6 +19,7 @@ use crate::remote::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
 };
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity};
+use crate::{ApplicationHandle, MailboxCapacity};
 use behavior::EstablishedRecipient;
 use core::ops::Deref;
 use core::pin::pin;
@@ -29,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -104,6 +105,7 @@ impl ExportProtocol for Codec<'_> {
 enum GrantRoute {
     Primary,
     Alternate,
+    Retry,
 }
 
 impl GrantRoute {
@@ -111,6 +113,7 @@ impl GrantRoute {
         let name = match self {
             Self::Primary => "primary-intermediate",
             Self::Alternate => "alternate-intermediate",
+            Self::Retry => "retry-intermediate",
         };
         PrincipalAid::try_from(Box::<str>::from(name)).unwrap()
     }
@@ -119,6 +122,7 @@ impl GrantRoute {
         match self {
             Self::Primary => REQUEST_PROOF,
             Self::Alternate => ALTERNATE_PROOF,
+            Self::Retry => b"recorded retry delegation",
         }
     }
 }
@@ -360,6 +364,10 @@ fn policy(request: &RequestBinding, scopes: BTreeSet<RequestScope>) -> Authority
                 IssuerAuthority::Active { revision: 1 },
             ),
             (
+                GrantRoute::Retry.issuer(),
+                IssuerAuthority::Active { revision: 1 },
+            ),
+            (
                 request.scope.actor.controller.clone(),
                 IssuerAuthority::Active { revision: 1 },
             ),
@@ -389,6 +397,74 @@ async fn deliver(session: &Session, record: &Record) -> Vec<Reply> {
     responses
 }
 
+async fn deliver_while_full(
+    session: &Session,
+    record: &Record,
+    application: &ApplicationHandle<Counter, super::Event>,
+    constructed: &Cell<usize>,
+    authority: &Mutex<AuthoritySnapshot>,
+) -> Vec<Reply> {
+    // The test runs on the caller and parks its sole worker, keeping the
+    // actual actor mailbox full until we release the worker.
+    let (release, released) = mpsc::sync_channel(1);
+    let (announce, parked) = oneshot::channel();
+    let worker = tokio::spawn(async move {
+        let announced = announce.send(());
+        let released = released.recv_timeout(Duration::from_secs(10));
+        (announced, released)
+    });
+    parked.await.expect("the sole actor worker is parked");
+    let mut ordinary = application
+        .client::<CounterValue>()
+        .unwrap_or_else(|_| panic!("an independent actor client allocates"));
+    let filler = ordinary.try_send(CounterMessage::Increment);
+    assert!(filler.is_ok());
+    let full = ordinary.try_send(CounterMessage::Increment);
+    assert!(matches!(
+        full,
+        Err(TrySendError::Full(CounterMessage::Increment))
+    ));
+
+    let before = constructed.get();
+    let mut request = pin!(deliver(session, record));
+    tokio::select! {
+        () = async {
+            while constructed.get() == before {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+        _ = request.as_mut() => panic!("the full actor cannot receive before capacity opens"),
+    }
+    {
+        // The mailbox stays full throughout this change. A loan held by the
+        // producer across its wait would refuse this actual lock acquisition.
+        let mut current = authority
+            .try_lock()
+            .expect("capacity wait releases authority");
+        current
+            .issuers
+            .insert(GrantRoute::Retry.issuer(), IssuerAuthority::Revoked);
+    }
+    release.send(()).expect("the actor worker resumes");
+    let replies = request.await;
+    let (announced, released) = worker.await.expect("the actor worker returns");
+    announced.expect("the parked worker announced itself");
+    released.expect("the test released the parked worker");
+
+    let sent = ordinary
+        .send(CounterMessage::Read(ordinary.recipient()))
+        .await;
+    assert!(sent.is_ok());
+    let observed = ordinary
+        .receive()
+        .await
+        .expect("the actor returns its value");
+    // Two earlier exported increments and one filler. The retried Export's
+    // increment was refused before a further native mailbox entry.
+    assert_eq!(observed.message, 3);
+    replies
+}
+
 fn assert_reply(responses: Vec<Reply>, protected: &[u8], proof: &[u8]) {
     let [response]: [Reply; 1] = responses
         .try_into()
@@ -400,7 +476,7 @@ fn assert_reply(responses: Vec<Reply>, protected: &[u8], proof: &[u8]) {
     assert_eq!(sample.attachment().unwrap().to_bytes().as_ref(), proof);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn retained_typed_attempts_distinguish_duplicates_conflicts_and_revocation() {
     timeout(Duration::from_secs(45), typed_attempts())
         .await
@@ -417,7 +493,7 @@ async fn retained_typed_attempts_distinguish_duplicates_conflicts_and_revocation
 )]
 async fn typed_attempts() {
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
-    let maximum = NonZeroUsize::new(9).unwrap();
+    let maximum = NonZeroUsize::new(10).unwrap();
     network.max_retained_queries = maximum;
     let session = zenoh::open(network.to_configuration().unwrap())
         .await
@@ -426,6 +502,7 @@ async fn typed_attempts() {
     let session = &session;
     let runtime = &runtime;
     let outcome = Application::new(Counter::new().stop_on_shutdown())
+        .mailbox_capacity(MailboxCapacity::new(1).unwrap())
         .run_with(|application| async move {
             let template = request(runtime, application.root().address());
             let scopes = [Action::Increment, Action::Read]
@@ -473,6 +550,13 @@ async fn typed_attempts() {
                     Action::Increment,
                     0,
                     GrantRoute::Alternate,
+                ),
+                (
+                    13,
+                    Action::Increment,
+                    Action::Increment,
+                    0,
+                    GrantRoute::Retry,
                 ),
             ]
             .map(|(sequence, claimed, selected, marker, route)| {
@@ -618,6 +702,15 @@ async fn typed_attempts() {
                     revoke_after_loan.set(Some(GrantRoute::Alternate.issuer()));
                     let refused_duplicate = deliver(session, &records[6]).await;
                     assert!(refused_duplicate.is_empty());
+                    let refused_retry = deliver_while_full(
+                        session,
+                        &records[7],
+                        &application,
+                        constructed,
+                        &authority,
+                    )
+                    .await;
+                    assert_reply(refused_retry, FORBIDDEN, DENIAL_PROOF);
                     {
                         let mut authority = authority.try_lock().expect("authorization ended");
                         authority
@@ -668,16 +761,29 @@ async fn typed_attempts() {
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
             assert!(entries[6].7.is_empty());
-            assert!(entries[7].0.is_none());
-            assert!(entries[7].4.is_none());
+            assert!(entries[7].0.is_some());
+            assert!(matches!(
+                &entries[7].4,
+                Some(Either::Left((
+                    _,
+                    _,
+                    Attempt::Returned(Err(TrySendError::Full(CounterMessage::Increment)))
+                )))
+            ));
             assert!(matches!(
                 &entries[7].8.0,
                 Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
             ));
-            assert!(matches!(&entries[7].7[..], [Ok(())]));
-            assert!(matches!(&entries[8].6, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
-            assert!(entries[8].7.is_empty());
-            assert!(matches!(&entries[8].8.1, Some(AuthorizationRefusal::Stale)));
+            assert!(entries[8].0.is_none());
+            assert!(entries[8].4.is_none());
+            assert!(matches!(
+                &entries[8].8.0,
+                Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
+            ));
+            assert!(matches!(&entries[8].7[..], [Ok(())]));
+            assert!(matches!(&entries[9].6, Some(Ok(proof)) if proof.as_ref() == DENIAL_PROOF));
+            assert!(entries[9].7.is_empty());
+            assert!(matches!(&entries[9].8.1, Some(AuthorizationRefusal::Stale)));
             let signatures = signed.borrow();
             let purposes = signatures
                 .iter()
@@ -689,12 +795,13 @@ async fn typed_attempts() {
                     (9, ProofPurpose::Reply),
                     (10, ProofPurpose::Reply),
                     (11, ProofPurpose::Reply),
+                    (13, ProofPurpose::Denial),
                     (9, ProofPurpose::Denial),
                     (12, ProofPurpose::Denial)
                 ]
             );
-            assert_eq!(decoded.get(), 5);
-            assert_eq!(constructed.get(), 3);
+            assert_eq!(decoded.get(), 6);
+            assert_eq!(constructed.get(), 4);
             let shutdown = application.shutdown();
             assert!(shutdown.is_ok());
         })
