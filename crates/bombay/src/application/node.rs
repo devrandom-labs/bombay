@@ -722,6 +722,7 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
     /// Returns the same Node if either its binding result or close result is absent.
     #[expect(
         clippy::type_complexity,
+        clippy::result_large_err,
         reason = "consuming extraction preserves each original binding, close and panic value without an aggregate wrapper"
     )]
     pub fn into_parts(
