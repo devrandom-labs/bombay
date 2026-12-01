@@ -33,6 +33,44 @@ fn retired_subjects_keep_recycled_slots_within_the_pool_cap() {
     assert_eq!(entries.pool.len(), SLOT_POOL_CAP);
 }
 
+struct ObservingOutcome {
+    space: Weak<ObservationSpace<u8, Self>>,
+    observations: Arc<AtomicUsize>,
+}
+
+impl Drop for ObservingOutcome {
+    fn drop(&mut self) {
+        if let Some(space) = self.space.upgrade() {
+            // Fail immediately if reuse would deadlock on the lookup below.
+            let can_read = space.inner.entries.try_read().is_some();
+            assert!(can_read, "the namespace is write-locked during disposal");
+            drop(
+                space
+                    .observe(&1)
+                    .expect("the other subject remains observable"),
+            );
+            self.observations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn pooled_outcome_destructor_can_observe_another_subject() {
+    let space = Arc::new(ObservationSpace::new());
+    let _retained = space.subject(1).expect("the other subject is retained");
+    let mut original = space.subject(2).expect("the original key is vacant");
+    let observations = Arc::new(AtomicUsize::new(0));
+    original.complete(ObservingOutcome {
+        space: Arc::downgrade(&space),
+        observations: Arc::clone(&observations),
+    });
+    drop(original);
+    assert_eq!(observations.load(Ordering::Relaxed), 0);
+
+    let _replacement = space.subject(2).expect("the retired slot is reusable");
+    assert_eq!(observations.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn small_retained_key_table_stays_inline_and_promotes_with_headroom() {
     let mut retained_keys = SmallMap::<usize, u64>::default();
