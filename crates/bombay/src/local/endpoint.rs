@@ -10,7 +10,8 @@ use crate::termination::Termination;
 #[cfg(feature = "remote")]
 use behavior::InterpretInstalledActor;
 use behavior::{
-    Behavior, EstablishedRecipient, Ingress, InjectEvent, InterpretEstablished, Protocol, User,
+    Behavior, EndpointAddress, EstablishedRecipient, Ingress, InjectEvent, InterpretEstablished,
+    Protocol, User,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use bombay_address::AddressSpace;
@@ -27,6 +28,25 @@ use std::sync::Weak;
 /// The exact live actor references indexed by a protocol's address.
 #[doc(hidden)]
 pub type ActorSpace<P> = AddressSpace<<P as Protocol>::Addr, ActorRef<P>>;
+
+impl EndpointAddress for MailAddr {
+    type Established<P>
+        = ActorRef<P>
+    where
+        P: Protocol<Addr = Self>;
+
+    type Installed<B>
+        = InstalledActor<B>
+    where
+        B: Behavior<Protocol: Protocol<Addr = Self>>;
+
+    fn recipient<B>(installed: &Self::Installed<B>) -> Self::Established<B::Protocol>
+    where
+        B: Behavior<Protocol: Protocol<Addr = Self>>,
+    {
+        installed.recipient()
+    }
+}
 
 impl<P> fmt::Debug for ActorRef<P>
 where

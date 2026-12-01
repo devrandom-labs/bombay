@@ -47,6 +47,7 @@ mod retirement;
 mod terminal;
 #[path = "../../../../crates/bombay/src/termination.rs"]
 mod termination;
+#[cfg(test)]
 #[path = "../../../../crates/bombay/src/testing.rs"]
 pub mod testing;
 #[path = "../../../../crates/bombay/src/topology.rs"]

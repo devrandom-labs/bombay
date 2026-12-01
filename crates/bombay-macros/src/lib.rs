@@ -36,6 +36,7 @@ fn bombay_crate() -> syn::Result<TokenStream2> {
     }
     match crate_name("bombay-rs") {
         Ok(found) => Ok(crate_path(found)),
+        // The Layer 2b check in tests/layers/runtime uses `extern crate self as bombay` without bombay-rs.
         Err(_) if package.as_deref() == Ok("bombay-runtime") => Ok(quote!(::bombay)),
         Err(_) => Err(Error::new(
             Span::call_site(),

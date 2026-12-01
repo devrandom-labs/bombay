@@ -456,6 +456,7 @@ mod tests {
     use crate::entity::{
         AdmissionFailure, DrainFailure, DrainStage, EntityMetrics, EntityRetirement,
     };
+    use crate::interface::ExternalActor;
     use crate::local::endpoint::ActorSpace;
 
     #[derive(Default)]
@@ -812,13 +813,13 @@ mod tests {
         }
     }
 
-    #[cfg(all(test, not(bombay_layer_check)))]
     #[tokio::test]
     async fn fresh_native_endpoints_distinguish_equal_addresses_and_mailbox_kinds() {
-        let scope = crate::application::ApplicationScope::new();
-        let standard = scope
-            .external::<DeliveryLedger>()
-            .expect("real standard endpoint");
+        let standard = ExternalActor::<DeliveryLedger>::establish(
+            &ApplicationAddresses::new(),
+            MailboxCapacity::default(),
+        )
+        .expect("real standard endpoint");
         let mut previous = None;
         for (values, expected) in [(vec![131, 137], [131, 137]), (vec![149, 151], [149, 151])] {
             let allocation = values.as_ptr();

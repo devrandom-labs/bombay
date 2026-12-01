@@ -583,7 +583,7 @@ mod tests {
             .expect("its original File remains live until disposal");
         assert_eq!(
             length,
-            u64::try_from(include_bytes!("../../../Cargo.toml").len())
+            u64::try_from(include_bytes!("../../Cargo.toml").len())
                 .expect("the manifest length fits")
         );
     }

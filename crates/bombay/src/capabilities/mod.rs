@@ -2,7 +2,6 @@ pub use creation::{EstablishNativeChild, NativeChild, PendingChild};
 pub(crate) mod children;
 mod creation;
 mod delivery;
-#[path = "../local/effects/interpreters.rs"]
 pub(crate) mod interpreters;
 pub(crate) mod observation;
 mod reports;
@@ -117,11 +116,11 @@ where
         }
     }
 
-    /// Dispose separately owned services before their native construction owner.
     pub(crate) const fn address(&self) -> MailAddr {
         self.address
     }
 
+    /// Dispose separately owned services before their native construction owner.
     fn dispose(self, failures: &mut Vec<Box<dyn Any + Send>>) {
         let ApplicationCapabilities {
             services,
