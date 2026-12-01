@@ -23,18 +23,20 @@ work=$(cd -- "$work" && pwd)
 tree=$work/architecture
 data="$work/graph data"
 mkdir -p "$tree" "$work/bin" "$work/temp" "$work/no tools" "$data"
-cp -R "$architecture/graph" "$architecture/project.env" "$architecture/backlog.jq" "$tree/"
+cp -R "$architecture/graph" "$architecture/project.env" "$architecture/backlog.jq" "$architecture/read-retry.sh" "$tree/"
 chmod -R u+w "$tree/"
 build=$tree/graph/build.sh q=$tree/graph/q.sh
 
 cat > "$tree/board.sh" <<'STUB'
 set -euo pipefail
-gh api graphql --paginate -F query=@"$(dirname "$0")/board.graphql" -f login=original -F number=0
+gh api graphql --paginate -F query=@"$(dirname "$0")/board.graphql" \
+  -f login="${HARNESS_PROJECT_OWNER:-devrandom-labs}" -F number="${HARNESS_PROJECT_NUMBER:-6}"
 STUB
 printf "#!%s\n" "$BASH" > "$work/bin/gh"
 cat >> "$work/bin/gh" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >> "$CALLS"
+repository=${HARNESS_REPO:-devrandom-labs/bombay}
 case "$*" in
   "api graphql --paginate -F query=@$TREE/board.graphql -f login=${HARNESS_PROJECT_OWNER:-devrandom-labs} -F number=${HARNESS_PROJECT_NUMBER:-6}")
     [ "${GH_TOKEN:-}" = "$TOKEN" ] || exit 98
@@ -48,10 +50,45 @@ case "$*" in
     fi
     cat "$BOARD"
     [ "${BOARD_FAIL:-0}" = 0 ] || exit 7 ;;
-  "pr list -R ${HARNESS_REPO:-devrandom-labs/bombay} --state merged --limit ${GRAPH_PULLS:-400} --json number,title,mergedAt,mergeCommit,headRefName,files")
+  "api graphql -F query=@$TREE/graph/pulls.graphql -f owner=${repository%/*} -f repo=${repository#*/} -F size="*)
     [ "${GH_TOKEN:-}" = "$TOKEN" ] || exit 98
     [ "${PR_FAIL:-0}" = 0 ] || exit 7
-    cat "$PULLS" ;;
+    size=${10#size=}
+    batch=${PR_BATCH:-$size}
+    if [ "$batch" -gt "$size" ]; then batch=$size; fi
+    start=0
+    if [ "$#" -eq 12 ]; then
+      [ "${11}" = -f ] || exit 98
+      case "${12}" in
+        cursor=next) start=${PR_SECOND_START:-2} ;;
+        cursor=later) start=3 ;;
+        *) exit 98 ;;
+      esac
+      if [ "${PR_RETRY:-0}" = exhausted ]; then echo 'HTTP 502' >&2; exit 7; fi
+      if [ "${PR_RETRY:-0}" = 1 ] && [ "${12}" = 'cursor=next' ]; then
+        case "$(grep -c 'cursor=next$' "$CALLS")" in
+          1) echo 'HTTP 502' >&2; exit 7 ;;
+          2) printf '{"data":'; exit 0 ;;
+        esac
+      fi
+    fi
+    jq -c --argjson start "$start" --argjson size "$batch" --arg malformed "${PR_MALFORMED:-}" '
+      ($start + $size) as $end
+      | {data:{repository:{pullRequests:{
+          pageInfo: {hasNextPage: (length > $end), endCursor: (["next", "later", "later", "done"][$start])},
+          nodes: [.[$start:$end][] | .files = {nodes: .files}
+            | if $start == 1 and .number == 102 then .title = "Repeated pull request" else . end]
+        }}}}
+      | if $malformed == "errors" then .errors = [{message: "service error"}]
+        else .data.repository.pullRequests |= (
+          if $malformed == "nodes" then .nodes = {}
+          elif $malformed == "files" then del(.nodes[0].files)
+          elif $malformed == "oversized" and $start == 2 then .nodes += [.nodes[0]]
+          elif $malformed == "empty-next" and $start == 0 then .nodes = [] | .pageInfo.hasNextPage = true
+          elif $malformed == "repeated-cursor" and $start == 2 then .pageInfo.endCursor = "next"
+          else . end)
+        end
+    ' "$PULLS" ;;
   *) exit 98 ;;
 esac
 STUB
@@ -92,11 +129,11 @@ mv "$work/assigned" "$BOARD"
 cat > "$PULLS" <<'INPUT'
 [
   {"number":101,"title":"Top change","mergedAt":"2026-11-20T10:00:00Z","headRefName":"feat/3-top",
-   "mergeCommit":{"oid":"111111111111aa"},"files":[{"path":"shared/with space.rs"},{"path":"shared/also.rs"},{"path":"other/file.rs"}]},
+   "mergeCommit":{"oid":"111111111111aa"},"files":[{"path":"shared/with space.rs","additions":4,"deletions":3,"changeType":"MODIFIED"},{"path":"shared/also.rs"},{"path":"other/file.rs"}]},
   {"number":102,"title":"Middle change","mergedAt":"2026-11-20T11:00:00Z","headRefName":"feat/4-middle",
    "mergeCommit":{"oid":"222222222222bb"},"files":[{"path":"shared/with space.rs"}]},
   {"number":103,"title":"Earlier change","mergedAt":"2026-11-19T10:00:00Z","headRefName":"feat/5-bottom",
-   "files":[{"path":"shared/with space.rs"},{"path":"shared/also.rs"}]},
+   "mergeCommit":null,"files":[{"path":"shared/with space.rs"},{"path":"shared/also.rs"}]},
   {"number":104,"title":"Change for missing card","mergedAt":"2026-11-20T12:00:00Z","headRefName":"fix/99-spelling","mergeCommit":{"oid":"69bcddc133553f78d45f1d4f745376c6737a70ea"},
    "files":[{"path":"shared/with space.rs"}]},
   {"number":100,"title":"Another change for card 3","mergedAt":"2026-11-18T10:00:00Z","headRefName":"feat/3-other",
@@ -114,14 +151,36 @@ printf '%s\n' $'oracle-edit\t111111111111 Top\t13\tremoved=12 added=1' \
   $'oracle-edit\t444444444444 Other\t5\tremoved=1 added=4' |
   jq -Rr --arg project graph-fixture --arg source quality-facts --arg commit head -f "$tree/graph/facts.jq" > "$data/quality-facts.nq"
 
-bash "$build" "$data" 2> "$work/first-error" |
-  diff -u <(printf 'pulls: read 5 (limit 400)\ngraph: 174 quads from the board, 57 from the pull requests, store %s/store\n' "$data") -
+if ! bash "$build" "$data" 2> "$work/first-error" |
+    diff -u <(printf 'pulls: read 5 (limit 400)\ngraph: 174 quads from the board, 57 from the pull requests, store %s/store\n' "$data") -; then
+  cat "$work/first-error" >&2
+  exit 1
+fi
 [ ! -s "$work/first-error" ]
-diff -u "$PULLS" "$data/pulls.json"
+diff -u <(jq -S . "$PULLS") <(jq -S . "$data/pulls.json")
 diff -u - "$CALLS" <<EXPECTED
 api graphql --paginate -F query=@$tree/board.graphql -f login=fixture -F number=9
-pr list -R fixture/graph-fixture --state merged --limit 400 --json number,title,mergedAt,mergeCommit,headRefName,files
+api graphql -F query=@$tree/graph/pulls.graphql -f owner=fixture -f repo=graph-fixture -F size=25
 EXPECTED
+
+cat > "$work/retry-env" <<'STUB'
+sleep() { printf '%s\n' "$@" >> "$RETRY_SLEEPS"; }
+STUB
+export RETRY_SLEEPS="$work/retry-sleeps"
+retry_data="$work/retry graph"
+env BASH_ENV="$work/retry-env" PR_BATCH=2 PR_RETRY=1 GRAPH_PULLS=4 bash "$build" "$retry_data" \
+  > "$work/retry-out" 2> "$work/retry-error" || { cat "$work/retry-error" >&2; exit 1; }
+grep -Fxq 'pulls: read 4 (limit 4)' "$work/retry-out"
+diff -u <(jq -S '.[0:4]' "$PULLS") <(jq -S . "$retry_data/pulls.json")
+diff -u <(printf '1\n2\n') "$RETRY_SLEEPS"
+diff -u <(printf '%s\n' '-F size=4' '-F size=2 -f cursor=next' '-F size=2 -f cursor=next' '-F size=2 -f cursor=next') \
+  <(tail -n 4 "$CALLS" | sed 's/.* -F size=/-F size=/')
+
+PR_BATCH=2 PR_SECOND_START=1 GRAPH_PULLS=4 bash "$build" "$work/overlap graph" > "$work/overlap-out"
+grep -Fxq 'pulls: read 4 (limit 4)' "$work/overlap-out"
+diff -u <(jq -S '.[0:4]' "$PULLS") <(jq -S . "$work/overlap graph/pulls.json")
+diff -u <(printf '%s\n' '-F size=4' '-F size=2 -f cursor=next' '-F size=1 -f cursor=later') \
+  <(tail -n 3 "$CALLS" | sed 's/.* -F size=/-F size=/')
 
 bash "$q" "$data" loops | diff -u <(printf '?card\n#1\n#2\n') -
 bash "$q" "$data" releases 5 | diff -u <(printf '?card\t?workstream\t?title\n#3\tServer\tChain top\n#4\tStudio\tChain middle\n') -
@@ -239,9 +298,28 @@ echo '{"items":[]}' > "$work/empty-board"
 expect_error 1 'graph: the board could not be read' env BOARD="$work/empty-board" bash "$build" "$data"
 echo '{"items":{"not-an-array":{"content":{"number":16}}}}' > "$work/invalid-board"
 expect_error 1 'graph: the board could not be read' env BOARD="$work/invalid-board" bash "$build" "$data"
-expect_error 7 '' env PR_FAIL=1 bash "$build" "$data"
+cp "$data/pulls.json" "$work/old-pulls.json"
+expect_error 7 '' env BASH_ENV="$work/retry-env" PR_FAIL=1 bash "$build" "$data"
+cmp "$data/pulls.json" "$work/old-pulls.json"
 bash "$q" "$data" loops > "$work/old-query"
 cp "$data/board.nq" "$work/old-board.nq"
+cp "$data/changes.nq" "$work/old-changes.nq"
+for malformed in nodes files errors oversized empty-next repeated-cursor; do
+  : > "$RETRY_SLEEPS"
+  expect_error 5 '' env BASH_ENV="$work/retry-env" PR_MALFORMED="$malformed" PR_BATCH=2 GRAPH_PULLS=4 bash "$build" "$data"
+  grep -Fq 'graph: invalid pull request page' "$work/err"
+  diff -u <(printf '1\n2\n') "$RETRY_SLEEPS"
+  cmp "$data/pulls.json" "$work/old-pulls.json"
+  no_staging
+done
+: > "$RETRY_SLEEPS"
+expect_error 7 'HTTP 502' env BASH_ENV="$work/retry-env" PR_BATCH=2 PR_RETRY=exhausted bash "$build" "$data"
+diff -u <(printf '1\n2\n') "$RETRY_SLEEPS"
+bash "$q" "$data" loops | diff -u "$work/old-query" -
+cmp "$data/pulls.json" "$work/old-pulls.json"
+cmp "$data/board.nq" "$work/old-board.nq"
+cmp "$data/changes.nq" "$work/old-changes.nq"
+no_staging
 printf '{"items":[{"content":{"number":16,"title":"New board"}}]}\n' > "$work/new-board"
 printf '<bad nq\n' > "$data/design-facts.nq"
 expect_error 1 '' env BOARD="$work/new-board" bash "$build" "$data"
@@ -511,6 +589,6 @@ printf '[]\n' > "$PULLS"
   diff -u <(printf 'pulls: read 0 (limit 400)\ngraph: 4 quads from the board, 0 from the pull requests, store %s/store\n' "$data") -
 bash "$q" "$data" loops | diff -u <(printf '?card\n') -
 bash "$q" "$data" touched '' 2026-11-20T10:00:00Z | diff -u <(printf '?change\t?mergedAt\t?title\t?files\n') -
-diff -u "$PULLS" "$data/pulls.json"
+diff -u <(jq -S . "$PULLS") <(jq -S . "$data/pulls.json")
 [ -z "$(ls -A "$TMPDIR")" ]
 echo 'graph-test: builds, all named queries, rebuild and errors pass'

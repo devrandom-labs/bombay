@@ -15,11 +15,18 @@ cat > "$work/bin/gh" <<'STUB'
 [ "$#" = 9 ] && [ "$1 $2 $3 $4" = 'api graphql --paginate -F' ] \
   && [ "$6 $7 $8 $9" = '-f login=labcast -F number=2' ] || exit 98
 case "$5" in query=@*) [ -r "${5#query=@}" ] || exit 98 ;; *) exit 98 ;; esac
+printf 'call\n' >> "$BOARD_CALLS"
+if [ "${BOARD_TRUNCATE:-0}" = 1 ] && [ "$(wc -l < "$BOARD_CALLS")" -eq 1 ]; then
+  printf '{"data":'
+  exit 0
+fi
 cat "$BOARD_PAGES"
 exit "$BOARD_CODE"
 STUB
-chmod +x "$work/bin/gh"
+printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "$BOARD_SLEEPS"\n' > "$work/bin/sleep"
+chmod +x "$work/bin/"{gh,sleep}
 export PATH="$work/bin:$PATH" BOARD_PAGES="$fixtures/pages.json" BOARD_CODE=0
+export BOARD_CALLS="$work/calls" BOARD_SLEEPS="$work/sleeps"
 export HARNESS_PROJECT_OWNER=labcast HARNESS_PROJECT_NUMBER=2
 
 bash "$board" > "$work/out" 2> "$work/error" || fail 'two pages: reader failed'
@@ -31,9 +38,19 @@ cmp "$work/actual" "$work/expected" || fail 'two pages: document differs'
 jq -S . "$work/out" > "$work/actual"
 cmp "$work/actual" "$work/expected" || fail 'bare name: document differs'
 
+: > "$BOARD_CALLS"
+BOARD_TRUNCATE=1 bash "$board" > "$work/out" 2> "$work/error" || fail 'truncated page was not retried'
+[ "$(wc -l < "$BOARD_CALLS")" -eq 2 ] || fail 'truncated page: expected one retry'
+jq -S . "$work/out" > "$work/actual"
+cmp "$work/actual" "$work/expected" || fail 'truncated page: document differs after retry'
+
 # A failed gh may still have printed a complete response.
+: > "$BOARD_CALLS"
+: > "$BOARD_SLEEPS"
 if BOARD_CODE=1 bash "$board" > "$work/out" 2> "$work/error"; then fail 'gh failure: reader succeeded'; fi
 [ ! -s "$work/out" ] || fail 'gh failure: reader printed a document'
+[ "$(wc -l < "$BOARD_CALLS")" -eq 3 ] || fail 'gh failure: expected three attempts'
+diff -u <(printf '1\n2\n') "$BOARD_SLEEPS" || fail 'gh failure: unexpected retry backoff'
 
 # Errors on the last page must reject even a complete item count.
 jq -s '.[1].errors = [{message:"unavailable field"}] | .[]' "$fixtures/pages.json" > "$work/errors.json"
@@ -55,4 +72,4 @@ jq -s '.[1].data.organization.projectV2.items.totalCount = 4 | .[]' "$fixtures/p
 if BOARD_PAGES="$work/changed.json" bash "$board" > "$work/out" 2> "$work/error"; then fail 'page total: reader succeeded'; fi
 [ ! -s "$work/out" ] || fail 'page total: reader printed a document'
 
-echo 'board-test: two pages, bare name and five failure cases pass'
+echo 'board-test: pagination, truncated-page retry, retry limit and invalid responses pass'

@@ -16,11 +16,14 @@ if ! command -v oxigraph > /dev/null; then
   exit 3
 fi
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+architecture=${here%/*}
 # shellcheck source=architecture/project.env
-source "$here/../project.env"
+source "$architecture/project.env"
+# shellcheck source=architecture/read-retry.sh
+source "$architecture/read-retry.sh"
 project=${HARNESS_REPO##*/}
 limit=${GRAPH_PULLS:-400}
-if ! [[ $limit =~ ^[1-9][0-9]*$ ]]; then
+if ! [[ $limit =~ ^[1-9][0-9]*$ ]] || ! [ "$limit" -gt 0 ] 2>/dev/null; then
   echo 'graph: GRAPH_PULLS must be a positive integer' >&2
   exit 2
 fi
@@ -117,35 +120,60 @@ fi
 work=$(mktemp -d "$data/.build.XXXXXX")
 printf '%s\n' "$$" > "$work/pid"
 
-read_board() (
-  # board.sh fixes these two arguments. Supply the configured project to its
-  # GraphQL call and keep its pagination and validation.
-  export HARNESS_PROJECT_OWNER HARNESS_PROJECT_NUMBER
-  # shellcheck disable=SC2329
-  gh() {
-    local arg
-    local args=()
-    for arg; do
-      case "$arg" in
-        login=*) arg="login=$HARNESS_PROJECT_OWNER" ;;
-        number=*) arg="number=$HARNESS_PROJECT_NUMBER" ;;
-      esac
-      args+=("$arg")
-    done
-    command gh "${args[@]}"
-  }
-  export -f gh
-  bash "$(dirname -- "$here")/board.sh"
-)
-if ! read_board > "$work/board.json" ||
-    ! jq -e '.items | arrays | length > 0' "$work/board.json" > /dev/null; then
+if ! board=$(bash "$architecture/board.sh") ||
+    ! jq -e '.items | arrays | length > 0' <<< "$board" > /dev/null; then
   echo 'graph: the board could not be read' >&2
   exit 1
 fi
+printf '%s\n' "$board" > "$work/board.json"
 board_read=$(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
-gh pr list -R "$HARNESS_REPO" --state merged --limit "$limit" \
-  --json number,title,mergedAt,mergeCommit,headRefName,files > "$work/pulls.json"
-pulls=$(jq -er 'arrays | length' "$work/pulls.json")
+
+read_pull_page() {
+  local size=$1 cursor=$2 response
+  local args=(-F query=@"$here/pulls.graphql" -f owner="${HARNESS_REPO%/*}" -f repo="${HARNESS_REPO#*/}" -F size="$size")
+  if [ -n "$cursor" ]; then args+=(-f cursor="$cursor"); fi
+  response=$(gh api graphql "${args[@]}") || return
+  jq -ces --arg sent "$cursor" --argjson size "$size" '
+    def valid_pull:
+      (.number | type == "number" and . > 0 and . <= 2147483647 and floor == .)
+      and (.title | type == "string") and (.mergedAt | type == "string") and (.headRefName | type == "string")
+      and has("mergeCommit") and (.mergeCommit | . == null or (.oid | type == "string"))
+      and has("files") and (.files | . == null or
+        ((.nodes | type == "array") and all(.nodes[]; .path | type == "string")));
+    if length != 1 then error("graph: expected one pull request page") else .[0] end
+    | .data.repository.pullRequests as $page
+    | if has("errors") or ($page.nodes | type) != "array" or ($page.nodes | length) > $size
+         or any($page.nodes[]; valid_pull | not)
+         or ($page.pageInfo.hasNextPage | type) != "boolean"
+         or ($page.pageInfo.hasNextPage and
+           (($page.pageInfo.endCursor | type) != "string" or $page.pageInfo.endCursor == ""
+            or $page.pageInfo.endCursor == $sent or $page.nodes == []))
+      then error("graph: invalid pull request page")
+      else $page | .nodes |= map(.files |= .nodes) end
+  ' <<< "$response"
+}
+
+# Each pull request can include 100 file nodes. Keep each request small, and
+# keep the old store until every requested page has passed validation.
+remaining=$limit cursor=
+seen=()
+: > "$work/pull-rows.json"
+while :; do
+  size=$(( remaining < 25 ? remaining : 25 ))
+  page=$(read_retry read_pull_page "$size" "$cursor") || exit $?
+  rows=$(jq -r '.nodes[] | "\(.number)\t\(tojson)"' <<< "$page")
+  # Keep the first record when GitHub returns a pull request on more than one page.
+  while IFS=$'\t' read -r number pull && [ -n "$number" ]; do
+    if [ -n "${seen[$number]:-}" ]; then continue; fi
+    seen[number]=1
+    printf '%s\n' "$pull"
+    remaining=$((remaining - 1))
+  done <<< "$rows" >> "$work/pull-rows.json"
+  cursor=$(jq -r 'if .pageInfo.hasNextPage then .pageInfo.endCursor else "" end' <<< "$page")
+  if [ "$remaining" -eq 0 ] || [ -z "$cursor" ]; then break; fi
+done
+jq -s '.' "$work/pull-rows.json" > "$work/pulls.json"
+pulls=$((limit - remaining))
 jq -r --arg project "$project" -f "$here/board.jq" "$work/board.json" > "$work/board.nq"
 jq -r -L "$here" --arg project "$project" -f "$here/changes.jq" "$work/pulls.json" > "$work/changes.nq"
 
