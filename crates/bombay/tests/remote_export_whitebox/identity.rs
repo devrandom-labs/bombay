@@ -1332,7 +1332,8 @@ async fn assert_no_publication(
 ) {
     let exchange = async {
         for record in records {
-            assert!(deliver(session, record).await.is_empty());
+            let replies = deliver(session, record).await;
+            assert!(replies.is_empty());
         }
     };
     tokio::select! {
