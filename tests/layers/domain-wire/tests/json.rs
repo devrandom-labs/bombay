@@ -76,6 +76,10 @@ fn decoded_token_limit_includes_keys_strings_and_numbers() {
             br#"{"v":"a\u0062c"}"#.as_slice(),
         ),
         (br#"{"v":12}"#.as_slice(), br#"{"v":123}"#.as_slice()),
+        (r#"{"é":0}"#.as_bytes(), r#"{"éa":0}"#.as_bytes()),
+        (br#"{"\u00e9":0}"#, br#"{"\u00e9a":0}"#),
+        (r#"{"v":"é"}"#.as_bytes(), r#"{"v":"éa"}"#.as_bytes()),
+        (br#"{"v":"\u00e9"}"#, br#"{"v":"\u00e9a"}"#),
     ] {
         check(exact, b"", &limits).expect("a two-byte token fits");
         let refusal = check(longer, b"", &limits);
