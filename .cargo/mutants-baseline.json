@@ -455,8 +455,8 @@
     "crates/bombay/src/terminal.rs::ChildOrigin<Owner, Position>::into_declared_child",
     "crates/bombay/src/terminal.rs::ChildOrigin<Owner, Role>::address",
     "crates/bombay/src/terminal.rs::RootOrigin<Owner>::address",
-    "crates/bombay/src/testing.rs::<impl InfallibleResultExt for Result<T, Infallible>>::infallible",
-    "crates/bombay/src/testing.rs::<impl InfallibleResultExt for Result<T, Never>>::infallible",
+    "crates/bombay/src/testing/mod.rs::<impl InfallibleResultExt for Result<T, Infallible>>::infallible",
+    "crates/bombay/src/testing/mod.rs::<impl InfallibleResultExt for Result<T, Never>>::infallible",
     "crates/bombay/src/worker_preparation.rs::<impl WorkerPreparationSource<Role, Worker, Plan> for Never>::prepare_first",
     "crates/bombay/src/worker_preparation.rs::<impl WorkerPreparationSource<Role, Worker, Plan> for Never>::prepare_next",
     "crates/bombay/src/worker_preparation.rs::settle_worker_preparation"

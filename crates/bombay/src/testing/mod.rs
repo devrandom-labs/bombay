@@ -4,6 +4,8 @@ use core::convert::Infallible;
 
 use behavior::Never;
 
+pub mod conformance;
+
 /// Extract the value from a result whose error is statically uninhabited.
 ///
 /// This is intentionally absent from [`crate::prelude`]. Import it in a test

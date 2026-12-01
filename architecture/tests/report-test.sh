@@ -98,7 +98,8 @@ cat > "$work/prs.json" << 'JSON'
   {"number": 8, "body": "Review rounds: 1", "files": [
     {"path": "crates/bombay/src/entity/clock.rs"}, {"path": "crates/bombay/src/interface/time.rs"},
     {"path": "examples/local-counter/architecture.md"}]},
-  {"number": 9, "body": "No record.", "files": [{"path": "crates/bombay/src/domain/wire/events.rs"}]},
+  {"number": 9, "body": "No record.", "files": [
+    {"path": "crates/bombay/src/domain/wire/events.rs"}, {"path": ".cargo/domain-mutants-baseline.json"}]},
   {"number": 10, "body": "No record.", "files": [
     {"path": "crates/bombay/src/launch.rs"}, {"path": "crates/bombay/src/ports.rs"},
     {"path": "crates/bombay/src/application/mod.rs"}, {"path": "examples/local-counter/Cargo.toml"}]},
@@ -117,7 +118,7 @@ printf '%s\n' 'feat: one' '' 'Reuse: std' '' 'fix: two' '' 'Step-size: one move'
   'Reuse: none fills the gap' > "$work/commits"
 printf '%s\0\n%s\0\0%s\0\n%s\0\0%s\0\n%s\0' \
   $'feat: one\n\nReuse: std\n' crates/bombay/src/local.rs \
-  $'fix: domain\n\nLanes: domain-only change\n' crates/bombay/src/domain/wire/events.rs \
+  $'fix: domain baseline\n\nLanes: domain-only change\n' .cargo/domain-mutants-baseline.json \
   $'fix: two\n\nStep-size: one move\nRules: with its code\nReuse: none fills the gap\n' crates/bombay-engine/src/lib.rs \
   > "$work/commits.paths"
 # Changed lines cover each lane, tests, a binary file and non-Rust paths.
@@ -334,9 +335,13 @@ grep -qxF -- "-v-6d +%Y-%m-%d" "$work/date.calls" || fail "$name: the BSD form w
 name="the Domain lane counts its own pull request and its own code only"
 run domain REPORT_HISTORY="$work/none"; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
 expect "pull requests merged" 1
+expect "files for each pull request (median)" 2
 expect "review rounds for each step (mean)" "n/a (0 of 1 recorded)"
 grep -q 'run history .* n/a' "$work/out" || fail "$name: a missing history is not shown as n/a"
 [ "$(ranked)" = "crates/bombay/src/domain/wire:9 " ] || fail "$name: scope ranking: $(ranked)"
+run_tools domain answer
+expect "override trailers Lanes" 1
+asked git "log origin/main --since=2026-11-05 00:00 --format=format:%B%x00 --name-only --no-renames -z -- crates/bombay/src tests .cargo/domain-mutants-baseline.json"
 
 name="the Adapters lane owns the node module, adapter tests and the Axum example"
 run adapters; [ "$got" -eq 0 ] || fail "$name: the report returned $got"

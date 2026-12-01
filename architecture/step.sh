@@ -33,6 +33,7 @@ lanes=$(git diff --name-only "$base...HEAD" | awk -F/ '
   ($1 == "crates" && $2 == "bombay" && $3 == "src" && $4 != "lib.rs" && $4 !~ /^(observe|domain|remote|http)(\.rs)?$/ && !($4 == "application" && $5 ~ /^(node|http)/)) && !seen["runtime"]++ { count++ }
   ($1 == "crates" && $2 == "bombay" && $3 == "tests" && ($4 ~ /^(remote|node|axum|network|protected_counter|application_clients)/)) && !seen["adapters"]++ { count++ }
   ($1 == "crates" && $2 == "bombay" && ($3 == "benches" || ($3 == "tests" && $4 !~ /^(compile|remote|node|axum|network|protected_counter|application_clients)/))) && !seen["runtime"]++ { count++ }
+  $0 == ".cargo/domain-mutants-baseline.json" { if (!seen["domain"]++) count++; next }
   ($1 ~ /^(flake\.nix|flake\.lock|justfile)$/ || $1 ~ /^(nix|tools|\.githooks|\.github|\.cargo|\.config|ops)$/) && !seen["nix"]++ { count++ }
   END { print count + 0 }')
 

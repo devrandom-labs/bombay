@@ -1,0 +1,17 @@
+[package]
+name = "bombay-domain-placement"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "../../../crates/bombay/src/domain/placement/mod.rs"
+
+[dev-dependencies]
+proptest = { workspace = true }

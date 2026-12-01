@@ -120,6 +120,7 @@ domain crates/bombay/src/observe.rs
 domain tests/observe-tests/Cargo.toml
 domain tests/observe-fuzz/Cargo.toml
 domain tests/layers/domain-auth/Cargo.toml
+domain .cargo/domain-mutants-baseline.json
 adapters crates/bombay/src/remote/mod.rs
 adapters crates/bombay/src/http.rs
 adapters crates/bombay/src/application/node/startup.rs
@@ -143,6 +144,7 @@ nix tools/check.rs
 nix .githooks/pre-commit
 nix .github/workflows/checks.yml
 nix .cargo/config.toml
+nix .cargo/mutants-baseline.json
 nix .config/nextest.toml
 nix ops/k8s/service.yaml
 shared crates/bombay/src/lib.rs

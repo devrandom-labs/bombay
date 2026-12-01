@@ -27,7 +27,7 @@ case "$lane" in
     test_roots=(crates/bombay/tests crates/bombay-engine/tests crates/bombay-macros/tests tests)
     ;;
   domain)
-    roots=(crates/bombay/src tests)
+    roots=(crates/bombay/src tests .cargo/domain-mutants-baseline.json)
     source_roots=(crates/bombay/src)
     test_roots=(tests)
     ;;

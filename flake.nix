@@ -242,6 +242,7 @@
               campaign_status=0
               cargo-mutants mutants \
                 --package bombay-domain-wire --package bombay-domain-auth \
+                --package bombay-domain-durable --package bombay-domain-placement \
                 --test-tool nextest --test-workspace false --jobs 2 \
                 --no-shuffle --colors never \
                 --minimum-test-timeout 30 \
