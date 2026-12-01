@@ -22,10 +22,10 @@ fn generation(value: u64) -> CommandGeneration {
     CommandGeneration::new(NonZeroU64::new(value).expect("positive generation"))
 }
 
-fn command_id(generation: CommandGeneration, nonce: u128) -> CommandId {
+fn command_id(generation: CommandGeneration, discriminator: u128) -> CommandId {
     CommandId::new(
         generation,
-        NonZeroU128::new(nonce).expect("nonzero command nonce"),
+        NonZeroU128::new(discriminator).expect("nonzero command discriminator"),
     )
 }
 
@@ -106,7 +106,7 @@ fn classification_is_scoped_to_the_exact_request_and_lookup() {
     assert_eq!(SCOPE.deployment(), "test");
     assert_eq!(SCOPE.family(), "counter");
     assert_eq!(SCOPE.entity_id(), b"\x00\xff");
-    assert_eq!(ID.nonce(), NonZeroU128::MIN);
+    assert_eq!(ID.discriminator(), NonZeroU128::MIN);
     let same = fence.check(&window, DeduplicationLookup::<()>::Missing(key));
     assert_eq!(same, Ok(()));
 
@@ -286,7 +286,7 @@ enum Step {
     Expire(Publication),
     Submit {
         selection: Selection,
-        nonce: u128,
+        discriminator: u128,
         payload: [u8; 2],
     },
     Prune,
@@ -305,9 +305,9 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         Just(Selection::Next)
     ];
     let submit = (selection, 1..=2u128, prop::array::uniform2(0..=1u8)).prop_map(
-        |(selection, nonce, payload)| Step::Submit {
+        |(selection, discriminator, payload)| Step::Submit {
             selection,
-            nonce,
+            discriminator,
             payload,
         },
     );
@@ -384,23 +384,22 @@ fn assert_submission(
     store: &mut Store,
     model: &mut RetentionModel,
     number: u64,
-    nonce: u128,
+    discriminator: u128,
     payload: [u8; 2],
 ) -> Result<(), TestCaseError> {
-    let key = DeduplicationKey::new(SCOPE, command_id(generation(number), nonce));
-    let lookup =
-        store
-            .records
-            .get(&(number, nonce))
-            .map_or(DeduplicationLookup::Missing(key), |record| {
-                DeduplicationLookup::Recorded(
-                    DeduplicationRecord::new(key, &record.payload, &record.answer)
-                        .expect("committed answer"),
-                )
-            });
+    let key = DeduplicationKey::new(SCOPE, command_id(generation(number), discriminator));
+    let lookup = store.records.get(&(number, discriminator)).map_or(
+        DeduplicationLookup::Missing(key),
+        |record| {
+            DeduplicationLookup::Recorded(
+                DeduplicationRecord::new(key, &record.payload, &record.answer)
+                    .expect("committed answer"),
+            )
+        },
+    );
     let actual = store.window.classify(&key, &payload, lookup);
     if model.expired.contains(&number) {
-        let recorded = model.records.get(&(number, nonce)).map(|stored| {
+        let recorded = model.records.get(&(number, discriminator)).map(|stored| {
             if *stored == payload {
                 RecordedEvidence::Matching(CommandResult::Committed {
                     reply: stored[0],
@@ -430,7 +429,7 @@ fn assert_submission(
                 requested: generation(number),
             })
         );
-    } else if let Some(original) = model.records.get(&(number, nonce)) {
+    } else if let Some(original) = model.records.get(&(number, discriminator)) {
         let expected = CommandResult::Committed {
             reply: original[0],
             receipt: RECEIPT,
@@ -446,7 +445,7 @@ fn assert_submission(
         let check = fence.check(&store.window, DeduplicationLookup::<()>::Missing(key));
         prop_assert_eq!(check, Ok(()));
         let prior = store.records.insert(
-            (number, nonce),
+            (number, discriminator),
             Record {
                 payload,
                 answer: CommandResult::Committed {
@@ -456,7 +455,7 @@ fn assert_submission(
             },
         );
         prop_assert!(prior.is_none());
-        model.records.insert((number, nonce), payload);
+        model.records.insert((number, discriminator), payload);
     }
     Ok(())
 }
@@ -492,9 +491,9 @@ proptest! {
                         Publication::Uncertain => store.restore(),
                     }
                 }
-                Step::Submit { selection, nonce, payload } => {
+                Step::Submit { selection, discriminator, payload } => {
                     let number = model.select(selection);
-                    assert_submission(&mut store, &mut model, number, nonce, payload)?;
+                    assert_submission(&mut store, &mut model, number, discriminator, payload)?;
                 }
                 Step::Prune => {
                     store.records.retain(|&(number, _), _| {

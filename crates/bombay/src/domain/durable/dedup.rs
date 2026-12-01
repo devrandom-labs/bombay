@@ -71,12 +71,15 @@ impl CommandGeneration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandId {
     generation: CommandGeneration,
-    nonce: NonZeroU128,
+    discriminator: NonZeroU128,
 }
 
 impl CommandId {
-    pub const fn new(generation: CommandGeneration, nonce: NonZeroU128) -> Self {
-        Self { generation, nonce }
+    pub const fn new(generation: CommandGeneration, discriminator: NonZeroU128) -> Self {
+        Self {
+            generation,
+            discriminator,
+        }
     }
 
     pub const fn generation(self) -> CommandGeneration {
@@ -84,8 +87,8 @@ impl CommandId {
     }
 
     #[must_use]
-    pub const fn nonce(self) -> NonZeroU128 {
-        self.nonce
+    pub const fn discriminator(self) -> NonZeroU128 {
+        self.discriminator
     }
 }
 
