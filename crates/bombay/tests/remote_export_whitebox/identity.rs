@@ -42,7 +42,8 @@ use zenoh::sample::Locality;
 #[path = "../application_clients/node_exports/actors.rs"]
 #[allow(
     dead_code,
-    reason = "reuse the native Counter topology without its separate entity suite"
+    unfulfilled_lint_expectations,
+    reason = "reuse the native Counter topology without the separate entity suite or its lint expectations"
 )]
 mod actors;
 
