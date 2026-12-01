@@ -1,0 +1,381 @@
+use behavior_actors::TimerGeneration;
+use bombay::behavior::{
+    BehaviorBase as _, ExactDeliveryReason, ItemSettlement, Recipient, SettledItem,
+};
+use bombay::discovery::{
+    Presence, PresenceEntry, PresenceError, PresenceMessage, PresenceOutcome, PresencePhase,
+    PresenceReply, PresenceReport, PresenceVersion, PubSub, PubSubMessage, Registry, RegistryError,
+    RegistryMessage, RegistryResult, Resolution, Resolver, ResolverMessage, Topic, TopicMessage,
+};
+use bombay::prelude::{ActorExt as _, Application, MailAddr, TimerId};
+use bombay::{ActorRetirement, ApplicationScope, Completion, RetirementOutcome};
+use core::time::Duration;
+
+mod application_support;
+#[path = "application_support/templates.rs"]
+mod templates;
+
+use application_support::assert_completed;
+use templates::{Inbox, Route, admit, assert_drained, joined, reply};
+
+#[tokio::test(flavor = "current_thread")]
+async fn presence_expires_live_and_rejects_older_advertisements_after_expiry() {
+    type Notice = PresenceReply<u8>;
+    let root =
+        Presence::<MailAddr, _, Route<Notice>>::new(|participant| TimerId(u64::from(*participant)))
+            .stop_on_shutdown();
+    let run = Application::new(root).run_with(|application| async move {
+        let target = application.root().established_recipient();
+        let mut caller = application
+            .external::<Inbox<Notice>>()
+            .expect("presence client");
+        let announce = |version, lifetime, reply_to| PresenceMessage::Announce {
+            participant: 7,
+            version: PresenceVersion(version),
+            lifetime,
+            reply_to,
+        };
+        let lifetime = Duration::from_millis(1);
+        admit(&caller, &target, announce(2, lifetime, caller.recipient())).await;
+        let announced = reply(&mut caller).await;
+        assert_eq!(
+            announced,
+            PresenceReply::Outcome(PresenceOutcome::Announced {
+                participant: 7,
+                version: PresenceVersion(2),
+                generation: TimerGeneration(0),
+            })
+        );
+        let expired = reply(&mut caller).await;
+        assert_eq!(
+            expired,
+            PresenceReply::Outcome(PresenceOutcome::Expired {
+                participant: 7,
+                version: PresenceVersion(2),
+                generation: TimerGeneration(0),
+            })
+        );
+
+        let stale_lifetime = Duration::from_secs(60);
+        admit(
+            &caller,
+            &target,
+            announce(1, stale_lifetime, caller.recipient()),
+        )
+        .await;
+        let rejected = reply(&mut caller).await;
+        assert_eq!(
+            rejected,
+            PresenceReply::Outcome(PresenceOutcome::Rejected(PresenceError::Stale {
+                participant: 7,
+                observed: PresenceVersion(1),
+                current: PresenceVersion(2),
+                lifetime: stale_lifetime,
+            }))
+        );
+        admit(
+            &caller,
+            &target,
+            PresenceMessage::Query {
+                reply_to: caller.recipient(),
+            },
+        )
+        .await;
+        let report = reply(&mut caller).await;
+        assert_eq!(
+            report,
+            PresenceReply::Report(PresenceReport {
+                entries: vec![PresenceEntry {
+                    participant: 7,
+                    timer_id: TimerId(7),
+                    phase: PresencePhase::Expired {
+                        version: PresenceVersion(2),
+                        generation: TimerGeneration(0),
+                    },
+                }],
+            })
+        );
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
+        caller
+    });
+    let (mut caller, terminal) = joined(run).await;
+    assert_completed(terminal, None);
+    assert_drained(&mut caller).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pub_sub_removes_a_closed_subscriber_without_disturbing_other_subscriptions() {
+    let root = PubSub::<MailAddr, &str, u8, Route<u8>>::new().stop_on_shutdown();
+    let run = Application::new(root).run_with(|application| async move {
+        let target = application.root().established_recipient();
+        let mut live = application
+            .external::<Inbox<u8>>()
+            .expect("live subscriber");
+        let mut closed = application
+            .external::<Inbox<u8>>()
+            .expect("departing subscriber");
+        let mut other = application
+            .external::<Inbox<u8>>()
+            .expect("other topic subscriber");
+        let closed_route = closed.recipient();
+        for (topic, subscriber) in [
+            ("news", live.recipient()),
+            ("news", closed_route.clone()),
+            ("weather", other.recipient()),
+        ] {
+            admit(
+                &live,
+                &target,
+                PubSubMessage::Subscribe { topic, subscriber },
+            )
+            .await;
+        }
+        let news = |value| PubSubMessage::Publish {
+            topic: "news",
+            value,
+        };
+        admit(&live, &target, news(10)).await;
+        let before = reply(&mut live).await;
+        let departed = reply(&mut closed).await;
+        assert_eq!(before, 10);
+        assert_eq!(departed, 10);
+        closed.close_admission();
+
+        admit(&live, &target, news(20)).await;
+        let during = reply(&mut live).await;
+        assert_eq!(during, 20);
+        admit(
+            &live,
+            &target,
+            PubSubMessage::Unsubscribe {
+                topic: "news",
+                subscriber: closed_route.clone(),
+            },
+        )
+        .await;
+        admit(&live, &target, news(30)).await;
+        let after = reply(&mut live).await;
+        assert_eq!(after, 30);
+        admit(
+            &live,
+            &target,
+            PubSubMessage::Publish {
+                topic: "weather",
+                value: 40,
+            },
+        )
+        .await;
+        let weather = reply(&mut other).await;
+        assert_eq!(weather, 40);
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
+        (live, other, closed_route)
+    });
+    let ((mut live, mut other, closed_route), (_, retirement)) = joined(run).await;
+
+    let ActorRetirement::Retained {
+        outcome:
+            RetirementOutcome::Completed {
+                completion: Completion::Stopped,
+                settlements,
+                ..
+            },
+        ..
+    } = retirement
+    else {
+        panic!("the closed subscriber must not prevent ordinary retirement");
+    };
+    let mut refused = settlements
+        .into_iter()
+        .flat_map(|action| action.sends.inner);
+    let Some(SettledItem::Attempted(ItemSettlement::Rejected { item, reason })) = refused.next()
+    else {
+        panic!("the runtime must return the publication refused before unsubscribe");
+    };
+    assert_eq!(item.to, closed_route);
+    assert_eq!(item.message, 20);
+    assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
+    let extra = refused.next();
+    assert!(
+        extra.is_none(),
+        "removal must prevent another refused delivery"
+    );
+    assert_drained(&mut live).await;
+    assert_drained(&mut other).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
+    type Service = Inbox<u8>;
+    type Lookup = RegistryResult<&'static str, Service>;
+    let root = Registry::<MailAddr, _, Service, Route<Lookup>>::new().stop_on_shutdown();
+    let run = Application::new(root).run_with(|application| async move {
+        let target = application.root().established_recipient();
+        let mut caller = application
+            .external::<Inbox<Lookup>>()
+            .expect("registry client");
+        let service = application.external::<Service>().expect("bound service");
+        let obsolete = application.external::<Service>().expect("obsolete service");
+        let recipient = Recipient::global(service.address());
+        let stale = Recipient::global(obsolete.address());
+        admit(
+            &caller,
+            &target,
+            RegistryMessage::Bind {
+                key: "catalog",
+                recipient,
+            },
+        )
+        .await;
+        admit(
+            &caller,
+            &target,
+            RegistryMessage::Lookup {
+                key: "catalog",
+                reply_to: caller.recipient(),
+            },
+        )
+        .await;
+        let RegistryResult::Found {
+            key,
+            recipient: found,
+        } = reply(&mut caller).await
+        else {
+            panic!("the live registry must report the committed binding");
+        };
+        assert_eq!(key, "catalog");
+        assert_eq!(found, recipient);
+        admit(
+            &caller,
+            &target,
+            RegistryMessage::Unbind {
+                key: "catalog",
+                recipient: stale,
+            },
+        )
+        .await;
+        let termination = application.termination().await;
+        assert!(termination.is_err());
+        (recipient, stale)
+    });
+    let ((recipient, stale), (_, retirement)) = joined(run).await;
+
+    let ActorRetirement::Retained {
+        custody,
+        outcome: RetirementOutcome::BehaviorFailed { error, .. },
+    } = retirement
+    else {
+        panic!("the runtime must return the exact stale registry rejection");
+    };
+    let RegistryError::StaleBinding {
+        key,
+        recipient: rejected,
+        current,
+    } = error
+    else {
+        panic!("the obsolete recipient must not be allowed to unbind the current service");
+    };
+    assert_eq!(key, "catalog");
+    assert_eq!(rejected, stale);
+    assert_eq!(current, recipient);
+    assert_eq!(
+        custody.behavior.base().bindings(),
+        &[("catalog", recipient)]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn resolver_replies_with_the_configured_recipient_or_a_missing_key() {
+    type Service = Inbox<u8>;
+    type Lookup = Resolution<&'static str, Service>;
+    let scope = ApplicationScope::new();
+    let service = scope.external::<Service>().expect("resolvable service");
+    let recipient = Recipient::global(service.address());
+    let root =
+        Resolver::<MailAddr, _, Service, Route<Lookup>>::from_bindings(&[("catalog", recipient)])
+            .expect("unique binding")
+            .stop_on_shutdown();
+    let run = scope
+        .with_root(root)
+        .run_with(move |application| async move {
+            let target = application.root().established_recipient();
+            let mut caller = application
+                .external::<Inbox<Lookup>>()
+                .expect("resolver client");
+            admit(
+                &caller,
+                &target,
+                ResolverMessage::Resolve {
+                    key: "catalog",
+                    reply_to: caller.recipient(),
+                },
+            )
+            .await;
+            let Resolution::Found {
+                key,
+                recipient: resolved,
+            } = reply(&mut caller).await
+            else {
+                panic!("the configured service must resolve");
+            };
+            assert_eq!(key, "catalog");
+            assert_eq!(resolved, recipient);
+
+            admit(
+                &caller,
+                &target,
+                ResolverMessage::Resolve {
+                    key: "unknown",
+                    reply_to: caller.recipient(),
+                },
+            )
+            .await;
+            let missing = reply(&mut caller).await;
+            assert!(matches!(missing, Resolution::Missing { key: "unknown" }));
+            let shutdown = application.shutdown();
+            assert_eq!(shutdown, Ok(()));
+            caller
+        });
+    let (mut caller, terminal) = joined(run).await;
+    assert_completed(terminal, None);
+    assert_drained(&mut caller).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topic_fans_out_once_per_subscriber_and_unsubscribe_leaves_the_survivor() {
+    let root = Topic::<MailAddr, u8, Route<u8>>::new().stop_on_shutdown();
+    let run = Application::new(root).run_with(|application| async move {
+        let target = application.root().established_recipient();
+        let mut first = application
+            .external::<Inbox<u8>>()
+            .expect("first subscriber");
+        let mut second = application
+            .external::<Inbox<u8>>()
+            .expect("second subscriber");
+        for subscriber in [first.recipient(), second.recipient(), first.recipient()] {
+            admit(&first, &target, TopicMessage::Subscribe(subscriber)).await;
+        }
+        admit(&first, &target, TopicMessage::Publish(10)).await;
+        let first_publication = reply(&mut first).await;
+        let second_publication = reply(&mut second).await;
+        assert_eq!(first_publication, 10);
+        assert_eq!(second_publication, 10);
+        admit(
+            &first,
+            &target,
+            TopicMessage::Unsubscribe(first.recipient()),
+        )
+        .await;
+        admit(&first, &target, TopicMessage::Publish(20)).await;
+        let survivor = reply(&mut second).await;
+        assert_eq!(survivor, 20);
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
+        (first, second)
+    });
+    let ((mut first, mut second), terminal) = joined(run).await;
+    assert_completed(terminal, None);
+    assert_drained(&mut first).await;
+    assert_drained(&mut second).await;
+}
