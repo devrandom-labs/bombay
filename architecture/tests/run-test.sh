@@ -4426,6 +4426,16 @@ for done in merged linux-owed; do
   grep -q '^  #1 T1 card 1: blocked done$' "$dir/out" || fail "$name: new park missing from summary"
 done
 
+name="a card that merges while parked does not return when its blocker finishes"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir"
+printf '{"items":[%s,%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" "$(card 9)" \
+  | jq '(.items[3].kind)="Milestone"' > "$dir/initial.json"
+before 2 'jq '\''(.items[0].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
+before 3 'jq '\''(.items[3].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
+ITEMS="$dir/initial.json" run_case "$name" 1 'blocked #9: waiting|blocked second|blocked third' RUN_ITEMS=items.json
+sessions "$name" 3; order 1 2 3
+! grep -q 'returned #1:' "$dir/out" || fail "$name: a merged card was reported as returned"
+
 for done in merged linux-owed; do
   name="a blocker already $done at the park cannot return the card"
   dir=$work/case$((case_number + 1)); mkdir -p "$dir"
@@ -4490,6 +4500,17 @@ sessions "$name" 4; order 1 2 1 3
 restarted_once
 expect "$name" 'returned #1: #2 is merged'
 ! grep -q '^  #1 ' "$dir/out" || fail "$name: returned card stayed in the summary after restart"
+
+name="a park behind an already merged blocker stays parked after restart"
+supervisor_repo
+printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" \
+  | jq '(.items[1].status)="Merged"' > initial.json
+ITEMS="$dir/initial.json" SUPERVISOR=architecture/run.sh run_case "$name" 1 \
+  'blocked #2: already done|main:planned|blocked other|blocked extra' RUN_ITEMS=items.json RUN_SYNC=1
+sessions "$name" 3; order 1 3 3
+restarted_once
+! grep -q 'returned #1:' "$dir/out" || fail "$name: restart returned a deliberately parked card"
+expect "$name" '^  #1 T1 card 1: blocked #2: already done$'
 
 name="reload recovers an untracked blocker for a parked card"
 dir=$work/case$((case_number + 1)); mkdir -p "$dir/.cache"

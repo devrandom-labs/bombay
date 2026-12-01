@@ -203,6 +203,7 @@ select_card() {
     [ -n "${parked_behind[number]}" ] || continue
     state=$(card_state "${parked_behind[number]}") || return 1
     if [ -n "$state" ] && [ "$state" != pending ]; then
+      # The parked card may have merged while its blocker was outstanding.
       parked_state=$(card_state "$number") || return 1
       [ "$parked_state" != merged ] || continue
       returned[number]=$state
@@ -967,6 +968,7 @@ if [ -n "${RUN_STATE:-}" ]; then
   fi
   if bash -n "$RUN_STATE" 2> /dev/null; then
     . "$RUN_STATE"
+    # Legacy text has no separate title and reason, so recover from its blocked marker.
     for number in ${parked//,/ }; do
       [ "${parked_behind[number]+set}" != set ] || continue
       if [[ ${parked_text[number]:-} =~ :[[:space:]]$blocker_pattern ]] && [ "${BASH_REMATCH[1]}" != "$number" ]; then
