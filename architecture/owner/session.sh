@@ -120,14 +120,17 @@ write_history() {
 }
 
 record_check() {
-  local result=$1 code=$2 log=$active_log elapsed
+  local result=$1 code=$2 log=$active_log elapsed line
   if { grep -iq 'sign-in' "$log" && grep -iEq 'ends|expired' "$log"; } ||
     { [ "$code" != 0 ] && grep -iEq 'not logged in|please run /login|authentication (failed|required)' "$log"; }; then
     result="$result SIGN-IN"
   fi
   elapsed=$(( ($(date +%s) - check_started) / 60 ))
   if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
-  write_history "$result" "$elapsed" "$(last_line < "$log")"
+  if ! line=$(awk '/^owner check / { last = $0 } END { print last }' "$log") || [ -z "$line" ]; then
+    line=$(last_line < "$log") || true
+  fi
+  write_history "$result" "$elapsed" "$line"
 }
 
 skip_check() {
