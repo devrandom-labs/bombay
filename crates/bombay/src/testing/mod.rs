@@ -9,6 +9,12 @@ pub mod conformance;
 
 pub use capabilities::{CapabilityHost, CapabilitySender, PendingCapability, capability_host};
 
+#[cfg(any(not(bombay_layer_check), bombay_runtime_layer_check))]
+pub use crate::sim::{
+    ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkError, LinkState, PacketAction,
+    PacketId, ScenarioError, ScenarioEvent, ScenarioInput, SimHost,
+};
+
 /// Extract the value from a result whose error is statically uninhabited.
 ///
 /// This is intentionally absent from [`crate::prelude`]. Import it in a test
