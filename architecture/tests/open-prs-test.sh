@@ -17,12 +17,26 @@ echo 1796126400
 STUB
 cat > "$work/bin/gh" <<'STUB'
 #!/bin/sh
-[ "$*" = 'pr list -R fixture/open-prs --state open --limit 101 --json number,title,headRefName,isDraft,createdAt,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup' ] || exit 98
+case "$*" in
+  'api --method GET repos/fixture/open-prs/activity -f ref=refs/heads/feat/'*' -f direction=desc -F per_page=1')
+    [ "${GH_ACTIVITY_FAIL:-0}" = 0 ] || { echo 'gh: activity failure' >&2; exit 1; }
+    [ "${GH_ACTIVITY_EMPTY:-0}" = 0 ] || exit 0
+    jq --arg ref "${6#ref=}" '.[$ref] // []' "$GH_ACTIVITY"
+    exit ;;
+esac
+[ "$#" -eq 10 ] && [ "$1 $2 $3 $4 $5 $6 $7" = 'api graphql -f owner=fixture -f name=open-prs -f' ] &&
+  [ "$9" = '--jq' ] && [ "${10}" = '.data.repository.pullRequests' ] || exit 98
 [ "${GH_FAIL:-0}" = 0 ] || { echo 'gh: fixture failure' >&2; exit 1; }
-cat "$GH_FIXTURE"
+jq 'if type == "array" then {totalCount: length, nodes: (.[0:100] | map(
+  . + {commits: {nodes: [{commit: {
+    oid: .headRefOid,
+    statusCheckRollup: {contexts: {nodes: .statusCheckRollup}}
+  }}]}} | del(.statusCheckRollup)
+))} else . end' "$GH_FIXTURE"
 STUB
 chmod +x "$work/bin/"{date,gh}
 export PATH="$work/bin:$PATH" HARNESS_REPO=fixture/open-prs GH_FIXTURE="$work/prs.json"
+export GH_ACTIVITY="$work/activity.json"
 
 # run <expected exit> [args...]: run the script on the fixture, check the exit.
 run() {
@@ -83,6 +97,12 @@ pr() {
 auto='{"mergeMethod":"SQUASH"}'
 pass='[{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"}]'
 
+with_head() {
+  jq -c --arg oid "$1" '
+    .headRefOid = $oid
+    | .headRepository = {nameWithOwner: "fixture/open-prs"}'
+}
+
 report '[]' 0 'open pull requests: 0'
 
 report "[$draft, $healthy, $release]" 0 \
@@ -127,6 +147,57 @@ report "[$(pr 52 Second 120 MERGEABLE BLOCKED "$auto" "$pass" | jq -c '.createdA
 OPEN_PR_MAX_MINUTES=200 report "[$(pr 51 Old 121 MERGEABLE BLOCKED "$auto" "$pass")]" 0 \
   'open pull requests: 1 (active: 1, stalled: 0, ignored: 0)' \
   '  #51 active (auto-merge on, 1 pass / 0 pending) 121m Old'
+
+head_oid=1234567890abcdef1234567890abcdef12345678
+pending_ci='[{"name":"Classify CI scope","status":"IN_PROGRESS","checkSuite":{"workflowRun":{"file":{"path":".github/workflows/checks.yml"}}}}]'
+pending_other='[{"name":"CodSpeed","status":"QUEUED"}]'
+jq -n --arg oid "$head_oid" '
+  def push($sha; $time): [{after: $sha, timestamp: ("2026-12-01T" + $time + ":00Z")}];
+  {"refs/heads/feat/53": push($oid; "11:45"),
+   "refs/heads/feat/54": push($oid; "11:44"),
+   "refs/heads/feat/55": push($oid; "11:44"),
+   "refs/heads/feat/56": push($oid; "10:30"),
+   "refs/heads/feat/57": push($oid; "11:44"),
+   "refs/heads/feat/58": push($oid; "11:44"),
+   "refs/heads/feat/59": push("unexpected"; "11:44")}' > "$GH_ACTIVITY"
+split "[$(pr 53 'New head' 90 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid"),
+  $(pr 54 'Missing CI' 30 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid"),
+  $(pr 55 'CI pending' 30 MERGEABLE BLOCKED "$auto" "$pending_ci" | with_head "$head_oid"),
+  $(pr 56 'New PR' 5 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid"),
+  $(pr 57 'Other checks' 30 MERGEABLE BLOCKED "$auto" "$pass" | with_head "$head_oid"),
+  $(pr 58 'Unrelated check pending' 30 MERGEABLE BLOCKED "$auto" "$pending_other" | with_head "$head_oid"),
+  $(pr 59 'Activity for a different SHA' 30 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid")]" \
+  'open pull requests: 7 (active: 4, stalled: 3, ignored: 0)' \
+  '  #54 STALLED [no CI run at head 12345678] 30m Missing CI' \
+  '  #57 STALLED [no CI run at head 12345678] 30m Other checks' \
+  '  #58 STALLED [no CI run at head 12345678] 30m Unrelated check pending' \
+  '  #53 active (auto-merge on, 0 pass / 0 pending) 90m New head' \
+  '  #55 active (auto-merge on, 0 pass / 1 pending) 30m CI pending' \
+  '  #56 active (auto-merge on, 0 pass / 0 pending) 5m New PR' \
+  '  #59 active (auto-merge on, 0 pass / 0 pending) 30m Activity for a different SHA' -- \
+  'open pull requests: 7 (active: 4, stalled: 3, ignored: 0)' \
+  '  #54 STALLED [no CI run at head 12345678] 30m Missing CI' \
+  '  #57 STALLED [no CI run at head 12345678] 30m Other checks' \
+  '  #58 STALLED [no CI run at head 12345678] 30m Unrelated check pending'
+printf '%s\n' "[$(pr 20 Conflicting 30 CONFLICTING DIRTY "$auto" "$pass"),
+  $(pr 54 'Missing CI' 30 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid")]" > "$GH_FIXTURE"
+activity_failure_report=(
+  'open pull requests: 2 (active: 0, stalled: 2, ignored: 0)'
+  '  #20 STALLED [conflict] 30m Conflicting'
+  '  #54 STALLED [could not verify CI at head 12345678] 30m Missing CI'
+)
+for mode in '' --check; do
+  expected_exit=0
+  [ "$mode" != --check ] || expected_exit=1
+  GH_ACTIVITY_FAIL=1 run "$expected_exit" ${mode:+"$mode"}
+  diff -u <(printf '%s\n' "${activity_failure_report[@]}") "$work/out" || fail 'wrong report after activity error'
+  diff -u <(printf '%s\n' 'gh: activity failure') "$work/err" || fail 'wrong activity read error'
+done
+printf '%s\n' "[$(pr 54 'Missing CI' 30 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid")]" > "$GH_FIXTURE"
+GH_ACTIVITY_EMPTY=1 run 1 --check
+diff -u <(printf '%s\n' 'open pull requests: 1 (active: 0, stalled: 1, ignored: 0)' \
+  '  #54 STALLED [could not verify CI at head 12345678] 30m Missing CI') "$work/out" ||
+  fail 'wrong check after empty activity response'
 
 long=$(printf 'x%.0s' {1..100})
 split "[$healthy, $(pr 60 "$long" 400 CONFLICTING DIRTY null '[{"name":"a","conclusion":"FAILURE"}]'), $release]" \
@@ -212,4 +283,4 @@ for mode in '' --check; do
 done
 echo '{"message":"not a list"}' > "$GH_FIXTURE"
 run 1
-echo 'open-prs-test: empty, healthy, ignored, conflict, failed checks, auto-merge, age, order, check tail, pending, truncation, input and read errors pass'
+echo 'open-prs-test: empty, healthy, ignored, conflict, failed checks, auto-merge, age, missing CI, order, check tail, pending, truncation, input and read errors pass'
