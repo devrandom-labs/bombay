@@ -255,6 +255,8 @@ proptest! {
     ) {
         let scope_bytes = scope_seed.to_be_bytes();
         let scope = StreamScope::new("test", "counter", &scope_bytes);
+        let other_bytes = (!scope_seed).to_be_bytes();
+        let other_scope = StreamScope::new("test", "counter", &other_bytes);
         let schedule_generation = generation(raw_generation);
         let command_generation = CommandGeneration::new(nz(retention));
         let reminder = Key::new(scope, b"alarm");
@@ -267,7 +269,7 @@ proptest! {
         prop_assert_eq!(token.command_generation(), command_generation);
         prop_assert_eq!(id.generation(), command_generation);
         prop_assert_eq!(token.deduplication_key(), DeduplicationKey::new(scope, id));
-        prop_assert_ne!(token.deduplication_key(), DeduplicationKey::new(OTHER, id));
+        prop_assert_ne!(token.deduplication_key(), DeduplicationKey::new(other_scope, id));
         prop_assert_eq!(token.generation(), schedule_generation);
         prop_assert_eq!(token.key(), &reminder);
         let raw = CommandId::new(command_generation, NonZeroU128::new(discriminator).expect("nonzero"));
@@ -456,7 +458,7 @@ fn restore_rejects_invalid_ranges_and_admits_the_last_timestamp() {
 }
 
 #[test]
-fn replay_limit_and_id_boundaries_round_trip() {
+fn replay_limit_round_trips_through_the_storage_range() {
     let max_storage = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
     let schedule = periodic(0, 1, replay(max_storage));
     let scheduled = Head::scheduled(A, FIRST, schedule).expect("maximum stored limit");
@@ -470,7 +472,12 @@ fn replay_limit_and_id_boundaries_round_trip() {
         let refused_restore = Head::restore(A, FIRST, invalid, scheduled.progress());
         assert_eq!(refused_restore, Err(InvalidReminder::ReplayLimit(refused)));
     }
+}
 
+#[test]
+fn id_layout_and_generation_boundaries_round_trip() {
+    const SECOND: Option<Generation> = FIRST.checked_next();
+    assert_eq!(SECOND, Some(generation(2)));
     let below = generation(Generation::MAX_VALUE - 1);
     let max = generation(Generation::MAX_VALUE);
     assert_eq!(below.checked_next(), Some(max));

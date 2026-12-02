@@ -10,7 +10,7 @@ use super::dedup::{
 };
 use super::epoch::{EpochMismatch, HostingEpoch};
 
-/// An absolute deadline supplied by the interpreter in Unix epoch milliseconds.
+/// An absolute time supplied by the interpreter in Unix epoch milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PersistentTimestamp(u64);
 
@@ -197,8 +197,14 @@ impl ReminderGeneration {
     }
 
     #[must_use]
-    pub fn checked_next(self) -> Option<Self> {
-        self.0.checked_add(1).and_then(|next| Self::new(next).ok())
+    pub const fn checked_next(self) -> Option<Self> {
+        if let Some(next) = self.0.checked_add(1)
+            && let Ok(generation) = Self::new(next)
+        {
+            Some(generation)
+        } else {
+            None
+        }
     }
 }
 
@@ -1138,6 +1144,7 @@ impl<'view, RecordedResult> ReminderReceipt<'view, RecordedResult> {
         &self.reminder
     }
 
+    #[must_use]
     pub fn into_recorded_result(self) -> RecordedResult {
         self.result
     }

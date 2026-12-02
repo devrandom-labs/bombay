@@ -351,6 +351,10 @@ fn commit_fences_the_write_owner_and_observed_claim() {
     assert_eq!(full, Err(Refusal::EpochFenced(epoch_mismatch)));
 
     let new_write = change(&fence, OWNER, VERSION, 1);
+    let replaced = Head::restore(A, generation(2), plan, future.progress())
+        .expect("replacement with the same claim stamp and bytes");
+    let refused = new_consumption.check(authority(OWNER), Lookup::Loaded(replaced), &new_write);
+    assert_eq!(refused, Err(Refusal::SupersededWrite));
     let changed = restore(
         A,
         plan,
@@ -951,12 +955,23 @@ impl Snapshot {
         })
     }
 
-    fn claim(&mut self, attempt: ClaimAttempt) -> bool {
-        if self.epoch != attempt.epoch
-            || self.rows[attempt.slot] != Some(attempt.row)
-            || self.expired >= attempt.issue
-        {
-            return false;
+    fn claim(&mut self, attempt: ClaimAttempt) -> Result<(), Refusal> {
+        attempt
+            .epoch
+            .check(Some(self.epoch))
+            .map_err(Refusal::EpochFenced)?;
+        match self.rows[attempt.slot] {
+            None => return Err(Refusal::Absent),
+            Some(row) if row != attempt.row => return Err(Refusal::SupersededWrite),
+            Some(_) => {}
+        }
+        if self.expired >= attempt.issue {
+            return Err(Refusal::ProposedGenerationIneligible {
+                offered: CommandGeneration::new(nz(attempt.issue)),
+                reason: super::IneligibleCommandGeneration::Expired {
+                    through: CommandGeneration::new(nz(self.expired)),
+                },
+            });
         }
         let phase = Phase::Claimed {
             issue: attempt.issue,
@@ -966,7 +981,7 @@ impl Snapshot {
             phase,
             ..attempt.row
         });
-        true
+        Ok(())
     }
 
     fn prepare_run(&self, slot: usize) -> Option<RunAttempt> {
@@ -1176,14 +1191,14 @@ proptest! {
                     if let Some(prepared) = waiting_claim.take() {
                         let actual = store.claim(&prepared.proposal);
                         let expected = model.claim(prepared.attempt);
-                        prop_assert_eq!(actual.is_ok(), expected);
+                        prop_assert_eq!(actual, expected);
                     }
                 }
                 5 => {
                     if let Some(prepared) = prepare_claim(&store, &model, slot) {
                         let actual = store.claim(&prepared.proposal);
                         let expected = model.claim(prepared.attempt);
-                        prop_assert_eq!(actual.is_ok(), expected);
+                        prop_assert_eq!(actual, expected);
                     }
                 }
                 6 => waiting_run = prepare_run(&store, &model, slot),
