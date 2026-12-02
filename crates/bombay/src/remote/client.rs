@@ -2,19 +2,29 @@
 //! Native query resources stay private; consuming handoff explicitly discharges
 //! unused envelopes while preserving original typed results and charged errors.
 
+mod identity;
+mod inputs;
+
 use super::export::Exports;
+use super::identity::IdentityPreflight;
 use super::ingress::{Charged, try_retain_charged};
-use super::verification::{Panic, Panics, ProducerPanics, provide};
+use super::verification::{Panic, Panics, ProducerPanics, provide, provide_verification};
 use super::{Attempt, ExportError, IngressError, ReceivedPair, json};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
+use crate::ports::identity::{AuthorizationDenial, RequestBinding};
 use behavior::{EstablishedRecipient, Protocol, User};
 use communication::TrySendError;
 use futures_util::FutureExt;
 use futures_util::future::{Either, Shared};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::cell::RefCell;
+pub use identity::{
+    ClientProtocol, IdentityClient, IdentityClientConfig, IdentityClientInputs,
+    IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
+};
+use inputs::{ClientInputs, ClientOrigin, Outgoing, ReplyAuthority, ReplyPayload};
+use std::cell::{OnceCell, RefCell};
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
@@ -302,6 +312,7 @@ struct OutboundRequest<
     Requests: Protocol<Addr = MailAddr>,
 {
     original: User<MailAddr, Requests::Msg>,
+    binding: OnceCell<Box<RequestBinding>>,
     refusal: RefCell<Option<ClientError>>,
     encoded: RefCell<Option<Encoding<EncodingError>>>,
     protected: RefCell<Option<Result<Box<[u8]>, ProtectionError>>>,
@@ -347,6 +358,7 @@ where
     fn new(original: User<MailAddr, Requests::Msg>) -> Self {
         Self {
             original,
+            binding: OnceCell::new(),
             refusal: RefCell::new(None),
             encoded: RefCell::new(None),
             protected: RefCell::new(None),
@@ -586,22 +598,72 @@ where
             source_eof: None,
         }
     }
+}
+
+#[expect(
+    private_bounds,
+    reason = "the shared native Client producer uses this internal input contract"
+)]
+impl<
+    Requests,
+    Inputs,
+    Receipt,
+    Message,
+    EncodingError,
+    ProtectionError,
+    VerificationError,
+    DecodingError,
+    RequestError,
+    ReplyError,
+>
+    Client<
+        Requests,
+        Inputs,
+        Receipt,
+        Message,
+        EncodingError,
+        ProtectionError,
+        VerificationError,
+        DecodingError,
+        RequestError,
+        ReplyError,
+    >
+where
+    Requests: Protocol<Addr = MailAddr>,
+    Requests::Msg: Send,
+    Inputs: ClientInputs<
+            Requests,
+            Receipt = Receipt,
+            Message = Message,
+            EncodeError = EncodingError,
+            ProtectError = ProtectionError,
+            VerifyError = VerificationError,
+            DecodeError = DecodingError,
+            RequestError = RequestError,
+            ReplyError = ReplyError,
+        >,
+{
+    fn from_inputs(source: ExternalActor<Requests>, inputs: Inputs) -> Self {
+        Self {
+            source,
+            inputs,
+            requests: RefCell::new(Vec::new()),
+            querier: None,
+            listener: None,
+            listener_creation: None,
+            visibility: RefCell::new(None),
+            listener_withdrawal: None,
+            startup: None,
+            withdrawal: None,
+            joined: None,
+            source_eof: None,
+        }
+    }
 
     // Synchronous selection is also used for the remaining accepted prefix at
     // join. No new provider/Get starts while that prefix is being retired.
     fn select(
-        inputs: &(
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        inputs: &Inputs,
         request: &OutboundRequest<
             Requests,
             Receipt,
@@ -623,15 +685,16 @@ where
             *request.refusal.borrow_mut() = Some(ClientError::Origin { expected: target });
             return;
         }
-        let permission = match (inputs.8)(&request.original, runtime, target) {
-            Ok(permission) => permission,
-            Err(cause) => {
-                *request.permission.borrow_mut() = Some(cause);
-                return;
+        match inputs.select(
+            ClientOrigin::new(&request.original, runtime, target, None),
+            &request.binding,
+        ) {
+            Outgoing::Encoded { result, guard } => {
+                *request.encoded.borrow_mut() = Some(result);
+                drop(guard);
             }
-        };
-        *request.encoded.borrow_mut() = Some((inputs.4)(&request.original, runtime, target));
-        drop(permission);
+            Outgoing::Refused(cause) => *request.permission.borrow_mut() = Some(cause),
+        }
     }
 
     #[expect(
@@ -639,18 +702,7 @@ where
         reason = "immutable original encoding and proof and the sole native receiver stay outside producers; authority guards end before suspending waits, while Get enters and returns synchronously through the selected Ready future"
     )]
     async fn request<'visibility, Target, Visibility>(
-        inputs: &(
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        inputs: &Inputs,
         request: &OutboundRequest<
             Requests,
             Receipt,
@@ -669,6 +721,12 @@ where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
         Visibility: Future<Output = &'visibility RefCell<Option<NativeResult>>>,
     {
+        let origin = ClientOrigin::new(
+            &request.original,
+            route.runtime,
+            route.target.address,
+            request.binding.get().map(Box::as_ref),
+        );
         let encoding = request.encoded.borrow();
         let Some(Ok(Some(encoded))) = encoding.as_ref() else {
             return;
@@ -681,7 +739,7 @@ where
             }
         };
         provide(
-            || (inputs.5)(encoded, &request.original),
+            || inputs.protect(encoded, &origin),
             &request.protected,
             &request.protection_panics,
             joined.clone(),
@@ -694,7 +752,7 @@ where
         let Some(Ok(proof)) = protection.as_ref() else {
             return;
         };
-        if let Err(cause) = json::check(encoded, proof, &inputs.2) {
+        if let Err(cause) = json::check(encoded, proof, &inputs.json_limits()) {
             *request.refusal.borrow_mut() = Some(ClientError::Json { cause });
             return;
         }
@@ -708,7 +766,7 @@ where
         }
         drop(observed);
         // The original provider output is already outside its disposed future.
-        let permission = match (inputs.8)(&request.original, route.runtime, route.target.address) {
+        let permission = match inputs.request_permission(&origin) {
             Ok(permission) => permission,
             Err(cause) => {
                 *request.permission.borrow_mut() = Some(cause);
@@ -718,7 +776,7 @@ where
         // R bounds charged native replies, including retained terminal rows.
         // The explicit first-refusal policy below retains at most one further
         // original: total native reply custody is R + 1 per submitted request.
-        let maximum = inputs.1.retained_responses.get();
+        let maximum = inputs.limits().retained_responses.get();
         let (publication, incoming) = mpsc::channel(maximum);
         *request.incoming.borrow_mut() = Some(incoming);
         let replies = Arc::new(Semaphore::new(maximum));
@@ -777,18 +835,7 @@ where
         reason = "one response operation retains immutable wire and receipt facts beside native returns; fresh authority and mutable message loans end before capacity waits"
     )]
     async fn reply<Target>(
-        inputs: &(
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        inputs: &Inputs,
         request: &OutboundRequest<
             Requests,
             Receipt,
@@ -806,6 +853,12 @@ where
     ) where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
     {
+        let origin = ClientOrigin::new(
+            &request.original,
+            route.runtime,
+            route.target.address,
+            request.binding.get().map(Box::as_ref),
+        );
         // The exact native Err remains in original, not a fake checked message.
         let Ok(sample) = reply.original.original.result() else {
             return;
@@ -814,13 +867,13 @@ where
             *reply.shape.borrow_mut() = Some(Err(ClientError::MissingProof));
             return;
         };
-        if sample.payload().len() > inputs.2.input_bytes.get() {
+        if sample.payload().len() > inputs.json_limits().input_bytes.get() {
             *reply.shape.borrow_mut() = Some(Err(ClientError::Json {
                 cause: json::Error::InputBytes,
             }));
             return;
         }
-        if proof.len() > inputs.2.proof_bytes.get() {
+        if proof.len() > inputs.json_limits().proof_bytes.get() {
             *reply.shape.borrow_mut() = Some(Err(ClientError::Json {
                 cause: json::Error::ProofBytes,
             }));
@@ -830,19 +883,34 @@ where
             protected: sample.payload().to_bytes().into_owned().into_boxed_slice(),
             proof: proof.to_bytes().into_owned().into_boxed_slice(),
         };
-        let shape = json::check(&original.protected, &original.proof, &inputs.2)
-            .map_err(|cause| ClientError::Json { cause });
+        let frame = json::check(&original.protected, &original.proof, &inputs.json_limits())
+            .and_then(|()| inputs.reply_payload(&original.protected));
         *reply.wire.borrow_mut() = Some(original);
-        *reply.shape.borrow_mut() = Some(shape);
-        if matches!(reply.shape.borrow().as_ref(), Some(Err(_))) {
-            return;
-        }
+        let payload = match frame {
+            Ok(payload) => {
+                *reply.shape.borrow_mut() = Some(Ok(()));
+                payload
+            }
+            Err(cause) => {
+                *reply.shape.borrow_mut() = Some(Err(ClientError::Json { cause }));
+                return;
+            }
+        };
+        let denial = match payload {
+            ReplyPayload::Message => None,
+            ReplyPayload::Denial(denial) => Some(denial),
+            ReplyPayload::Refused(refusal) => {
+                *reply.permission.borrow_mut() = Some(refusal);
+                return;
+            }
+        };
         let wire = reply.wire.borrow();
         let Some(wire) = wire.as_ref() else {
             return;
         };
-        provide(
-            || (inputs.6)(&wire.protected, &wire.proof),
+        provide_verification(
+            || inputs.verify(&wire.protected, &wire.proof, denial, &origin),
+            |claims| inputs.issue(claims, denial, &origin),
             &reply.verified,
             &reply.verification_panics,
             joined.clone(),
@@ -855,28 +923,23 @@ where
         let Some(Ok(receipt)) = verified.as_ref() else {
             return;
         };
-        let target = route.target.address;
-        let runtime = route.runtime;
-        let endpoint = &route.target.endpoint;
-        let permission = match (inputs.9)(receipt, &request.original, runtime, target) {
-            Ok(permission) => permission,
-            Err(cause) => {
-                *reply.permission.borrow_mut() = Some(cause);
-                return;
-            }
+        let Some(permission) = Self::reply_authority(inputs, receipt, denial, &origin, reply)
+        else {
+            return;
         };
         // Preserve the actual constructed message before ending this loan and
         // requesting fresh authority. A refusal cannot erase the message.
-        *reply.decoded.borrow_mut() =
-            Some((inputs.7)(receipt, &wire.protected, &request.original).map(Either::Left));
+        *reply.decoded.borrow_mut() = Some(
+            inputs
+                .decode(receipt, &wire.protected, &request.original)
+                .map(Either::Left),
+        );
         drop(permission);
+        let endpoint = &route.target.endpoint;
         loop {
-            let permission = match (inputs.9)(receipt, &request.original, runtime, target) {
-                Ok(permission) => permission,
-                Err(cause) => {
-                    *reply.permission.borrow_mut() = Some(cause);
-                    return;
-                }
+            let Some(permission) = Self::reply_authority(inputs, receipt, denial, &origin, reply)
+            else {
+                return;
             };
             {
                 let mut decoded = reply.decoded.borrow_mut();
@@ -915,6 +978,232 @@ where
                 _ = endpoint.wait_for_capacity() => {},
             }
         }
+    }
+
+    fn reply_authority<'a>(
+        inputs: &'a Inputs,
+        receipt: &Receipt,
+        denial: Option<AuthorizationDenial>,
+        origin: &ClientOrigin<'_, Requests>,
+        reply: &ClientResponse<Receipt, Message, VerificationError, DecodingError, ReplyError>,
+    ) -> Option<Inputs::ReplyGuard<'a>> {
+        match inputs.reply_permission(receipt, denial, origin) {
+            Ok(ReplyAuthority::Reply(guard)) => Some(guard),
+            Ok(ReplyAuthority::Denial { host, refusal }) => {
+                *reply.permission.borrow_mut() = Some(refusal);
+                drop(host);
+                None
+            }
+            Err(refusal) => {
+                *reply.permission.borrow_mut() = Some(refusal);
+                None
+            }
+        }
+    }
+
+    fn preflight_route<Root, Event, Families, Target>(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &EstablishedRecipient<Target>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<ClientRoute<Target>, ()>
+    where
+        Root: Protocol<Addr = MailAddr>,
+        Target: Protocol<Addr = MailAddr, Msg = Message>,
+    {
+        self.inputs.preflight(application, &self.source, identity)?;
+        // This is not an incoming declaration: it reserves no incoming actor
+        // slot and may return to the same actor as a genuine incoming Export.
+        match application.actor_address(target) {
+            Ok(address) => Ok(ClientRoute {
+                endpoint: target.clone().interpret(&mut ExtractLocalEndpoint),
+                address,
+            }),
+            Err(cause) => {
+                self.startup = Some(Err(cause));
+                Err(())
+            }
+        }
+    }
+
+    async fn declare_route(&mut self, session: &Session) -> Result<(), ()> {
+        let ClientLimits {
+            concurrent_requests: pending,
+            retained_requests: retained,
+            retained_responses: replies,
+        } = self.inputs.limits();
+        if pending.get() > Semaphore::MAX_PERMITS || replies.get() > Semaphore::MAX_PERMITS {
+            self.startup = Some(Err(ExportError::QueryCapacity));
+            return Err(());
+        }
+        let reserved = self.requests.borrow_mut().try_reserve_exact(retained.get());
+        if let Err(cause) = reserved {
+            self.startup = Some(Err(ExportError::Storage { cause }));
+            return Err(());
+        }
+        // The owned String yields an owned KeyExpr/Querier, not a borrow of
+        // Node's Session. Native Querier owns a WeakSession internally.
+        let declaration = session
+            .declare_querier(self.inputs.key().to_owned())
+            .target(QueryTarget::BestMatching)
+            .consolidation(ConsolidationMode::None)
+            .congestion_control(CongestionControl::Drop)
+            .allowed_destination(Locality::Any)
+            .timeout(self.inputs.timeout())
+            .await;
+        match declaration {
+            Ok(querier) => {
+                self.querier = Some(querier);
+                self.startup = Some(Ok(()));
+                let listener = self
+                    .querier
+                    .as_ref()
+                    .expect("the acquired native Querier remains outside listener construction")
+                    .matching_listener()
+                    .with(RingChannel::new(1))
+                    .await;
+                match listener {
+                    Ok(listener) => {
+                        self.listener = Some(listener);
+                        self.listener_creation = Some(Ok(()));
+                        Ok(())
+                    }
+                    Err(cause) => {
+                        self.listener_creation = Some(Err(cause));
+                        Err(())
+                    }
+                }
+            }
+            Err(cause) => {
+                self.startup = Some(Err(ExportError::Declaration { cause }));
+                Err(())
+            }
+        }
+    }
+
+    async fn serve_route<Target>(
+        &mut self,
+        route: ClientRoute<Target>,
+        runtime: String,
+        mut joined: Shared<oneshot::Receiver<()>>,
+    ) where
+        Target: Protocol<Addr = MailAddr, Msg = Message>,
+    {
+        {
+            let inputs = &self.inputs;
+            let querier = self
+                .querier
+                .as_ref()
+                .expect("successful native startup owns its actual Querier");
+            let source = &mut self.source;
+            let outbound = OutboundRoute {
+                target: &route,
+                source: source.address(),
+                runtime: &runtime,
+            };
+            let retained = &self.requests;
+            let listener = self.listener.as_ref();
+            let visibility = &self.visibility;
+            // One shared computation, not cloned native causes or a new
+            // publisher. The exact observed result stays in Client custody.
+            let visible = async {
+                if visibility.borrow().is_some() {
+                    return;
+                }
+                let Some(listener) = listener else {
+                    return;
+                };
+                let observed = loop {
+                    match querier.matching_status().await {
+                        Ok(status) if status.matching() => break Ok(()),
+                        Ok(_) => match listener.recv_async().await {
+                            Ok(_) => {}
+                            Err(cause) => break Err(cause),
+                        },
+                        Err(cause) => break Err(cause),
+                    }
+                };
+                *visibility.borrow_mut() = Some(observed);
+            }
+            .shared();
+            let capacity = Arc::new(Semaphore::new(inputs.limits().concurrent_requests.get()));
+            let mut requests = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    actual = &mut joined => { self.joined = Some(actual); break; }
+                    Some(()) = requests.next(), if !requests.is_empty() => {},
+                    original = source.receive(), if retained.borrow().len() < inputs.limits().retained_requests.get() => {
+                        let Some(original) = original else {
+                            self.source_eof = Some(());
+                            // No repoll after the actual one-shot user EOF.
+                            while let Some(()) = requests.next().await {}
+                            self.joined = Some(joined.clone().await);
+                            break;
+                        };
+                        let request = Rc::new(OutboundRequest::new(original));
+                        retained.borrow_mut().push(Rc::clone(&request));
+                        if retained.borrow().len() == inputs.limits().retained_requests.get() {
+                            // Quota closes admission now, not after an actor's
+                            // final send could block forever on this mailbox.
+                            source.close_admission();
+                        }
+                        // Selection belongs to acquisition: joined may win
+                        // before the queued operation receives its first poll.
+                        Self::select(inputs, &request, outbound.runtime, outbound.target.address);
+                        let outbound = &outbound;
+                        let capacity = Arc::clone(&capacity);
+                        let ending = joined.clone();
+                        let visible = visible.clone();
+                        requests.push(async move {
+                            provide(
+                                || Self::request(
+                                    inputs,
+                                    &request,
+                                    outbound,
+                                    RequestTransport {
+                                        querier,
+                                        capacity,
+                                        visible: async move { visible.await; visibility },
+                                    },
+                                    ending.clone(),
+                                ),
+                                &request.completed,
+                                &request.operation_panics,
+                                ending.clone(),
+                            ).await;
+                            // Preserve existing Node poll-unwind policy, moving
+                            // the SAME payload only after actual producer Drop.
+                            // Simultaneous disposal cause remains independently
+                            // retained in its own outside slot.
+                            if let Some(original) = request.operation_panics.take_first() {
+                                resume_unwind(original);
+                            }
+                        });
+                    }
+                }
+            }
+            // Each actual operation is inside the existing provide owner.
+            // Its disposal catches that producer's Drop before FU drops siblings.
+            drop(requests);
+        }
+        self.source.close_admission();
+        // Only unused row budget can receive accepted prefix. Exhaustion leaves
+        // the closed original Source and remaining prefix in this Client.
+        if self.source_eof.is_none() {
+            while self.requests.borrow().len() < self.inputs.limits().retained_requests.get() {
+                let Some(original) = self.source.receive().await else {
+                    self.source_eof = Some(());
+                    break;
+                };
+                let request = Rc::new(OutboundRequest::new(original));
+                self.requests.borrow_mut().push(Rc::clone(&request));
+                // This can observe the genuine terminal ACK/no-Get message;
+                // it starts no provider, native query or actor delivery.
+                Self::select(&self.inputs, &request, &runtime, route.address);
+            }
+        }
+        self.retire().await;
     }
 }
 
@@ -1056,74 +1345,13 @@ where
         application: &ApplicationHandle<Root, Event, Families>,
         target: &EstablishedRecipient<Target>,
         _addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
     ) -> Result<Self::Controls, ()> {
-        // This is not an incoming declaration: it reserves no incoming actor
-        // slot and may return to the same actor as a genuine incoming Export.
-        match application.actor_address(target) {
-            Ok(address) => Ok(ClientRoute {
-                endpoint: target.clone().interpret(&mut ExtractLocalEndpoint),
-                address,
-            }),
-            Err(cause) => {
-                self.startup = Some(Err(cause));
-                Err(())
-            }
-        }
+        self.preflight_route(application, target, identity)
     }
 
     async fn declare(&mut self, session: &Session) -> Result<(), ()> {
-        let ClientLimits {
-            concurrent_requests: pending,
-            retained_requests: retained,
-            retained_responses: replies,
-        } = self.inputs.1;
-        if pending.get() > Semaphore::MAX_PERMITS || replies.get() > Semaphore::MAX_PERMITS {
-            self.startup = Some(Err(ExportError::QueryCapacity));
-            return Err(());
-        }
-        let reserved = self.requests.borrow_mut().try_reserve_exact(retained.get());
-        if let Err(cause) = reserved {
-            self.startup = Some(Err(ExportError::Storage { cause }));
-            return Err(());
-        }
-        // The owned String yields an owned KeyExpr/Querier, not a borrow of
-        // Node's Session. Native Querier owns a WeakSession internally.
-        let declaration = session
-            .declare_querier(self.inputs.0.clone())
-            .target(QueryTarget::BestMatching)
-            .consolidation(ConsolidationMode::None)
-            .congestion_control(CongestionControl::Drop)
-            .allowed_destination(Locality::Any)
-            .timeout(self.inputs.3)
-            .await;
-        match declaration {
-            Ok(querier) => {
-                self.querier = Some(querier);
-                self.startup = Some(Ok(()));
-                let listener = self
-                    .querier
-                    .as_ref()
-                    .expect("the acquired native Querier remains outside listener construction")
-                    .matching_listener()
-                    .with(RingChannel::new(1))
-                    .await;
-                match listener {
-                    Ok(listener) => {
-                        self.listener = Some(listener);
-                        self.listener_creation = Some(Ok(()));
-                        Ok(())
-                    }
-                    Err(cause) => {
-                        self.listener_creation = Some(Err(cause));
-                        Err(())
-                    }
-                }
-            }
-            Err(cause) => {
-                self.startup = Some(Err(ExportError::Declaration { cause }));
-                Err(())
-            }
-        }
+        self.declare_route(session).await
     }
 
     async fn withdraw(&mut self) {
@@ -1134,123 +1362,9 @@ where
         &mut self,
         route: Self::Controls,
         runtime: String,
-        mut joined: Shared<oneshot::Receiver<()>>,
+        joined: Shared<oneshot::Receiver<()>>,
     ) {
-        {
-            let inputs = &self.inputs;
-            let querier = self
-                .querier
-                .as_ref()
-                .expect("successful native startup owns its actual Querier");
-            let source = &mut self.source;
-            let outbound = OutboundRoute {
-                target: &route,
-                source: source.address(),
-                runtime: &runtime,
-            };
-            let retained = &self.requests;
-            let listener = self.listener.as_ref();
-            let visibility = &self.visibility;
-            // One shared computation, not cloned native causes or a new
-            // publisher. The exact observed result stays in Client custody.
-            let visible = async {
-                if visibility.borrow().is_some() {
-                    return;
-                }
-                let Some(listener) = listener else {
-                    return;
-                };
-                let observed = loop {
-                    match querier.matching_status().await {
-                        Ok(status) if status.matching() => break Ok(()),
-                        Ok(_) => match listener.recv_async().await {
-                            Ok(_) => {}
-                            Err(cause) => break Err(cause),
-                        },
-                        Err(cause) => break Err(cause),
-                    }
-                };
-                *visibility.borrow_mut() = Some(observed);
-            }
-            .shared();
-            let capacity = Arc::new(Semaphore::new(inputs.1.concurrent_requests.get()));
-            let mut requests = FuturesUnordered::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    actual = &mut joined => { self.joined = Some(actual); break; }
-                    Some(()) = requests.next(), if !requests.is_empty() => {},
-                    original = source.receive(), if retained.borrow().len() < inputs.1.retained_requests.get() => {
-                        let Some(original) = original else {
-                            self.source_eof = Some(());
-                            // No repoll after the actual one-shot user EOF.
-                            while let Some(()) = requests.next().await {}
-                            self.joined = Some(joined.clone().await);
-                            break;
-                        };
-                        let request = Rc::new(OutboundRequest::new(original));
-                        retained.borrow_mut().push(Rc::clone(&request));
-                        if retained.borrow().len() == inputs.1.retained_requests.get() {
-                            // Quota closes admission now, not after an actor's
-                            // final send could block forever on this mailbox.
-                            source.close_admission();
-                        }
-                        // Selection belongs to acquisition: joined may win
-                        // before the queued operation receives its first poll.
-                        Self::select(inputs, &request, outbound.runtime, outbound.target.address);
-                        let outbound = &outbound;
-                        let capacity = Arc::clone(&capacity);
-                        let ending = joined.clone();
-                        let visible = visible.clone();
-                        requests.push(async move {
-                            provide(
-                                || Self::request(
-                                    inputs,
-                                    &request,
-                                    outbound,
-                                    RequestTransport {
-                                        querier,
-                                        capacity,
-                                        visible: async move { visible.await; visibility },
-                                    },
-                                    ending.clone(),
-                                ),
-                                &request.completed,
-                                &request.operation_panics,
-                                ending.clone(),
-                            ).await;
-                            // Preserve existing Node poll-unwind policy, moving
-                            // the SAME payload only after actual producer Drop.
-                            // Simultaneous disposal cause remains independently
-                            // retained in its own outside slot.
-                            if let Some(original) = request.operation_panics.take_first() {
-                                resume_unwind(original);
-                            }
-                        });
-                    }
-                }
-            }
-            // Each actual operation is inside the existing provide owner.
-            // Its disposal catches that producer's Drop before FU drops siblings.
-            drop(requests);
-        }
-        self.source.close_admission();
-        // Only unused row budget can receive accepted prefix. Exhaustion leaves
-        // the closed original Source and remaining prefix in this Client.
-        if self.source_eof.is_none() {
-            while self.requests.borrow().len() < self.inputs.1.retained_requests.get() {
-                let Some(original) = self.source.receive().await else {
-                    self.source_eof = Some(());
-                    break;
-                };
-                let request = Rc::new(OutboundRequest::new(original));
-                self.requests.borrow_mut().push(Rc::clone(&request));
-                // This can observe the genuine terminal ACK/no-Get message;
-                // it starts no provider, native query or actor delivery.
-                Self::select(&self.inputs, &request, &runtime, route.address);
-            }
-        }
-        self.retire().await;
+        self.serve_route(route, runtime, joined).await;
     }
 }
 

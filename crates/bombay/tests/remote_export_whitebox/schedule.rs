@@ -7,9 +7,10 @@
 use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::tests::counter::{Counter, CounterMessage, CounterValue};
 use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
-use super::{Exports, RequestRoute};
+use super::{ArrivalRoute, Exports};
 use crate::RetirementOutcome;
 use crate::actors::ActorExt;
+use crate::remote::identity::IdentityPreflight;
 use crate::remote::verification::{Panics, poll_verification};
 use crate::remote::{
     ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts, json,
@@ -712,7 +713,12 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
             );
             let mut addresses = Vec::new();
             let (interface, control, _lifecycle) = export
-                .preflight(&application, &target, &mut addresses)
+                .preflight(
+                    &application,
+                    &target,
+                    &mut addresses,
+                    &mut IdentityPreflight::new(None),
+                )
                 .unwrap_or_else(|()| panic!("the actual Application owns this Counter"));
             let mut originals = Vec::new();
             let mut revocations = Vec::new();
@@ -747,6 +753,7 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                         verified: RefCell::new(None),
                         decoded: RefCell::new(None),
                         native: RefCell::new(None),
+                        denial: Cell::new(None),
                         encoding: RefCell::new(None),
                         protection: RefCell::new(None),
                         publications: RefCell::new(Vec::new()),
@@ -761,7 +768,7 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 let custody = Rc::clone(&export.entries.borrow()[row].as_ref().unwrap().custody);
                 let operation = export.request(
                     row,
-                    RequestRoute {
+                    ArrivalRoute {
                         issuer: Arc::downgrade(issuer),
                         interface: &interface,
                         control: &control,

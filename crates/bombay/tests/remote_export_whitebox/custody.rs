@@ -62,6 +62,7 @@ fn discharge_preserves_a_request_until_its_last_producer_ends() {
             verified: RefCell::new(Some(Err(Refusal(&disposed)))),
             decoded: RefCell::new(None),
             native: RefCell::new(None),
+            denial: Cell::new(None),
             encoding: RefCell::new(None),
             protection: RefCell::new(None),
             publications: RefCell::new(Vec::new()),

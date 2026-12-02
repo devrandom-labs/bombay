@@ -11,6 +11,7 @@ use super::{
 };
 use crate::actors::ActorExt;
 use crate::observe;
+use crate::remote::identity::IdentityPreflight;
 use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics};
 use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
 use behavior::{EstablishedRecipient, Never, User};
@@ -338,7 +339,12 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
                             );
                     let target = application.root().established_recipient();
                     let controls = export
-                        .preflight(&application, &target, &mut Vec::new())
+                        .preflight(
+                            &application,
+                            &target,
+                            &mut Vec::new(),
+                            &mut IdentityPreflight::new(None),
+                        )
                         .unwrap();
                     <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(
                         &mut export,
@@ -505,10 +511,10 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                         |left, right| recorded::identity(left) == recorded::identity(right),
                         &current, &current,
                     );
-                    let controls = export.preflight(&application, &target, &mut Vec::new()).unwrap();
+                    let controls = export.preflight(&application, &target, &mut Vec::new(), &mut IdentityPreflight::new(None)).unwrap();
                     <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(&mut export, session)
                         .await.expect("the production declaration opens");
-                    let allocation = export.active.as_ref().unwrap().1.clone();
+                    let allocation = export.active.as_ref().unwrap().issuer.clone();
                     let declared_owners = allocation.strong_count();
                     let querier = session.declare_querier("bombay/withdrawal/allocation")
                         .allowed_destination(Locality::SessionLocal).await.unwrap();

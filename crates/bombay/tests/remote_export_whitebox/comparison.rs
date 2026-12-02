@@ -9,6 +9,7 @@ use super::super::request::Identity;
 use super::super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, submission};
 use super::counter::{Counter, CounterMessage, CounterValue};
 use crate::actors::ActorExt;
+use crate::remote::identity::IdentityPreflight;
 use crate::{
     ActorFailureAssessment, ApplicationScope, MailAddr, RetirementAssessment, TrySendError,
 };
@@ -245,7 +246,7 @@ queued_queries: maximum,
                         );
                 let target = application.root().established_recipient();
                 let controls = export
-                    .preflight(&application, &target, &mut Vec::new())
+                    .preflight(&application, &target, &mut Vec::new(), &mut IdentityPreflight::new(None))
                     .unwrap();
                 <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(
                     &mut export,
@@ -254,7 +255,7 @@ queued_queries: maximum,
                 .await
                 .expect("actual native declaration");
                 // Observe the original production allocation without retaining a counted owner.
-                let allocation = export.active.as_ref().unwrap().1.clone();
+                let allocation = export.active.as_ref().unwrap().issuer.clone();
                 let declared_owners = allocation.strong_count();
                 let mut replies = Vec::new();
                 for (index, original) in [&records[0], &records[0], &records[1]]
@@ -272,7 +273,7 @@ queued_queries: maximum,
                         .expect("actual native query");
                     replies.push(receiving);
                     // Setup only: leave the exact native Query/permit originals in their queue.
-                    while export.active.as_ref().unwrap().0.len() != index + 1 {
+                    while export.active.as_ref().unwrap().incoming.len() != index + 1 {
                         tokio::task::yield_now().await;
                     }
                 }

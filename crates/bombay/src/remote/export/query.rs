@@ -1,20 +1,26 @@
-use super::declaration::{Commands, Delivery, Reception, Target as ActorTarget};
+use super::declaration::{Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget};
+use super::identity::{ExportProtocol, IdentityExport};
+use super::inputs::{CanonicalTime, ExportEndpoint, ExportInputs, LegacyInputs, Selection};
 use super::request::{Custody, ExportRequest, Identity, ReceivedPair};
-use super::{Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
+use super::{Export, ExportError, ExportLimits, QueryIngress, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
-use crate::local::endpoint::ExtractLocalEndpoint;
+use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
 use crate::observe;
-use crate::remote::ingress::Charged;
-use crate::remote::verification::{poll_verification, provide};
-use crate::remote::{IngressError, json, try_retain};
+use crate::ports::identity::{
+    AuthorizationDenial, AuthorizationPolicy, IdentityPort, ProofPurpose,
+};
+use crate::remote::identity::{FORBIDDEN, IdentityPreflight};
+use crate::remote::ingress::{Charged, try_retain_charged};
+use crate::remote::verification::{poll_verification, provide, provide_verification};
+use crate::remote::{IngressError, json};
 use crate::{ActorRetirementReport, InstalledActor};
 use behavior::{EstablishedRecipient, Protocol};
 use communication::Capacity;
 use core::future::{Future, IntoFuture, poll_fn};
 use core::marker::PhantomData;
-use core::pin::pin;
+use core::pin::{Pin, pin};
 use futures_util::{
     StreamExt,
     future::{OptionFuture, Shared},
@@ -24,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use zenoh::query::Query;
 use zenoh::{Session, Wait};
 
@@ -43,6 +49,7 @@ pub(crate) trait Exports<Root: Protocol<Addr = MailAddr>, Event, Families, Targe
         application: &ApplicationHandle<Root, Event, Families>,
         targets: &Targets,
         addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
     ) -> Result<Self::Controls, ()>;
     async fn declare(&mut self, session: &Session) -> Result<(), ()>;
     async fn withdraw(&mut self);
@@ -54,7 +61,7 @@ pub(crate) trait Exports<Root: Protocol<Addr = MailAddr>, Event, Families, Targe
     ) -> impl Future<Output = ()>;
 }
 
-struct RequestRoute<'route, Target: Protocol<Addr = MailAddr>, Control> {
+struct ArrivalRoute<'route, Target: Protocol<Addr = MailAddr>, Control> {
     issuer: Weak<Semaphore>,
     interface: &'route ActorInterface<EstablishedRecipient<Target>>,
     control: &'route Control,
@@ -86,17 +93,7 @@ impl<
     ReplyGuard,
 >
     Export<
-        (
-            String,
-            ExportLimits,
-            json::Limits,
-            Decode,
-            Verify,
-            Protect,
-            fn(&Receipt, &Receipt) -> bool,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        LegacyInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>,
         Declarations,
         ExportRequest<
             Target,
@@ -167,22 +164,78 @@ where
             declaration: Cell::new(None),
         }
     }
+}
+
+type ExportCustody<Target, Inputs, Declarations> = Custody<
+    Target,
+    <Inputs as ExportInputs<Target, Declarations>>::Receipt,
+    <Inputs as ExportInputs<Target, Declarations>>::Input,
+    <Inputs as ExportInputs<Target, Declarations>>::Native,
+    <Inputs as ExportInputs<Target, Declarations>>::VerificationError,
+    <Inputs as ExportInputs<Target, Declarations>>::DecodingError,
+    <Inputs as ExportInputs<Target, Declarations>>::EncodingError,
+    <Inputs as ExportInputs<Target, Declarations>>::ProtectionError,
+    <Inputs as ExportInputs<Target, Declarations>>::RequestError,
+    <Inputs as ExportInputs<Target, Declarations>>::ReplyError,
+>;
+
+type ExportEntry<Target, Inputs, Declarations> = ExportRequest<
+    Target,
+    <Inputs as ExportInputs<Target, Declarations>>::Receipt,
+    <Inputs as ExportInputs<Target, Declarations>>::Input,
+    <Inputs as ExportInputs<Target, Declarations>>::Native,
+    <Inputs as ExportInputs<Target, Declarations>>::VerificationError,
+    <Inputs as ExportInputs<Target, Declarations>>::DecodingError,
+    <Inputs as ExportInputs<Target, Declarations>>::EncodingError,
+    <Inputs as ExportInputs<Target, Declarations>>::ProtectionError,
+    <Inputs as ExportInputs<Target, Declarations>>::RequestError,
+    <Inputs as ExportInputs<Target, Declarations>>::ReplyError,
+>;
+
+struct RequestRoute<'a, Target: Protocol<Addr = MailAddr>, Control> {
+    interface: &'a ActorInterface<EstablishedRecipient<Target>>,
+    control: &'a Control,
+    endpoint: ExportEndpoint<'a>,
+}
+
+enum Admission {
+    Attempted,
+    Stopped,
+}
+
+#[allow(
+    private_bounds,
+    reason = "the serving implementation keeps its producer and native interpreter contracts private"
+)]
+impl<Target, Inputs, Declarations>
+    Export<Inputs, Declarations, ExportEntry<Target, Inputs, Declarations>>
+where
+    Target: Protocol<Addr = MailAddr>,
+    Inputs: ExportInputs<Target, Declarations>,
+    Declarations: Commands<
+            Inputs::Input,
+            Inputs::Receipt,
+            Target,
+            Native = Inputs::Native,
+            EncodingError = Inputs::EncodingError,
+        > + Reception<Inputs::Native>,
+{
     #[expect(
         clippy::too_many_lines,
         clippy::await_holding_refcell_ref,
-        reason = "explicit inputs and one producer preserve immutable receipt/encoding and exclusive native custody across awaits; authority guards end before each await"
+        reason = "one producer retains exact receipts and encodings; authority loans end before each wait"
     )]
     async fn request<Control>(
         &self,
         row: usize,
-        route: RequestRoute<'_, Target, Control>,
+        route: ArrivalRoute<'_, Target, Control>,
         ending: impl Future<Output = ActorRetirementReport>,
         joined: Shared<oneshot::Receiver<()>>,
     ) where
-        Declarations: Delivery<Native, Control>,
+        Declarations: Delivery<Inputs::Native, Control>,
         Control: Retirement,
     {
-        let RequestRoute {
+        let ArrivalRoute {
             issuer,
             interface,
             control,
@@ -194,16 +247,20 @@ where
                 .expect("an active producer owns its occupied request")
                 .custody,
         );
-        let (key, _, limits, _, verify, protect, same_request, current_request, current_reply) =
-            &self.inputs;
-        if let Err(cause) =
-            json::check(&custody.original.protected, &custody.original.proof, limits)
-        {
+        if let Err(cause) = json::check(
+            &custody.original.protected,
+            &custody.original.proof,
+            self.inputs.json_limits(),
+        ) {
             *custody.refusal.borrow_mut() = Some(ExportError::Json { cause });
             return;
         }
-        provide(
-            || verify(&custody.original.protected, &custody.original.proof),
+        provide_verification(
+            || {
+                self.inputs
+                    .verify(&custody.original.protected, &custody.original.proof)
+            },
+            |claims| self.inputs.issue(claims),
             &custody.verified,
             &custody.verification_panics,
             joined.clone(),
@@ -217,135 +274,56 @@ where
             return;
         };
         let target = interface.api().clone().interpret(&mut ExtractLocalEndpoint);
-        let address = target.address();
-        let permission = match current_request(receipt, runtime, address) {
+        let route = RequestRoute {
+            interface,
+            control,
+            endpoint: ExportEndpoint {
+                runtime,
+                address: target.address(),
+            },
+        };
+        let early = match self
+            .inputs
+            .authorize_before_decode(receipt, &route.endpoint)
+        {
             Ok(permission) => permission,
             Err(cause) => {
                 *custody.request_refusal.borrow_mut() = Some(cause);
                 return;
             }
         };
-        let canonical = self.entries.borrow().iter().flatten().find_map(|request| {
-            let identity = request.custody.identity.borrow();
-            let Identity::Canonical(key) = &*identity else {
-                return None;
-            };
-            let verified = request.custody.verified.borrow();
-            let Some(Ok(original)) = verified.as_ref() else {
-                return None;
-            };
-            same_request(original, receipt).then(|| RequestKey {
-                issuer: key.issuer.clone(),
-                row: key.row,
-                protocol: PhantomData,
-            })
-        });
-        if let Some(canonical) = canonical {
-            let original = Rc::clone(
-                &self.entries.borrow()[canonical.row]
-                    .as_ref()
-                    .expect("issued keys keep their occupied positions")
-                    .custody,
-            );
-            match compare_protected_bytes(&original.original.protected, &custody.original.protected)
-            {
-                PayloadMatch::IdenticalBytes => {}
-                PayloadMatch::ConflictingBytes => {
-                    *custody.refusal.borrow_mut() = Some(ExportError::Conflict);
-                    return;
-                }
-            }
-            // A cached reply has no native attempt. Its reply policy must
-            // acquire its own authority loan after request permission ends.
-            drop(permission);
-            let verified = original.verified.borrow();
-            if let Some(Ok(receipt)) = verified.as_ref()
-                && let Err(cause) = current_reply(receipt, runtime, address)
-            {
-                *custody.reply_refusal.borrow_mut() = Some(cause);
-                return;
-            }
-            *custody.identity.borrow_mut() = Identity::Duplicate(canonical);
+        if let Some(canonical) = self.retained(receipt) {
+            self.route_retained(&custody, receipt, canonical, &route.endpoint, early, joined)
+                .await;
             return;
         }
-        let Some(native) = self.decode_request(&custody) else {
+        let Some(native) = self.decode_request(&custody, receipt) else {
             return;
         };
         *custody.native.borrow_mut() = Some(native);
-        {
-            let mut native = custody.native.borrow_mut();
-            let Some(native) = native.as_mut() else {
-                return;
-            };
-            if matches!(self.declarations.prepare(native, interface), Some(Err(_))) {
+        let key = RequestKey {
+            issuer,
+            row,
+            protocol: PhantomData,
+        };
+        match self.admit(&custody, receipt, &route, key, early) {
+            Ok(Admission::Attempted) => {}
+            Ok(Admission::Stopped) => return,
+            Err(cause) => {
+                self.deny(&custody, receipt, cause, joined).await;
                 return;
             }
-            let attempt = match self.declarations.prepare_attempt(native, control, || {
-                *custody.identity.borrow_mut() = Identity::Canonical(RequestKey {
-                    issuer,
-                    row,
-                    protocol: PhantomData,
-                });
-            }) {
-                Ok(Some(attempt)) => attempt,
-                Ok(None) => return,
-                Err(cause) => {
-                    *custody.refusal.borrow_mut() = Some(cause);
-                    return;
-                }
-            };
-            drop(permission);
-            let permission = match current_request(receipt, runtime, address) {
-                Ok(permission) => permission,
-                Err(cause) => {
-                    *custody.request_refusal.borrow_mut() = Some(cause);
-                    return;
-                }
-            };
-            attempt();
-            drop(permission);
         }
         let mut ending = pin!(ending);
-        let mut retired = pin!(OptionFuture::from(control.retirement()));
-        while {
-            let native = custody.native.borrow();
-            let Some(native) = native.as_ref() else {
+        match self
+            .retry_admission(&custody, receipt, &route, &target, ending.as_mut())
+            .await
+        {
+            Ok(Admission::Attempted) => {}
+            Ok(Admission::Stopped) => return,
+            Err(cause) => {
+                self.deny(&custody, receipt, cause, joined).await;
                 return;
-            };
-            self.declarations.is_full(native)
-        } {
-            tokio::select! {
-                biased;
-                Some(_) = &mut retired => return,
-                _ = &mut ending => return,
-                capacity = target.wait_for_capacity() => match capacity {
-                    // Both observations require fresh authority and an actual
-                    // nonwaiting call; neither establishes its native result.
-                    Capacity::Available | Capacity::Closed => {}
-                },
-            }
-            {
-                let mut native = custody.native.borrow_mut();
-                let Some(native) = native.as_mut() else {
-                    return;
-                };
-                let attempt = match self.declarations.prepare_attempt(native, control, || {}) {
-                    Ok(Some(attempt)) => attempt,
-                    Ok(None) => return,
-                    Err(cause) => {
-                        *custody.refusal.borrow_mut() = Some(cause);
-                        return;
-                    }
-                };
-                let permission = match current_request(receipt, runtime, address) {
-                    Ok(permission) => permission,
-                    Err(cause) => {
-                        *custody.request_refusal.borrow_mut() = Some(cause);
-                        return;
-                    }
-                };
-                attempt();
-                drop(permission);
             }
         }
         {
@@ -356,7 +334,10 @@ where
                 receiving.await;
             }
         }
-        let permission = match current_reply(receipt, runtime, address) {
+        let permission = match self
+            .inputs
+            .authorize_reply(receipt, receipt, &route.endpoint)
+        {
             Ok(permission) => permission,
             Err(cause) => {
                 *custody.reply_refusal.borrow_mut() = Some(cause);
@@ -371,19 +352,256 @@ where
         let Some(Ok(encoded)) = encoding.as_ref() else {
             return;
         };
+        self.protect(&custody, receipt, encoded, ProofPurpose::Reply, joined)
+            .await;
+    }
+
+    async fn route_retained<'authority>(
+        &'authority self,
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        receipt: &Inputs::Receipt,
+        canonical: RequestKey<Target>,
+        endpoint: &ExportEndpoint<'_>,
+        early: Option<Inputs::RequestGuard<'authority>>,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) {
+        let original = Rc::clone(
+            &self.entries.borrow()[canonical.row]
+                .as_ref()
+                .expect("issued keys keep their occupied positions")
+                .custody,
+        );
+        if matches!(
+            compare_protected_bytes(&original.original.protected, &custody.original.protected),
+            PayloadMatch::ConflictingBytes
+        ) {
+            *custody.refusal.borrow_mut() = Some(ExportError::Conflict);
+            return;
+        }
+        let refusal = if let Some(permission) = early {
+            drop(permission);
+            None
+        } else {
+            let verified = original.verified.borrow();
+            let Some(Ok(original_receipt)) = verified.as_ref() else {
+                return;
+            };
+            self.inputs
+                .authorize_request(receipt, original_receipt, endpoint)
+                .err()
+        };
+        if let Some(cause) = refusal {
+            self.deny(custody, receipt, cause, joined).await;
+            return;
+        }
+        // Legacy callers observe their separate reply callback while routing
+        // a duplicate, in addition to its fresh publication check.
+        if matches!(Inputs::CANONICAL, CanonicalTime::Construction) {
+            let verified = original.verified.borrow();
+            if let Some(Ok(original_receipt)) = verified.as_ref()
+                && let Err(cause) =
+                    self.inputs
+                        .authorize_reply(original_receipt, original_receipt, endpoint)
+            {
+                *custody.reply_refusal.borrow_mut() = Some(cause);
+                return;
+            }
+        }
+        *custody.identity.borrow_mut() = Identity::Duplicate(canonical);
+    }
+
+    fn admit<'authority, Control>(
+        &'authority self,
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        receipt: &Inputs::Receipt,
+        route: &RequestRoute<'_, Target, Control>,
+        key: RequestKey<Target>,
+        early: Option<Inputs::RequestGuard<'authority>>,
+    ) -> Result<Admission, Inputs::RequestError>
+    where
+        Declarations: Delivery<Inputs::Native, Control>,
+    {
+        let permission = match early {
+            Some(permission) => permission,
+            None => self
+                .inputs
+                .authorize_request(receipt, receipt, &route.endpoint)?,
+        };
+        self.inputs.inspect_replay(receipt)?;
+        let key = Cell::new(Some(key));
+        let publish = || {
+            if let Some(key) = key.take() {
+                *custody.identity.borrow_mut() = Identity::Canonical(key);
+            }
+        };
+        let mut native = custody.native.borrow_mut();
+        let Some(native) = native.as_mut() else {
+            return Ok(Admission::Stopped);
+        };
+        if matches!(
+            self.declarations.prepare(native, route.interface),
+            Some(Err(_))
+        ) {
+            return Ok(Admission::Stopped);
+        }
+        let attempt = match self
+            .declarations
+            .prepare_attempt(native, route.control, || {
+                if matches!(Inputs::CANONICAL, CanonicalTime::Construction) {
+                    publish();
+                }
+            }) {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => return Ok(Admission::Stopped),
+            Err(cause) => {
+                *custody.refusal.borrow_mut() = Some(cause);
+                return Ok(Admission::Stopped);
+            }
+        };
+        drop(permission);
+        let permission = self
+            .inputs
+            .authorize_request(receipt, receipt, &route.endpoint)?;
+        if matches!(Inputs::CANONICAL, CanonicalTime::Admission) {
+            self.inputs.reserve_replay(receipt)?;
+            // No caller code runs between reservation and native entry.
+            publish();
+        }
+        attempt();
+        drop(permission);
+        Ok(Admission::Attempted)
+    }
+
+    async fn retry_admission<Control>(
+        &self,
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        receipt: &Inputs::Receipt,
+        route: &RequestRoute<'_, Target, Control>,
+        target: &ActorRef<Target>,
+        mut ending: Pin<&mut impl Future<Output = ActorRetirementReport>>,
+    ) -> Result<Admission, Inputs::RequestError>
+    where
+        Declarations: Delivery<Inputs::Native, Control>,
+        Control: Retirement,
+    {
+        let mut retired = pin!(OptionFuture::from(route.control.retirement()));
+        while {
+            let native = custody.native.borrow();
+            let Some(native) = native.as_ref() else {
+                return Ok(Admission::Stopped);
+            };
+            self.declarations.is_full(native)
+        } {
+            tokio::select! {
+                biased;
+                Some(_) = &mut retired => return Ok(Admission::Stopped),
+                _ = &mut ending => return Ok(Admission::Stopped),
+                capacity = target.wait_for_capacity() => match capacity {
+                    // Both observations require fresh authority and an actual
+                    // nonwaiting call; neither establishes its native result.
+                    Capacity::Available | Capacity::Closed => {}
+                },
+            }
+            let mut native = custody.native.borrow_mut();
+            let Some(native) = native.as_mut() else {
+                return Ok(Admission::Stopped);
+            };
+            let attempt = match self
+                .declarations
+                .prepare_attempt(native, route.control, || {})
+            {
+                Ok(Some(attempt)) => attempt,
+                Ok(None) => return Ok(Admission::Stopped),
+                Err(cause) => {
+                    *custody.refusal.borrow_mut() = Some(cause);
+                    return Ok(Admission::Stopped);
+                }
+            };
+            let permission = self
+                .inputs
+                .authorize_request(receipt, receipt, &route.endpoint)?;
+            attempt();
+            drop(permission);
+        }
+        Ok(Admission::Attempted)
+    }
+
+    fn retained(&self, receipt: &Inputs::Receipt) -> Option<RequestKey<Target>> {
+        self.entries.borrow().iter().flatten().find_map(|request| {
+            let identity = request.custody.identity.borrow();
+            let Identity::Canonical(key) = &*identity else {
+                return None;
+            };
+            let verified = request.custody.verified.borrow();
+            let Some(Ok(original)) = verified.as_ref() else {
+                return None;
+            };
+            self.inputs
+                .same_request(original, receipt)
+                .then(|| RequestKey {
+                    issuer: key.issuer.clone(),
+                    row: key.row,
+                    protocol: PhantomData,
+                })
+        })
+    }
+
+    async fn protect(
+        &self,
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        receipt: &Inputs::Receipt,
+        encoded: &[u8],
+        purpose: ProofPurpose,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) {
         provide(
-            || protect(encoded, receipt),
+            || self.inputs.protect(encoded, receipt, purpose),
             &custody.protection,
             &custody.protection_panics,
             joined,
         )
         .await;
-        let _ = key;
     }
+
+    async fn deny(
+        &self,
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        receipt: &Inputs::Receipt,
+        cause: Inputs::RequestError,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) {
+        let denial = self.inputs.denial(&cause);
+        *custody.request_refusal.borrow_mut() = Some(cause);
+        let Some(AuthorizationDenial::Forbidden) = denial else {
+            return;
+        };
+        {
+            match self.inputs.authorize_denial(receipt) {
+                Some(Ok(permission)) => {
+                    custody.denial.set(denial);
+                    drop(permission);
+                }
+                Some(Err(cause)) => {
+                    *custody.reply_refusal.borrow_mut() = Some(cause);
+                    return;
+                }
+                None => return,
+            }
+        }
+        self.protect(custody, receipt, FORBIDDEN, ProofPurpose::Denial, joined)
+            .await;
+    }
+
     fn publish(&self, runtime: &str, address: MailAddr) {
+        let endpoint = ExportEndpoint { runtime, address };
         for request in self.entries.borrow().iter().flatten() {
             let custody = &request.custody;
             if custody.completed.borrow().is_none() || custody.query.borrow().is_none() {
+                continue;
+            }
+            if let Some(AuthorizationDenial::Forbidden) = custody.denial.get() {
+                self.publish_denial(custody);
+                drop(custody.query.borrow_mut().take());
                 continue;
             }
             let identity = custody.identity.borrow();
@@ -404,23 +622,28 @@ where
                 continue;
             }
             let verified = original.verified.borrow();
+            let arrival = custody.verified.borrow();
             let encoded = original.encoding.borrow();
             let protected = original.protection.borrow();
             if original.protection_panics.is_empty()
-                && let (Some(Ok(receipt)), Some(Ok(encoded)), Some(Ok(proof))) =
-                    (verified.as_ref(), encoded.as_ref(), protected.as_ref())
+                && let (
+                    Some(Ok(original_receipt)),
+                    Some(Ok(arrival_receipt)),
+                    Some(Ok(encoded)),
+                    Some(Ok(proof)),
+                ) = (
+                    verified.as_ref(),
+                    arrival.as_ref(),
+                    encoded.as_ref(),
+                    protected.as_ref(),
+                )
             {
-                match (self.inputs.8)(receipt, runtime, address) {
+                match self
+                    .inputs
+                    .authorize_reply(arrival_receipt, original_receipt, &endpoint)
+                {
                     Ok(permission) => {
-                        if let Some(query) = custody.query.borrow().as_ref() {
-                            custody.publications.borrow_mut().push(
-                                query
-                                    .original
-                                    .reply(&self.inputs.0, encoded.to_vec())
-                                    .attachment(proof.to_vec())
-                                    .wait(),
-                            );
-                        }
+                        self.publish_payload(custody, encoded, proof);
                         drop(permission);
                     }
                     Err(cause) => *custody.reply_refusal.borrow_mut() = Some(cause),
@@ -429,8 +652,49 @@ where
             drop(custody.query.borrow_mut().take());
         }
     }
+
+    fn publish_denial(&self, custody: &ExportCustody<Target, Inputs, Declarations>) {
+        let verified = custody.verified.borrow();
+        let protected = custody.protection.borrow();
+        if !custody.protection_panics.is_empty() {
+            return;
+        }
+        let (Some(Ok(receipt)), Some(Ok(proof))) = (verified.as_ref(), protected.as_ref()) else {
+            return;
+        };
+        if let Err(cause) = json::check(FORBIDDEN, proof, self.inputs.json_limits()) {
+            *custody.refusal.borrow_mut() = Some(ExportError::Json { cause });
+            return;
+        }
+        match self.inputs.authorize_denial(receipt) {
+            Some(Ok(permission)) => {
+                self.publish_payload(custody, FORBIDDEN, proof);
+                drop(permission);
+            }
+            Some(Err(cause)) => *custody.reply_refusal.borrow_mut() = Some(cause),
+            None => {}
+        }
+    }
+
+    fn publish_payload(
+        &self,
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        protected: &[u8],
+        proof: &[u8],
+    ) {
+        if let Some(query) = custody.query.borrow().as_ref() {
+            custody.publications.borrow_mut().push(
+                query
+                    .original
+                    .reply(self.inputs.key(), protected.to_vec())
+                    .attachment(proof.to_vec())
+                    .wait(),
+            );
+        }
+    }
+
     fn discharge(&self) {
-        match self.inputs.1.refusals {
+        match self.inputs.limits().refusals {
             RefusalRetention::Retain => return,
             RefusalRetention::Discharge => {}
         }
@@ -446,6 +710,9 @@ where
                     || custody.query.borrow().is_some()
                     || !matches!(*custody.identity.borrow(), Identity::Unassigned)
                     || !custody.verification_panics.is_empty()
+                    || custody.verified.borrow().as_ref().is_some_and(|result| {
+                        matches!(result, Err(refusal) if Inputs::verification_retention(refusal) == RefusalRetention::Retain)
+                    })
                     || !custody.protection_panics.is_empty()
                 {
                     continue;
@@ -468,20 +735,10 @@ where
     }
     fn decode_request(
         &self,
-        custody: &Custody<
-            Target,
-            Receipt,
-            Input,
-            Native,
-            VerificationError,
-            DecodingError,
-            EncodingError,
-            ProtectionError,
-            RequestError,
-            ReplyError,
-        >,
-    ) -> Option<Native> {
-        *custody.decoded.borrow_mut() = Some((self.inputs.3)(&custody.original.protected));
+        custody: &ExportCustody<Target, Inputs, Declarations>,
+        receipt: &Inputs::Receipt,
+    ) -> Option<Inputs::Native> {
+        *custody.decoded.borrow_mut() = Some(self.inputs.decode(&custody.original.protected));
         let decoded = custody.decoded.borrow_mut().take();
         let input = match decoded {
             Some(Ok(input)) => input,
@@ -490,41 +747,47 @@ where
                 return None;
             }
         };
-        let native = match self.declarations.select(input) {
-            Ok(native) => native,
-            Err(input) => {
+        match self.inputs.select(&self.declarations, input, receipt) {
+            Selection::Selected(native) => Some(native),
+            Selection::Unmatched(input) => {
                 *custody.decoded.borrow_mut() = Some(Ok(input));
-                return None;
+                None
             }
-        };
-        Some(native)
+            Selection::RefusedInput { input, cause } => {
+                *custody.decoded.borrow_mut() = Some(Ok(input));
+                *custody.request_refusal.borrow_mut() = Some(cause);
+                None
+            }
+            Selection::RefusedOperation { native, cause } => {
+                *custody.native.borrow_mut() = Some(native);
+                *custody.request_refusal.borrow_mut() = Some(cause);
+                None
+            }
+        }
     }
 
-    fn retain_query(&self, query: Query, permit: OwnedSemaphorePermit) -> Option<usize> {
-        let charged = Charged {
-            original: query,
-            permit,
-        };
+    fn retain_query(&self, charged: Charged<Query>) -> Option<usize> {
         let query = &charged.original;
         let vacancy = self.entries.borrow().iter().position(Option::is_none);
-        if vacancy.is_none() && self.entries.borrow().len() == self.inputs.1.retained_requests.get()
+        if vacancy.is_none()
+            && self.entries.borrow().len() == self.inputs.limits().retained_requests.get()
         {
             drop(charged);
             retain_diagnostic(
                 &self.ingress,
-                self.inputs.1.diagnostics.get(),
+                self.inputs.limits().diagnostics.get(),
                 ExportError::RetentionCapacity,
             );
             return None;
         }
         let refusal = if query
             .payload()
-            .is_some_and(|bytes| bytes.len() > self.inputs.2.input_bytes.get())
+            .is_some_and(|bytes| bytes.len() > self.inputs.json_limits().input_bytes.get())
         {
             Some(json::Error::InputBytes)
         } else if query
             .attachment()
-            .is_some_and(|bytes| bytes.len() > self.inputs.2.proof_bytes.get())
+            .is_some_and(|bytes| bytes.len() > self.inputs.json_limits().proof_bytes.get())
         {
             Some(json::Error::ProofBytes)
         } else {
@@ -534,7 +797,7 @@ where
             drop(charged);
             retain_diagnostic(
                 &self.ingress,
-                self.inputs.1.diagnostics.get(),
+                self.inputs.limits().diagnostics.get(),
                 ExportError::Json { cause },
             );
             return None;
@@ -570,10 +833,13 @@ where
         application: ApplicationLifecycle<Root, Event>,
         mut joined: Shared<oneshot::Receiver<()>>,
     ) where
-        Declarations: Delivery<Native, Control>,
+        Declarations: Delivery<Inputs::Native, Control>,
         Control: Retirement,
     {
-        let (mut incoming, issuer) = self
+        let QueryIngress {
+            mut incoming,
+            issuer,
+        } = self
             .active
             .take()
             .expect("successful declaration retains its native owner");
@@ -598,12 +864,12 @@ where
                     self.discharge();
                 }
                 original = incoming.recv() => {
-                    let Some((query, permit)) = original else { break; };
-                    let Some(row) = self.retain_query(query, permit) else {
+                    let Some(query) = original else { break; };
+                    let Some(row) = self.retain_query(query) else {
                         continue;
                     };
                     let custody = Rc::clone(&self.entries.borrow()[row].as_ref().expect("new requests occupy their selected position").custody);
-                    let route = RequestRoute {
+                    let route = ArrivalRoute {
                         issuer: issuer.clone(),
                         interface: &interface,
                         control: &control,
@@ -646,6 +912,107 @@ where
             }
         }
     }
+
+    fn bind_target<Root, Event, Families, Endpoint>(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &Endpoint,
+        addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<BoundExport<Root, Event, Target, Endpoint::Control>, ()>
+    where
+        Root: Protocol<Addr = MailAddr>,
+        Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
+    {
+        let result = target.bind(application).and_then(|controls| {
+            let address = application.actor_address(controls.0.api())?;
+            if addresses.contains(&address) {
+                Err(ExportError::DuplicateTarget)
+            } else {
+                addresses.push(address);
+                Ok((controls, address))
+            }
+        });
+        let ((interface, control), address) = result.map_err(|cause| {
+            self.startup = Some(Err(cause));
+        })?;
+        self.inputs.preflight(identity, address)?;
+        Ok((interface, control, application.lifecycle()))
+    }
+    async fn declare_queryable(&mut self, session: &Session) -> Result<(), ()> {
+        let limits = self.inputs.limits();
+        let preparation = if limits.queued_queries.get() > Semaphore::MAX_PERMITS
+            || limits.retained_queries.get() > Semaphore::MAX_PERMITS
+        {
+            Err(ExportError::QueryCapacity)
+        } else {
+            self.entries
+                .borrow_mut()
+                .try_reserve_exact(limits.retained_requests.get())
+                .map_err(|cause| ExportError::Storage { cause })
+        };
+        if let Err(cause) = preparation {
+            self.startup = Some(Err(cause));
+            return Err(());
+        }
+        let (publication, received) = mpsc::channel(limits.queued_queries.get());
+        let capacity = Arc::new(Semaphore::new(limits.retained_queries.get()));
+        let issuer = Arc::downgrade(&capacity);
+        let ingress = Arc::clone(&self.ingress);
+        let maximum = limits.diagnostics.get();
+        let declaration = session
+            .declare_queryable(self.inputs.key())
+            .callback(move |query| {
+                if let Err(original) = try_retain_charged(&publication, &capacity, query) {
+                    let cause = match original {
+                        IngressError::Capacity { original, cause } => {
+                            drop(original);
+                            ExportError::IngressCapacity { cause }
+                        }
+                        IngressError::Queue { cause } => {
+                            let (cause, original) = match cause {
+                                TrySendError::Full(original) => {
+                                    (ExportError::IngressFull, original)
+                                }
+                                TrySendError::Closed(original) => {
+                                    (ExportError::IngressClosed, original)
+                                }
+                            };
+                            drop(original);
+                            cause
+                        }
+                    };
+                    retain_diagnostic(&ingress, maximum, cause);
+                }
+            })
+            .await;
+        match declaration {
+            Ok(queryable) => {
+                self.declaration.set(Some(queryable));
+                self.active = Some(QueryIngress {
+                    incoming: received,
+                    issuer,
+                });
+                self.startup = Some(Ok(()));
+                Ok(())
+            }
+            Err(cause) => {
+                self.startup = Some(Err(ExportError::Declaration { cause }));
+                Err(())
+            }
+        }
+    }
+    async fn withdraw_queryable(&mut self) {
+        self.undeclare().await;
+        if let Some(QueryIngress { mut incoming, .. }) = self.active.take() {
+            incoming.close();
+            while let Ok(original) = incoming.try_recv() {
+                drop(original);
+            }
+        }
+        self.complete_withdrawal();
+        self.drain().await;
+    }
 }
 
 fn retain_diagnostic(ingress: &Mutex<Vec<ExportError>>, maximum: usize, cause: ExportError) {
@@ -668,6 +1035,12 @@ impl<P: Protocol<Addr = MailAddr>, Event> Retirement for Option<ApplicationLifec
         self.as_ref().map(ApplicationLifecycle::retirement)
     }
 }
+
+type BoundExport<Root, Event, Target, Control> = (
+    ActorInterface<EstablishedRecipient<Target>>,
+    Control,
+    ApplicationLifecycle<Root, Event>,
+);
 
 impl<
     Root,
@@ -733,112 +1106,95 @@ where
     CurrentRequest: Fn(&Receipt, &str, MailAddr) -> Result<RequestGuard, RequestError>,
     CurrentReply: Fn(&Receipt, &str, MailAddr) -> Result<ReplyGuard, ReplyError>,
 {
-    type Controls = (
-        ActorInterface<EstablishedRecipient<Target>>,
-        Endpoint::Control,
-        ApplicationLifecycle<Root, Event>,
-    );
+    type Controls = BoundExport<Root, Event, Target, Endpoint::Control>;
     fn preflight(
         &mut self,
         application: &ApplicationHandle<Root, Event, Families>,
         target: &Endpoint,
         addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
     ) -> Result<Self::Controls, ()> {
-        let result = target.bind(application).and_then(|controls| {
-            let address = application.actor_address(controls.0.api())?;
-            if addresses.contains(&address) {
-                Err(ExportError::DuplicateTarget)
-            } else {
-                addresses.push(address);
-                Ok(controls)
-            }
-        });
-        result
-            .map(|(interface, control)| (interface, control, application.lifecycle()))
-            .map_err(|cause| {
-                self.startup = Some(Err(cause));
-            })
+        self.bind_target(application, target, addresses, identity)
     }
+
     async fn declare(&mut self, session: &Session) -> Result<(), ()> {
-        let (_, limits, ..) = &self.inputs;
-        let preparation = if limits.queued_queries.get() > Semaphore::MAX_PERMITS
-            || limits.retained_queries.get() > Semaphore::MAX_PERMITS
-        {
-            Err(ExportError::QueryCapacity)
-        } else {
-            self.entries
-                .borrow_mut()
-                .try_reserve_exact(limits.retained_requests.get())
-                .map_err(|cause| ExportError::Storage { cause })
-        };
-        if let Err(cause) = preparation {
-            self.startup = Some(Err(cause));
-            return Err(());
-        }
-        let (publication, received) = mpsc::channel(limits.queued_queries.get());
-        let capacity = Arc::new(Semaphore::new(limits.retained_queries.get()));
-        let issuer = Arc::downgrade(&capacity);
-        let ingress = Arc::clone(&self.ingress);
-        let maximum = limits.diagnostics.get();
-        let declaration = session
-            .declare_queryable(&self.inputs.0)
-            .callback(move |query| {
-                if let Err(original) = try_retain(&publication, &capacity, query) {
-                    let cause = match original {
-                        IngressError::Capacity { original, cause } => {
-                            drop(original);
-                            ExportError::IngressCapacity { cause }
-                        }
-                        IngressError::Queue { cause } => {
-                            let (cause, original) = match cause {
-                                TrySendError::Full(original) => {
-                                    (ExportError::IngressFull, original)
-                                }
-                                TrySendError::Closed(original) => {
-                                    (ExportError::IngressClosed, original)
-                                }
-                            };
-                            drop(original);
-                            cause
-                        }
-                    };
-                    retain_diagnostic(&ingress, maximum, cause);
-                }
-            })
-            .await;
-        match declaration {
-            Ok(queryable) => {
-                self.declaration.set(Some(queryable));
-                self.active = Some((received, issuer));
-                self.startup = Some(Ok(()));
-                Ok(())
-            }
-            Err(cause) => {
-                self.startup = Some(Err(ExportError::Declaration { cause }));
-                Err(())
-            }
-        }
+        self.declare_queryable(session).await
     }
+
     async fn withdraw(&mut self) {
-        self.undeclare().await;
-        if let Some((mut incoming, _)) = self.active.take() {
-            incoming.close();
-            while let Ok(original) = incoming.try_recv() {
-                drop(original);
-            }
-        }
-        self.complete_withdrawal();
-        self.drain().await;
+        self.withdraw_queryable().await;
     }
+
     fn serve(
         &mut self,
-        (interface, control, application): Self::Controls,
+        controls: Self::Controls,
         runtime: String,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()> {
+        let (interface, control, application) = controls;
         self.serving(interface, control, runtime, application, joined)
     }
 }
+
+// Diagnostics for a missing legacy declaration should point to its
+// callback contract.
+#[diagnostic::do_not_recommend]
+impl<
+    Root,
+    Event,
+    Families,
+    Endpoint,
+    Target,
+    Provider,
+    Policy,
+    Codec,
+    Declarations,
+    Native,
+    EncodingError,
+> Exports<Root, Event, Families, Endpoint>
+    for IdentityExport<Target, Provider, Policy, Codec, Declarations, Native, EncodingError>
+where
+    Root: Protocol<Addr = MailAddr>,
+    Target: Protocol<Addr = MailAddr>,
+    Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
+    Endpoint::Control: Retirement,
+    Provider: IdentityPort,
+    Policy: AuthorizationPolicy,
+    Codec: ExportProtocol,
+    Declarations: IdentityCommands<Codec::Input, Target, Native = Native, EncodingError = EncodingError>
+        + Reception<Native>
+        + Delivery<Native, Endpoint::Control>,
+{
+    type Controls = BoundExport<Root, Event, Target, Endpoint::Control>;
+    fn preflight(
+        &mut self,
+        application: &ApplicationHandle<Root, Event, Families>,
+        target: &Endpoint,
+        addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
+    ) -> Result<Self::Controls, ()> {
+        self.bind_target(application, target, addresses, identity)
+    }
+
+    async fn declare(&mut self, session: &Session) -> Result<(), ()> {
+        self.declare_queryable(session).await
+    }
+
+    async fn withdraw(&mut self) {
+        self.withdraw_queryable().await;
+    }
+
+    fn serve(
+        &mut self,
+        controls: Self::Controls,
+        runtime: String,
+        joined: Shared<oneshot::Receiver<()>>,
+    ) -> impl Future<Output = ()> {
+        let (interface, control, application) = controls;
+        self.serving(interface, control, runtime, application, joined)
+    }
+}
+
 impl<Root: Protocol<Addr = MailAddr>, Event, Families, LeftTargets, RightTargets, Left, Right>
     Exports<Root, Event, Families, (LeftTargets, RightTargets)> for (Left, Right)
 where
@@ -851,10 +1207,13 @@ where
         application: &ApplicationHandle<Root, Event, Families>,
         targets: &(LeftTargets, RightTargets),
         addresses: &mut Vec<MailAddr>,
+        identity: &mut IdentityPreflight<'_>,
     ) -> Result<Self::Controls, ()> {
         Ok((
-            self.0.preflight(application, &targets.0, addresses)?,
-            self.1.preflight(application, &targets.1, addresses)?,
+            self.0
+                .preflight(application, &targets.0, addresses, identity)?,
+            self.1
+                .preflight(application, &targets.1, addresses, identity)?,
         ))
     }
     async fn declare(&mut self, session: &Session) -> Result<(), ()> {
