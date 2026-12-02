@@ -13,6 +13,7 @@ workspace = true
 [features]
 conformance = []
 default = ["remote"]
+durable = ["dep:mnesis", "dep:mnesis-store"]
 remote = ["dep:futures-util", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol"]
 
 [dependencies]
@@ -21,9 +22,13 @@ behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
 bombay-macros = { version = "0.2.1", path = "../../../crates/bombay-macros" }
+cesr = { workspace = true }
 communication = { workspace = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 json-event-parser = { workspace = true, optional = true }
+keri-events = { workspace = true }
+mnesis = { workspace = true, optional = true }
+mnesis-store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

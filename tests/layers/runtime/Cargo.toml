@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 conformance = []
+durable = ["dep:mnesis", "dep:mnesis-store"]
 # Compile feature-gated runtime code without pulling in any transport.
 remote = ["dep:futures-util"]
 
@@ -21,8 +22,12 @@ behavior-actors = { workspace = true }
 bombay-address = { workspace = true }
 bombay-engine = { workspace = true }
 bombay-macros = { version = "0.2.1", path = "../../../crates/bombay-macros" }
+cesr = { workspace = true }
 communication = { workspace = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
+keri-events = { workspace = true }
+mnesis = { workspace = true, optional = true }
+mnesis-store = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 timers = { workspace = true }
@@ -31,6 +36,8 @@ triomphe = { workspace = true }
 
 [dev-dependencies]
 behavior-macros = { package = "bombay-behavior-macros", version = "=0.16.0" }
+mnesis-fjall = { workspace = true }
+mnesis-inmemory = { workspace = true }
 proptest = { workspace = true }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]

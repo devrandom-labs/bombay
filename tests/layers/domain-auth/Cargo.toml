@@ -13,5 +13,9 @@ workspace = true
 [lib]
 path = "../../../crates/bombay/src/domain/auth/mod.rs"
 
+[dependencies]
+cesr = { workspace = true }
+keri-events = { workspace = true }
+
 [dev-dependencies]
 proptest = { workspace = true }
