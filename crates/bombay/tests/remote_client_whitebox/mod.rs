@@ -4,6 +4,7 @@ mod limits;
 #[cfg(not(bombay_layer_check))]
 mod prefix;
 
+use crate::remote::ingress::Charged;
 use crate::remote::{Response, try_retain};
 use behavior::Never;
 use std::num::NonZeroUsize;
@@ -142,7 +143,9 @@ async fn response_handoff_preserves_native_error_charge_and_borrowed_originals()
                     .map(|fragment| (fragment.as_ptr(), fragment.len()))
                     .collect::<Vec<_>>(),
             };
-            let response = Response::<Never, Never, Never, Never, Never>::new(original);
+            let (original, permit) = original;
+            let response =
+                Response::<Never, Never, Never, Never, Never>::new(Charged { original, permit });
             let borrowed = response
                 .payload()
                 .map(|fragment| (fragment.as_ptr(), fragment.len()))

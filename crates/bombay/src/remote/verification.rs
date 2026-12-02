@@ -5,7 +5,50 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-type Panic = Box<dyn Any + Send>;
+pub(super) type Panic = Box<dyn Any + Send>;
+
+/// Original panic payloads retained independently from one producer.
+pub struct ProducerPanics {
+    /// Panic while constructing the producer future, if retained.
+    pub factory: Option<Panic>,
+    /// Panic while polling the producer future, if retained.
+    pub poll: Option<Panic>,
+    /// Panic while dropping the producer future, if retained.
+    pub disposal: Option<Panic>,
+}
+
+pub(super) struct Panics(RefCell<ProducerPanics>);
+
+impl Default for Panics {
+    fn default() -> Self {
+        Self(RefCell::new(ProducerPanics {
+            factory: None,
+            poll: None,
+            disposal: None,
+        }))
+    }
+}
+
+impl Panics {
+    pub(super) fn is_empty(&self) -> bool {
+        let receipts = self.0.borrow();
+        receipts.factory.is_none() && receipts.poll.is_none() && receipts.disposal.is_none()
+    }
+
+    // Retain any lower-priority cause when the first panic resumes unwinding.
+    pub(super) fn take_first(&self) -> Option<Panic> {
+        let mut receipts = self.0.borrow_mut();
+        receipts
+            .factory
+            .take()
+            .or_else(|| receipts.poll.take())
+            .or_else(|| receipts.disposal.take())
+    }
+
+    pub(super) fn into_receipts(self) -> ProducerPanics {
+        self.0.into_inner()
+    }
+}
 
 // Keep acquisition independent of producer ownership: a caller can catch polling
 // while retaining the actual producer for a separate, individually caught disposal.
@@ -63,8 +106,7 @@ pub async fn verify<'request, Request: ?Sized, Receipt, Error, Verification>(
 struct Provider<'request, Production: Future> {
     production: Option<Pin<Box<Production>>>,
     retained: &'request RefCell<Option<Production::Output>>,
-    polling: &'request RefCell<Option<Panic>>,
-    disposal: &'request RefCell<Option<Panic>>,
+    panics: &'request Panics,
 }
 impl<Production: Future> Future for Provider<'_, Production> {
     type Output = ();
@@ -72,8 +114,7 @@ impl<Production: Future> Future for Provider<'_, Production> {
         let Self {
             production,
             retained,
-            polling,
-            ..
+            panics,
         } = &mut *self;
         let result = catch_unwind(AssertUnwindSafe(|| {
             let Some(production) = production.as_mut() else {
@@ -84,7 +125,7 @@ impl<Production: Future> Future for Provider<'_, Production> {
         match result {
             Ok(original) => original,
             Err(original) => {
-                *polling.borrow_mut() = Some(original);
+                panics.0.borrow_mut().poll = Some(original);
                 Poll::Ready(())
             }
         }
@@ -95,16 +136,14 @@ impl<Production: Future> Drop for Provider<'_, Production> {
         if let Some(production) = self.production.take()
             && let Err(original) = catch_unwind(AssertUnwindSafe(|| drop(production)))
         {
-            *self.disposal.borrow_mut() = Some(original);
+            self.panics.0.borrow_mut().disposal = Some(original);
         }
     }
 }
 pub(super) async fn provide<Production: Future>(
     factory: impl FnOnce() -> Production,
     retained: &RefCell<Option<Production::Output>>,
-    construction: &RefCell<Option<Panic>>,
-    polling: &RefCell<Option<Panic>>,
-    disposal: &RefCell<Option<Panic>>,
+    panics: &Panics,
     joined: impl Future,
 ) {
     match catch_unwind(AssertUnwindSafe(factory)) {
@@ -112,8 +151,7 @@ pub(super) async fn provide<Production: Future>(
             let mut provider = pin!(Provider {
                 production: Some(Box::pin(production)),
                 retained,
-                polling,
-                disposal,
+                panics,
             });
             tokio::select! {
                 biased;
@@ -121,7 +159,7 @@ pub(super) async fn provide<Production: Future>(
                 _ = joined => {},
             }
         }
-        Err(original) => *construction.borrow_mut() = Some(original),
+        Err(original) => panics.0.borrow_mut().factory = Some(original),
     }
 }
 

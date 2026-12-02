@@ -7,11 +7,13 @@
 use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::tests::counter::{Counter, CounterMessage, CounterValue};
 use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
-use super::Exports;
+use super::{Exports, RequestRoute};
 use crate::RetirementOutcome;
 use crate::actors::ActorExt;
-use crate::remote::verification::poll_verification;
-use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics, RequestParts, json};
+use crate::remote::verification::{Panics, poll_verification};
+use crate::remote::{
+    ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts, json,
+};
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, Completion, MailAddr,
     RetirementAssessment, TrySendError,
@@ -727,8 +729,15 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 };
                 trace.borrow_mut().push(Event::Delivered(delivery));
                 let original = registered.get(&delivery.sequence()).unwrap();
-                let original = (original.0.clone(), original.1.clone());
-                originals.push((delivery, original.0.as_ptr(), original.1.as_ptr()));
+                let original = ReceivedPair {
+                    protected: original.0.clone(),
+                    proof: original.1.clone(),
+                };
+                originals.push((
+                    delivery,
+                    original.protected.as_ptr(),
+                    original.proof.as_ptr(),
+                ));
                 let row = export.entries.borrow().len();
                 export.entries.borrow_mut().push(Some(ExportRequest {
                     custody: Rc::new(Custody {
@@ -744,22 +753,20 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                         request_refusal: RefCell::new(None),
                         reply_refusal: RefCell::new(None),
                         refusal: RefCell::new(None),
-                        verification_factory: RefCell::new(None),
-                        verification_poll: RefCell::new(None),
-                        verification_disposal: RefCell::new(None),
-                        protection_factory: RefCell::new(None),
-                        protection_poll: RefCell::new(None),
-                        protection_disposal: RefCell::new(None),
+                        verification_panics: Panics::default(),
+                        protection_panics: Panics::default(),
                         completed: RefCell::new(None),
                     }),
                 }));
                 let custody = Rc::clone(&export.entries.borrow()[row].as_ref().unwrap().custody);
                 let operation = export.request(
                     row,
-                    Arc::downgrade(issuer),
-                    &interface,
-                    &control,
-                    runtime,
+                    RequestRoute {
+                        issuer: Arc::downgrade(issuer),
+                        interface: &interface,
+                        control: &control,
+                        runtime,
+                    },
                     application.retirement(),
                     joined.clone(),
                 );

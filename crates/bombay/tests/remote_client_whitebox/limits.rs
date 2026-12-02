@@ -1,5 +1,7 @@
 //! Distinct active-operation, Source-row and native-response count policies.
-use super::super::{Client, ClientLimits, ClientRoute, OutboundRequest};
+use super::super::{
+    Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
+};
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::remote::export::Exports;
@@ -1002,17 +1004,25 @@ async fn held_replies(traffic: ReplyTraffic) {
             };
             *client.visibility.borrow_mut() = Some(observed);
             let capacity = Arc::new(Semaphore::new(client.inputs.1.concurrent_requests.get()));
+            let target = ClientRoute {
+                endpoint,
+                address: target_address,
+            };
+            let route = OutboundRoute {
+                target: &target,
+                source: source_address,
+                runtime: &runtime,
+            };
             let mut first_wait = pin!(unconstrained(
                 Client::<_, _, _, _, _, _, _, _, _, _>::request(
                     &client.inputs,
                     &first,
-                    querier,
-                    &endpoint,
-                    source_address,
-                    target_address,
-                    &runtime,
-                    Arc::clone(&capacity),
-                    ready(&client.visibility),
+                    &route,
+                    RequestTransport {
+                        querier,
+                        capacity: Arc::clone(&capacity),
+                        visible: ready(&client.visibility)
+                    },
                     joined.clone(),
                 )
             ));
@@ -1020,13 +1030,12 @@ async fn held_replies(traffic: ReplyTraffic) {
                 Client::<_, _, _, _, _, _, _, _, _, _>::request(
                     &client.inputs,
                     &second,
-                    querier,
-                    &endpoint,
-                    source_address,
-                    target_address,
-                    &runtime,
-                    Arc::clone(&capacity),
-                    ready(&client.visibility),
+                    &route,
+                    RequestTransport {
+                        querier,
+                        capacity: Arc::clone(&capacity),
+                        visible: ready(&client.visibility)
+                    },
                     joined.clone(),
                 )
             ));
@@ -1959,7 +1968,7 @@ async fn retained_payloads() {
                                 .wire
                                 .borrow()
                                 .as_ref()
-                                .map_or(0, |wire| wire.0.len() + wire.1.len())
+                                .map_or(0, |wire| wire.protected.len() + wire.proof.len())
                         })
                         .sum(),
                     target_allowance: responses
@@ -1999,16 +2008,24 @@ async fn retained_payloads() {
             let capacity = Arc::new(Semaphore::new(client.inputs.1.concurrent_requests.get()));
             let (_joined, joined) = oneshot::channel();
             let joined = joined.shared();
+            let target = ClientRoute {
+                endpoint,
+                address: target_address,
+            };
+            let route = OutboundRoute {
+                target: &target,
+                source: source_address,
+                runtime: &runtime,
+            };
             let request = Client::<_, _, _, _, _, _, _, _, _, _>::request(
                 &client.inputs,
                 &first,
-                querier,
-                &endpoint,
-                source_address,
-                target_address,
-                &runtime,
-                capacity,
-                ready(&client.visibility),
+                &route,
+                RequestTransport {
+                    querier,
+                    capacity,
+                    visible: ready(&client.visibility),
+                },
                 joined,
             );
             let native = async {
