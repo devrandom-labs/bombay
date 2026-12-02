@@ -1,12 +1,19 @@
 //! Actor-local service construction beside the standard native capabilities.
 use super::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
+use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
 use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
-use behavior::{ActionItem, Behavior, BirthMode, InterpretItem, Never, Protocol};
+use behavior::{
+    ActionItem, Behavior, BirthMode, InjectEvent, InterpretItem, ItemSettlement, Never, Protocol,
+};
 use core::future::Future;
 use core::hash::Hash;
 use std::sync::Arc;
+
+#[cfg(test)]
+#[path = "../../tests/capabilities_whitebox/external.rs"]
+mod external_tests;
 
 /// A request's concrete application-supplied interpreter owner.
 /// Standard native requests retain their existing interpreter implementations.
@@ -210,6 +217,61 @@ where
             .as_mut()
             .expect("guarded native startup constructs supplied services before effects");
         service.interpret_item(input, received)
+    }
+}
+
+impl<Actor, Spaces, Parent, Bindings, Origins, Services, Operation, Uncertainty, Path>
+    InterpretItem<AsyncRequest<Operation, Uncertainty>, Actor::Event, Path>
+    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Option<Services>>
+where
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor::Event: InjectEvent<Outcome<Operation, Uncertainty>, Path> + Send + 'static,
+    Services: Service<Operation, Uncertainty>,
+    Operation: ActionItem<Accepted: 'static, Rejection: 'static> + 'static,
+    Uncertainty: Send + 'static,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the interpretation loan without capturing the structural path lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <AsyncRequest<Operation, Uncertainty> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<AsyncRequest<Operation, Uncertainty> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        AsyncRequest<Operation, Uncertainty>: 'a,
+    {
+        async move {
+            if received.is_some() || input.is_none() {
+                return;
+            }
+            let tasks = self
+                .activation_tasks
+                .as_mut()
+                .expect("live activation tasks remain installed");
+            if tasks.len() >= self.mailbox_capacity.get() {
+                *received = input
+                    .take()
+                    .map(|item| ItemSettlement::Rejected { item, reason: () });
+                return;
+            }
+            // Keep the request in the outer loan if provider preparation unwinds.
+            let runner = self
+                .services
+                .as_mut()
+                .expect("guarded native startup constructs supplied services before effects")
+                .prepare();
+            let Some(request) = input.take() else {
+                return;
+            };
+            let operation = request.into_operation();
+            tasks.spawn_event(async move {
+                Actor::Event::inject_at(Services::run(runner, operation).await)
+            });
+            *received = Some(ItemSettlement::Accepted(()));
+        }
     }
 }
 
