@@ -28,10 +28,12 @@ case "$*" in
   'api graphql --paginate -F query=@'*)
     [ "${BOARD_FAIL:-0}" = 0 ] || exit 1
     cat "$BOARD_PAGES" ;;
-  'pr list -R devrandom-labs/bombay --state open --limit 101 --json number,title,headRefName,isDraft,createdAt,mergeable,mergeStateStatus,autoMergeRequest,statusCheckRollup')
+  'api graphql -f owner=devrandom-labs -f name=bombay -f query='*' --jq .data.repository.pullRequests')
     [ "${OPEN_FAIL:-0}" = 0 ] || exit 1
-    echo '[{"number":60,"title":"Healthy pull request","headRefName":"feat/60","isDraft":false,"createdAt":"2025-11-10T13:30:00Z","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","autoMergeRequest":{"mergeMethod":"SQUASH"},"statusCheckRollup":[{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"Nix Flake Check","status":"IN_PROGRESS","conclusion":""}]},
-      {"number":61,"title":"Conflicting pull request","headRefName":"feat/61","isDraft":false,"createdAt":"2025-11-10T13:40:00Z","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","autoMergeRequest":{"mergeMethod":"SQUASH"},"statusCheckRollup":[]}]' ;;
+    echo '{"totalCount":2,"nodes":[
+      {"number":60,"title":"Healthy pull request","headRefName":"feat/60","isDraft":false,"createdAt":"2025-11-10T13:30:00Z","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","autoMergeRequest":{"mergeMethod":"SQUASH"},
+       "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"Nix Flake Check","status":"IN_PROGRESS","conclusion":""}]}}}}]}},
+      {"number":61,"title":"Conflicting pull request","headRefName":"feat/61","isDraft":false,"createdAt":"2025-11-10T13:40:00Z","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","autoMergeRequest":{"mergeMethod":"SQUASH"}}]}' ;;
   'pr list -R devrandom-labs/bombay --state merged --search merged:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
     echo '[{"number":50,"title":"Merged pull request"}]'
     exit "${PR_FAIL:-0}" ;;
