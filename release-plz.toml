@@ -1,6 +1,7 @@
 [workspace]
 release = false
 release_always = false
+pr_draft = true
 publish_timeout = "10m"
 
 [[package]]
