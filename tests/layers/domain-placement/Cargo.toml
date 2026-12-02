@@ -10,8 +10,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
-[lib]
-path = "../../../crates/bombay/src/domain/placement/mod.rs"
+[dependencies]
+bombay-domain-auth = { version = "0.0.0", path = "../domain-auth" }
+bombay-domain-durable = { version = "0.0.0", path = "../domain-durable" }
 
 [dev-dependencies]
 proptest = { workspace = true }
