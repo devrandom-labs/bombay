@@ -221,7 +221,7 @@ mod tests {
     use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs};
     use crate::interface::ExternalActor;
     use crate::local::endpoint::ActorSpace;
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
     use crate::local::mailbox::MailboxCapacity;
@@ -525,15 +525,18 @@ mod tests {
             received_source,
             source_index,
             acquired_ingress,
-            ingress,
-            activation_tasks,
-            descendants,
-            operation_failures,
-            descendant_report,
-            capability_failures,
-            terminal_report,
-            retirement_failures,
-            unread_owner_cancellation,
+            resources:
+                RetirementResources {
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    operation_failures,
+                    descendant_report,
+                    capability_failures,
+                    terminal_report,
+                    retirement_failures,
+                    unread_owner_cancellation,
+                },
         } = residual
         else {
             panic!("the published original environment completes ordinary native retirement");

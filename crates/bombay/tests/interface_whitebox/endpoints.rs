@@ -1,7 +1,7 @@
 use super::{ActorInterface, ApplicationLifecycle, ExternalActor, ExtractLocalEndpoint};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::launch::launch_inert;
-use crate::local::environment::LocalResidual;
+use crate::local::environment::{LocalResidual, RetirementResources};
 use crate::observe;
 use crate::{
     ActorExecutionOutcome, ActorFailureAssessment, ActorSpace, LedgerProtocol,
@@ -65,8 +65,6 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
         behavior,
         residual:
             LocalResidual::Retired {
-                operation_failures,
-                descendant_report,
                 interpretation,
                 source,
                 settlements,
@@ -74,13 +72,18 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
                 received_source,
                 source_index,
                 acquired_ingress,
-                terminal_report,
-                retirement_failures,
-                ingress,
-                descendants,
-                activation_tasks,
-                capability_failures,
-                unread_owner_cancellation,
+                resources:
+                    RetirementResources {
+                        operation_failures,
+                        descendant_report,
+                        terminal_report,
+                        retirement_failures,
+                        ingress,
+                        descendants,
+                        activation_tasks,
+                        capability_failures,
+                        unread_owner_cancellation,
+                    },
             },
         additional_failures,
         completion,
@@ -176,8 +179,6 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
         behavior,
         residual:
             LocalResidual::Retired {
-                operation_failures,
-                descendant_report,
                 interpretation,
                 source,
                 settlements,
@@ -185,13 +186,18 @@ async fn old_root_lifecycle_cannot_close_actual_same_address_replacement() {
                 received_source,
                 source_index,
                 acquired_ingress,
-                terminal_report,
-                retirement_failures,
-                ingress,
-                descendants,
-                activation_tasks,
-                capability_failures,
-                unread_owner_cancellation,
+                resources:
+                    RetirementResources {
+                        operation_failures,
+                        descendant_report,
+                        terminal_report,
+                        retirement_failures,
+                        ingress,
+                        descendants,
+                        activation_tasks,
+                        capability_failures,
+                        unread_owner_cancellation,
+                    },
             },
         additional_failures,
         completion,

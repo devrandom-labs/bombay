@@ -14,7 +14,7 @@ use crate::launch::{
     ActorSpace, OwnedActor, OwnedTask, ProjectedTask, SpawnError, spawn_owned_execution,
 };
 use crate::local::endpoint::InstalledActor;
-use crate::local::environment::{LocalActivationRejection, LocalResidual};
+use crate::local::environment::{LocalActivationRejection, LocalResidual, RetirementResources};
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::CommitActions;
 use crate::observe;
@@ -844,17 +844,17 @@ where
                         residual:
                             LocalResidual::Uncommitted {
                                 initialization: InterpretationProgress::Original(initialization),
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                received_interpretation: None,
-                                received_source: None,
-                                source_index: None,
-                                acquired_ingress: None,
-                                unread_owner_cancellation,
+                                resources:
+                                    RetirementResources {
+                                        ingress,
+                                        activation_tasks,
+                                        descendants: (descendants, child_failures),
+                                        capability_failures,
+                                        terminal_report,
+                                        retirement_failures,
+                                        unread_owner_cancellation,
+                                        ..
+                                    },
                                 ..
                             },
                         additional_failures,
