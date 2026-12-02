@@ -63,7 +63,7 @@ pub enum Ownership {
 }
 
 /// The stored holder and generation with an exclusive expiry.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lease {
     holder: Holder,
     epoch: OwnershipEpoch,
@@ -92,7 +92,11 @@ impl Lease {
         self.expires_at
     }
 
-    fn check_expiry(&self, now: AuthorityTime) -> Result<(), FenceRefusal> {
+    pub(super) fn retain_expiry(&mut self, observed: &Self) {
+        self.expires_at = observed.expires_at;
+    }
+
+    pub(super) fn check_expiry(&self, now: AuthorityTime) -> Result<(), FenceRefusal> {
         if now < self.expires_at {
             Ok(())
         } else {
