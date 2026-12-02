@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.3...bombay-rs-v0.7.0) - 2026-12-02
+
+### Other
+
+- *(deps)* register cesr-rs, keri-events, and mnesis workspace dependencies ([#631](https://github.com/devrandom-labs/bombay/pull/631))
+- Add a deterministic multi-host simulator and transport port ([#630](https://github.com/devrandom-labs/bombay/pull/630))
+- Add pure writer placement leases and candidate admission ([#628](https://github.com/devrandom-labs/bombay/pull/628))
+- *(remote)* [**breaking**] Name the owned Node parts ([#622](https://github.com/devrandom-labs/bombay/pull/622))
+
 ## [0.6.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.2...bombay-rs-v0.6.3) - 2026-12-02
 
 ### Other
