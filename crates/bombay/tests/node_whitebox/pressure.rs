@@ -8,8 +8,8 @@ use super::{LedgerCommand, MailLedger, Receipts};
 use crate::RetirementOutcome;
 use crate::application::{Application, ApplicationParts, CompletedWork, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeParts,
-    ProducerPanics, RefusalRetention, RequestParts, submission,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
@@ -133,22 +133,65 @@ async fn verifier_capacity() {
     };
     let maximum = NonZeroUsize::new(4).unwrap();
     let export = Export::new(
-        "bombay/verifier-capacity",
-        ExportLimits {
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: NonZeroUsize::new(2).unwrap(),
-            diagnostics: maximum,
-            refusals: RefusalRetention::Discharge,
-        },
-        limits(),
-        |bytes| {
-            let request: ReadRequest<Append> =
-                serde_json::from_slice(bytes).map_err(Refusal::Json)?;
-            if request.kind != Purpose::Request {
-                return Err(Refusal::Scope);
-            }
-            Ok(request.operation)
+        CallbackExportInputs {
+            key: "bombay/verifier-capacity".to_owned(),
+            limits: ExportLimits {
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: NonZeroUsize::new(2).unwrap(),
+                diagnostics: maximum,
+                refusals: RefusalRetention::Discharge,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                let request: ReadRequest<Append> =
+                    serde_json::from_slice(bytes).map_err(Refusal::Json)?;
+                if request.kind != Purpose::Request {
+                    return Err(Refusal::Scope);
+                }
+                Ok(request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let position = verified.borrow().len();
+                verified.borrow_mut().push(ProtectedMessage {
+                    protected: original.protected.clone(),
+                    proof: original.proof.clone(),
+                });
+                active.set(active.get() + 1);
+                peak.set(peak.get().max(active.get()));
+                if position < 2 {
+                    let published = entered.send(position).await;
+                    published.expect("Work observes each actual held provider");
+                    let permit = release.acquire().await.expect("Work owns the release");
+                    permit.forget();
+                }
+                let result =
+                    recorded::verify::<Append>(&original, &registered.borrow(), binding).await;
+                if matches!(&result, Err(VerificationError::Invalid)) {
+                    invalid.set(invalid.get() + 1);
+                }
+                active.set(active.get() - 1);
+                result
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<Append>| {
+                let reply: ReadReply<(), Append> =
+                    serde_json::from_slice(bytes).map_err(Refusal::Json)?;
+                let scope = recorded::projection(receipt);
+                if reply.bombay != scope.bombay
+                    || reply.operation != scope.operation
+                    || reply.kind != Purpose::Admitted
+                {
+                    return Err(Refusal::Scope);
+                }
+                Ok(Box::<[u8]>::from([127, 131]))
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
         submission(
             |Append(original)| Ok::<_, Append>(move || LedgerCommand::Append(original)),
@@ -168,46 +211,6 @@ async fn verifier_capacity() {
                 .map_err(Refusal::Json)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let position = verified.borrow().len();
-            verified.borrow_mut().push(ProtectedMessage {
-                protected: original.protected.clone(),
-                proof: original.proof.clone(),
-            });
-            active.set(active.get() + 1);
-            peak.set(peak.get().max(active.get()));
-            if position < 2 {
-                let published = entered.send(position).await;
-                published.expect("Work observes each actual held provider");
-                let permit = release.acquire().await.expect("Work owns the release");
-                permit.forget();
-            }
-            let result = recorded::verify::<Append>(&original, &registered.borrow(), binding).await;
-            if matches!(&result, Err(VerificationError::Invalid)) {
-                invalid.set(invalid.get() + 1);
-            }
-            active.set(active.get() - 1);
-            result
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<Append>| {
-            let reply: ReadReply<(), Append> =
-                serde_json::from_slice(bytes).map_err(Refusal::Json)?;
-            let scope = recorded::projection(receipt);
-            if reply.bombay != scope.bombay
-                || reply.operation != scope.operation
-                || reply.kind != Purpose::Admitted
-            {
-                return Err(Refusal::Scope);
-            }
-            Ok(Box::<[u8]>::from([127, 131]))
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     let native_queries = NonZeroUsize::new(2 + EXCESS_QUERIES + 1 + 1).unwrap();
@@ -792,23 +795,56 @@ async fn append_after_full(next_permission: Permission) {
         }
     };
     let export = Export::new(
-        "bombay/full-append",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            let request: ReadRequest<Append> =
-                serde_json::from_slice(bytes).map_err(Refusal::Json)?;
-            if request.kind != Purpose::Request {
-                return Err(Refusal::Scope);
-            }
-            allocations.borrow_mut().push(request.operation.0.as_ptr());
-            Ok(request.operation)
+        CallbackExportInputs {
+            key: "bombay/full-append".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                let request: ReadRequest<Append> =
+                    serde_json::from_slice(bytes).map_err(Refusal::Json)?;
+                if request.kind != Purpose::Request {
+                    return Err(Refusal::Scope);
+                }
+                allocations.borrow_mut().push(request.operation.0.as_ptr());
+                Ok(request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                recorded::verify::<Append>(&original, &requests.borrow(), binding).await
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<Append>| {
+                let reply: ReadReply<(), Append> =
+                    serde_json::from_slice(bytes).map_err(Refusal::Json)?;
+                let scope = recorded::projection(receipt);
+                if reply.bombay != scope.bombay
+                    || reply.operation != scope.operation
+                    || reply.kind != Purpose::Admitted
+                {
+                    return Err(Refusal::Scope);
+                }
+                let mut replies = replies.borrow_mut();
+                if replies.len() == maximum.get() {
+                    return Err(Refusal::Capacity);
+                }
+                let proof: Box<[u8]> = [13, 17].into();
+                replies.push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.clone(),
+                });
+                Ok(proof)
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
         submission(
             |Append(original)| {
@@ -843,37 +879,6 @@ async fn append_after_full(next_permission: Permission) {
                 .map_err(Refusal::Json)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            recorded::verify::<Append>(&original, &requests.borrow(), binding).await
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<Append>| {
-            let reply: ReadReply<(), Append> =
-                serde_json::from_slice(bytes).map_err(Refusal::Json)?;
-            let scope = recorded::projection(receipt);
-            if reply.bombay != scope.bombay
-                || reply.operation != scope.operation
-                || reply.kind != Purpose::Admitted
-            {
-                return Err(Refusal::Scope);
-            }
-            let mut replies = replies.borrow_mut();
-            if replies.len() == maximum.get() {
-                return Err(Refusal::Capacity);
-            }
-            let proof: Box<[u8]> = [13, 17].into();
-            replies.push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.clone(),
-            });
-            Ok(proof)
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let node = Application::new(MailLedger {
         entries: Vec::new(),

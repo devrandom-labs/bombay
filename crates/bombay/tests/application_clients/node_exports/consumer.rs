@@ -13,8 +13,9 @@ use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::Completion;
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
-    ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop,
+    submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork,
@@ -126,12 +127,13 @@ async fn stop_permissions() {
     let maximum = NonZeroUsize::new(4).unwrap();
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     network.max_retained_queries = maximum;
-    let node = application
-        .open_node(network)
-        .await
-        .unwrap_or_else(|(_, _, cause)| {
-            panic!("the actual native Node opens: {cause:?}");
-        });
+    let node =
+        application
+            .open_node(network)
+            .await
+            .unwrap_or_else(|NodeOpenError { cause, .. }| {
+                panic!("the actual native Node opens: {cause:?}");
+            });
     let address = listener_address(node.listen_addresses().await);
     let runtime = node.runtime_id();
     let peer = peer::Peer::open(&address).await;
@@ -154,16 +156,47 @@ async fn stop_permissions() {
         Ok::<_, Refusal>(allowed)
     };
     let export = Export::new(
-        peer::COUNTER,
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: peer::COUNTER.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: wire::decode_counter,
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let catalog = catalog.borrow();
+                let (principal, registered) = catalog
+                    .iter()
+                    .find(|(_, original)| {
+                        original.protected.as_ref() == bytes && original.proof.as_ref() == proof
+                    })
+                    .ok_or(VerificationError::Invalid)?;
+                recorded::verify::<CounterInput>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    slice::from_ref(registered),
+                    *principal,
+                )
+                .into_inner()
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
+                wire::protect(
+                    bytes,
+                    recorded::projection(receipt),
+                    &protected_replies,
+                    maximum,
+                )
+            },
+            same_request: same_counter,
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        wire::decode_counter,
         (
             reply(wire::increment, wire::processed),
             (
@@ -171,35 +204,6 @@ async fn stop_permissions() {
                 stop(wire::counter_stop, wire::stopped),
             ),
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let catalog = catalog.borrow();
-            let (principal, registered) = catalog
-                .iter()
-                .find(|(_, original)| {
-                    original.protected.as_ref() == bytes && original.proof.as_ref() == proof
-                })
-                .ok_or(VerificationError::Invalid)?;
-            recorded::verify::<CounterInput>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                slice::from_ref(registered),
-                *principal,
-            )
-            .into_inner()
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
-            wire::protect(
-                bytes,
-                recorded::projection(receipt),
-                &protected_replies,
-                maximum,
-            )
-        },
-        same_counter,
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         let admission = exports
@@ -760,13 +764,12 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         );
     let mut network = configuration(&address, &EndpointRole::Receiver);
     network.max_retained_queries = NonZeroUsize::new(16).unwrap();
-    let node = application
-        .open_node(network)
-        .await
-        .unwrap_or_else(|(_, _, refusal)| {
+    let node = application.open_node(network).await.unwrap_or_else(
+        |NodeOpenError { cause: refusal, .. }| {
             let source = refusal.source();
             panic!("actual Node opens at {address}: {refusal}; source: {source:?}");
-        });
+        },
+    );
     let address = listener_address(node.listen_addresses().await);
     let receiver_id = node.runtime_id();
     let peer = peer::Peer::open(&address).await;
@@ -883,10 +886,17 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         diagnostics: maximum,
     };
     let counter = Export::new(
-        peer::COUNTER,
-        export_limits,
-        limits(),
-        wire::decode_counter,
+        CallbackExportInputs {
+            key: peer::COUNTER.to_owned(),
+            limits: export_limits,
+            json_limits: limits(),
+            decode: wire::decode_counter,
+            verify: &verify_counter,
+            protect: &protect_counter,
+            same_request: same_counter,
+            current_request: &current_counter,
+            current_reply: &current_counter,
+        },
         (
             reply(
                 |input| {
@@ -920,17 +930,19 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 stop(wire::counter_stop, wire::stopped),
             ),
         ),
-        &verify_counter,
-        &protect_counter,
-        same_counter,
-        &current_counter,
-        &current_counter,
     );
     let ledger = Export::new(
-        peer::LEDGER,
-        export_limits,
-        limits(),
-        |bytes| wire::decode_ledger(bytes, &decoded_allocation),
+        CallbackExportInputs {
+            key: peer::LEDGER.to_owned(),
+            limits: export_limits,
+            json_limits: limits(),
+            decode: |bytes: &[u8]| wire::decode_ledger(bytes, &decoded_allocation),
+            verify: &verify_ledger,
+            protect: &protect_ledger,
+            same_request: same_ledger,
+            current_request: &current_ledger,
+            current_reply: &current_ledger,
+        },
         (
             submission(
                 |input| {
@@ -961,11 +973,6 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 wire::receipts,
             ),
         ),
-        &verify_ledger,
-        &protect_ledger,
-        same_ledger,
-        &current_ledger,
-        &current_ledger,
     );
     let bound = RefCell::new(None);
     let (configured, configured_requests) = oneshot::channel();

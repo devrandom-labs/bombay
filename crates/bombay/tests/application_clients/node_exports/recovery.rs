@@ -11,8 +11,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
-    ProducerPanics, RefusalRetention, RequestParts, json, reply,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, json, reply,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use protocol::{
@@ -106,7 +106,7 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "the actual recovery Node opens: {cause}; source: {:?}",
                 cause.source()
@@ -163,16 +163,43 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
             )
         };
     let export = Export::new(
-        peer::COUNTER,
-        ExportLimits {
-            refusals: RefusalRetention::Discharge,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: peer::COUNTER.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Discharge,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: wire::decode_counter,
+            verify: |bytes: &[u8], proof: &[u8]| {
+                calls.set(calls.get() + 1);
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let original = recorded::verify::<CounterInput>(
+                    &original,
+                    &requests.borrow(),
+                    wire::binding("counter"),
+                )
+                .into_inner()
+                .map_err(|source| Refusal {
+                    source,
+                    disposed: &disposed,
+                    invalid: &invalid,
+                });
+                ready(original)
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
+                wire::protect(bytes, recorded::projection(receipt), &replies, maximum)
+            },
+            same_request: same_counter,
+            current_request: &current_request,
+            current_reply: &current_reply,
         },
-        limits(),
-        wire::decode_counter,
         reply(
             |input| {
                 let constructors = &constructors;
@@ -185,31 +212,6 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
             },
             wire::processed,
         ),
-        |bytes: &[u8], proof: &[u8]| {
-            calls.set(calls.get() + 1);
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let original = recorded::verify::<CounterInput>(
-                &original,
-                &requests.borrow(),
-                wire::binding("counter"),
-            )
-            .into_inner()
-            .map_err(|source| Refusal {
-                source,
-                disposed: &disposed,
-                invalid: &invalid,
-            });
-            ready(original)
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
-            wire::protect(bytes, recorded::projection(receipt), &replies, maximum)
-        },
-        same_counter,
-        &current_request,
-        &current_reply,
     );
     let (configured, inputs) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
@@ -614,16 +616,57 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
                 )
             };
         let export = Export::new(
-            peer::COUNTER,
-            ExportLimits {
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: NonZeroUsize::new(3).unwrap(),
-                diagnostics: maximum,
-                refusals: RefusalRetention::Discharge,
+            CallbackExportInputs {
+                key: peer::COUNTER.to_owned(),
+                limits: ExportLimits {
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: NonZeroUsize::new(3).unwrap(),
+                    diagnostics: maximum,
+                    refusals: RefusalRetention::Discharge,
+                },
+                json_limits: limits(),
+                decode: wire::decode_counter,
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    allocations
+                        .borrow_mut()
+                        .push((bytes.as_ptr(), proof.as_ptr()));
+                    let first = first_provider.borrow_mut().take();
+                    if let Some((entered, released)) = first {
+                        let mut entered = Some(entered);
+                        let mut released = pin!(released);
+                        poll_fn(|context| match released.as_mut().poll(context) {
+                            Poll::Pending => {
+                                if let Some(entered) = entered.take() {
+                                    let publication = entered.send(());
+                                    publication
+                                        .expect("peer observes an actual Pending verifier poll");
+                                }
+                                Poll::Pending
+                            }
+                            original @ Poll::Ready(_) => original,
+                        })
+                        .await
+                        .expect("the peer releases A after B's actual callback EOF");
+                    }
+                    let original = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    let verification = recorded::verify::<CounterInput>(
+                        &original,
+                        &requests.borrow(),
+                        wire::binding("counter"),
+                    );
+                    verification.await
+                },
+                protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
+                    wire::protect(bytes, recorded::projection(receipt), &replies, maximum)
+                },
+                same_request: same_counter,
+                current_request: &current,
+                current_reply: &current,
             },
-            limits(),
-            wire::decode_counter,
             reply(
                 |input| {
                     let constructors = &constructors;
@@ -636,44 +679,6 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
                 },
                 wire::processed,
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                allocations
-                    .borrow_mut()
-                    .push((bytes.as_ptr(), proof.as_ptr()));
-                let first = first_provider.borrow_mut().take();
-                if let Some((entered, released)) = first {
-                    let mut entered = Some(entered);
-                    let mut released = pin!(released);
-                    poll_fn(|context| match released.as_mut().poll(context) {
-                        Poll::Pending => {
-                            if let Some(entered) = entered.take() {
-                                let publication = entered.send(());
-                                publication.expect("peer observes an actual Pending verifier poll");
-                            }
-                            Poll::Pending
-                        }
-                        original @ Poll::Ready(_) => original,
-                    })
-                    .await
-                    .expect("the peer releases A after B's actual callback EOF");
-                }
-                let original = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                let verification = recorded::verify::<CounterInput>(
-                    &original,
-                    &requests.borrow(),
-                    wire::binding("counter"),
-                );
-                verification.await
-            },
-            async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
-                wire::protect(bytes, recorded::projection(receipt), &replies, maximum)
-            },
-            same_counter,
-            &current,
-            &current,
         );
         let (configured, inputs) = oneshot::channel();
         let mut node = node.exports(export, async |application| {

@@ -11,8 +11,8 @@ use crate::actors::ActorExt;
 use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{EstablishedRecipient, Never, User};
 use crate::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
-    RefusalRetention, reply,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, reply,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
@@ -123,7 +123,19 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         let entered = RefCell::new(Some(entered));
         let disposals = Cell::new(0);
         let mut first = Export::new(
-            "bombay/withdrawal/first", bounds, limits(), &decode,
+            CallbackExportInputs {
+                key: "bombay/withdrawal/first".to_owned(),
+                limits: bounds,
+                json_limits: limits(),
+                decode: &decode,
+                verify: &verify,
+                protect: |_: &[u8], _: &recorded::Receipt<Command>| HeldProtection {
+                    entered: entered.borrow_mut().take(), disposals: &disposals,
+                },
+                same_request: same,
+                current_request: &current,
+                current_reply: &current,
+            },
             reply(
                 |command| match command {
                     Command::Increment => Ok(|reply_to: EstablishedRecipient<CounterProcessed>| {
@@ -133,14 +145,21 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
                 },
                 &encode,
             ),
-            &verify,
-            |_: &[u8], _: &recorded::Receipt<Command>| HeldProtection {
-                entered: entered.borrow_mut().take(), disposals: &disposals,
-            },
-            same, &current, &current,
         );
         let second = Export::new(
-            "bombay/withdrawal/sibling", bounds, limits(), &decode,
+            CallbackExportInputs {
+                key: "bombay/withdrawal/sibling".to_owned(),
+                limits: bounds,
+                json_limits: limits(),
+                decode: &decode,
+                verify: &verify,
+                protect: async |_: &[u8], _: &recorded::Receipt<Command>| {
+                    Ok::<_, Never>(Box::<[u8]>::from([89_u8]))
+                },
+                same_request: same,
+                current_request: &current,
+                current_reply: &current,
+            },
             reply(
                 |command| match command {
                     Command::Increment => Ok(|reply_to: EstablishedRecipient<CounterProcessed>| {
@@ -150,11 +169,6 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
                 },
                 &encode,
             ),
-            &verify,
-            async |_: &[u8], _: &recorded::Receipt<Command>| {
-                Ok::<_, Never>(Box::<[u8]>::from([89_u8]))
-            },
-            same, &current, &current,
         );
         let scope = ApplicationScope::new();
         let mut exports = scope.external::<CreatorExports>().unwrap();

@@ -17,8 +17,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, Metadata, NodeParts, ProducerPanics,
-    RefusalRetention, RequestParts, json, reply, try_retain, verify,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, Metadata,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, json, reply, try_retain, verify,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use core::ops::AsyncFn;
@@ -650,16 +650,87 @@ async fn cold_pending_protection<Receipt>(
         )
     };
     let export = Export::new(
-        "bombay/protection/cold",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: "bombay/protection/cold".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                serde_json::from_slice::<ReadRequest>(bytes).map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let index = verified.get();
+                verified.set(index + 1);
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let receipt = Rc::new(provider(&original, &records[index]).await?);
+                let (claims, logical) = projection(&receipt);
+                // This observes every metadata field; verification still uses the
+                // original protected bytes and proof, never this serialization.
+                let observed_metadata = serde_json::to_vec(&claims.bombay)
+                    .expect("actual receipt metadata serializes for observation");
+                snapshots.borrow_mut().push((
+                    (bytes.as_ptr(), proof.as_ptr()),
+                    Rc::as_ptr(&receipt),
+                    claims.bombay.caller.as_ptr(),
+                    evidence(&receipt).map(<[u8]>::as_ptr),
+                    observed_metadata,
+                    claims.kind,
+                    claims.operation,
+                    logical,
+                ));
+                consumers.borrow_mut().push(Rc::clone(&receipt));
+                if index == 2 {
+                    let duplicated = duplicated.borrow_mut().take().expect(
+                        "the actual duplicate verification publishes its one receipt fence",
+                    );
+                    transfers.borrow_mut().push(duplicated.send(()));
+                }
+                Ok::<_, VerificationError>(receipt)
+            },
+            protect: async |bytes: &[u8], receipt: &Rc<Receipt>| match projection(receipt)
+                .0
+                .bombay
+                .request_sequence
+            {
+                23 => {
+                    gated_calls.set(gated_calls.get() + 1);
+                    let released = released
+                        .borrow_mut()
+                        .take()
+                        .expect("the one actual A protection producer owns its release");
+                    let mut production =
+                        pin!(gated_protector(bytes, receipt, &records[0], released));
+                    poll_fn(|context| {
+                        let observation = production.as_mut().poll(context);
+                        if observation.is_pending() {
+                            pending_polls.set(pending_polls.get() + 1);
+                            let entered = entered.borrow_mut().take();
+                            if let Some(entered) = entered {
+                                transfers.borrow_mut().push(entered.send(()));
+                            }
+                        }
+                        observation
+                    })
+                    .await
+                }
+                24 => {
+                    ordinary_calls.set(ordinary_calls.get() + 1);
+                    protector(bytes, receipt, &records[1]).await
+                }
+                _ => Err(VerificationError::Invalid),
+            },
+            same_request,
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes| serde_json::from_slice::<ReadRequest>(bytes).map(|request| request.operation),
         reply(
             |CounterOperation::Read| {
                 let constructed = &constructed;
@@ -678,73 +749,6 @@ async fn cold_pending_protection<Receipt>(
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let index = verified.get();
-            verified.set(index + 1);
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let receipt = Rc::new(provider(&original, &records[index]).await?);
-            let (claims, logical) = projection(&receipt);
-            // This observes every metadata field; verification still uses the
-            // original protected bytes and proof, never this serialization.
-            let observed_metadata = serde_json::to_vec(&claims.bombay)
-                .expect("actual receipt metadata serializes for observation");
-            snapshots.borrow_mut().push((
-                (bytes.as_ptr(), proof.as_ptr()),
-                Rc::as_ptr(&receipt),
-                claims.bombay.caller.as_ptr(),
-                evidence(&receipt).map(<[u8]>::as_ptr),
-                observed_metadata,
-                claims.kind,
-                claims.operation,
-                logical,
-            ));
-            consumers.borrow_mut().push(Rc::clone(&receipt));
-            if index == 2 {
-                let duplicated = duplicated
-                    .borrow_mut()
-                    .take()
-                    .expect("the actual duplicate verification publishes its one receipt fence");
-                transfers.borrow_mut().push(duplicated.send(()));
-            }
-            Ok::<_, VerificationError>(receipt)
-        },
-        async |bytes: &[u8], receipt: &Rc<Receipt>| match projection(receipt)
-            .0
-            .bombay
-            .request_sequence
-        {
-            23 => {
-                gated_calls.set(gated_calls.get() + 1);
-                let released = released
-                    .borrow_mut()
-                    .take()
-                    .expect("the one actual A protection producer owns its release");
-                let mut production = pin!(gated_protector(bytes, receipt, &records[0], released));
-                poll_fn(|context| {
-                    let observation = production.as_mut().poll(context);
-                    if observation.is_pending() {
-                        pending_polls.set(pending_polls.get() + 1);
-                        let entered = entered.borrow_mut().take();
-                        if let Some(entered) = entered {
-                            transfers.borrow_mut().push(entered.send(()));
-                        }
-                    }
-                    observation
-                })
-                .await
-            }
-            24 => {
-                ordinary_calls.set(ordinary_calls.get() + 1);
-                protector(bytes, receipt, &records[1]).await
-            }
-            _ => Err(VerificationError::Invalid),
-        },
-        same_request,
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();

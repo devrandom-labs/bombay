@@ -5,7 +5,7 @@ use bombay::RetirementOutcome;
 use bombay::SendError;
 use bombay::WorkOutcome;
 #[cfg(feature = "remote")]
-use bombay::remote::ExportError;
+use bombay::remote::{ExportClientError, ExportError};
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
 use core::future::Future;
@@ -1731,7 +1731,7 @@ fn export_clients_preserve_root_sibling_nested_and_closed_actor_ownership() {
         "the genuine nested proxy must construct an export client"
     );
     assert!(
-        matches!(&unowned, Err((target, ExportError::UnownedTarget)) if target == &external_recipient)
+        matches!(&unowned, Err(ExportClientError { target, cause: ExportError::UnownedTarget }) if target == &external_recipient)
     );
     let (before_address, after_address) = allocation_observation;
     // This observes the existing documented allocation sequence, not provenance.

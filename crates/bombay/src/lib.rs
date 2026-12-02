@@ -37,6 +37,10 @@ pub use crate::application::{
 pub use crate::application::{
     Application, ApplicationScope, MailboxCapacity, MailboxCapacityError,
 };
+#[cfg(feature = "axum")]
+pub use crate::application::{
+    HttpInputs, HttpOpenError, HttpOutcome, HttpStagingRejection, HttpWork,
+};
 pub use bombay_engine::{Completion, SettlementFailure};
 pub use bombay_macros::{ActorSpaces, TerminalProjection, actor, topology};
 pub use communication::TrySendError;

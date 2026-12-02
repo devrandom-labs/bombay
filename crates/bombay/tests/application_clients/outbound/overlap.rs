@@ -14,8 +14,9 @@ use bombay::behavior::{Step, User};
 use bombay::composition::MessageAdapter;
 use bombay::prelude::Activate;
 use bombay::remote::{
-    Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
-    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export,
+    ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, ProducerPanics,
+    RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, ApplicationScope, CompletedWork,
@@ -443,7 +444,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     let receiver = Application::new(Counter::new().stop_on_shutdown())
         .open_node(receiver_network)
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "the receiving Counter opens its actual TLS Session: {cause}; native: {:?}",
                 cause.source()
@@ -467,7 +468,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             network
         })
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "the caller opens a distinct actual TLS Session: {cause}; native: {:?}",
                 cause.source()
@@ -499,16 +500,112 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         )
     };
     let export = Export::new(
-        "bombay/overlap/increment",
-        ExportLimits {
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-            refusals: RefusalRetention::Retain,
+        CallbackExportInputs {
+            key: "bombay/overlap/increment".to_owned(),
+            limits: ExportLimits {
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+                refusals: RefusalRetention::Retain,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<Operation>>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let receipt = recorded::verify::<Operation>(&original, &records.borrow(), binding)
+                    .into_inner()?;
+                let actual = recorded::projection(&receipt);
+                request_origins.borrow_mut().push((
+                    actual.bombay.request_sequence,
+                    bytes.as_ptr(),
+                    proof.as_ptr(),
+                    actual.bombay.caller.as_ptr(),
+                    actual.bombay.runtime_generation.as_ptr(),
+                ));
+                Ok::<_, VerificationError>(receipt)
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<Operation>| {
+                let original: ReadReply<u64, Operation> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if original.bombay != recorded::projection(receipt).bombay
+                    || original.kind != Purpose::Processed
+                    || original.operation != Operation::Increment
+                    || original.value != original.bombay.request_sequence
+                {
+                    return Err(VerificationError::Invalid);
+                }
+                let proof = Box::<[u8]>::from([13, 17]);
+                reply_protections.borrow_mut().push((
+                    original.value,
+                    bytes.as_ptr(),
+                    proof.as_ptr(),
+                ));
+                records.borrow_mut().push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.clone(),
+                });
+                let gate = if original.value == 23 {
+                    released.borrow_mut().take()
+                } else {
+                    None
+                };
+                if let Some(gate) = gate {
+                    let mut gate = pin!(gate);
+                    poll_fn(|context| {
+                        let observation = gate.as_mut().poll(context);
+                        if matches!(observation, Poll::Pending)
+                            && let Some(entered) = entered.borrow_mut().take()
+                        {
+                            held_transfers
+                                .borrow_mut()
+                                .push(entered.send(original.value));
+                        }
+                        observation
+                    })
+                    .await
+                    .map_err(VerificationError::Unavailable)?;
+                }
+                if loses_reply(original.value) {
+                    let (permit, permission) = oneshot::channel::<()>();
+                    let (confirmed, confirmation) = oneshot::channel();
+                    publication_permits
+                        .try_send((original.value, permit, confirmation))
+                        .unwrap_or_else(|_| {
+                            panic!("two actual reply controls fit the finite test queue")
+                        });
+                    let permission = permission.await;
+                    withhold_confirmations.borrow_mut().push(confirmed.send(()));
+                    if let Err(cause) = permission {
+                        withheld_proofs.borrow_mut().push((original.value, proof));
+                        return Err(VerificationError::Unavailable(cause));
+                    }
+                }
+                Ok::<_, VerificationError>(proof)
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: |receipt: &recorded::Receipt<Operation>,
+                            runtime: &str,
+                            target: MailAddr| {
+                let permission = current(receipt, runtime, target);
+                let sequence = recorded::identity(receipt).1;
+                if sequence == 23
+                    && let Some(observed) = reply_policy.borrow_mut().take()
+                {
+                    match &permission {
+                        Ok(()) => reply_policy_transfers
+                            .borrow_mut()
+                            .push(observed.send((*recorded::identity(receipt).0, sequence))),
+                        Err(_) => drop(observed),
+                    }
+                }
+                permission
+            },
         },
-        limits(),
-        |bytes| serde_json::from_slice::<ReadRequest<Operation>>(bytes),
         reply(
             |request: ReadRequest<Operation>| match request.operation {
                 Operation::Increment => Ok::<_, ReadRequest<Operation>>(move |reply_to| {
@@ -533,96 +630,6 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let receipt = recorded::verify::<Operation>(&original, &records.borrow(), binding)
-                .into_inner()?;
-            let actual = recorded::projection(&receipt);
-            request_origins.borrow_mut().push((
-                actual.bombay.request_sequence,
-                bytes.as_ptr(),
-                proof.as_ptr(),
-                actual.bombay.caller.as_ptr(),
-                actual.bombay.runtime_generation.as_ptr(),
-            ));
-            Ok::<_, VerificationError>(receipt)
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<Operation>| {
-            let original: ReadReply<u64, Operation> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if original.bombay != recorded::projection(receipt).bombay
-                || original.kind != Purpose::Processed
-                || original.operation != Operation::Increment
-                || original.value != original.bombay.request_sequence
-            {
-                return Err(VerificationError::Invalid);
-            }
-            let proof = Box::<[u8]>::from([13, 17]);
-            reply_protections
-                .borrow_mut()
-                .push((original.value, bytes.as_ptr(), proof.as_ptr()));
-            records.borrow_mut().push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.clone(),
-            });
-            let gate = if original.value == 23 {
-                released.borrow_mut().take()
-            } else {
-                None
-            };
-            if let Some(gate) = gate {
-                let mut gate = pin!(gate);
-                poll_fn(|context| {
-                    let observation = gate.as_mut().poll(context);
-                    if matches!(observation, Poll::Pending)
-                        && let Some(entered) = entered.borrow_mut().take()
-                    {
-                        held_transfers
-                            .borrow_mut()
-                            .push(entered.send(original.value));
-                    }
-                    observation
-                })
-                .await
-                .map_err(VerificationError::Unavailable)?;
-            }
-            if loses_reply(original.value) {
-                let (permit, permission) = oneshot::channel::<()>();
-                let (confirmed, confirmation) = oneshot::channel();
-                publication_permits
-                    .try_send((original.value, permit, confirmation))
-                    .unwrap_or_else(|_| {
-                        panic!("two actual reply controls fit the finite test queue")
-                    });
-                let permission = permission.await;
-                withhold_confirmations.borrow_mut().push(confirmed.send(()));
-                if let Err(cause) = permission {
-                    withheld_proofs.borrow_mut().push((original.value, proof));
-                    return Err(VerificationError::Unavailable(cause));
-                }
-            }
-            Ok::<_, VerificationError>(proof)
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        |receipt: &recorded::Receipt<Operation>, runtime: &str, target: MailAddr| {
-            let permission = current(receipt, runtime, target);
-            let sequence = recorded::identity(receipt).1;
-            if sequence == 23
-                && let Some(observed) = reply_policy.borrow_mut().take()
-            {
-                match &permission {
-                    Ok(()) => reply_policy_transfers
-                        .borrow_mut()
-                        .push(observed.send((*recorded::identity(receipt).0, sequence))),
-                    Err(_) => drop(observed),
-                }
-            }
-            permission
-        },
     );
     let mut receiver = receiver.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -659,147 +666,153 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     });
     let client = Client::new(
         requests,
-        "bombay/overlap/increment",
-        ClientLimits {
-            concurrent_requests: maximum,
-            retained_requests: NonZeroUsize::new(2 * query_count + 1).unwrap(),
-            retained_responses: NonZeroUsize::new(1).unwrap(),
-        },
-        limits(),
-        Duration::from_secs(60),
-        |original: &User<MailAddr, CounterServiceInput>, runtime: &str, target: MailAddr| {
-            if original.from != target || runtime != caller_id {
-                return Err(VerificationError::Invalid);
-            }
-            match &original.message {
-                CounterServiceInput::Verify(sequence) => {
-                    let configured = claims.borrow();
-                    let declared = configured
-                        .iter()
-                        .find(|claim| claim.request_sequence == *sequence)
-                        .ok_or(VerificationError::Invalid)?;
-                    let bytes = serde_json::to_vec(&ReadRequestRef {
-                        bombay: declared,
-                        kind: Purpose::Request,
-                        operation: Operation::Increment,
-                    })
-                    .map_err(VerificationError::Declaration)?
-                    .into_boxed_slice();
-                    encoded
-                        .borrow_mut()
-                        .push((original.from, *sequence, bytes.as_ptr()));
-                    Ok(Some(bytes))
+        CallbackClientInputs {
+            key: "bombay/overlap/increment".to_owned(),
+            limits: ClientLimits {
+                concurrent_requests: maximum,
+                retained_requests: NonZeroUsize::new(2 * query_count + 1).unwrap(),
+                retained_responses: NonZeroUsize::new(1).unwrap(),
+            },
+            json_limits: limits(),
+            timeout: Duration::from_secs(60),
+            encode: |original: &User<MailAddr, CounterServiceInput>,
+                     runtime: &str,
+                     target: MailAddr| {
+                if original.from != target || runtime != caller_id {
+                    return Err(VerificationError::Invalid);
                 }
-                CounterServiceInput::ProtectedConsumed {
-                    correlation,
-                    purpose,
-                } => {
-                    if *purpose != CounterProofPurpose::IncrementProcessed {
-                        return Err(VerificationError::Invalid);
+                match &original.message {
+                    CounterServiceInput::Verify(sequence) => {
+                        let configured = claims.borrow();
+                        let declared = configured
+                            .iter()
+                            .find(|claim| claim.request_sequence == *sequence)
+                            .ok_or(VerificationError::Invalid)?;
+                        let bytes = serde_json::to_vec(&ReadRequestRef {
+                            bombay: declared,
+                            kind: Purpose::Request,
+                            operation: Operation::Increment,
+                        })
+                        .map_err(VerificationError::Declaration)?
+                        .into_boxed_slice();
+                        encoded
+                            .borrow_mut()
+                            .push((original.from, *sequence, bytes.as_ptr()));
+                        Ok(Some(bytes))
                     }
-                    // The original whole User remains in Client's row. Observe
-                    // its actual actor-consumed payload before selecting no Get.
-                    consumed
-                        .borrow_mut()
-                        .push((original.from, *correlation, *purpose));
-                    acknowledgements_sent
-                        .borrow_mut()
-                        .push(acknowledged.try_send(*correlation));
-                    Ok(None)
+                    CounterServiceInput::ProtectedConsumed {
+                        correlation,
+                        purpose,
+                    } => {
+                        if *purpose != CounterProofPurpose::IncrementProcessed {
+                            return Err(VerificationError::Invalid);
+                        }
+                        // The original whole User remains in Client's row. Observe
+                        // its actual actor-consumed payload before selecting no Get.
+                        consumed
+                            .borrow_mut()
+                            .push((original.from, *correlation, *purpose));
+                        acknowledgements_sent
+                            .borrow_mut()
+                            .push(acknowledged.try_send(*correlation));
+                        Ok(None)
+                    }
+                    CounterServiceInput::ReportConsumed(_)
+                    | CounterServiceInput::ReadObserved { .. } => Err(VerificationError::Invalid),
                 }
-                CounterServiceInput::ReportConsumed(_)
-                | CounterServiceInput::ReadObserved { .. } => Err(VerificationError::Invalid),
-            }
-        },
-        async |bytes: &[u8], original: &User<MailAddr, CounterServiceInput>| {
-            let CounterServiceInput::Verify(sequence) = &original.message else {
-                return Err(VerificationError::Invalid);
-            };
-            let proof = Box::<[u8]>::from([7, 11]);
-            protected
-                .borrow_mut()
-                .push((*sequence, bytes.as_ptr(), proof.as_ptr()));
-            records.borrow_mut().push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.clone(),
-            });
-            Ok::<_, VerificationError>(proof)
-        },
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let receipt = recorded::verify::<Operation>(&original, &records.borrow(), binding)
-                .into_inner()?;
-            let actual = recorded::projection(&receipt);
-            verified.borrow_mut().push((
-                actual.bombay.request_sequence,
-                bytes.as_ptr(),
-                proof.as_ptr(),
-                actual.bombay.caller.as_ptr(),
-            ));
-            Ok::<_, VerificationError>(receipt)
-        },
-        |receipt: &recorded::Receipt<Operation>,
-         bytes: &[u8],
-         original: &User<MailAddr, CounterServiceInput>| {
-            let CounterServiceInput::Verify(sequence) = &original.message else {
-                return Err(VerificationError::Invalid);
-            };
-            let actual = recorded::projection(receipt);
-            let reply: ReadReply<u64, Operation> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if actual.bombay != reply.bombay
-                || actual.kind != Purpose::Processed
-                || reply.kind != Purpose::Processed
-                || actual.operation != Operation::Increment
-                || reply.operation != Operation::Increment
-                || reply.value != *sequence
-                || reply.bombay.request_sequence != *sequence
-            {
-                return Err(VerificationError::Invalid);
-            }
-            checked
-                .borrow_mut()
-                .push((original.from, *sequence, reply.value));
-            Ok(Either::Right(CounterIncremented {
-                request_sequence: reply.value,
-            }))
-        },
-        |original: &User<MailAddr, CounterServiceInput>, runtime: &str, target: MailAddr| {
-            if original.from == target && runtime == caller_id {
-                Ok(())
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
-        |receipt: &recorded::Receipt<Operation>,
-         original: &User<MailAddr, CounterServiceInput>,
-         runtime: &str,
-         target: MailAddr| {
-            let CounterServiceInput::Verify(sequence) = &original.message else {
-                return Err(VerificationError::Invalid);
-            };
-            let actual = recorded::projection(receipt);
-            let configured = claims.borrow();
-            let declared = configured
-                .iter()
-                .find(|claim| claim.request_sequence == *sequence)
-                .ok_or(VerificationError::Invalid)?;
-            if original.from != target
-                || runtime != caller_id
-                || recorded::identity(receipt).0 != &binding
-            {
-                return Err(VerificationError::Invalid);
-            }
-            current_scope(
-                actual,
-                declared,
-                &Operation::Increment,
-                Purpose::Processed,
-                deadline,
-            )
+            },
+            protect: async |bytes: &[u8], original: &User<MailAddr, CounterServiceInput>| {
+                let CounterServiceInput::Verify(sequence) = &original.message else {
+                    return Err(VerificationError::Invalid);
+                };
+                let proof = Box::<[u8]>::from([7, 11]);
+                protected
+                    .borrow_mut()
+                    .push((*sequence, bytes.as_ptr(), proof.as_ptr()));
+                records.borrow_mut().push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.clone(),
+                });
+                Ok::<_, VerificationError>(proof)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let receipt = recorded::verify::<Operation>(&original, &records.borrow(), binding)
+                    .into_inner()?;
+                let actual = recorded::projection(&receipt);
+                verified.borrow_mut().push((
+                    actual.bombay.request_sequence,
+                    bytes.as_ptr(),
+                    proof.as_ptr(),
+                    actual.bombay.caller.as_ptr(),
+                ));
+                Ok::<_, VerificationError>(receipt)
+            },
+            decode: |receipt: &recorded::Receipt<Operation>,
+                     bytes: &[u8],
+                     original: &User<MailAddr, CounterServiceInput>| {
+                let CounterServiceInput::Verify(sequence) = &original.message else {
+                    return Err(VerificationError::Invalid);
+                };
+                let actual = recorded::projection(receipt);
+                let reply: ReadReply<u64, Operation> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if actual.bombay != reply.bombay
+                    || actual.kind != Purpose::Processed
+                    || reply.kind != Purpose::Processed
+                    || actual.operation != Operation::Increment
+                    || reply.operation != Operation::Increment
+                    || reply.value != *sequence
+                    || reply.bombay.request_sequence != *sequence
+                {
+                    return Err(VerificationError::Invalid);
+                }
+                checked
+                    .borrow_mut()
+                    .push((original.from, *sequence, reply.value));
+                Ok(Either::Right(CounterIncremented {
+                    request_sequence: reply.value,
+                }))
+            },
+            current_request: |original: &User<MailAddr, CounterServiceInput>,
+                              runtime: &str,
+                              target: MailAddr| {
+                if original.from == target && runtime == caller_id {
+                    Ok(())
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
+            current_reply: |receipt: &recorded::Receipt<Operation>,
+                            original: &User<MailAddr, CounterServiceInput>,
+                            runtime: &str,
+                            target: MailAddr| {
+                let CounterServiceInput::Verify(sequence) = &original.message else {
+                    return Err(VerificationError::Invalid);
+                };
+                let actual = recorded::projection(receipt);
+                let configured = claims.borrow();
+                let declared = configured
+                    .iter()
+                    .find(|claim| claim.request_sequence == *sequence)
+                    .ok_or(VerificationError::Invalid)?;
+                if original.from != target
+                    || runtime != caller_id
+                    || recorded::identity(receipt).0 != &binding
+                {
+                    return Err(VerificationError::Invalid);
+                }
+                current_scope(
+                    actual,
+                    declared,
+                    &Operation::Increment,
+                    Purpose::Processed,
+                    deadline,
+                )
+            },
         },
     );
     let mut caller = caller.exports(client, async |application| {

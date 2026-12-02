@@ -10,7 +10,9 @@ use crate::actors::ActorExt;
 use crate::application::node::{Binding, Node};
 use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
 use crate::local::endpoint::ExtractLocalEndpoint;
-use crate::remote::{Export, ExportLimits, NodeParts, RefusalRetention, reply};
+use crate::remote::{
+    CallbackExportInputs, Export, ExportLimits, NodeParts, RefusalRetention, reply,
+};
 use crate::{
     ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
     MailAddr, RetirementAssessment, WorkOutcome,
@@ -73,12 +75,19 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
         };
         let maximum = NonZeroUsize::new(2).unwrap();
         let export = Export::new(
-            "bombay/binding/retained",
-            ExportLimits { refusals: RefusalRetention::Retain, queued_queries: maximum,
-                retained_queries: maximum, retained_requests: maximum, diagnostics: maximum },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation),
+            CallbackExportInputs {
+                key: "bombay/binding/retained".to_owned(),
+                limits: ExportLimits { refusals: RefusalRetention::Retain, queued_queries: maximum,
+                    retained_queries: maximum, retained_requests: maximum, diagnostics: maximum },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation),
+                verify: &verify,
+                protect: &protect,
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
+            },
             reply(
                 |CounterOperation::Read| Ok::<_, CounterOperation>(|reply_to: EstablishedRecipient<CounterValue>| CounterMessage::Read(reply_to)),
                 |receipt: &recorded::Receipt<CounterOperation>, original: &User<MailAddr, u64>| {
@@ -87,9 +96,6 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
                         operation: &scope.operation, value: &original.message }).map(Vec::into_boxed_slice)
                 },
             ),
-            &verify, &protect,
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current, &current,
         );
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
@@ -274,12 +280,19 @@ async fn surrender_binding(retention: NodeRetention) {
         };
         let maximum = NonZeroUsize::new(2).unwrap();
         let mut export = Export::new(
-            "bombay/binding/surrendered",
-            ExportLimits { refusals: RefusalRetention::Retain, queued_queries: maximum,
-                retained_queries: maximum, retained_requests: maximum, diagnostics: maximum },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation),
+            CallbackExportInputs {
+                key: "bombay/binding/surrendered".to_owned(),
+                limits: ExportLimits { refusals: RefusalRetention::Retain, queued_queries: maximum,
+                    retained_queries: maximum, retained_requests: maximum, diagnostics: maximum },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation),
+                verify: &verify,
+                protect: &protect,
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
+            },
             reply(
                 |CounterOperation::Read| Ok::<_, CounterOperation>(|reply_to: EstablishedRecipient<CounterValue>| CounterMessage::Read(reply_to)),
                 |receipt: &recorded::Receipt<CounterOperation>, original: &User<MailAddr, u64>| {
@@ -288,9 +301,6 @@ async fn surrender_binding(retention: NodeRetention) {
                         operation: &scope.operation, value: &original.message }).map(Vec::into_boxed_slice)
                 },
             ),
-            &verify, &protect,
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current, &current,
         );
         let withdraw = export.take_withdrawal().unwrap();
         let mut withdrawal = Box::pin(withdraw());
@@ -599,18 +609,25 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
             };
         let maximum = NonZeroUsize::new(2).unwrap();
         let export = Export::new(
-            "bombay/binding/drop-order",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes: &[u8]| {
-                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                    .map(|request| request.operation)
+            CallbackExportInputs {
+                key: "bombay/binding/drop-order".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                        .map(|request| request.operation)
+                },
+                verify: &verify,
+                protect: &protect,
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
             reply(
                 |CounterOperation::Read| Ok::<_, CounterOperation>(CounterMessage::Read),
@@ -625,11 +642,6 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
                     .map(Vec::into_boxed_slice)
                 },
             ),
-            &verify,
-            &protect,
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))

@@ -14,9 +14,9 @@ use crate::application::{
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use crate::remote::{
-    Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
-    NetworkLayout, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop,
-    submission,
+    Attempt, CallbackExportInputs, CredentialSource, Export, ExportLimits, ExportPanics,
+    ExportRefusals, Network, NetworkLayout, NodeOpenError, NodeParts, ProducerPanics,
+    RefusalRetention, RequestParts, reply, stop, submission,
 };
 use crate::worker::{StartupPlan, WorkerStartup};
 use crate::{
@@ -189,7 +189,7 @@ async fn saturated_counter_shutdown() {
         )
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
         .await
-        .unwrap_or_else(|(_, _, cause)| panic!("the actual Node opens: {cause:?}"));
+        .unwrap_or_else(|NodeOpenError { cause, .. }| panic!("the actual Node opens: {cause:?}"));
     let session = node.session.raw_session().clone();
     let outcome = node
         .run_with(|application| async move {
@@ -479,7 +479,7 @@ async fn startup_exports(initializations: u64) {
         )
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
         .await
-        .unwrap_or_else(|(_, _, cause)| panic!("the actual Node opens: {cause:?}"));
+        .unwrap_or_else(|NodeOpenError { cause, .. }| panic!("the actual Node opens: {cause:?}"));
     let runtime = node.runtime_id();
     let session = node.session.raw_session().clone();
     let binding = Binding {
@@ -523,18 +523,45 @@ async fn startup_exports(initializations: u64) {
     };
     let maximum = NonZeroUsize::new(1).unwrap();
     let export = Export::new(
-        "bombay/startup-counter",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<Command>>(bytes).map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/startup-counter".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<Command>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                verified.set(verified.get() + 1);
+                recorded::verify::<Command>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records.borrow(),
+                    binding,
+                )
+                .into_inner()
+            },
+            protect: async |bytes: &[u8], _: &recorded::Receipt<Command>| {
+                protected.set(protected.get() + 1);
+                let proof: Box<[u8]> = [179, 181].into();
+                protected_replies.borrow_mut().push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.clone(),
+                });
+                Ok::<_, Never>(proof)
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
         reply(
             |command| match command {
@@ -556,30 +583,6 @@ async fn startup_exports(initializations: u64) {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            verified.set(verified.get() + 1);
-            recorded::verify::<Command>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records.borrow(),
-                binding,
-            )
-            .into_inner()
-        },
-        async |bytes: &[u8], _: &recorded::Receipt<Command>| {
-            protected.set(protected.get() + 1);
-            let proof: Box<[u8]> = [179, 181].into();
-            protected_replies.borrow_mut().push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.clone(),
-            });
-            Ok::<_, Never>(proof)
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         bindings.set(bindings.get() + 1);
@@ -1039,16 +1042,40 @@ async fn reconnect_counter() {
         };
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        RECONNECT_COUNTER,
-        ExportLimits {
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-            refusals: RefusalRetention::Retain,
+        CallbackExportInputs {
+            key: RECONNECT_COUNTER.to_owned(),
+            limits: ExportLimits {
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+                refusals: RefusalRetention::Retain,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<ReconnectOperation>>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                recorded::verify::<ReconnectOperation>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records.borrow(),
+                    binding,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], _: &recorded::Receipt<ReconnectOperation>| {
+                let proof: Box<[u8]> = [251, 253].into();
+                protected_replies.borrow_mut().push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.clone(),
+                });
+                Ok::<_, Never>(proof)
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<ReadRequest<ReconnectOperation>>(bytes),
         reply(
             |request: ReadRequest<ReconnectOperation>| {
                 let ReconnectOperation::Increment = request.operation;
@@ -1070,28 +1097,6 @@ async fn reconnect_counter() {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            recorded::verify::<ReconnectOperation>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records.borrow(),
-                binding,
-            )
-            .await
-        },
-        async |bytes: &[u8], _: &recorded::Receipt<ReconnectOperation>| {
-            let proof: Box<[u8]> = [251, 253].into();
-            protected_replies.borrow_mut().push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.clone(),
-            });
-            Ok::<_, Never>(proof)
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         let started = startups
@@ -2030,18 +2035,50 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         };
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        "bombay/held-startup/stop",
-        ExportLimits {
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-            refusals: RefusalRetention::Retain,
-        },
-        limits(),
-        |bytes: &[u8]| {
-            serde_json::from_slice::<ReadRequest<RetirementCommand>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/held-startup/stop".to_owned(),
+            limits: ExportLimits {
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+                refusals: RefusalRetention::Retain,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                serde_json::from_slice::<ReadRequest<RetirementCommand>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                recorded::verify::<RetirementCommand>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records.borrow(),
+                    binding,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<RetirementCommand>| {
+                let reply: ReadReply<(), RetirementCommand> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if reply.bombay != recorded::projection(receipt).bombay
+                    || reply.kind != Purpose::Stopped
+                    || reply.operation != RetirementCommand::Stop
+                {
+                    return Err(VerificationError::Invalid);
+                }
+                let proof: Box<[u8]> = [227, 229].into();
+                protected_replies.borrow_mut().push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.clone(),
+                });
+                Ok(proof)
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
         stop::<_, Here, _, _>(
             |RetirementCommand::Stop| Ok::<_, RetirementCommand>(()),
@@ -2065,36 +2102,6 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
                 .map_err(VerificationError::Declaration)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            recorded::verify::<RetirementCommand>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records.borrow(),
-                binding,
-            )
-            .await
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<RetirementCommand>| {
-            let reply: ReadReply<(), RetirementCommand> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if reply.bombay != recorded::projection(receipt).bombay
-                || reply.kind != Purpose::Stopped
-                || reply.operation != RetirementCommand::Stop
-            {
-                return Err(VerificationError::Invalid);
-            }
-            let proof: Box<[u8]> = [227, 229].into();
-            protected_replies.borrow_mut().push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.clone(),
-            });
-            Ok(proof)
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let node = Application::with_topology(
         CounterOwner {
@@ -2627,18 +2634,51 @@ async fn replay_after_retirement() {
     let protected = Cell::new(0);
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        "bombay/retired-replay",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<Command>>(bytes).map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/retired-replay".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<Command>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                recorded::verify::<Command>(
+                    &original,
+                    &records.borrow(),
+                    Binding {
+                        deployment: "two-node-read-study",
+                        caller: "caller",
+                        controller: "owner",
+                        actor: "counter",
+                        host: "receiver",
+                        protocol: "counter",
+                        target_assignment: "root",
+                        logical_session: 331,
+                    },
+                )
+                .await
+            },
+            protect: async |_: &[u8], _: &recorded::Receipt<Command>| {
+                protected.set(protected.get() + 1);
+                Ok::<_, Never>(Box::<[u8]>::from([61_u8]))
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: |_: &recorded::Receipt<Command>, _: &str, _: MailAddr| {
+                Ok::<_, Never>(())
+            },
+            current_reply: |_: &recorded::Receipt<Command>, _: &str, _: MailAddr| Ok::<_, Never>(()),
         },
         submission(
             |command| match command {
@@ -2657,34 +2697,6 @@ async fn replay_after_retirement() {
                 }
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            recorded::verify::<Command>(
-                &original,
-                &records.borrow(),
-                Binding {
-                    deployment: "two-node-read-study",
-                    caller: "caller",
-                    controller: "owner",
-                    actor: "counter",
-                    host: "receiver",
-                    protocol: "counter",
-                    target_assignment: "root",
-                    logical_session: 331,
-                },
-            )
-            .await
-        },
-        async |_: &[u8], _: &recorded::Receipt<Command>| {
-            protected.set(protected.get() + 1);
-            Ok::<_, Never>(Box::<[u8]>::from([61_u8]))
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        |_: &recorded::Receipt<Command>, _: &str, _: MailAddr| Ok::<_, Never>(()),
-        |_: &recorded::Receipt<Command>, _: &str, _: MailAddr| Ok::<_, Never>(()),
     );
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -2919,8 +2931,8 @@ mod campaign {
     use crate::diagnostic::DiagnosticDisposition;
     use crate::lifecycle::ActorDrainPolicy;
     use crate::remote::{
-        Attempt, Export, ExportLimits, ExportPanics, Metadata, NodeParts, ProducerPanics,
-        RefusalRetention, reply,
+        Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NodeParts,
+        ProducerPanics, RefusalRetention, reply,
     };
     use crate::supervisor::roster::{
         self, FailureReaction, FixedLifecycle, FixedLifecycleEvent, FixedSupervisor,
@@ -3236,16 +3248,53 @@ mod campaign {
                 .map_err(CampaignGuard::Incompatible)
             };
         let export = Export::new(
-            COUNTER,
-            ExportLimits {
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-                refusals: RefusalRetention::Retain,
+            CallbackExportInputs {
+                key: COUNTER.to_owned(),
+                limits: ExportLimits {
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                    refusals: RefusalRetention::Retain,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    serde_json::from_slice::<ReadRequest<ReconnectOperation>>(bytes)
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    let request: ReadRequest<ReconnectOperation> =
+                        serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                    if request.bombay.request_sequence == sequences[2] {
+                        let receiving = provider_receiving
+                            .borrow_mut()
+                            .take()
+                            .expect("one real provider response transaction belongs to this input");
+                        return receiving.await.map_err(VerificationError::Unavailable);
+                    }
+                    recorded::verify::<ReconnectOperation>(
+                        &ProtectedMessage {
+                            protected: bytes.into(),
+                            proof: proof.into(),
+                        },
+                        records
+                            .get()
+                            .expect("binding publishes the original request records once"),
+                        binding,
+                    )
+                    .await
+                },
+                protect: async |bytes: &[u8], _: &recorded::Receipt<ReconnectOperation>| {
+                    let proof: Box<[u8]> = [47, 53].into();
+                    reply_records.borrow_mut().push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok::<_, Never>(proof)
+                },
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<ReconnectOperation>>(bytes),
             reply(
                 |request: ReadRequest<ReconnectOperation>| {
                     Ok::<_, ReadRequest<ReconnectOperation>>(move |reply_to| {
@@ -3266,39 +3315,6 @@ mod campaign {
                     .map(Vec::into_boxed_slice)
                 },
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                let request: ReadRequest<ReconnectOperation> =
-                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-                if request.bombay.request_sequence == sequences[2] {
-                    let receiving = provider_receiving
-                        .borrow_mut()
-                        .take()
-                        .expect("one real provider response transaction belongs to this input");
-                    return receiving.await.map_err(VerificationError::Unavailable);
-                }
-                recorded::verify::<ReconnectOperation>(
-                    &ProtectedMessage {
-                        protected: bytes.into(),
-                        proof: proof.into(),
-                    },
-                    records
-                        .get()
-                        .expect("binding publishes the original request records once"),
-                    binding,
-                )
-                .await
-            },
-            async |bytes: &[u8], _: &recorded::Receipt<ReconnectOperation>| {
-                let proof: Box<[u8]> = [47, 53].into();
-                reply_records.borrow_mut().push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok::<_, Never>(proof)
-            },
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let mut node = node.exports(export, async |application| {
             stage.set("serving startup signal");

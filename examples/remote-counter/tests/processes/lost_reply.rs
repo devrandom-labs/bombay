@@ -11,8 +11,8 @@ use super::{
 use bombay::actors::ActorExt;
 use bombay::prelude::*;
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
-    ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use counter::{Counter, CounterMessage, CounterValue};
@@ -102,16 +102,55 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     };
     let maximum = NonZeroUsize::new(3).unwrap();
     let export = Export::new(
-        protocol::KEY,
-        ExportLimits {
-            refusals: RefusalRetention::Discharge,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: protocol::KEY.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Discharge,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                identity
+                    .borrow()
+                    .as_ref()
+                    .expect("actual bound finite configuration")
+                    .verify(Purpose::Request, bytes, proof)
+                    .map_err(|cause| Refusal::Deployment { cause })
+            },
+            protect: async |bytes: &[u8], receipt: &Receipt| {
+                let parsed: protocol::Response =
+                    serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
+                if parsed.bombay != *receipt.metadata()
+                    || parsed.operation != receipt.operation()
+                    || parsed.kind != Purpose::Reply
+                    || parsed.operation != Operation::Increment
+                {
+                    return Err(Refusal::Scope);
+                }
+                let proof = identity
+                    .borrow()
+                    .as_ref()
+                    .expect("actual bound finite configuration")
+                    .protect(Purpose::Reply, bytes)
+                    .map_err(|cause| Refusal::Deployment { cause })?;
+                let sender = processed.borrow_mut().take().ok_or(Refusal::Scope)?;
+                sender
+                    .send((parsed, proof))
+                    .map_err(|_closed_report_lane| Refusal::Scope)?;
+                // The actual processed response and its valid finite proof have
+                // been acquired. No proof is returned to Export for publication.
+                pending::<Result<Box<[u8]>, Refusal>>().await
+            },
+            same_request: |left: &Receipt, right: &Receipt| {
+                left.operation() == right.operation() && left.metadata() == right.metadata()
+            },
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
         (
             reply(protocol::increment, protocol::processed),
             (
@@ -119,43 +158,6 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
                 stop(protocol::stop, protocol::stopped),
             ),
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            identity
-                .borrow()
-                .as_ref()
-                .expect("actual bound finite configuration")
-                .verify(Purpose::Request, bytes, proof)
-                .map_err(|cause| Refusal::Deployment { cause })
-        },
-        async |bytes: &[u8], receipt: &Receipt| {
-            let parsed: protocol::Response =
-                serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
-            if parsed.bombay != *receipt.metadata()
-                || parsed.operation != receipt.operation()
-                || parsed.kind != Purpose::Reply
-                || parsed.operation != Operation::Increment
-            {
-                return Err(Refusal::Scope);
-            }
-            let proof = identity
-                .borrow()
-                .as_ref()
-                .expect("actual bound finite configuration")
-                .protect(Purpose::Reply, bytes)
-                .map_err(|cause| Refusal::Deployment { cause })?;
-            let sender = processed.borrow_mut().take().ok_or(Refusal::Scope)?;
-            sender
-                .send((parsed, proof))
-                .map_err(|_closed_report_lane| Refusal::Scope)?;
-            // The actual processed response and its valid finite proof have
-            // been acquired. No proof is returned to Export for publication.
-            pending::<Result<Box<[u8]>, Refusal>>().await
-        },
-        |left: &Receipt, right: &Receipt| {
-            left.operation() == right.operation() && left.metadata() == right.metadata()
-        },
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -548,16 +550,46 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
     };
     let maximum = NonZeroUsize::new(3).unwrap();
     let export = Export::new(
-        protocol::KEY,
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: protocol::KEY.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                identity
+                    .borrow()
+                    .as_ref()
+                    .expect("bound deployment")
+                    .verify(Purpose::Request, bytes, proof)
+            },
+            protect: async |bytes: &[u8], receipt: &Receipt| {
+                let parsed: protocol::Response =
+                    serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
+                if parsed.bombay != *receipt.metadata()
+                    || parsed.operation != receipt.operation()
+                    || parsed.kind != Purpose::Reply
+                {
+                    return Err(Refusal::Scope);
+                }
+                identity
+                    .borrow()
+                    .as_ref()
+                    .expect("bound deployment")
+                    .protect(Purpose::Reply, bytes)
+                    .map_err(|cause| Refusal::Deployment { cause })
+            },
+            same_request: |left: &Receipt, right: &Receipt| {
+                left.operation() == right.operation() && left.metadata() == right.metadata()
+            },
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
         (
             reply(protocol::increment, protocol::processed),
             (
@@ -565,34 +597,6 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
                 stop(protocol::stop, protocol::stopped),
             ),
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            identity
-                .borrow()
-                .as_ref()
-                .expect("bound deployment")
-                .verify(Purpose::Request, bytes, proof)
-        },
-        async |bytes: &[u8], receipt: &Receipt| {
-            let parsed: protocol::Response =
-                serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
-            if parsed.bombay != *receipt.metadata()
-                || parsed.operation != receipt.operation()
-                || parsed.kind != Purpose::Reply
-            {
-                return Err(Refusal::Scope);
-            }
-            identity
-                .borrow()
-                .as_ref()
-                .expect("bound deployment")
-                .protect(Purpose::Reply, bytes)
-                .map_err(|cause| Refusal::Deployment { cause })
-        },
-        |left: &Receipt, right: &Receipt| {
-            left.operation() == right.operation() && left.metadata() == right.metadata()
-        },
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();

@@ -1,7 +1,11 @@
 #![cfg(feature = "axum")]
 
+#[path = "axum/echoes.rs"]
+mod echoes;
+#[path = "axum/families.rs"]
+mod families;
+
 use behavior_actors::ShutdownRequested;
-use bombay::RetirementOutcome;
 use bombay::behavior::{
     ActionSettlement, ActiveTurn, Behavior, BehaviorBase, ChildChoice, ChildCreationOutcome,
     CreationKind, CreationSettlement, Creations, EventLayer, ItemSettlement, MessageProtocol,
@@ -9,6 +13,9 @@ use bombay::behavior::{
 };
 use bombay::http::{Router, bind_listener, routing::get};
 use bombay::{ActorCustody, ActorNotificationReceipts, MailboxCapacity};
+use bombay::{
+    EntityStagingRejection, HttpInputs, HttpStagingRejection, HttpWork, RetirementOutcome,
+};
 use core::pin::pin;
 use futures_util::FutureExt;
 use std::io::{self, Read, Write};
@@ -323,7 +330,16 @@ fn bind_failure_does_not_activate_or_build_the_router() {
     let ApplicationParts {
         disposition:
             WorkOutcome::StagingRejected {
-                inputs: Ok((application, router, rejected, bind_error)),
+                inputs:
+                    HttpStagingRejection::Bind {
+                        inputs:
+                            HttpInputs {
+                                application,
+                                router,
+                                address: rejected,
+                            },
+                        cause: bind_error,
+                    },
             },
         root_report: _root_report,
         root: Err(_),
@@ -459,7 +475,7 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
             let ApplicationParts {
                 disposition:
                     WorkOutcome::Unstarted {
-                        application: (application, router, returned_address),
+                        application: HttpInputs { application, router, address: returned_address },
                         work: (),
                     },
                 root_report: _root_report,
@@ -479,7 +495,7 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
             let ApplicationParts {
                 disposition:
                     WorkOutcome::StagingRejected {
-                        inputs: Ok((application, router, returned_address, bind_error)),
+                        inputs: HttpStagingRejection::Bind { inputs: HttpInputs { application, router, address: returned_address }, cause: bind_error },
                     },
                 root_report: _root_report,
                 root: Err(_),
@@ -510,7 +526,7 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
                         let ApplicationParts {
                             disposition:
                                 WorkOutcome::StagingRejected {
-                                    inputs: Ok((returned_application, returned_router, retry_address, error)),
+                                    inputs: HttpStagingRejection::Bind { inputs: HttpInputs { application: returned_application, router: returned_router, address: retry_address }, cause: error },
                                 },
                             root_report: _root_report,
                             root: Err(_),
@@ -830,7 +846,15 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
         let ApplicationParts {
             disposition:
                 WorkOutcome::StagingRejected {
-                    inputs: Err((root, spaces, router, failure, listener, scope)),
+                    inputs:
+                        HttpStagingRejection::Compose(EntityStagingRejection {
+                            root,
+                            spaces,
+                            families: (),
+                            work: HttpWork { router, listener },
+                            failure,
+                            scope,
+                        }),
                 },
             root_report: _root_report,
             root: native,

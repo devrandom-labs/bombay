@@ -12,7 +12,8 @@ mod counter;
 use application_support::assert_completed;
 use bombay::actors::ActorExt;
 use bombay::remote::{
-    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeStartupRefusal,
+    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeOpenError,
+    NodeStartupRefusal,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedApplicationWork,
@@ -84,7 +85,12 @@ async fn host_refusal_returns_original_network_and_usable_application() {
         let refused = Application::new(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await;
-        let Err((application, network, cause)) = refused else {
+        let Err(NodeOpenError {
+            application,
+            network,
+            cause,
+        }) = refused
+        else {
             panic!("the native network requires a multithreaded host");
         };
         let NetworkLayout::Peer {
@@ -181,7 +187,9 @@ async fn network_opens_actual_node_with_local_work_and_complete_retirement() {
         let mut node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(listening_network())
             .await
-            .unwrap_or_else(|(_, _, cause)| panic!("actual private TLS listener: {cause:?}"));
+            .unwrap_or_else(|NodeOpenError { cause, .. }| {
+                panic!("actual private TLS listener: {cause:?}")
+            });
         let outcome = node
             .run_with(|application| async move {
                 let mut caller = application.client().expect("Counter client");
@@ -249,7 +257,12 @@ async fn endpoint_options_refuse_before_open_with_original_address() {
         let refused = Application::new(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await;
-        let Err((_application, network, cause)) = refused else {
+        let Err(NodeOpenError {
+            application: _application,
+            network,
+            cause,
+        }) = refused
+        else {
             panic!("endpoint options must not bypass the selected profile");
         };
         let NetworkLayout::Peer {

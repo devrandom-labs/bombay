@@ -12,8 +12,8 @@ use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::composition::{StashRoute, StashStatus, UnlimitedStash};
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
-    RefusalRetention, reply, verify,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, reply, verify,
 };
 use bombay::{ApplicationParts, CompletedWork};
 use core::future::{Future, poll_fn};
@@ -150,19 +150,49 @@ async fn stashed_ledger_reads<Receipt>(
     };
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        "bombay/cancellation/read",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: NonZeroUsize::new(3).unwrap(),
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/cancellation/read".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: NonZeroUsize::new(3).unwrap(),
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], evidence: &[u8]| {
+                allocations
+                    .borrow_mut()
+                    .push((bytes.as_ptr(), evidence.as_ptr()));
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: evidence.into(),
+                };
+                let receipt = provider(&original, &records.borrow(), binding).await;
+                if let Ok(receipt) = &receipt {
+                    receipts.borrow_mut().push((
+                        ledger_claim_allocations(projection(receipt)),
+                        proof(receipt).map(<[u8]>::as_ptr),
+                    ));
+                }
+                receipt
+            },
+            protect: async |bytes: &[u8], _: &Receipt| {
+                protected.set(protected.get() + 1);
+                records.borrow_mut().push(ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: Box::from([13, 17]),
+                });
+                Ok::<_, Never>(Box::<[u8]>::from([13, 17]))
+            },
+            same_request,
+            current_request: &current,
+            current_reply: &current,
         },
         reply(
             |LedgerOperation::Read| {
@@ -195,34 +225,6 @@ async fn stashed_ledger_reads<Receipt>(
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], evidence: &[u8]| {
-            allocations
-                .borrow_mut()
-                .push((bytes.as_ptr(), evidence.as_ptr()));
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: evidence.into(),
-            };
-            let receipt = provider(&original, &records.borrow(), binding).await;
-            if let Ok(receipt) = &receipt {
-                receipts.borrow_mut().push((
-                    ledger_claim_allocations(projection(receipt)),
-                    proof(receipt).map(<[u8]>::as_ptr),
-                ));
-            }
-            receipt
-        },
-        async |bytes: &[u8], _: &Receipt| {
-            protected.set(protected.get() + 1);
-            records.borrow_mut().push(ProtectedMessage {
-                protected: bytes.into(),
-                proof: Box::from([13, 17]),
-            });
-            Ok::<_, Never>(Box::<[u8]>::from([13, 17]))
-        },
-        same_request,
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         Ok::<_, Never>(application.root().established_recipient())

@@ -10,8 +10,8 @@ use super::{peer, protocol, same_ledger, wire};
 use bombay::RetirementOutcome;
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
-    ProducerPanics, RefusalRetention, json, submission,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    NodeParts, ProducerPanics, RefusalRetention, json, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
@@ -133,19 +133,28 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
         scheduled::verify::<LedgerInput>(&original, &records, binding).await
     };
     let export = Export::new(
-        peer::LEDGER,
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: peer::LEDGER.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: json::Limits {
+                nesting,
+                ..limits()
+            },
+            decode: |bytes: &[u8]| wire::decode_ledger(bytes, &allocation),
+            verify,
+            protect: async |bytes: &[u8], receipt: &scheduled::Receipt<LedgerInput>| {
+                wire::protect(bytes, scheduled::projection(receipt), &replies, maximum)
+            },
+            same_request: same_ledger,
+            current_request: &current,
+            current_reply: &current,
         },
-        json::Limits {
-            nesting,
-            ..limits()
-        },
-        |bytes| wire::decode_ledger(bytes, &allocation),
         submission(
             |input| {
                 let constructors = &constructors;
@@ -158,13 +167,6 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
             },
             wire::appended,
         ),
-        verify,
-        async |bytes: &[u8], receipt: &scheduled::Receipt<LedgerInput>| {
-            wire::protect(bytes, scheduled::projection(receipt), &replies, maximum)
-        },
-        same_ledger,
-        &current,
-        &current,
     );
     let (configured, inputs) = oneshot::channel();
     let mut node = node.exports(export, async |application| {

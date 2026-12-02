@@ -114,17 +114,19 @@ pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
     }
 }
 
-pub(super) type LegacyInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply> = (
-    String,
-    ExportLimits,
-    json::Limits,
-    Decode,
-    Verify,
-    Protect,
-    fn(&Receipt, &Receipt) -> bool,
-    CurrentRequest,
-    CurrentReply,
-);
+/// Owned construction inputs for a callback-based remote export.
+#[must_use]
+pub struct CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply> {
+    pub key: String,
+    pub limits: ExportLimits,
+    pub json_limits: json::Limits,
+    pub decode: Decode,
+    pub verify: Verify,
+    pub protect: Protect,
+    pub same_request: fn(&Receipt, &Receipt) -> bool,
+    pub current_request: CurrentRequest,
+    pub current_reply: CurrentReply,
+}
 
 impl<
     Target,
@@ -146,7 +148,7 @@ impl<
     RequestGuard,
     ReplyGuard,
 > ExportInputs<Target, Declarations>
-    for LegacyInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>
+    for CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>
 where
     Target: Protocol<Addr = MailAddr>,
     Decode: Fn(&[u8]) -> Result<Input, DecodingError>,
@@ -178,15 +180,15 @@ where
     const CANONICAL: CanonicalTime = CanonicalTime::Construction;
 
     fn key(&self) -> &str {
-        &self.0
+        &self.key
     }
 
     fn limits(&self) -> &ExportLimits {
-        &self.1
+        &self.limits
     }
 
     fn json_limits(&self) -> &json::Limits {
-        &self.2
+        &self.json_limits
     }
 
     fn preflight(&mut self, identity: &mut IdentityPreflight<'_>, _: MailAddr) -> Result<(), ()> {
@@ -198,7 +200,7 @@ where
         protected: &'a [u8],
         proof: &'a [u8],
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + 'a {
-        (self.4)(protected, proof)
+        (self.verify)(protected, proof)
     }
 
     fn issue(&self, observed: Self::Verification) -> Result<Receipt, VerificationError> {
@@ -206,7 +208,7 @@ where
     }
 
     fn decode(&self, protected: &[u8]) -> Result<Input, DecodingError> {
-        (self.3)(protected)
+        (self.decode)(protected)
     }
 
     fn select(
@@ -222,7 +224,7 @@ where
     }
 
     fn same_request(&self, original: &Receipt, receipt: &Receipt) -> bool {
-        (self.6)(original, receipt)
+        (self.same_request)(original, receipt)
     }
 
     fn authorize_before_decode(
@@ -230,7 +232,7 @@ where
         receipt: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<Option<RequestGuard>, RequestError> {
-        (self.7)(receipt, endpoint.runtime, endpoint.address).map(Some)
+        (self.current_request)(receipt, endpoint.runtime, endpoint.address).map(Some)
     }
 
     fn authorize_request(
@@ -239,7 +241,7 @@ where
         _: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<RequestGuard, RequestError> {
-        (self.7)(receipt, endpoint.runtime, endpoint.address)
+        (self.current_request)(receipt, endpoint.runtime, endpoint.address)
     }
 
     fn authorize_reply(
@@ -248,7 +250,7 @@ where
         original: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<ReplyGuard, ReplyError> {
-        (self.8)(original, endpoint.runtime, endpoint.address)
+        (self.current_reply)(original, endpoint.runtime, endpoint.address)
     }
 
     fn protect<'a>(
@@ -257,6 +259,6 @@ where
         receipt: &'a Receipt,
         _: ProofPurpose,
     ) -> impl Future<Output = Result<Box<[u8]>, ProtectionError>> + 'a {
-        (self.5)(protected, receipt)
+        (self.protect)(protected, receipt)
     }
 }

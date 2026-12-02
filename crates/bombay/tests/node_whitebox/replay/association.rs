@@ -10,8 +10,8 @@ use super::super::{Counter, CounterMessage};
 use bombay::actors::ActorExt;
 use bombay::behavior::{EstablishedRecipient, Never, User};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeParts,
-    ProducerPanics, RefusalRetention, reply,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    NodeParts, ProducerPanics, RefusalRetention, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -99,18 +99,39 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
             };
         let maximum = NonZeroUsize::new(2).unwrap();
         let export = Export::new(
-            "bombay/association/read",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes| {
-                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                    .map(|request| request.operation)
+            CallbackExportInputs {
+                key: "bombay/association/read".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                        .map(|request| request.operation)
+                },
+                verify: async |raw: &[u8], proof: &[u8]| {
+                    let original = ProtectedMessage {
+                        protected: raw.into(),
+                        proof: proof.into(),
+                    };
+                    let result =
+                        recorded::verify::<CounterOperation>(&original, &records.borrow(), binding)
+                            .await;
+                    if let Ok(receipt) = &result {
+                        before.borrow_mut().push(originals(raw, proof, receipt));
+                    }
+                    result
+                },
+                protect: async |_: &[u8], _: &recorded::Receipt<CounterOperation>| {
+                    Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+                },
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
             reply(
                 |CounterOperation::Read| {
@@ -126,25 +147,6 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
                     serde_json::to_vec(&original.message).map(Vec::into_boxed_slice)
                 },
             ),
-            async |raw: &[u8], proof: &[u8]| {
-                let original = ProtectedMessage {
-                    protected: raw.into(),
-                    proof: proof.into(),
-                };
-                let result =
-                    recorded::verify::<CounterOperation>(&original, &records.borrow(), binding)
-                        .await;
-                if let Ok(receipt) = &result {
-                    before.borrow_mut().push(originals(raw, proof, receipt));
-                }
-                result
-            },
-            async |_: &[u8], _: &recorded::Receipt<CounterOperation>| {
-                Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
-            },
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))

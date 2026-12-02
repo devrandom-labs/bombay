@@ -13,7 +13,8 @@ use crate::actors::ActorExt;
 use crate::remote::identity::IdentityPreflight;
 use crate::remote::verification::{Panics, poll_verification};
 use crate::remote::{
-    ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts, json,
+    CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts,
+    json,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
@@ -649,22 +650,45 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 decision
             };
             let mut export = Export::new(
-                "schedule/increment",
-                ExportLimits {
-                    queued_queries: maximum,
-                    retained_queries: maximum,
-                    retained_requests: maximum,
-                    diagnostics: maximum,
-                    refusals: RefusalRetention::Retain,
+                CallbackExportInputs {
+                    key: "schedule/increment".to_owned(),
+                    limits: ExportLimits {
+                        queued_queries: maximum,
+                        retained_queries: maximum,
+                        retained_requests: maximum,
+                        diagnostics: maximum,
+                        refusals: RefusalRetention::Retain,
+                    },
+                    json_limits: json::Limits {
+                        input_bytes: NonZeroUsize::new(128).unwrap(),
+                        proof_bytes: maximum,
+                        token_bytes: NonZeroUsize::new(32).unwrap(),
+                        nesting: maximum,
+                        parser_states: NonZeroUsize::new(32).unwrap(),
+                    },
+                    decode: |bytes: &[u8]| serde_json::from_slice::<Increment>(bytes),
+                    verify: async move |bytes: &[u8], proof: &[u8]| {
+                        let sequence = registered
+                            .iter()
+                            .find_map(|(sequence, original)| {
+                                (original.0.as_ref() == bytes && original.1.as_ref() == proof)
+                                    .then_some(*sequence)
+                            })
+                            .ok_or(Refusal::UnknownPair)?;
+                        let waiting = waits.borrow_mut().remove(&sequence);
+                        if let Some(waiting) = waiting {
+                            waiting
+                                .await
+                                .expect("the fixed schedule releases this original verifier");
+                        }
+                        trace.borrow_mut().push(Event::Verified(sequence));
+                        Ok::<_, Refusal>(sequence)
+                    },
+                    protect: async |_: &[u8], _: &u64| Ok::<_, Refusal>(Box::<[u8]>::from([211])),
+                    same_request: |left: &u64, right: &u64| left == right,
+                    current_request,
+                    current_reply,
                 },
-                json::Limits {
-                    input_bytes: NonZeroUsize::new(128).unwrap(),
-                    proof_bytes: maximum,
-                    token_bytes: NonZeroUsize::new(32).unwrap(),
-                    nesting: maximum,
-                    parser_states: NonZeroUsize::new(32).unwrap(),
-                },
-                |bytes: &[u8]| serde_json::from_slice::<Increment>(bytes),
                 submission(
                     move |increment: Increment| {
                         Ok::<_, Increment>(move || {
@@ -689,27 +713,6 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                             .map(Vec::into_boxed_slice)
                     },
                 ),
-                async move |bytes: &[u8], proof: &[u8]| {
-                    let sequence = registered
-                        .iter()
-                        .find_map(|(sequence, original)| {
-                            (original.0.as_ref() == bytes && original.1.as_ref() == proof)
-                                .then_some(*sequence)
-                        })
-                        .ok_or(Refusal::UnknownPair)?;
-                    let waiting = waits.borrow_mut().remove(&sequence);
-                    if let Some(waiting) = waiting {
-                        waiting
-                            .await
-                            .expect("the fixed schedule releases this original verifier");
-                    }
-                    trace.borrow_mut().push(Event::Verified(sequence));
-                    Ok::<_, Refusal>(sequence)
-                },
-                async |_: &[u8], _: &u64| Ok::<_, Refusal>(Box::<[u8]>::from([211])),
-                |left: &u64, right: &u64| left == right,
-                current_request,
-                current_reply,
             );
             let mut addresses = Vec::new();
             let (interface, control, _lifecycle) = export

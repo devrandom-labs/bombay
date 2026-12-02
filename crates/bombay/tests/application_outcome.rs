@@ -23,6 +23,8 @@ use tokio::sync::oneshot;
 #[cfg(feature = "axum")]
 use bombay::http::Router;
 #[cfg(feature = "axum")]
+use bombay::{HttpInputs, HttpStagingRejection};
+#[cfg(feature = "axum")]
 use std::net::TcpListener;
 
 #[path = "../../../examples/counter/src/counter.rs"]
@@ -751,7 +753,16 @@ async fn http_pair_infers_custody_and_returns_router_on_bind_refusal() {
         families: (),
     } = receiving.await.into_parts();
     let WorkOutcome::StagingRejected {
-        inputs: Ok((application, router, returned_address, cause)),
+        inputs:
+            HttpStagingRejection::Bind {
+                inputs:
+                    HttpInputs {
+                        application,
+                        router,
+                        address: returned_address,
+                    },
+                cause,
+            },
     } = cold_outcome
     else {
         panic!("prebinding returns the original cold application and router");

@@ -10,8 +10,8 @@ use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, Metadata, NodeParts, ProducerPanics,
-    RefusalRetention, RequestParts, reply,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NodeParts,
+    ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -94,19 +94,35 @@ async fn borrowed_permission() {
         permission.try_borrow()
     };
     let export = Export::new(
-        "bombay/permission/read",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/permission/read".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                recorded::verify::<CounterOperation>(&original, &records.borrow(), binding).await
+            },
+            protect: async |_: &[u8], _: &recorded::Receipt<CounterOperation>| {
+                protected.set(protected.get() + 1);
+                Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
         reply(
             |CounterOperation::Read| {
@@ -121,20 +137,6 @@ async fn borrowed_permission() {
                 serde_json::to_vec(&original.message).map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            recorded::verify::<CounterOperation>(&original, &records.borrow(), binding).await
-        },
-        async |_: &[u8], _: &recorded::Receipt<CounterOperation>| {
-            protected.set(protected.get() + 1);
-            Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -510,19 +512,44 @@ async fn counter_permissions<Receipt>(
     };
     let maximum = NonZeroUsize::new(8).unwrap();
     let export = Export::new(
-        "bombay/permission/counter",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/permission/counter".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let result = provider(&original, &records.borrow(), provider_binding.get()).await;
+                if let Ok(receipt) = &result {
+                    before.borrow_mut().push(permission_originals(
+                        bytes, proof, receipt, projection, identity,
+                    ));
+                }
+                result
+            },
+            protect: async |_: &[u8], _: &Receipt| {
+                protected.set(protected.get() + 1);
+                Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+            },
+            same_request,
+            current_request: |receipt: &Receipt, runtime: &str, target: MailAddr| {
+                checked.set(checked.get() + 1);
+                current(receipt, runtime, target)
+            },
+            current_reply: &current,
         },
         reply(
             |CounterOperation::Read| {
@@ -541,29 +568,6 @@ async fn counter_permissions<Receipt>(
                 serde_json::to_vec(&original.message).map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let result = provider(&original, &records.borrow(), provider_binding.get()).await;
-            if let Ok(receipt) = &result {
-                before.borrow_mut().push(permission_originals(
-                    bytes, proof, receipt, projection, identity,
-                ));
-            }
-            result
-        },
-        async |_: &[u8], _: &Receipt| {
-            protected.set(protected.get() + 1);
-            Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
-        },
-        same_request,
-        |receipt: &Receipt, runtime: &str, target: MailAddr| {
-            checked.set(checked.get() + 1);
-            current(receipt, runtime, target)
-        },
-        &current,
     );
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     // Native timeout-task destruction may retain capacity after Query EOF.
@@ -953,19 +957,44 @@ async fn ledger_permissions<Receipt>(
     };
     let maximum = NonZeroUsize::new(8).unwrap();
     let export = Export::new(
-        "bombay/permission/ledger",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/permission/ledger".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let result = provider(&original, &records.borrow(), provider_binding.get()).await;
+                if let Ok(receipt) = &result {
+                    before.borrow_mut().push(permission_originals(
+                        bytes, proof, receipt, projection, identity,
+                    ));
+                }
+                result
+            },
+            protect: async |_: &[u8], _: &Receipt| {
+                protected.set(protected.get() + 1);
+                Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+            },
+            same_request,
+            current_request: |receipt: &Receipt, runtime: &str, target: MailAddr| {
+                checked.set(checked.get() + 1);
+                current(receipt, runtime, target)
+            },
+            current_reply: &current,
         },
         reply(
             |LedgerOperation::Read| {
@@ -990,29 +1019,6 @@ async fn ledger_permissions<Receipt>(
                 serde_json::to_vec(&origins).map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let result = provider(&original, &records.borrow(), provider_binding.get()).await;
-            if let Ok(receipt) = &result {
-                before.borrow_mut().push(permission_originals(
-                    bytes, proof, receipt, projection, identity,
-                ));
-            }
-            result
-        },
-        async |_: &[u8], _: &Receipt| {
-            protected.set(protected.get() + 1);
-            Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
-        },
-        same_request,
-        |receipt: &Receipt, runtime: &str, target: MailAddr| {
-            checked.set(checked.get() + 1);
-            current(receipt, runtime, target)
-        },
-        &current,
     );
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     // Native timeout-task destruction may retain capacity after Query EOF.
@@ -1425,8 +1431,8 @@ mod delegation {
     use bombay::actors::ActorExt;
     use bombay::behavior::{Never, User};
     use bombay::remote::{
-        Attempt, Export, ExportLimits, ExportPanics, NodeParts, ProducerPanics, RefusalRetention,
-        reply,
+        Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, NodeParts,
+        ProducerPanics, RefusalRetention, reply,
     };
     use bombay::{
         ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -2002,19 +2008,44 @@ mod delegation {
             )
         };
         let export = Export::new(
-            "bombay/permission/delegated-counter",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes| {
-                let request: DelegatedRequest = serde_json::from_slice(bytes)?;
-                decoded.borrow_mut().push(request.bombay.request_sequence);
-                Ok::<_, serde_json::Error>(request)
+            CallbackExportInputs {
+                key: "bombay/permission/delegated-counter".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    let request: DelegatedRequest = serde_json::from_slice(bytes)?;
+                    decoded.borrow_mut().push(request.bombay.request_sequence);
+                    Ok::<_, serde_json::Error>(request)
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    let original = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    let verified = verify(&original, &evidence.borrow(), binding).await;
+                    if let Ok(receipt) = &verified {
+                        let (request, chain) = projection(receipt);
+                        before.borrow_mut().push((
+                            bytes.as_ptr(),
+                            proof.as_ptr(),
+                            serde_json::to_vec(request).unwrap(),
+                            chain.as_ptr(),
+                        ));
+                    }
+                    verified
+                },
+                protect: async |_: &[u8], _: &Receipt| {
+                    Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+                },
+                same_request,
+                current_request: &current,
+                current_reply: &current,
             },
             reply(
                 |request: DelegatedRequest| {
@@ -2030,27 +2061,6 @@ mod delegation {
                     serde_json::to_vec(&original.message).map(Vec::into_boxed_slice)
                 },
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                let original = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                let verified = verify(&original, &evidence.borrow(), binding).await;
-                if let Ok(receipt) = &verified {
-                    let (request, chain) = projection(receipt);
-                    before.borrow_mut().push((
-                        bytes.as_ptr(),
-                        proof.as_ptr(),
-                        serde_json::to_vec(request).unwrap(),
-                        chain.as_ptr(),
-                    ));
-                }
-                verified
-            },
-            async |_: &[u8], _: &Receipt| Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17])),
-            same_request,
-            &current,
-            &current,
         );
         let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
         network.max_retained_queries = maximum;
@@ -2554,19 +2564,63 @@ mod delegation {
             )
         };
         let export = Export::new(
-            "bombay/permission/rotating-counter",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes| {
-                let request: DelegatedRequest = serde_json::from_slice(bytes)?;
-                decoded.borrow_mut().push(request.bombay.request_sequence);
-                Ok::<_, serde_json::Error>(request)
+            CallbackExportInputs {
+                key: "bombay/permission/rotating-counter".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    let request: DelegatedRequest = serde_json::from_slice(bytes)?;
+                    decoded.borrow_mut().push(request.bombay.request_sequence);
+                    Ok::<_, serde_json::Error>(request)
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    let sequence = serde_json::from_slice::<DelegatedRequest>(bytes)
+                        .map_err(VerificationError::Declaration)?
+                        .bombay
+                        .request_sequence;
+                    if sequence == unavailable_sequence {
+                        let receiving = provider_receiving
+                            .borrow_mut()
+                            .take()
+                            .expect("one actual response transaction belongs to this request");
+                        return receiving.await.map_err(VerificationError::Unavailable);
+                    }
+                    let original = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    let receipt = scheduled::verify(&original, &evidence.borrow(), binding).await?;
+                    let (request, chain) = scheduled::projection(&receipt);
+                    authenticated_originals.borrow_mut().push((
+                        sequence,
+                        bytes.as_ptr(),
+                        proof.as_ptr(),
+                        serde_json::to_vec(request).unwrap(),
+                        chain.as_ptr(),
+                    ));
+                    if sequence == delayed_sequence {
+                        let (entered, released) = delayed_provider
+                            .borrow_mut()
+                            .take()
+                            .expect("the current authenticated receipt has one release owner");
+                        let announced = entered.send(());
+                        announced.expect("Work observes actual authentication before release");
+                        released.await.map_err(VerificationError::Unavailable)?;
+                    }
+                    Ok(receipt)
+                },
+                protect: async |_: &[u8], _: &scheduled::Receipt| {
+                    Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+                },
+                same_request: scheduled::same_request,
+                current_request: &current,
+                current_reply: &current,
             },
             reply(
                 |request: DelegatedRequest| {
@@ -2582,46 +2636,6 @@ mod delegation {
                     serde_json::to_vec(&original.message).map(Vec::into_boxed_slice)
                 },
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                let sequence = serde_json::from_slice::<DelegatedRequest>(bytes)
-                    .map_err(VerificationError::Declaration)?
-                    .bombay
-                    .request_sequence;
-                if sequence == unavailable_sequence {
-                    let receiving = provider_receiving
-                        .borrow_mut()
-                        .take()
-                        .expect("one actual response transaction belongs to this request");
-                    return receiving.await.map_err(VerificationError::Unavailable);
-                }
-                let original = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                let receipt = scheduled::verify(&original, &evidence.borrow(), binding).await?;
-                let (request, chain) = scheduled::projection(&receipt);
-                authenticated_originals.borrow_mut().push((
-                    sequence,
-                    bytes.as_ptr(),
-                    proof.as_ptr(),
-                    serde_json::to_vec(request).unwrap(),
-                    chain.as_ptr(),
-                ));
-                if sequence == delayed_sequence {
-                    let (entered, released) = delayed_provider
-                        .borrow_mut()
-                        .take()
-                        .expect("the current authenticated receipt has one release owner");
-                    let announced = entered.send(());
-                    announced.expect("Work observes actual authentication before release");
-                    released.await.map_err(VerificationError::Unavailable)?;
-                }
-                Ok(receipt)
-            },
-            async |_: &[u8], _: &scheduled::Receipt| Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17])),
-            scheduled::same_request,
-            &current,
-            &current,
         );
         let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
         network.max_retained_queries = maximum;

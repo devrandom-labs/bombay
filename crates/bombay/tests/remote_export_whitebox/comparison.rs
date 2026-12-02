@@ -9,6 +9,7 @@ use super::super::request::Identity;
 use super::super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, submission};
 use super::counter::{Counter, CounterMessage, CounterValue};
 use crate::actors::ActorExt;
+use crate::remote::CallbackExportInputs;
 use crate::remote::identity::IdentityPreflight;
 use crate::{
     ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
@@ -191,19 +192,42 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
                 let maximum = NonZeroUsize::new(4).unwrap();
                 let mut export =
                         Export::new(
-                            "bombay/pending-comparison",
-                            ExportLimits {
-                                refusals: RefusalRetention::Retain,
-queued_queries: maximum,
-                                retained_queries: maximum,
-                                retained_requests: maximum,
-                                diagnostics: maximum,
-                            },
-                            limits(),
-                            move |bytes| {
-                                decoded.set(decoded.get() + 1);
-                                serde_json::from_slice::<ReadRequest<Command>>(bytes)
-                                    .map(|request| request.operation)
+                            CallbackExportInputs {
+                                key: "bombay/pending-comparison".to_owned(),
+                                limits: ExportLimits {
+                                    refusals: RefusalRetention::Retain,
+    queued_queries: maximum,
+                                    retained_queries: maximum,
+                                    retained_requests: maximum,
+                                    diagnostics: maximum,
+                                },
+                                json_limits: limits(),
+                                decode: move |bytes: &[u8]| {
+                                    decoded.set(decoded.get() + 1);
+                                    serde_json::from_slice::<ReadRequest<Command>>(bytes)
+                                        .map(|request| request.operation)
+                                },
+                                verify: async move |bytes: &[u8], proof: &[u8]| {
+                                    let original = ProtectedMessage {
+                                        protected: bytes.into(),
+                                        proof: proof.into(),
+                                    };
+                                    recorded::verify::<Command>(&original, records, binding)
+                                        .await
+                                        .map(|receipt| (receipt, comparisons, protection))
+                                },
+                                protect: move |_: &[u8], _: &Receipt<'_>| {
+                                    protected.set(protected.get() + 1);
+                                    Protector {
+                                        gate: gate.borrow_mut().take().expect("one original protection producer"),
+                                        phase: protection,
+                                        proof: proof.borrow_mut().take(),
+                                        disposal: disposal.borrow_mut().take(),
+                                    }
+                                },
+                                same_request,
+                                current_request: |_: &Receipt<'_>, _: &str, _: MailAddr| Ok::<_, Never>(()),
+                                current_reply: |_: &Receipt<'_>, _: &str, _: MailAddr| Ok::<_, Never>(()),
                             },
                             submission(
                                 |command| match command {
@@ -223,27 +247,6 @@ queued_queries: maximum,
                                     }
                                 },
                             ),
-                            async move |bytes: &[u8], proof: &[u8]| {
-                                let original = ProtectedMessage {
-                                    protected: bytes.into(),
-                                    proof: proof.into(),
-                                };
-                                recorded::verify::<Command>(&original, records, binding)
-                                    .await
-                                    .map(|receipt| (receipt, comparisons, protection))
-                            },
-                            move |_: &[u8], _: &Receipt<'_>| {
-                                protected.set(protected.get() + 1);
-                                Protector {
-                                    gate: gate.borrow_mut().take().expect("one original protection producer"),
-                                    phase: protection,
-                                    proof: proof.borrow_mut().take(),
-                                    disposal: disposal.borrow_mut().take(),
-                                }
-                            },
-                            same_request,
-                            |_: &Receipt<'_>, _: &str, _: MailAddr| Ok::<_, Never>(()),
-                            |_: &Receipt<'_>, _: &str, _: MailAddr| Ok::<_, Never>(()),
                         );
                 let target = application.root().established_recipient();
                 let controls = export
