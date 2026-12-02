@@ -215,7 +215,7 @@ mod parent_conversion_custody {
     use crate::launch::spawn_local_execution;
     use crate::local::endpoint::ActorRef;
     use crate::local::endpoint::ExtractLocalEndpoint;
-    use crate::local::environment::LocalResidual;
+    use crate::local::environment::{LocalResidual, RetirementResources};
     use crate::local::ingress::{Admission, StandardIngress};
     use crate::observe;
     use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
@@ -872,94 +872,44 @@ mailbox_capacity: MailboxCapacity::default(),
             .clone()
             .interpret(&mut ExtractLocalEndpoint);
         assert_eq!(parent_endpoint.address(), notice_address);
-        let (
-            descendants,
-            ingress,
-            activation_tasks,
-            failures,
-            unread,
-            received_interpretation,
-            received_source,
-            source_index,
-            acquired_ingress,
-            terminal_report,
-            retirement_failures,
-            current,
-            operation_failures,
-            descendant_report,
-        ) = match residual {
+        let (resources, current) = match residual {
             LocalResidual::Uncommitted {
                 startup_rejection: _,
                 initialization,
-                descendants,
-                ingress,
-                activation_tasks,
-                capability_failures,
-                unread_owner_cancellation,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                terminal_report,
-                retirement_failures,
-                operation_failures,
-                descendant_report,
-            } => (
-                descendants,
-                ingress,
-                activation_tasks,
-                capability_failures,
-                unread_owner_cancellation,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                terminal_report,
-                retirement_failures,
-                Some(initialization),
-                operation_failures,
-                descendant_report,
-            ),
+                resources,
+            } => (resources, Some(initialization)),
             LocalResidual::Retired {
                 interpretation,
                 source,
                 settlements: _,
-                descendants,
-                ingress,
-                activation_tasks,
-                capability_failures,
-                unread_owner_cancellation,
                 received_interpretation,
                 received_source,
                 source_index,
                 acquired_ingress,
-                terminal_report,
-                retirement_failures,
-                operation_failures,
-                descendant_report,
+                resources,
             } => {
                 assert!(source.is_none());
-                (
-                    descendants,
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-                    interpretation.as_ref(),
-                    operation_failures,
-                    descendant_report,
-                )
+                assert!(received_interpretation.is_none());
+                assert!(received_source.is_none());
+                assert!(source_index.is_none());
+                assert!(acquired_ingress.is_none());
+                (resources, interpretation.as_ref())
             }
             LocalResidual::Prepared { .. } => {
                 panic!("the real conversion began with installed original Actions progress");
             }
         };
+        let RetirementResources {
+            descendants,
+            ingress,
+            activation_tasks,
+            capability_failures: failures,
+            unread_owner_cancellation: unread,
+            terminal_report,
+            retirement_failures,
+            operation_failures,
+            descendant_report,
+        } = resources;
         assert_eq!(*operation_failures, ActorFailureAssessment::NoFailuresFound);
         assert_eq!(
             descendant_report.retirement(),
@@ -969,10 +919,6 @@ mailbox_capacity: MailboxCapacity::default(),
             descendant_report.failures(),
             ActorFailureAssessment::NoFailuresFound
         );
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
         assert!(terminal_report.is_none());
         assert!(retirement_failures.is_empty());
         assert!(current.is_some());
