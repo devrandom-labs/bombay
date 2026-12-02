@@ -132,6 +132,14 @@ impl SequenceWindow {
 }
 
 #[cfg(test)]
+impl RequestSequence {
+    #[allow(dead_code, reason = "the transport tests force sequence exhaustion")]
+    pub(crate) const fn at(next: u64) -> Self {
+        Self { next }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{RequestSequence, SequenceExhausted};
 

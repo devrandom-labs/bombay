@@ -7,6 +7,7 @@ use crate::interface::{
     ExternalActorError,
 };
 use crate::local::endpoint::{ExtractLocalEndpoint, InstalledActor};
+use crate::ports::identity::{Operation, OperationName, OperationPermission, VerifiedEvidence};
 use crate::terminal::ActorRetirementReport;
 use behavior::{
     Behavior, EstablishedActor, EstablishedRecipient, Ingress, InjectEvent, Protocol, User,
@@ -699,5 +700,186 @@ impl<
         application.actor_address(&recipient)?;
         let control = self.clone().interpret_actor(&mut ExtractLocalEndpoint);
         Ok((application.interface(recipient), control))
+    }
+}
+
+/// Authority required by a submission's configured operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionPermission {
+    /// Submit a message under the actor's send permission.
+    Send,
+    /// Submit an administrative command under a distinct permission.
+    Administer,
+}
+
+/// A native declaration with one independently configured operation.
+///
+/// Construct through `Reply::with_operation`, `Submission::with_operation`,
+/// or `Stop::with_operation` so authorization follows the native command kind.
+pub struct OperationDeclaration<Declaration> {
+    operation: Operation,
+    declaration: Declaration,
+}
+
+impl<Input, Target, Replies, Projection, Encode> Reply<Input, Target, Replies, Projection, Encode> {
+    /// Name this reply operation. Its native mailbox entry requires Send.
+    pub fn with_operation(self, name: OperationName) -> OperationDeclaration<Self> {
+        OperationDeclaration {
+            operation: Operation {
+                name,
+                permission: OperationPermission::Send,
+            },
+            declaration: self,
+        }
+    }
+}
+
+impl<Input, Target, Projection, Encode> Submission<Input, Target, Projection, Encode> {
+    /// Name this submission and explicitly choose its native authority.
+    pub fn with_operation(
+        self,
+        name: OperationName,
+        permission: SubmissionPermission,
+    ) -> OperationDeclaration<Self> {
+        let permission = match permission {
+            SubmissionPermission::Send => OperationPermission::Send,
+            SubmissionPermission::Administer => OperationPermission::Administer,
+        };
+        OperationDeclaration {
+            operation: Operation { name, permission },
+            declaration: self,
+        }
+    }
+}
+
+impl<Input, Path, Projection, Encode> Stop<Input, Path, Projection, Encode> {
+    /// Name this shutdown operation. It always requires Stop.
+    pub fn with_operation(self, name: OperationName) -> OperationDeclaration<Self> {
+        OperationDeclaration {
+            operation: Operation {
+                name,
+                permission: OperationPermission::Stop,
+            },
+            declaration: self,
+        }
+    }
+}
+
+pub(super) struct SelectedOperation<'a, Native> {
+    pub operation: &'a Operation,
+    pub native: Native,
+}
+
+pub(super) trait IdentityCommands<Input, Target: Protocol<Addr = MailAddr>>:
+    Commands<Input, VerifiedEvidence, Target>
+{
+    fn select_identity(&self, input: Input) -> Result<SelectedOperation<'_, Self::Native>, Input>;
+}
+
+impl<Input, Target, Declaration> Commands<Input, VerifiedEvidence, Target>
+    for OperationDeclaration<Declaration>
+where
+    Target: Protocol<Addr = MailAddr>,
+    Declaration: Commands<Input, VerifiedEvidence, Target>,
+{
+    type Native = Declaration::Native;
+    type EncodingError = Declaration::EncodingError;
+
+    fn is_full(&self, native: &Self::Native) -> bool {
+        self.declaration.is_full(native)
+    }
+
+    fn select(&self, input: Input) -> Result<Self::Native, Input> {
+        self.declaration.select(input)
+    }
+
+    fn prepare<'native>(
+        &self,
+        native: &'native mut Self::Native,
+        interface: &ActorInterface<EstablishedRecipient<Target>>,
+    ) -> Option<Result<(), &'native ExternalActorError>> {
+        self.declaration.prepare(native, interface)
+    }
+
+    fn encode(
+        &self,
+        receipt: &VerifiedEvidence,
+        native: &Self::Native,
+    ) -> Option<Result<Box<[u8]>, Self::EncodingError>> {
+        self.declaration.encode(receipt, native)
+    }
+}
+
+impl<Input, Target, Declaration> IdentityCommands<Input, Target>
+    for OperationDeclaration<Declaration>
+where
+    Target: Protocol<Addr = MailAddr>,
+    Declaration: Commands<Input, VerifiedEvidence, Target>,
+{
+    fn select_identity(&self, input: Input) -> Result<SelectedOperation<'_, Self::Native>, Input> {
+        self.declaration
+            .select(input)
+            .map(|native| SelectedOperation {
+                operation: &self.operation,
+                native,
+            })
+    }
+}
+
+impl<Input, Target, Left, Right> IdentityCommands<Input, Target> for (Left, Right)
+where
+    Target: Protocol<Addr = MailAddr>,
+    Left: IdentityCommands<Input, Target>,
+    Right: IdentityCommands<Input, Target, EncodingError = Left::EncodingError>,
+{
+    fn select_identity(&self, input: Input) -> Result<SelectedOperation<'_, Self::Native>, Input> {
+        match self.0.select_identity(input) {
+            Ok(selected) => Ok(SelectedOperation {
+                operation: selected.operation,
+                native: Either::Left(selected.native),
+            }),
+            Err(input) => self
+                .1
+                .select_identity(input)
+                .map(|selected| SelectedOperation {
+                    operation: selected.operation,
+                    native: Either::Right(selected.native),
+                }),
+        }
+    }
+}
+
+impl<Native, Control, Declaration> Delivery<Native, Control> for OperationDeclaration<Declaration>
+where
+    Declaration: Delivery<Native, Control>,
+{
+    fn prepare_attempt<'native>(
+        &'native self,
+        native: &'native mut Native,
+        control: &'native Control,
+        canonical: impl FnOnce() + 'native,
+    ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
+        self.declaration.prepare_attempt(native, control, canonical)
+    }
+
+    fn receive<'native>(
+        &'native self,
+        native: &'native mut Native,
+        control: &'native Control,
+        ending: impl Future<Output = ActorRetirementReport> + 'native,
+    ) -> Option<impl Future<Output = ()> + 'native> {
+        self.declaration.receive(native, control, ending)
+    }
+}
+
+impl<Native, Declaration> Reception<Native> for OperationDeclaration<Declaration>
+where
+    Declaration: Reception<Native>,
+{
+    fn drain<'native>(
+        &'native self,
+        native: &'native mut Native,
+    ) -> Option<impl Future<Output = ()> + 'native> {
+        self.declaration.drain(native)
     }
 }

@@ -6,7 +6,7 @@ use bombay::behavior::{
     Never, NoBirths, NoSends, OwnedItem, SendLayer, Step, User,
 };
 use bombay::prelude::{Crash, Exit, StopOnShutdown};
-use bombay::testing::{PendingCapability, capability_host};
+use bombay::testing::{CapabilityHost, CapabilitySender, PendingCapability, capability_host};
 use bombay::{
     ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork, Completion, ExternalActor,
     InterpreterFactory, MailAddr, MailboxCapacity, RetirementOutcome,
@@ -45,7 +45,7 @@ impl OwnedItem for ReadFile {
 
 type ReadOutcome = Outcome<ReadFile, Interrupted>;
 type ReadTicket = PendingCapability<ReadFile, Interrupted>;
-type TestSender = mpsc::Sender<ReadTicket>;
+type TestSender = CapabilitySender<ReadFile, Interrupted>;
 type Event = EventLayer<ReadOutcome, User<MailAddr, ReadFile>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -290,7 +290,10 @@ async fn the_test_host_settles_reads_in_the_tests_chosen_order() {
     timeout(Duration::from_secs(10), async {
         let (scope, root, mut replies) = reader();
         let held_allocation = allocation(root.base().initial.as_ref().expect("the initial read"));
-        let (host, mut requests) = capability_host(capacity());
+        let CapabilityHost {
+            sender: host,
+            mut requests,
+        } = capability_host(capacity());
         let application = scope
             .with_topology(root, files::Topology::new(TestFiles(host)))
             .run_with(|app| async move {
@@ -404,7 +407,10 @@ fn expect_host_outcomes(outcomes: &[ReadOutcome], allocations: [*const u8; 4]) {
 }
 
 async fn cancelled_ticket(correlation: u8) -> ReadTicket {
-    let (host, mut requests) = capability_host(capacity());
+    let CapabilityHost {
+        sender: host,
+        mut requests,
+    } = capability_host(capacity());
     let runner = task::spawn(TestSender::run(host, read(correlation, "Cargo.toml")));
     let pending = ticket(&mut requests, correlation).await;
     runner.abort();
@@ -418,7 +424,7 @@ async fn cancelled_ticket(correlation: u8) -> ReadTicket {
 #[test]
 fn the_request_queue_uses_the_effective_mailbox_capacity() {
     let rounded = MailboxCapacity::new(3).expect("the runtime rounds this to four slots");
-    let (host, _) = capability_host::<ReadFile, Interrupted>(rounded);
+    let CapabilityHost { sender: host, .. } = capability_host::<ReadFile, Interrupted>(rounded);
     assert_eq!(host.max_capacity(), 4);
 }
 
@@ -475,7 +481,10 @@ async fn a_closed_reply_returns_the_exact_selected_outcome() {
 #[tokio::test(flavor = "current_thread")]
 async fn abandoning_the_host_or_a_pending_read_fails_the_provider_task() {
     timeout(Duration::from_secs(10), async {
-        let (host, requests) = capability_host(capacity());
+        let CapabilityHost {
+            sender: host,
+            requests,
+        } = capability_host(capacity());
         drop(requests);
         let Err(closed) = task::spawn(TestSender::run(host, read(1, "Cargo.toml"))).await else {
             panic!("an absent test host fails the provider");
@@ -489,7 +498,10 @@ async fn abandoning_the_host_or_a_pending_read_fails_the_provider_task() {
         );
 
         let (scope, root, _replies) = reader();
-        let (host, mut requests) = capability_host(capacity());
+        let CapabilityHost {
+            sender: host,
+            mut requests,
+        } = capability_host(capacity());
         let application = scope
             .with_root(root)
             .with_interpreter(move || host.clone())

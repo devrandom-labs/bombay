@@ -38,6 +38,8 @@ mod launch;
 mod local;
 #[path = "../../../../crates/bombay/src/observe/mod.rs"]
 mod observe;
+#[path = "../../../../crates/bombay/src/ports/mod.rs"]
+pub mod ports;
 #[cfg(feature = "remote")]
 #[path = "../../../../crates/bombay/src/remote/mod.rs"]
 pub mod remote;

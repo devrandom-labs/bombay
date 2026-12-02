@@ -7,7 +7,7 @@ use behavior::Never;
 mod capabilities;
 pub mod conformance;
 
-pub use capabilities::{PendingCapability, capability_host};
+pub use capabilities::{CapabilityHost, CapabilitySender, PendingCapability, capability_host};
 
 /// Extract the value from a result whose error is statically uninhabited.
 ///

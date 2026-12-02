@@ -163,6 +163,23 @@ pub(super) async fn provide<Production: Future>(
     }
 }
 
+// Keep the provider's actual Ready result outside its owned future before
+// classifying that result. Typed inputs keep a refused or interrupted issuance
+// separate from provider polling and disposal.
+pub(super) async fn provide_verification<Production: Future, Receipt, Cause>(
+    factory: impl FnOnce() -> Production,
+    issue: impl FnOnce(Production::Output) -> Result<Receipt, Cause>,
+    retained: &RefCell<Option<Result<Receipt, Cause>>>,
+    panics: &Panics,
+    joined: impl Future,
+) {
+    let acquired = RefCell::new(None);
+    provide(factory, &acquired, panics, joined).await;
+    if let Some(original) = acquired.into_inner() {
+        *retained.borrow_mut() = Some(issue(original));
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/remote_verification_whitebox/mod.rs"]
 mod tests;

@@ -2,7 +2,7 @@
 
 use super::composition::ComposeApplication;
 use super::execution::{ApplicationWorkPresence, RootInterpreter};
-use super::work::invoke;
+use super::work::{EntityWorkOutcome, invoke};
 use super::{
     Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, EntityStagingRejection,
     WorkOutcome,
@@ -15,8 +15,12 @@ use crate::capabilities::children::{
 use crate::capabilities::interpreters::NativeConstruction;
 use crate::entity::InstallEntityFamilies;
 use crate::local::settlement::CommitActions;
+use crate::ports::identity::{IdentityStartupError, RuntimeSessionId};
 pub use crate::remote::NodeCloseError;
-use crate::remote::{Exports as ActorExports, Network, NodeStartupRefusal, TransportSession};
+use crate::remote::identity::{IdentityPreflight, NodeIdentity};
+use crate::remote::{
+    Exports as ActorExports, IdentityDeployment, Network, NodeStartupRefusal, TransportSession,
+};
 use crate::terminal::{ActorRetirement, RetirementSchema, RootOrigin};
 use crate::topology::{ApplicationTopology, RootRegistration};
 use behavior::{
@@ -35,9 +39,56 @@ use tokio::runtime::{Handle, TryCurrentError};
 
 type Panic = Box<dyn Any + Send>;
 
+#[doc(hidden)]
+pub trait NodeWork<Work> {
+    type Outcome;
+}
+
+impl<Root, Spaces, Members, Families, Actor, StagingFailure, Work, WorkFuture> NodeWork<Work>
+    for Node<Root, Spaces, Members, Families>
+where
+    Root: Behavior<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Members: ComposeApplication<Root, Actor = Actor, StagingFailure = StagingFailure>,
+    Actor: BehaviorSettlements<Protocol = Root::Protocol, Ph = Never>,
+    Spaces: ApplicationTopology<Root, Members>,
+    Families: InstallEntityFamilies<Spaces>,
+    Work: FnOnce(
+        ApplicationHandle<Root::Protocol, Actor::Event, Families::Receptionists>,
+    ) -> WorkFuture,
+    WorkFuture: Future,
+{
+    type Outcome = ApplicationOutcome<
+        EntityWorkOutcome<
+            Application<Root, Spaces, Members, Families>,
+            Work,
+            WorkFuture::Output,
+            (),
+            Root,
+            Spaces,
+            Families,
+            StagingFailure,
+            (Actor, Arc<Spaces>, ApplicationScope),
+        >,
+        (
+            RootOrigin<Root>,
+            ActorRetirement<
+                Actor,
+                Spaces::Descendants,
+                Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
+            >,
+        ),
+        Families::Shutdowns,
+    >;
+}
+
 enum Binding<Call, Receipt> {
     Uninvoked(Call),
     Invoked(Option<Receipt>),
+}
+
+struct IdentityStartup<'node> {
+    configured: Option<&'node NodeIdentity>,
+    outcome: &'node mut Option<Result<(), IdentityStartupError>>,
 }
 
 async fn start_exports<
@@ -53,7 +104,7 @@ async fn start_exports<
     binding: &mut Option<Binding<BindingFn, Result<Targets, BindError>>>,
     exports: &'exports mut Exports,
     session: &TransportSession,
-    runtime: String,
+    identity: IdentityStartup<'_>,
     application: &ApplicationHandle<RootProtocol, Event, Receptionists>,
 ) -> Result<
     Option<
@@ -88,9 +139,12 @@ where
     let Some(Binding::Invoked(Some(Ok(targets)))) = binding.as_ref() else {
         return Err(());
     };
-    let controls = exports.preflight(application, targets, &mut Vec::new())?;
+    let mut preflight = IdentityPreflight::new(identity.configured);
+    let controls = exports.preflight(application, targets, &mut Vec::new(), &mut preflight);
+    *identity.outcome = preflight.outcome(&controls);
+    let controls = controls?;
     session.declare(exports).await?;
-    Ok(Some(exports.serve(controls, runtime, joined)))
+    Ok(Some(exports.serve(controls, session.runtime_id(), joined)))
 }
 
 /// One finalized ordinary Application and its fresh owned native Session.
@@ -110,6 +164,8 @@ pub struct Node<
 > {
     application: Option<Application<Root, Spaces, Members, Families>>,
     session: TransportSession,
+    identity: Option<Box<NodeIdentity>>,
+    identity_startup: Option<Result<(), IdentityStartupError>>,
     exports: Exports,
     binding: Option<Binding<BindingFn, BindResult>>,
     closed: Option<Result<(), NodeCloseError>>,
@@ -185,6 +241,39 @@ impl<Work> fmt::Debug for NodeExecutionRefusal<Work> {
     }
 }
 
+/// Error opening a Node with an identity deployment, retaining all inputs.
+pub struct IdentityNodeOpenError<App> {
+    /// The original unopened application declaration.
+    pub application: App,
+    /// The original native network settings.
+    pub network: Network,
+    /// The original identity deployment configuration.
+    pub deployment: IdentityDeployment,
+    /// The observed startup refusal.
+    pub cause: NodeStartupRefusal,
+}
+
+impl<App> fmt::Display for IdentityNodeOpenError<App> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.cause, formatter)
+    }
+}
+
+impl<App> Error for IdentityNodeOpenError<App> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+impl<App> fmt::Debug for IdentityNodeOpenError<App> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IdentityNodeOpenError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Families> {
     /// Open one private network connection for this Application.
     ///
@@ -207,18 +296,74 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
         network: Network,
     ) -> Result<Node<Root, Spaces, Members, Families>, (Self, Network, NodeStartupRefusal)> {
         match TransportSession::open(&network).await {
-            Ok(session) => Ok(Node {
-                application: Some(self),
-                session,
-                exports: (),
-                binding: None,
-                closed: None,
-                poll_panic: None,
-                disposal_panic: None,
-                withdrawal_poll_panic: None,
-                withdrawal_disposal_panic: None,
-            }),
+            Ok(session) => Ok(self.with_session(session, None)),
             Err(cause) => Err((self, network, cause)),
+        }
+    }
+
+    /// Open a fresh native Node and configure its identity deployment.
+    ///
+    /// The actual native session supplies the runtime ID. Before declaration,
+    /// each attached endpoint must agree with the deployment assurance and
+    /// bind its local actor to this Application. Replay and sender sequences
+    /// belong to the fresh runtime and are shared by composed endpoints.
+    ///
+    /// # Errors
+    /// Returns the original startup inputs and the observed refusal.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retain Application, Network and deployment on startup refusal"
+    )]
+    pub async fn open_identity_node(
+        self,
+        network: Network,
+        deployment: IdentityDeployment,
+    ) -> Result<Node<Root, Spaces, Members, Families>, IdentityNodeOpenError<Self>> {
+        let session = match TransportSession::open(&network).await {
+            Ok(session) => session,
+            Err(cause) => {
+                return Err(IdentityNodeOpenError {
+                    application: self,
+                    network,
+                    deployment,
+                    cause,
+                });
+            }
+        };
+        let native_runtime = session.runtime_id().into_boxed_str();
+        match RuntimeSessionId::try_from(native_runtime) {
+            Ok(runtime) => Ok(self.with_session(
+                session,
+                Some(Box::new(NodeIdentity::new(deployment, runtime))),
+            )),
+            Err(_) => Err(IdentityNodeOpenError {
+                application: self,
+                network,
+                deployment,
+                cause: NodeStartupRefusal::Unsupported {
+                    field: "runtime_id",
+                },
+            }),
+        }
+    }
+
+    fn with_session(
+        self,
+        session: TransportSession,
+        identity: Option<Box<NodeIdentity>>,
+    ) -> Node<Root, Spaces, Members, Families> {
+        Node {
+            application: Some(self),
+            session,
+            identity,
+            identity_startup: None,
+            exports: (),
+            binding: None,
+            closed: None,
+            poll_panic: None,
+            disposal_panic: None,
+            withdrawal_poll_panic: None,
+            withdrawal_disposal_panic: None,
         }
     }
 }
@@ -233,6 +378,15 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, BindResult>
     #[must_use]
     pub fn runtime_id(&self) -> String {
         self.session.runtime_id()
+    }
+
+    /// Identity preflight result for the attached endpoint product.
+    ///
+    /// An ordinary legacy startup has no identity result. A refusal is
+    /// retained even when a typed endpoint was attached to a legacy Node.
+    #[must_use]
+    pub const fn identity_startup(&self) -> Option<&Result<(), IdentityStartupError>> {
+        self.identity_startup.as_ref()
     }
 
     /// Read this Node's listener address metadata.
@@ -417,37 +571,13 @@ where
     /// # Errors
     /// Returns original Work for closed Session, already-issued declaration or
     /// missing host; only the latter restores the original declaration for retry.
-    #[expect(
-        clippy::type_complexity,
-        reason = "retain existing independent native and notification products without a new receiving wrapper"
-    )]
     pub fn execute_with<Work, WorkFuture>(
         &mut self,
         work: Work,
-    ) -> ::core::result::Result<
+    ) -> Result<
         (
-            impl ::core::future::Future<Output = ()>,
-            impl ::core::future::Future<
-                Output = ApplicationOutcome<
-                    WorkOutcome<
-                        Application<Root, Spaces, Members, Families>,
-                        Work,
-                        WorkFuture::Output,
-                        (),
-                        EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
-                        (Actor, Arc<Spaces>, ApplicationScope),
-                    >,
-                    (
-                        RootOrigin<Root>,
-                        ActorRetirement<
-                            Actor,
-                            Spaces::Descendants,
-                            Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                        >,
-                    ),
-                    Families::Shutdowns,
-                >,
-            >,
+            impl Future<Output = ()>,
+            impl Future<Output = <Self as NodeWork<Work>>::Outcome>,
         ),
         NodeExecutionRefusal<Work>,
     >
@@ -567,6 +697,8 @@ where
         Node {
             application: self.application,
             session: self.session,
+            identity: self.identity,
+            identity_startup: self.identity_startup,
             exports,
             binding: Some(Binding::Uninvoked(binding)),
             closed: None,
@@ -577,6 +709,16 @@ where
         }
     }
 }
+type NodeParts<Exports, Targets, BindError> = (
+    Exports,
+    Option<Result<Targets, BindError>>,
+    Result<(), NodeCloseError>,
+    Option<Panic>,
+    Option<Panic>,
+    Option<Panic>,
+    Option<Panic>,
+);
+
 impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
     Node<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>
 {
@@ -596,23 +738,10 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
     /// # Errors
     /// Returns the same Node if either its binding result or close result is absent.
     #[expect(
-        clippy::type_complexity,
-        reason = "consuming extraction preserves each original binding, close and panic value without an aggregate wrapper"
+        clippy::result_large_err,
+        reason = "refusal returns the same Node with its original native ownership"
     )]
-    pub fn into_parts(
-        self,
-    ) -> Result<
-        (
-            Exports,
-            Option<Result<Targets, BindError>>,
-            Result<(), NodeCloseError>,
-            Option<Panic>,
-            Option<Panic>,
-            Option<Panic>,
-            Option<Panic>,
-        ),
-        Self,
-    > {
+    pub fn into_parts(self) -> Result<NodeParts<Exports, Targets, BindError>, Self> {
         match self {
             Self {
                 exports,
@@ -768,9 +897,12 @@ where
         let binding = &mut self.binding;
         let exports = &mut self.exports;
         let session = &self.session;
-        let runtime = session.runtime_id();
+        let identity = IdentityStartup {
+            configured: self.identity.as_deref(),
+            outcome: &mut self.identity_startup,
+        };
         let startup = async move |application: &ApplicationHandle<_, _, _>| {
-            start_exports(binding, exports, session, runtime, application).await
+            start_exports(binding, exports, session, identity, application).await
         };
         let outcome = match application.execute_with_entities_invocation(
             ApplicationWorkPresence::Supplied((work, invoke)),
@@ -908,9 +1040,12 @@ where
         let binding = &mut self.binding;
         let exports = &mut self.exports;
         let session = &self.session;
-        let runtime = session.runtime_id();
+        let identity = IdentityStartup {
+            configured: self.identity.as_deref(),
+            outcome: &mut self.identity_startup,
+        };
         let startup = async move |application: &ApplicationHandle<_, _, _>| {
-            start_exports(binding, exports, session, runtime, application).await
+            start_exports(binding, exports, session, identity, application).await
         };
         let outcome = match application.execute_with_entities_invocation::<Never, fn(
             Never,

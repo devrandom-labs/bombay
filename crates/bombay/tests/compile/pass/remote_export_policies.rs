@@ -1,7 +1,11 @@
 use bombay::actors::ActorExt;
 use bombay::behavior::Never;
-use bombay::remote::{Export, ExportLimits, Network, json, reply, stop};
-use bombay::{Application, MailAddr};
+use bombay::ports::identity::{AuthorizationPolicy, Identity, IdentityPort, OperationName, VerifiedEvidence};
+use bombay::remote::{
+    Attempt, Export, ExportLimits, ExportProtocol, IdentityExportConfig, Network,
+    SubmissionPermission, json, reply, stop, submission,
+};
+use bombay::{Application, MailAddr, TrySendError};
 use std::error::Error;
 
 #[path = "../../../../../examples/counter/src/counter.rs"]
@@ -100,9 +104,58 @@ async fn configured(
             panic!("the supplied host executes the actual Counter")
         });
     // This is a compile-only consumer. No native/runtime evidence is claimed.
-    drop((outcome, node));
+    let (export, ..) = node.into_parts().expect("legacy Export handoff");
+    drop((outcome, export.into_parts()));
 }
 
 fn main() {
     let _construction = configured;
+}
+
+enum Increment {
+    Step,
+    Pulse,
+}
+
+#[expect(dead_code, reason = "type-check downstream typed Export construction and handoff")]
+fn configured_identity<Provider, Policy, Codec>(
+    config: IdentityExportConfig,
+    codec: Codec,
+    identity: Identity<Provider, Policy>,
+) where
+    Provider: IdentityPort,
+    Policy: AuthorizationPolicy,
+    Codec: ExportProtocol<Input = Increment>,
+{
+    let encode = |_: &VerifiedEvidence,
+                  _: &Attempt<Result<(), TrySendError<counter::CounterMessage>>>| {
+        Ok::<_, Never>(Box::<[u8]>::from(b"{}".as_slice()))
+    };
+    let step = submission::<_, counter::Counter, _, _>(
+        |input| match input {
+            Increment::Step => Ok(|| counter::CounterMessage::Increment),
+            other => Err(other),
+        },
+        encode,
+    )
+    .with_operation(
+        OperationName::try_from(Box::<str>::from("step")).unwrap(),
+        SubmissionPermission::Send,
+    );
+    let pulse = submission::<_, counter::Counter, _, _>(
+        |input| match input {
+            Increment::Pulse => Ok(|| counter::CounterMessage::Increment),
+            other => Err(other),
+        },
+        encode,
+    )
+    .with_operation(
+        OperationName::try_from(Box::<str>::from("pulse")).unwrap(),
+        SubmissionPermission::Send,
+    );
+    let export = Export::with_identity(config, (step, pulse), codec, identity);
+    let (_, _, _, _, _, requests) = export.into_parts();
+    for request in requests {
+        drop(request.try_into_parts());
+    }
 }
