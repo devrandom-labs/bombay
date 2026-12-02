@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.2...bombay-rs-v0.6.3) - 2026-12-02
+
+### Other
+
+- Add durable reminder scheduling and consumption ([#617](https://github.com/devrandom-labs/bombay/pull/617))
+- *(application,terminal)* extract named custody DTOs for work, outcome, and actor retention ([#616](https://github.com/devrandom-labs/bombay/pull/616))
+- Apply identity authorization to native Bombay endpoints ([#593](https://github.com/devrandom-labs/bombay/pull/593))
+- Name the capability test host endpoints ([#615](https://github.com/devrandom-labs/bombay/pull/615))
+- Add the durable outbox relay state machine ([#614](https://github.com/devrandom-labs/bombay/pull/614))
+- Exercise native runner backpressure and startup custody ([#581](https://github.com/devrandom-labs/bombay/pull/581))
+- Add a deterministic external capability test host ([#611](https://github.com/devrandom-labs/bombay/pull/611))
+- Name inline Observe slots ([#605](https://github.com/devrandom-labs/bombay/pull/605))
+- Preserve durable command identity and schema compatibility ([#598](https://github.com/devrandom-labs/bombay/pull/598))
+- Give remote producer panic receipts one owner ([#604](https://github.com/devrandom-labs/bombay/pull/604))
+- Keep shared outcome clones inside Loom cell reads ([#603](https://github.com/devrandom-labs/bombay/pull/603))
+- Release Observe wakers by their registration ID ([#572](https://github.com/devrandom-labs/bombay/pull/572))
+- Bind async external work to the requesting actor ([#575](https://github.com/devrandom-labs/bombay/pull/575))
+- Order worker readiness after campaign binding starts ([#596](https://github.com/devrandom-labs/bombay/pull/596))
+- Give published addresses ownership of their lease ([#600](https://github.com/devrandom-labs/bombay/pull/600))
+- Share cleanup resources across local retirement phases ([#599](https://github.com/devrandom-labs/bombay/pull/599))
+- Release the admission mutex before waking mailbox waiters ([#589](https://github.com/devrandom-labs/bombay/pull/589))
+- Exercise the remaining actor templates in live Applications ([#588](https://github.com/devrandom-labs/bombay/pull/588))
+- Validate concrete query keys in the wire domain ([#545](https://github.com/devrandom-labs/bombay/pull/545))
+- Cover Axum startup refusal and closed ingress ([#580](https://github.com/devrandom-labs/bombay/pull/580))
+- Return named remote export request parts ([#574](https://github.com/devrandom-labs/bombay/pull/574))
+- Share Observe’s blocking waiter registration ([#566](https://github.com/devrandom-labs/bombay/pull/566))
+- Model durable command execution in the pure domain ([#565](https://github.com/devrandom-labs/bombay/pull/565))
+- Declare the opt-in Bombay conformance feature ([#563](https://github.com/devrandom-labs/bombay/pull/563))
+- Share export mailbox admission retries ([#564](https://github.com/devrandom-labs/bombay/pull/564))
+- Share exported Node startup and unwind polling ([#562](https://github.com/devrandom-labs/bombay/pull/562))
+- Keep native export withdrawal results through cleanup ([#560](https://github.com/devrandom-labs/bombay/pull/560))
+- Preserve the startup rejection when cleanup unwinds ([#559](https://github.com/devrandom-labs/bombay/pull/559))
+- Model identity authorization in the pure domain ([#558](https://github.com/devrandom-labs/bombay/pull/558))
+- Keep retiring child rows consistent across conversion panics ([#553](https://github.com/devrandom-labs/bombay/pull/553))
+
 ## [0.6.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.1...bombay-rs-v0.6.2) - 2026-12-01
 
 ### Added
