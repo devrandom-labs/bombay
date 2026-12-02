@@ -1162,7 +1162,10 @@ where
 ///     token: &bombay_domain_durable::ReminderConsumptionToken<'_>,
 ///     authority: bombay_domain_durable::ReminderAuthority<'view>,
 ///     stop: bombay_domain_durable::ScopedDeduplicationStop<
-///         'command, bombay_domain_durable::ReminderReceipt<'view, ()>
+///         'command,
+///         bombay_domain_durable::ReminderReceipt<
+///             'view, &'view bombay_domain_durable::CommandResult<u8, u8>,
+///         >,
 ///     >,
 /// ) {
 ///     row.classify_stop(token, stop.offered(), authority, stop);

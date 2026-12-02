@@ -107,9 +107,9 @@ fn update<'view>(
     update
 }
 
-fn dispatch<'view>(
-    decision: Result<Decision<'static, 'view>, Refusal>,
-) -> (Delivery<'static>, &'view [u8]) {
+fn dispatch<'scope, 'view>(
+    decision: Result<Decision<'scope, 'view>, Refusal>,
+) -> (Delivery<'scope>, &'view [u8]) {
     let Decision::Dispatch { delivery, original } = decision.expect("eligible claim") else {
         panic!("a committed claim must dispatch");
     };
@@ -738,8 +738,15 @@ fn concrete_views_lend_original_bytes_and_keep_their_auto_traits() {
     )
     .expect("decoded row");
     let horizon = window();
-    let (delivery, original) = dispatch(poll(&row, EPOCH, 0, &horizon));
+    let machine_key_id = Box::new(*b"a");
+    let machine_key = Key::new(SCOPE, machine_key_id.as_slice());
+    let machine = Machine::new(machine_key, EPOCH);
+    let (delivery, original) =
+        dispatch(machine.poll(authority(EPOCH), &row, Time::from_unix_millis(0), &horizon));
     assert!(std::ptr::eq(original, bytes.as_slice()));
-    assert!(std::ptr::eq(delivery.token().key().id(), A.id()));
+    assert!(std::ptr::eq(
+        delivery.token().key().id(),
+        machine_key_id.as_slice()
+    ));
     assert_eq!(delivery.token().key().scope(), &SCOPE);
 }

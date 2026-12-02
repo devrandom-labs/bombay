@@ -40,18 +40,13 @@ fn result_from_record<'command>(
 }
 
 fn matches_receipt(key: Key<'_>, stopped: &ScopedStop<'_>) {
-    let receipt = match stopped.stop() {
-        DeduplicationStop::DuplicateRecorded(receipt)
-        | DeduplicationStop::RetentionExpired {
-            recorded: Some(RecordedEvidence::Matching(receipt)),
-            ..
-        }
-        | DeduplicationStop::InconsistentHorizon {
-            recorded: RecordedEvidence::Matching(receipt),
-            ..
-        } => receipt,
-        other => panic!("expected a receipt, got {other:?}"),
+    let DeduplicationStop::DuplicateRecorded(receipt) = stopped.stop() else {
+        panic!("expected an eligible duplicate, got {stopped:?}");
     };
+    matches_result(key, receipt);
+}
+
+fn matches_result(key: Key<'_>, receipt: &Receipt) {
     assert_eq!(receipt.reminder(), &key);
     let result: &Answer = std::borrow::Borrow::borrow(receipt);
     assert_eq!(result, &answer());
@@ -100,6 +95,8 @@ fn a_scoped_stop_preserves_the_original_classification_and_offer() {
     let expired = horizon.advance(ISSUED, Some(ISSUED)).expect("expire");
     let newer = Token::new(A, FIRST, 0, CommandGeneration::new(nz(2))).deduplication_key();
     let crossed = Token::new(B, generation(2), 0, ISSUED).deduplication_key();
+    let original = Vec::from(ORIGINAL);
+    let offered = original.as_slice();
     for (window, key, lookup, reason) in [
         (
             &scope_mismatch,
@@ -132,19 +129,19 @@ fn a_scoped_stop_preserves_the_original_classification_and_offer() {
             }),
         ),
     ] {
-        let previous = window.classify(key, ORIGINAL, DeduplicationLookup::<()>::Missing(lookup));
+        let previous = window.classify(key, offered, DeduplicationLookup::<()>::Missing(lookup));
         let scoped = window
-            .classify_scoped(key, ORIGINAL, DeduplicationLookup::<()>::Missing(lookup))
+            .classify_scoped(key, offered, DeduplicationLookup::<()>::Missing(lookup))
             .expect_err("refused admission");
         let DeduplicationVerdict::Stopped(previous) = previous else {
             panic!("existing classification should stop");
         };
         assert_eq!(&previous, &reason);
         assert_eq!(scoped.key(), key);
-        assert!(std::ptr::eq(scoped.offered(), ORIGINAL));
+        assert!(std::ptr::eq(scoped.offered(), offered));
         assert_eq!(scoped.into_stop(), previous);
     }
-    let fence = fresh(&key, ORIGINAL, &horizon);
+    let fence = fresh(&key, offered, &horizon);
     let still_open = fence.check_scoped(&horizon, DeduplicationLookup::<()>::Missing(key));
     assert_eq!(still_open, Ok(()));
     let bare = fence.check(&expired, DeduplicationLookup::<()>::Missing(key));
@@ -152,7 +149,7 @@ fn a_scoped_stop_preserves_the_original_classification_and_offer() {
         .check_scoped(&expired, DeduplicationLookup::<()>::Missing(key))
         .expect_err("expired fence");
     assert_eq!(scoped.key(), &key);
-    assert!(std::ptr::eq(scoped.offered(), ORIGINAL));
+    assert!(std::ptr::eq(scoped.offered(), offered));
     assert_eq!(
         scoped.into_stop(),
         bare.expect_err("existing check also expires")
@@ -264,7 +261,17 @@ fn only_a_matching_receipt_supports_an_older_generation_comparison() {
         .advance(command_generation, Some(command_generation))
         .expect("expired");
     let older = lower(ISSUED);
-    for horizon in [&open, &expired, &older] {
+    for (horizon, expected) in [
+        (&open, ReceiptHorizon::Open),
+        (&expired, ReceiptHorizon::Expired(command_generation)),
+        (
+            &older,
+            ReceiptHorizon::Unissued {
+                issued_through: ISSUED,
+                observed: command_generation,
+            },
+        ),
+    ] {
         let old = schedule(A, FIRST, ONCE);
         let stop = result_from_record(horizon, &key, ORIGINAL, A);
         let result = Lookup::Loaded(old).classify_stop(&token, ORIGINAL, authority(EPOCH), stop);
@@ -272,7 +279,7 @@ fn only_a_matching_receipt_supports_an_older_generation_comparison() {
             panic!("a recorded exact result proves rollback: {result:?}");
         };
         assert_eq!(head, old);
-        matches_receipt(A, &stop);
+        expected.check(&stop);
 
         let replacement = schedule(A, generation(3), ONCE);
         let stop = result_from_record(horizon, &key, ORIGINAL, A);
@@ -281,7 +288,7 @@ fn only_a_matching_receipt_supports_an_older_generation_comparison() {
         let Stop::Command(stop) = result else {
             panic!("a later replacement should preserve the receipt: {result:?}");
         };
-        matches_receipt(A, &stop);
+        expected.check(&stop);
 
         let stop = result_from_record(horizon, &key, ORIGINAL, A);
         let result = Lookup::Loaded(schedule(B, FIRST, ONCE)).classify_stop(
@@ -293,7 +300,7 @@ fn only_a_matching_receipt_supports_an_older_generation_comparison() {
         let Stop::WrongRecordedReminder(stop) = result else {
             panic!("retention evidence cannot borrow another reminder's receipt: {result:?}");
         };
-        matches_receipt(A, &stop);
+        expected.check(&stop);
 
         let stop = result_from_record(horizon, &key, CHANGED, A);
         let result = Lookup::Loaded(schedule(B, FIRST, ONCE)).classify_stop(
@@ -327,6 +334,52 @@ fn only_a_matching_receipt_supports_an_older_generation_comparison() {
                 assert_eq!(horizon.issued_through(), ISSUED);
             }
             other => panic!("conflict was discarded: {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReceiptHorizon {
+    Open,
+    Expired(CommandGeneration),
+    Unissued {
+        issued_through: CommandGeneration,
+        observed: CommandGeneration,
+    },
+}
+
+impl ReceiptHorizon {
+    fn check(self, stop: &ScopedStop<'_>) {
+        match (self, stop.stop()) {
+            (Self::Open, DeduplicationStop::DuplicateRecorded(receipt)) => {
+                matches_result(A, receipt);
+            }
+            (
+                Self::Expired(expected),
+                DeduplicationStop::RetentionExpired {
+                    through,
+                    recorded: Some(RecordedEvidence::Matching(receipt)),
+                },
+            ) => {
+                assert_eq!(*through, expected);
+                matches_result(A, receipt);
+            }
+            (
+                Self::Unissued {
+                    issued_through: expected_issue,
+                    observed: expected_generation,
+                },
+                DeduplicationStop::InconsistentHorizon {
+                    issued_through,
+                    observed,
+                    recorded: RecordedEvidence::Matching(receipt),
+                },
+            ) => {
+                assert_eq!(*issued_through, expected_issue);
+                assert_eq!(*observed, expected_generation);
+                matches_result(A, receipt);
+            }
+            _ => panic!("recorded result lost its retention classification: {stop:?}"),
         }
     }
 }

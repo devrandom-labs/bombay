@@ -456,16 +456,21 @@ fn bytes_are_bound_before_a_duplicate_or_expiry_can_answer_the_offer() {
     let expired = horizon
         .advance(ISSUED, Some(ISSUED))
         .expect("cancelled row released hold");
-    for (window, lookup) in [
-        (
-            &horizon,
-            DeduplicationLookup::Recorded(
-                DeduplicationRecord::new(key, bytes, ReminderReceipt::restore(A, &recorded))
-                    .expect("original receipt"),
-            ),
-        ),
-        (&expired, DeduplicationLookup::Missing(key)),
-    ] {
+    for window in [&horizon, &expired] {
+        let read = || Read {
+            epoch: EPOCH,
+            version: 3,
+            window,
+            reminder: Lookup::Missing(A),
+            command: if window.expired_through().is_some() {
+                DeduplicationLookup::Missing(key)
+            } else {
+                DeduplicationLookup::Recorded(
+                    DeduplicationRecord::new(key, bytes, ReminderReceipt::restore(A, &recorded))
+                        .expect("original receipt"),
+                )
+            },
+        };
         let forged_write = change(&forged, EPOCH, VERSION, 1);
         let bound = consumption
             .bind(&forged_write)
@@ -473,15 +478,16 @@ fn bytes_are_bound_before_a_duplicate_or_expiry_can_answer_the_offer() {
         assert_eq!(bound, Refusal::ConflictingCommandBytes);
         let checked = consumption.check(authority(EPOCH), Lookup::Missing(A), &forged_write);
         assert_eq!(checked, Err(Refusal::ConflictingCommandBytes));
+        let refused = read().admit(&consumption, &forged_write);
+        assert!(
+            matches!(
+                refused,
+                Admission::Reminder(Refusal::ConflictingCommandBytes)
+            ),
+            "{refused:?}"
+        );
         let correct = change(&fence, EPOCH, VERSION, 1);
-        let admit = Read {
-            epoch: EPOCH,
-            version: 3,
-            window,
-            reminder: Lookup::Missing(A),
-            command: lookup,
-        };
-        let result = admit.admit(&consumption, &correct);
+        let result = read().admit(&consumption, &correct);
         let Admission::Stopped(stop) = result else {
             panic!("original command should return classified evidence: {result:?}");
         };
@@ -500,6 +506,45 @@ fn bytes_are_bound_before_a_duplicate_or_expiry_can_answer_the_offer() {
             }
             other => panic!("wrong admission stop: {other:?}"),
         }
+    }
+}
+
+#[test]
+fn commit_preserves_the_expired_refusal_and_any_inconsistent_claim() {
+    let row = restore(A, ONCE, claimed(0, 0, EPOCH));
+    let live = window();
+    let expired = live
+        .advance(ISSUED, Some(ISSUED))
+        .expect("inconsistent recovery fixture");
+    let (delivery, bytes) = dispatch(poll(&row, EPOCH, 0, &live));
+    let key = delivery.token().deduplication_key();
+    let fence = fresh(&key, bytes, &live);
+    let consumption = consume(row, &delivery, &fence);
+    let write = change(&fence, EPOCH, VERSION, 1);
+    for reminder in [Lookup::Loaded(row), Lookup::Missing(A)] {
+        let result = Read {
+            epoch: EPOCH,
+            version: VERSION,
+            window: &expired,
+            reminder,
+            command: DeduplicationLookup::Missing(key),
+        }
+        .admit(&consumption, &write);
+        let Admission::Stopped(stop) = result else {
+            panic!("retention must stop execution: {result:?}");
+        };
+        let stop = match *stop {
+            ReminderStop::Inconsistent { head, stop } if reminder == Lookup::Loaded(row) => {
+                assert_eq!(head, row);
+                stop
+            }
+            ReminderStop::Command(stop) if reminder == Lookup::Missing(A) => stop,
+            other => panic!("wrong outcome for {reminder:?}: {other:?}"),
+        };
+        assert_eq!(stop.key(), &key);
+        assert!(
+            matches!(stop.stop(), DeduplicationStop::RetentionExpired { through, recorded: None } if *through == ISSUED)
+        );
     }
 }
 
@@ -1376,15 +1421,28 @@ fn a_failed_replacement_at_the_last_generation_keeps_the_entire_claim() {
 
 #[test]
 fn transient_noops_and_rejections_settle_once_even_when_the_reply_is_lost() {
-    for decision in [
-        CommandDecision::NoOp {
-            reply: 8,
-            disposition: NoOpDisposition::Transient,
-        },
-        CommandDecision::Reject {
-            rejection: 9,
-            disposition: NoOpDisposition::Transient,
-        },
+    let receipt = CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(2));
+    for (decision, expected) in [
+        (
+            CommandDecision::NoOp {
+                reply: 8,
+                disposition: NoOpDisposition::Transient,
+            },
+            CommandResult::NoOpAccepted {
+                reply: 8,
+                retention: ResultRetention::Recorded(receipt),
+            },
+        ),
+        (
+            CommandDecision::Reject {
+                rejection: 9,
+                disposition: NoOpDisposition::Transient,
+            },
+            CommandResult::DomainRejected {
+                rejection: 9,
+                retention: ResultRetention::Recorded(receipt),
+            },
+        ),
     ] {
         let mut store = Store::new();
         store
@@ -1397,16 +1455,6 @@ fn transient_noops_and_rejections_settle_once_even_when_the_reply_is_lost() {
         let fence = fresh(&key, bytes, &horizon);
         let consumption = consume(row, &delivery, &fence);
         let write = write(&fence, EPOCH, store.version, decision);
-        let receipt = CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(2));
-        let retention = ResultRetention::Recorded(receipt);
-        let expected = match *write.plan() {
-            CommitPlan::RecordNoOp(reply) => CommandResult::NoOpAccepted { reply, retention },
-            CommitPlan::RecordRejection(rejection) => CommandResult::DomainRejected {
-                rejection,
-                retention,
-            },
-            CommitPlan::Change { .. } => panic!("record-only decision"),
-        };
         let lost = store.settle(
             &consumption,
             &write,
