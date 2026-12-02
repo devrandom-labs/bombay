@@ -9,7 +9,7 @@ use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
 use bombay::remote::{
     Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
-    ProducerPanics, RefusalRetention, RequestParts, reply,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
@@ -475,10 +475,17 @@ async fn read(fault: ProviderFault) {
     let (counter_outcome, outgoing) = tokio::join!(receiver.run(), outgoing);
     let counter_outcome =
         counter_outcome.unwrap_or_else(|_| panic!("the receiver runs with genuine Work absence"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-        receiver
-            .into_parts()
-            .unwrap_or_else(|_| panic!("all receiver originals and native close acquired"));
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = receiver
+        .into_parts()
+        .unwrap_or_else(|_| panic!("all receiver originals and native close acquired"));
     let ApplicationParts {
         disposition: work,
         root_report: report,
@@ -522,15 +529,15 @@ async fn read(fault: ProviderFault) {
     assert!(diagnostics.is_empty());
     {
         let (counter_address, _, _, source_address, caller_outcome, terminal) = outgoing;
-        let (
-            whole_client,
-            bound,
-            caller_closed,
-            polling,
-            disposal,
-            withdrawal_polling,
-            withdrawal_disposal,
-        ) = terminal;
+        let NodeParts {
+            exports: whole_client,
+            binding: bound,
+            close: caller_closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = terminal;
         let ApplicationParts {
             disposition: work,
             root_report: report,

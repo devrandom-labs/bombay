@@ -17,7 +17,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, Metadata, ProducerPanics,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, Metadata, NodeParts, ProducerPanics,
     RefusalRetention, RequestParts, json, reply, try_retain, verify,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
@@ -987,7 +987,15 @@ async fn cold_pending_protection<Receipt>(
         )
     };
     let outcome = outcome.unwrap_or_else(|_| panic!("actual cold Work host entry"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual binding and Session close are retained"));
     let ApplicationParts {

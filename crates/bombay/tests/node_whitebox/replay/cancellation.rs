@@ -12,8 +12,8 @@ use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::composition::{StashRoute, StashStatus, UnlimitedStash};
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
-    reply, verify,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
+    RefusalRetention, reply, verify,
 };
 use bombay::{ApplicationParts, CompletedWork};
 use core::future::{Future, poll_fn};
@@ -334,7 +334,15 @@ async fn stashed_ledger_reads<Receipt>(
         })
         .await
         .unwrap_or_else(|_| panic!("the actual cold Ledger host starts"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the original cold Node finalizes"));
     let ApplicationParts {

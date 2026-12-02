@@ -15,7 +15,7 @@ use bombay::composition::MessageAdapter;
 use bombay::prelude::Activate;
 use bombay::remote::{
     Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
-    ProducerPanics, RefusalRetention, RequestParts, reply,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, ApplicationScope, CompletedWork,
@@ -950,26 +950,26 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     println!("Client Node runs returned: {deliveries:?}");
     let incoming = incoming.unwrap_or_else(|_| panic!("actual receiving Node host entry"));
     let outgoing = outgoing.unwrap_or_else(|_| panic!("actual caller Node host entry"));
-    let (
-        export,
-        receiver_bound,
-        receiver_closed,
-        receiver_poll,
-        receiver_drop,
-        receiver_withdrawal_polling,
-        receiver_withdrawal_disposal,
-    ) = receiver
+    let NodeParts {
+        exports: export,
+        binding: receiver_bound,
+        close: receiver_closed,
+        execution_poll_panic: receiver_poll,
+        execution_disposal_panic: receiver_drop,
+        withdrawal_poll_panic: receiver_withdrawal_polling,
+        withdrawal_disposal_panic: receiver_withdrawal_disposal,
+    } = receiver
         .into_parts()
         .unwrap_or_else(|_| panic!("receiving Node owns actual withdrawal and close"));
-    let (
-        client,
-        caller_bound,
-        caller_closed,
-        caller_poll,
-        caller_drop,
-        caller_withdrawal_polling,
-        caller_withdrawal_disposal,
-    ) = caller
+    let NodeParts {
+        exports: client,
+        binding: caller_bound,
+        close: caller_closed,
+        execution_poll_panic: caller_poll,
+        execution_disposal_panic: caller_drop,
+        withdrawal_poll_panic: caller_withdrawal_polling,
+        withdrawal_disposal_panic: caller_withdrawal_disposal,
+    } = caller
         .into_parts()
         .unwrap_or_else(|_| panic!("caller Node owns actual withdrawal and close"));
     let ApplicationParts {

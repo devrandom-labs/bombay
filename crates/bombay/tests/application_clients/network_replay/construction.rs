@@ -6,7 +6,7 @@ use super::{assert_completed, assert_notifications, configuration, limits, recor
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
-use bombay::remote::{Export, ExportLimits, RefusalRetention, reply};
+use bombay::remote::{Export, ExportLimits, NodeParts, RefusalRetention, reply};
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
@@ -131,7 +131,15 @@ async fn recorded_counter_joined_node_issues_export() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Counter enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
@@ -273,7 +281,15 @@ async fn scheduled_counter_joined_node_issues_export() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Counter enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
@@ -425,7 +441,15 @@ async fn recorded_ledger_public_node_issues_export() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Ledger enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
@@ -577,7 +601,15 @@ async fn scheduled_ledger_public_node_issues_export() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Ledger enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");

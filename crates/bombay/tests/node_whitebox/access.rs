@@ -11,7 +11,7 @@ use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
     Attempt, CredentialSource, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
-    ProducerPanics, RefusalRetention, RequestParts, reply,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -197,10 +197,12 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 .expect("the same native caller connects securely to the Router");
             let caller_id = caller.zid().to_string();
             let router_id = router.zid().to_string();
-            let health =
-                node.session.raw_session().declare_queryable(HEALTH).await.expect(
-                    "the actual receiving connection declares its independent health endpoint",
-                );
+            let health = node
+                .session
+                .raw_session()
+                .declare_queryable(HEALTH)
+                .await
+                .expect("the actual receiving connection declares its independent health endpoint");
             let records = RefCell::new(Vec::<ProtectedMessage>::new());
             let authority = RefCell::new(grant);
             let current_claims = RefCell::new(None::<Metadata>);
@@ -455,7 +457,15 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
             } = work
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("actual Work and cleanup results are acquired"));
-            let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+            let NodeParts {
+                exports: export,
+                binding: bound,
+                close: closed,
+                execution_poll_panic: polling,
+                execution_disposal_panic: disposal,
+                withdrawal_poll_panic: withdrawal_polling,
+                withdrawal_disposal_panic: withdrawal_disposal,
+            } = node
                 .into_parts()
                 .unwrap_or_else(|_| panic!("actual Node finalization is acquired"));
             let caller_closed = caller.close().await;

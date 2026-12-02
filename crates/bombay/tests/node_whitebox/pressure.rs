@@ -8,7 +8,7 @@ use super::{LedgerCommand, MailLedger, Receipts};
 use crate::RetirementOutcome;
 use crate::application::{Application, ApplicationParts, CompletedWork, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeParts,
     ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
@@ -419,7 +419,15 @@ async fn verifier_capacity() {
         })
         .await
         .unwrap_or_else(|_| panic!("the real Node execution and cleanup return"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("Node retains its actual close and export"));
     let ApplicationParts {
@@ -967,7 +975,15 @@ async fn append_after_full(next_permission: Permission) {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Node execution starts"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the real Node acquired cleanup and close"));
     let ApplicationParts {

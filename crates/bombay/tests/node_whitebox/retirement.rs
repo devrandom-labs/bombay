@@ -15,7 +15,8 @@ use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use crate::remote::{
     Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
-    NetworkLayout, ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
+    NetworkLayout, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop,
+    submission,
 };
 use crate::worker::{StartupPlan, WorkerStartup};
 use crate::{
@@ -1296,7 +1297,15 @@ async fn reconnect_counter() {
         })
         .await
         .unwrap_or_else(|_| panic!("the one Node returns its actual joined result"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the one Node retains all native result fields"));
     let ApplicationParts {
@@ -2267,7 +2276,15 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         })
         .await
         .unwrap_or_else(|_| panic!("the real target Node and joined cleanup return"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("all original Node results remain acquired"));
     let ApplicationParts {
@@ -2739,7 +2756,15 @@ async fn replay_after_retirement() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual cold Node execution starts"));
-    let (export, binding, close, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding,
+        close,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalization remains acquired"));
     let ApplicationParts {
@@ -2894,8 +2919,8 @@ mod campaign {
     use crate::diagnostic::DiagnosticDisposition;
     use crate::lifecycle::ActorDrainPolicy;
     use crate::remote::{
-        Attempt, Export, ExportLimits, ExportPanics, Metadata, ProducerPanics, RefusalRetention,
-        reply,
+        Attempt, Export, ExportLimits, ExportPanics, Metadata, NodeParts, ProducerPanics,
+        RefusalRetention, reply,
     };
     use crate::supervisor::roster::{
         self, FailureReaction, FixedLifecycle, FixedLifecycleEvent, FixedSupervisor,
@@ -3549,10 +3574,17 @@ mod campaign {
             })
             .await
             .unwrap_or_else(|_| panic!("the same Node retains the complete combined campaign"));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts().unwrap_or_else(|_| {
-                panic!("the Node returns every original close and driver field")
-            });
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("the Node returns every original close and driver field"));
         let ApplicationParts {
             disposition: work,
             root_report: report,

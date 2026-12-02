@@ -12,8 +12,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
-    RequestParts, reply,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
+    RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
@@ -235,9 +235,17 @@ async fn isolated_deployments() {
             })
             .await
             .unwrap_or_else(|_| panic!("the actual deployment execution is issued"));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts()
-                .unwrap_or_else(|_| panic!("every native Node result remains retained"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("every native Node result remains retained"));
         let ApplicationParts {
             disposition: work,
             root_report: report,
@@ -915,19 +923,26 @@ async fn overlapping_counters() {
     let outcome = outcome.unwrap_or_else(|_| panic!("assigned Work enters the actual Node"));
     let other_outcome =
         other_outcome.unwrap_or_else(|_| panic!("other Work enters the actual Node"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-        assigned
-            .into_parts()
-            .unwrap_or_else(|_| panic!("the assigned Node finalizes"));
-    let (
-        other_export,
-        other_bound,
-        other_closed,
-        other_polling,
-        other_disposal,
-        other_withdrawal_polling,
-        other_withdrawal_disposal,
-    ) = other
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = assigned
+        .into_parts()
+        .unwrap_or_else(|_| panic!("the assigned Node finalizes"));
+    let NodeParts {
+        exports: other_export,
+        binding: other_bound,
+        close: other_closed,
+        execution_poll_panic: other_polling,
+        execution_disposal_panic: other_disposal,
+        withdrawal_poll_panic: other_withdrawal_polling,
+        withdrawal_disposal_panic: other_withdrawal_disposal,
+    } = other
         .into_parts()
         .unwrap_or_else(|_| panic!("the other Node finalizes independently"));
     let ApplicationParts {

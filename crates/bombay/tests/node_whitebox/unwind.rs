@@ -12,7 +12,7 @@ use crate::application::{
 };
 use crate::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeCloseError,
-    ProducerPanics, RefusalRetention, RequestParts, reply, submission,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, submission,
 };
 use crate::{ActorRetirement, MailAddr, TrySendError, WorkOutcome};
 use behavior::{EstablishedRecipient, Never, User};
@@ -648,7 +648,15 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
             let _counter = completed_actor(root, native);
             let notifications = notifications.expect("both original notification results remain");
             assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-            let (export, binding, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
+            let NodeParts {
+                exports: export,
+                binding,
+                close: closed,
+                execution_poll_panic: polling,
+                execution_disposal_panic: disposal,
+                withdrawal_poll_panic: withdrawal_polling,
+                withdrawal_disposal_panic: withdrawal_disposal,
+            } =
                 originals.expect("the actual completed Node remains extractable");
             assert!(binding.as_ref().is_some_and(Result::is_ok));
             match (expected, closed) {
@@ -936,7 +944,15 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                     let _counter = completed_actor(root, native);
                     let notifications = notifications.expect("both original notification results remain");
                     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-                    let (export, binding, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
+                    let NodeParts {
+                        exports: export,
+                        binding,
+                        close: closed,
+                        execution_poll_panic: polling,
+                        execution_disposal_panic: disposal,
+                        withdrawal_poll_panic: withdrawal_polling,
+                        withdrawal_disposal_panic: withdrawal_disposal,
+                    } =
                         originals.expect("the actual completed Node remains extractable");
                     assert!(binding.as_ref().is_some_and(Result::is_ok));
                     let native_source = closed
@@ -1187,8 +1203,15 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
             finalized.is_ok(),
             "the Node must preserve its finalization facts after a decoder unwind"
         );
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            finalized.unwrap_or_else(|_| panic!("the Node acquired its actual post-join close"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = finalized.unwrap_or_else(|_| panic!("the Node acquired its actual post-join close"));
         let Ok(Poll::Ready(Ok(outcome))) = caught else {
             panic!("the actual Node operation must return its acquired outcome");
         };
@@ -1634,15 +1657,15 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                 while let Some(original) = ordinary.receive().await {
                     ordinary_tail.push(original);
                 }
-                let (
-                    export,
-                    bound,
-                    closed,
-                    polling,
-                    disposal,
-                    withdrawal_polling,
-                    withdrawal_disposal,
-                ) = finalized
+                let NodeParts {
+                    exports: export,
+                    binding: bound,
+                    close: closed,
+                    execution_poll_panic: polling,
+                    execution_disposal_panic: disposal,
+                    withdrawal_poll_panic: withdrawal_polling,
+                    withdrawal_disposal_panic: withdrawal_disposal,
+                } = finalized
                     .unwrap_or_else(|_| panic!("the Node acquires cleanup and actual close"));
                 let Ok(Poll::Ready(Ok(outcome))) = caught else {
                     panic!("the actual Node retains the guard panic and returns its outcome");
@@ -2052,8 +2075,15 @@ async fn discharged_refusal_panic_preserves_joined_node_finalization() {
             finalized.is_ok(),
             "ordinary refusal Drop must stay inside Node's caught poll"
         );
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            finalized.unwrap_or_else(|_| panic!("the actual Node retained close and binding"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = finalized.unwrap_or_else(|_| panic!("the actual Node retained close and binding"));
         let Ok(Poll::Ready(Ok(outcome))) = caught else {
             panic!(
                 "the Node must return its actual acquired outcome after retaining the Drop cause"

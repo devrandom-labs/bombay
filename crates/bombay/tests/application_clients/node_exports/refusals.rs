@@ -16,8 +16,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
-    RefusalRetention, RequestParts, reply, stop, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, Completion,
@@ -742,15 +742,15 @@ async fn refused(stage: RefusalStage) {
     };
     let ((outcome, publication), (peer, stopped)) = tokio::join!(execution, exchange);
     let outcome = outcome.unwrap_or_else(|_| panic!("actual public execution was issued"));
-    let (
-        (counter, ledger),
-        bound,
-        closed,
-        polling,
-        kernel_disposal,
-        withdrawal_polling,
-        withdrawal_disposal,
-    ) = node
+    let NodeParts {
+        exports: (counter, ledger),
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: kernel_disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual issued refusal cleanup and close were acquired"));
     let ApplicationParts {

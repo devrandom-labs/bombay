@@ -13,8 +13,8 @@ use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::Completion;
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
-    RefusalRetention, RequestParts, reply, stop, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork,
@@ -339,15 +339,15 @@ async fn stop_permissions() {
         })
         .await
         .unwrap_or_else(|_| panic!("actual Node Work is issued"));
-    let (
-        export,
-        binding_result,
-        closed,
-        polling,
-        disposal,
-        withdrawal_polling,
-        withdrawal_disposal,
-    ) = node
+    let NodeParts {
+        exports: export,
+        binding: binding_result,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node binding and cleanup originals return"));
     let ApplicationParts {
@@ -1171,15 +1171,15 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     };
     let (execution, (peer, absent_shutdown)) = tokio::join!(running, exchange);
     // No explicit drop, native close, undeclaration or borrow-ending scope.
-    let (
-        (counter, ledger),
-        binding_result,
-        closed,
-        polling,
-        disposal,
-        withdrawal_polling,
-        withdrawal_disposal,
-    ) = node.into_parts().unwrap_or_else(|_| {
+    let NodeParts {
+        exports: (counter, ledger),
+        binding: binding_result,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node.into_parts().unwrap_or_else(|_| {
         panic!("actual joined Node has transferred its application and binder")
     });
     let (work, supplied_shutdown, cleanup, root_report, native, notifications, (family, ())) =

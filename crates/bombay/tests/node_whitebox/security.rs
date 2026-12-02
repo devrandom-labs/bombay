@@ -4,7 +4,7 @@ use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
     Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
-    NetworkLayout, ProducerPanics, RefusalRetention, RequestParts, reply,
+    NetworkLayout, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -347,9 +347,17 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         let (origin, native) = native.expect("the actual native root joined");
         let notes = notes.expect("both actual notifications are acquired");
         let report = report.expect("the independent runtime report is retained");
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts()
-                .unwrap_or_else(|_| panic!("actual Node close and binding are acquired"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("actual Node close and binding are acquired"));
         let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
         let rows: [_; 2] = rows
             .try_into()

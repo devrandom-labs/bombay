@@ -13,7 +13,7 @@ use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::*;
 use bombay::remote::{
     Attempt, Client, ClientError, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals,
-    ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
+    NodeParts, ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
 use bombay::{
     ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailboxCapacity,
@@ -386,7 +386,15 @@ async fn held_receiver() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual receiving application executes"));
-    let (export, binding, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("receiver joins native cleanup before extraction"));
     let ApplicationParts {
@@ -803,7 +811,15 @@ async fn waiting_caller() {
         }
     };
     let outcome = outcome.unwrap_or_else(|_| panic!("the actual no-Work caller executes"));
-    let (client, bound, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: client,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("caller joins every native owner before extraction"));
     let ApplicationParts {
@@ -1439,7 +1455,15 @@ async fn mailbox_receiver() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Work executes"));
-    let (export, bound, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_poll,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("all Node owners return after joined retirement"));
     let ApplicationParts {

@@ -10,8 +10,8 @@ use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, Metadata, ProducerPanics, RefusalRetention,
-    RequestParts, reply,
+    Attempt, Export, ExportLimits, ExportPanics, Metadata, NodeParts, ProducerPanics,
+    RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -194,7 +194,15 @@ async fn borrowed_permission() {
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Node enters its host"));
     drop(held);
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalization remains acquired"));
     let ApplicationParts {
@@ -636,7 +644,15 @@ async fn counter_permissions<Receipt>(
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Node enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node finalization remains acquired"));
     let ApplicationParts {
@@ -1085,7 +1101,15 @@ async fn ledger_permissions<Receipt>(
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Ledger Node enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node finalization remains acquired"));
     let ApplicationParts {
@@ -1401,7 +1425,8 @@ mod delegation {
     use bombay::actors::ActorExt;
     use bombay::behavior::{Never, User};
     use bombay::remote::{
-        Attempt, Export, ExportLimits, ExportPanics, ProducerPanics, RefusalRetention, reply,
+        Attempt, Export, ExportLimits, ExportPanics, NodeParts, ProducerPanics, RefusalRetention,
+        reply,
     };
     use bombay::{
         ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -2150,9 +2175,17 @@ mod delegation {
             })
             .await
             .unwrap_or_else(|_| panic!("the real tenant Application enters its host"));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts()
-                .unwrap_or_else(|_| panic!("all original Node finalization remains"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("all original Node finalization remains"));
         let ApplicationParts {
             disposition: work,
             root_report: report,
@@ -2722,9 +2755,17 @@ mod delegation {
             })
             .await
             .unwrap_or_else(|_| panic!("the actual Counter Node enters its host"));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts()
-                .unwrap_or_else(|_| panic!("all original Node finalization remains"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("all original Node finalization remains"));
         let ApplicationParts {
             disposition: work,
             root_report: report,
