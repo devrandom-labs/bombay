@@ -83,6 +83,9 @@ give its numbers. When no tool measures it, say so and build the tool.
    and what it should change in the next numbers, what waits for Joel. Merged
    steps do not show that the work is good.
 6. **Record** the same facts where the next session finds them.
+   For an unattended check, put the result on the final plain-text line of your
+   response. Start that line with `owner check `. The runner writes the log
+   and the history row. Leave `owner-checks/` and `owner.history` to the runner.
 7. **Watch.** Start `bash architecture/watch-parks.sh <worktree parent> <cards>`
    in the background with the cards that block the most cards. It ends on a
    park that waits for no other card and on any park of a named card. Read
@@ -181,7 +184,7 @@ A harness step follows the step rules of AGENTS.md as any other step does.
 | The open work of the owner and how to continue it | [open.md](references/open.md), in the repository | A clone has it, so a new session on any machine continues from it |
 | The design of an open piece of harness work | A file beside [open.md](references/open.md), named there | It is in the clone. It leaves the folder when the work is on `main` |
 | Logs, clones, probe output, snapshots, the graph store, the running record | The state folder of the machine, outside the checkout (`bash architecture/harness.sh --where` prints it) | All of it can be made again, and a clean of the checkout does not remove a running job. Nothing that a new session needs is only there |
-| What a check with no person did | `owner.history` and `owner-checks/` in the state folder | The next session on that machine reads it before it acts |
+| What a check with no person did | `session.sh` writes `owner.history` and `owner-checks/` in the state folder | The next session on that machine reads them before it acts |
 
 Name what is local to one machine when you write it down. A fact that the next
 owner needs on another machine belongs on a card or in the repository.

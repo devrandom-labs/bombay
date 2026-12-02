@@ -1,4 +1,9 @@
 {
+  "outputStyle": "default",
+  "enabledPlugins": {
+    "explanatory-output-style@claude-plugins-official": false,
+    "learning-output-style@claude-plugins-official": false
+  },
   "hooks": {
     "PreToolUse": [
       {

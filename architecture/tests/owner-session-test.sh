@@ -151,7 +151,12 @@ if IFS= read -r value; then input=$value; fi
 } > "$FIXTURE/claude-cli-args"
 printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/claude-cli-env"
 cat "$FIXTURE_STATE/owner.lock/kind" >> "$FIXTURE/claude-lock-kinds"
-echo 'Claude check output'
+if [ "${CLAUDE_TEST_MODE:-}" = marked ]; then
+  printf '%s\n' 'owner check starting' 'owner check ok: 8 tools passed' \
+    '`★ Insight ───`' '- Explanation' '`────────────`'
+else
+  echo 'Claude check output'
+fi
 STUB
 fixture_commit
 git -C "$checkout" worktree add -q --detach "$worktrees/another" HEAD
@@ -577,6 +582,9 @@ HARNESS_OWNER_CLI=claude OWNER_PERMISSION_MODE=plan invoke 0 "$BASH" "$session" 
 expect "$(claude_check_args plan)" "$(cat "$fixture/claude-cli-args")"
 expect_history ok 'Claude check output'
 expect "$saved_agy" "$(cat "$fixture/agy-args")"
+
+HARNESS_OWNER_CLI=claude CLAUDE_TEST_MODE=marked invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check ok: 8 tools passed'
 
 for action in talk check; do
   HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" "$action" </dev/null
