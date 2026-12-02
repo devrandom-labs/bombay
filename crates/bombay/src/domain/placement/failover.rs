@@ -7,6 +7,9 @@ use super::{
     AuthorityView, FenceRefusal, Holder, Lease, Ownership, OwnershipEpoch, PlacementClaim,
 };
 
+pub(super) mod migration;
+pub(super) mod restore;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeerContact {
     Reachable,
@@ -343,6 +346,10 @@ pub(crate) struct MigrationId(NonZeroU64);
 impl MigrationId {
     pub(crate) fn new(id: NonZeroU64) -> Self {
         Self(id)
+    }
+
+    pub(crate) fn get(self) -> NonZeroU64 {
+        self.0
     }
 }
 
