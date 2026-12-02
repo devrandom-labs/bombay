@@ -10,7 +10,10 @@ use super::{protocol, same_counter, wire};
 use bombay::actors::ActorExt;
 use bombay::behavior::EstablishedRecipient;
 use bombay::prelude::{Application, Completion};
-use bombay::remote::{Export, ExportError, ExportLimits, NodeParts, RefusalRetention, reply};
+use bombay::remote::{
+    CallbackExportInputs, Export, ExportError, ExportLimits, NodeOpenError, NodeParts,
+    RefusalRetention, reply,
+};
 use bombay::{
     ActorFailureAssessment, ApplicationParts, CompletedWork, MailAddr, RetirementAssessment,
     WorkOutcome,
@@ -79,7 +82,7 @@ async fn refused(selection: Selection) {
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration(address, &EndpointRole::Receiver))
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "actual owned Node opens at {address}: {cause}; source: {:?}",
                 cause.source()
@@ -97,24 +100,26 @@ async fn refused(selection: Selection) {
             deadline,
         )
     };
-    let make_export = |key| {
+    let make_export = |key: &str| {
         Export::new(
-            key,
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
+            CallbackExportInputs {
+                key: key.to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: wire::decode_counter,
+                verify: &verify,
+                protect: &protect,
+                same_request: same_counter,
+                current_request: &current,
+                current_reply: &current,
             },
-            limits(),
-            wire::decode_counter,
             reply(wire::counter_read, wire::value),
-            &verify,
-            &protect,
-            same_counter,
-            &current,
-            &current,
         )
     };
     let (published, foreign_target) = oneshot::channel::<EstablishedRecipient<Counter>>();

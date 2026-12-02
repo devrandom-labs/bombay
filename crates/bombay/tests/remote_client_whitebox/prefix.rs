@@ -4,7 +4,7 @@ use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::remote::export::Exports;
-use crate::remote::{Attempt, json};
+use crate::remote::{Attempt, CallbackClientInputs, json};
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use futures_util::FutureExt;
 use std::cell::RefCell;
@@ -113,41 +113,43 @@ async fn acquired_acknowledgment_is_selected_before_joined_cancels_its_operation
         };
         let mut client = Client::new(
             source,
-            "bombay/outbound/source-prefix",
-            ClientLimits {
-                concurrent_requests: maximum,
-                retained_requests: maximum,
-                retained_responses: maximum,
-            },
-            limits,
-            Duration::from_secs(20),
-            |original: &User<MailAddr, Box<[u8]>>, runtime: &str, target| {
-                selected.borrow_mut().push((original.from, original.message.as_ptr(),
-                    original.message.to_vec(), runtime.to_owned(), target));
-                Ok::<_, &'static str>(None::<Box<[u8]>>)
-            },
-            async |_: &[u8], _: &User<MailAddr, Box<[u8]>>| {
-                provider_calls.borrow_mut().push("protection");
-                Err::<Box<[u8]>, _>("this acknowledgment has no outgoing request")
-            },
-            async |_: &[u8], _: &[u8]| {
-                provider_calls.borrow_mut().push("verification");
-                Err::<(), _>("no native response was requested")
-            },
-            |(): &(), _: &[u8], _: &User<MailAddr, Box<[u8]>>| {
-                Err::<(), _>("no response delivery was requested")
-            },
-            |original: &User<MailAddr, Box<[u8]>>, runtime: &str, target| {
-                let authority = authority.borrow();
-                if original.from == *authority && target == *authority
-                    && runtime == "source-prefix" {
-                    Ok(authority)
-                } else {
-                    Err("the declared route is not this acknowledgment's target")
-                }
-            },
-            |(): &(), _: &User<MailAddr, Box<[u8]>>, _: &str, _: MailAddr| {
-                Err::<(), _>("no reply permission is granted for a no-Get acknowledgment")
+            CallbackClientInputs {
+                key: "bombay/outbound/source-prefix".to_owned(),
+                limits: ClientLimits {
+                    concurrent_requests: maximum,
+                    retained_requests: maximum,
+                    retained_responses: maximum,
+                },
+                json_limits: limits,
+                timeout: Duration::from_secs(20),
+                encode: |original: &User<MailAddr, Box<[u8]>>, runtime: &str, target| {
+                    selected.borrow_mut().push((original.from, original.message.as_ptr(),
+                        original.message.to_vec(), runtime.to_owned(), target));
+                    Ok::<_, &'static str>(None::<Box<[u8]>>)
+                },
+                protect: async |_: &[u8], _: &User<MailAddr, Box<[u8]>>| {
+                    provider_calls.borrow_mut().push("protection");
+                    Err::<Box<[u8]>, _>("this acknowledgment has no outgoing request")
+                },
+                verify: async |_: &[u8], _: &[u8]| {
+                    provider_calls.borrow_mut().push("verification");
+                    Err::<(), _>("no native response was requested")
+                },
+                decode: |(): &(), _: &[u8], _: &User<MailAddr, Box<[u8]>>| {
+                    Err::<(), _>("no response delivery was requested")
+                },
+                current_request: |original: &User<MailAddr, Box<[u8]>>, runtime: &str, target| {
+                    let authority = authority.borrow();
+                    if original.from == *authority && target == *authority
+                        && runtime == "source-prefix" {
+                        Ok(authority)
+                    } else {
+                        Err("the declared route is not this acknowledgment's target")
+                    }
+                },
+                current_reply: |(): &(), _: &User<MailAddr, Box<[u8]>>, _: &str, _: MailAddr| {
+                    Err::<(), _>("no reply permission is granted for a no-Get acknowledgment")
+                },
             },
         );
         let declared = <Client<_, _, _, _, _, _, _, _, _, _> as Exports<

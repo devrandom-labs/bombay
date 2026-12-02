@@ -11,7 +11,7 @@ use crate::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement,
 };
-use crate::remote::{Export, ExportLimits, RefusalRetention, reply};
+use crate::remote::{CallbackExportInputs, Export, ExportLimits, RefusalRetention, reply};
 use crate::{
     ActorRetirementReport, Application, ApplicationParts, ApplicationScope,
     ApplicationStagingError, EntityStagingRejection, MailAddr, WorkOutcome,
@@ -288,18 +288,29 @@ async fn absent_node_run_retains_entity_staging_rejection() {
             };
         let maximum = NonZeroUsize::new(2).unwrap();
         let export = Export::new(
-            "bombay/staging-rejection/absent-read",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes: &[u8]| {
-                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                    .map(|request| request.operation)
+            CallbackExportInputs {
+                key: "bombay/staging-rejection/absent-read".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                        .map(|request| request.operation)
+                },
+                verify: &verify,
+                protect: &protect,
+                same_request:
+                    |left: &recorded::Receipt<CounterOperation>,
+                     right: &recorded::Receipt<CounterOperation>| {
+                        recorded::identity(left) == recorded::identity(right)
+                    },
+                current_request: &current,
+                current_reply: &current,
             },
             reply(
                 |CounterOperation::Read| Ok::<_, CounterOperation>(CounterMessage::Read),
@@ -314,14 +325,6 @@ async fn absent_node_run_retains_entity_staging_rejection() {
                     .map(Vec::into_boxed_slice)
                 },
             ),
-            &verify,
-            &protect,
-            |left: &recorded::Receipt<CounterOperation>,
-             right: &recorded::Receipt<CounterOperation>| {
-                recorded::identity(left) == recorded::identity(right)
-            },
-            &current,
-            &current,
         );
 
         let role_bytes = Arc::new(vec![163_u8, 167]);

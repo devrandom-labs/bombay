@@ -1,7 +1,7 @@
 use super::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::remote::ExportError;
+use crate::remote::{ExportClientError, ExportError};
 use crate::{
     ActorFailureAssessment, ApplicationParts, CompletedWork, Completion, RetirementAssessment,
     ShutdownLedger,
@@ -11,6 +11,10 @@ use std::error::Error as StdError;
 use std::ptr;
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhausted namespace distinguishes both owning errors and the successful client"
+)]
 async fn export_client_refusals_keep_originals_and_native_allocation_cause() {
     let scope = ApplicationScope {
         allocations: ApplicationAddresses::from_next(u64::MAX - 2),
@@ -82,13 +86,16 @@ async fn export_client_refusals_keep_originals_and_native_allocation_cause() {
     assert!(shutdown.is_ok());
     assert!(matches!(
         &unowned,
-        Err((target, ExportError::UnownedTarget)) if target == &expected_external
+        Err(ExportClientError { target, cause: ExportError::UnownedTarget }) if target == &expected_external
     ));
     assert!(
         available.is_ok(),
         "the refusal preserves the last available reply endpoint"
     );
-    let (returned_root, error) = construction
+    let ExportClientError {
+        target: returned_root,
+        cause: error,
+    } = construction
         .as_ref()
         .err()
         .expect("the owned root retains its native reply-allocation refusal");

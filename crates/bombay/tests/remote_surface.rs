@@ -1,10 +1,27 @@
 #![cfg(feature = "remote")]
 
-use bombay::remote::{ExportError, ReceivedPair};
+use bombay::remote::{ClientLimits, ExportError, ExportLimits, ReceivedPair, RefusalRetention};
 use std::error::Error;
 use std::io;
 use std::ptr;
 use std::sync::Arc;
+
+#[test]
+fn remote_presets_select_explicit_counts_and_refusal_disposition() {
+    let client = ClientLimits::standard();
+    assert_eq!(ClientLimits::default(), client);
+    assert_eq!(client.concurrent_requests.get(), 1);
+    assert_eq!(client.retained_requests.get(), 4);
+    assert_eq!(client.retained_responses.get(), 1);
+
+    let export = ExportLimits::standard();
+    assert_eq!(ExportLimits::default(), export);
+    assert_eq!(export.queued_queries.get(), 3);
+    assert_eq!(export.retained_queries.get(), 3);
+    assert_eq!(export.retained_requests.get(), 3);
+    assert_eq!(export.diagnostics.get(), 3);
+    assert_eq!(export.refusals, RefusalRetention::Discharge);
+}
 
 #[test]
 fn received_pair_debug_redacts_both_buffers() {

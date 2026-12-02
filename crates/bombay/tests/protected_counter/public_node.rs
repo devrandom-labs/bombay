@@ -7,7 +7,7 @@ use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Behavior, ClassifySettlement, Here, Ingress, SettlementStatus};
 use bombay::prelude::{Application, Completion, StopOnShutdown};
-use bombay::remote::{
+use bombay::remote::{NodeOpenError,
     ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeExecutionRefusal,
     NodeStartupRefusal,
 };
@@ -569,7 +569,7 @@ fn public_node_native_open_refusal_preserves_usable_application_and_original_con
         let refused = Application::new(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await;
-        let Err((application, network, refusal)) = refused else {
+        let Err(NodeOpenError { application, network, cause: refusal }) = refused else {
             panic!("actual native PEM opening must fail");
         };
         let retained = network_originals(&network);

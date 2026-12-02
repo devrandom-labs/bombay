@@ -9,8 +9,8 @@ use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeParts,
-    ProducerPanics, RefusalRetention, RequestParts, submission,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
@@ -146,23 +146,32 @@ async fn constructor_refusal() {
     };
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        "bombay/constructor-refusal",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes: &[u8]| {
-            let request: ReadRequest<Append> =
-                serde_json::from_slice(bytes).map_err(Refusal::Json)?;
-            if request.kind != Purpose::Request {
-                return Err(Refusal::Scope);
-            }
-            allocations.borrow_mut().push(request.operation.0.as_ptr());
-            Ok(request.operation)
+        CallbackExportInputs {
+            key: "bombay/constructor-refusal".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                let request: ReadRequest<Append> =
+                    serde_json::from_slice(bytes).map_err(Refusal::Json)?;
+                if request.kind != Purpose::Request {
+                    return Err(Refusal::Scope);
+                }
+                allocations.borrow_mut().push(request.operation.0.as_ptr());
+                Ok(request.operation)
+            },
+            verify: &verify,
+            protect: &protect,
+            same_request: |left: &recorded::Receipt<Append>, right: &recorded::Receipt<Append>| {
+                recorded::identity(left) == recorded::identity(right)
+            },
+            current_request: &current,
+            current_reply: &current,
         },
         submission(
             |Append(original)| Ok::<_, Append>(move || LedgerCommand::Append(original)),
@@ -182,13 +191,6 @@ async fn constructor_refusal() {
                 .map_err(Refusal::Json)
             },
         ),
-        &verify,
-        &protect,
-        |left: &recorded::Receipt<Append>, right: &recorded::Receipt<Append>| {
-            recorded::identity(left) == recorded::identity(right)
-        },
-        &current,
-        &current,
     );
     let (configured, configured_requests) = oneshot::channel();
     let mut node = node.exports(export, async |application| {
@@ -592,10 +594,21 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
         };
         let declaration = |key: &str, export_limits| {
             Export::new(
-            key, export_limits, limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<Append>>(bytes)
-                .map(|request| request.operation).map_err(Refusal::Json),
-            submission(
+                CallbackExportInputs {
+                    key: key.to_owned(),
+                    limits: export_limits,
+                    json_limits: limits(),
+                    decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<Append>>(bytes)
+                    .map(|request| request.operation).map_err(Refusal::Json),
+                    verify: &verify,
+                    protect: &protect,
+                    same_request: |left: &recorded::Receipt<Append>, right: &recorded::Receipt<Append>| {
+                    recorded::identity(left) == recorded::identity(right)
+                },
+                    current_request: &current,
+                    current_reply: &current,
+                },
+                submission(
                 |Append(original)| Ok::<_, Append>(move || LedgerCommand::Append(original)),
                 |receipt: &recorded::Receipt<Append>,
                  admission: &Attempt<Result<(), TrySendError<LedgerCommand>>>| {
@@ -609,12 +622,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                     }).map(Vec::into_boxed_slice).map_err(Refusal::Json)
                 },
             ),
-            &verify, &protect,
-            |left: &recorded::Receipt<Append>, right: &recorded::Receipt<Append>| {
-                recorded::identity(left) == recorded::identity(right)
-            },
-            &current, &current,
-        )
+            )
         };
         let mut observations = Vec::new();
         for (key, export_limits) in configurations {
@@ -725,8 +733,8 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
             let (origin, native) = native.expect("the complete native Ledger remains");
             let notifications = notifications.expect("both actual notifications remain");
             assert!(!initially_closed && connection.is_closed() && closed.is_ok());
-            assert_eq!(inputs.0, key);
-            assert_eq!(inputs.1, export_limits);
+            assert_eq!(inputs.key, key);
+            assert_eq!(inputs.limits, export_limits);
             assert_eq!(target, expected.0);
             assert!(matches!(&expected.1, Ok(address) if *address == origin.address()));
             assert!(polling.is_none() && disposal.is_none());

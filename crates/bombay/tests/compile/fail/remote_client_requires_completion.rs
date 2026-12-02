@@ -2,7 +2,7 @@ use bombay::ApplicationScope;
 use bombay::MailAddr;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
-use bombay::remote::{Client, ClientLimits, Network, json};
+use bombay::remote::{CallbackClientInputs, Client, ClientLimits, Network, json};
 use futures_util::future::Either;
 use std::time::Duration;
 
@@ -56,59 +56,61 @@ async fn configured(
         });
     let client = Client::new(
         requests,
-        protocol::KEY,
-        counts,
-        framing,
-        wait,
-        |original: &User<MailAddr, Operation>, _: &str, _: MailAddr| {
-            let grant = configured
-                .metadata(original.message)
-                .map_err(Either::Left)?;
-            protocol::request(grant, original.message)
-                .map(Some)
-                .map_err(Either::Right)
-        },
-        async |bytes: &[u8], _: &User<MailAddr, Operation>| {
-            configured.protect(Purpose::Request, bytes)
-        },
-        async |bytes: &[u8], proof: &[u8]| configured.verify(Purpose::Reply, bytes, proof),
-        |receipt: &Receipt, bytes: &[u8], original: &User<MailAddr, Operation>| {
-            let parsed: protocol::Response =
-                serde_json::from_slice(bytes).map_err(|cause| protocol::Refusal::Json { cause })?;
-            if parsed.bombay != *receipt.metadata()
-                || parsed.kind != Purpose::Reply
-                || parsed.operation != receipt.operation()
-                || original.message != parsed.operation
-            {
-                return Err(protocol::Refusal::Scope);
-            }
-            Ok(parsed.bombay.request_sequence)
-        },
-        |original: &User<MailAddr, Operation>, runtime: &str, target: MailAddr| {
-            if original.from == target
-                && configured.caller().runtime == runtime
-                && configured.caller().actor == target.0
-            {
-                Ok(())
-            } else {
-                Err(protocol::Refusal::Scope)
-            }
-        },
-        |receipt: &Receipt,
-         original: &User<MailAddr, Operation>,
-         runtime: &str,
-         target: MailAddr| {
-            let grant = configured.metadata(receipt.operation())?;
-            if original.from == target
-                && configured.caller().runtime == runtime
-                && configured.caller().actor == target.0
-                && receipt.metadata() == grant
-                && original.message == receipt.operation()
-            {
-                Ok(())
-            } else {
-                Err(deployment::Refusal::Scope)
-            }
+        CallbackClientInputs {
+            key: protocol::KEY.to_owned(),
+            limits: counts,
+            json_limits: framing,
+            timeout: wait,
+            encode: |original: &User<MailAddr, Operation>, _: &str, _: MailAddr| {
+                let grant = configured
+                    .metadata(original.message)
+                    .map_err(Either::Left)?;
+                protocol::request(grant, original.message)
+                    .map(Some)
+                    .map_err(Either::Right)
+            },
+            protect: async |bytes: &[u8], _: &User<MailAddr, Operation>| {
+                configured.protect(Purpose::Request, bytes)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| configured.verify(Purpose::Reply, bytes, proof),
+            decode: |receipt: &Receipt, bytes: &[u8], original: &User<MailAddr, Operation>| {
+                let parsed: protocol::Response =
+                    serde_json::from_slice(bytes).map_err(|cause| protocol::Refusal::Json { cause })?;
+                if parsed.bombay != *receipt.metadata()
+                    || parsed.kind != Purpose::Reply
+                    || parsed.operation != receipt.operation()
+                    || original.message != parsed.operation
+                {
+                    return Err(protocol::Refusal::Scope);
+                }
+                Ok(parsed.bombay.request_sequence)
+            },
+            current_request: |original: &User<MailAddr, Operation>, runtime: &str, target: MailAddr| {
+                if original.from == target
+                    && configured.caller().runtime == runtime
+                    && configured.caller().actor == target.0
+                {
+                    Ok(())
+                } else {
+                    Err(protocol::Refusal::Scope)
+                }
+            },
+            current_reply: |receipt: &Receipt,
+             original: &User<MailAddr, Operation>,
+             runtime: &str,
+             target: MailAddr| {
+                let grant = configured.metadata(receipt.operation())?;
+                if original.from == target
+                    && configured.caller().runtime == runtime
+                    && configured.caller().actor == target.0
+                    && receipt.metadata() == grant
+                    && original.message == receipt.operation()
+                {
+                    Ok(())
+                } else {
+                    Err(deployment::Refusal::Scope)
+                }
+            },
         },
     );
     let mut node = node.exports(client, async |application| {

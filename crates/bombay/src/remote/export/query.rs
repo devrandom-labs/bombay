@@ -1,13 +1,12 @@
 use super::declaration::{Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget};
 use super::identity::{ExportProtocol, IdentityExport};
-use super::inputs::{CanonicalTime, ExportEndpoint, ExportInputs, LegacyInputs, Selection};
+use super::inputs::{CallbackExportInputs, CanonicalTime, ExportEndpoint, ExportInputs, Selection};
 use super::request::{Custody, ExportRequest, Identity, ReceivedPair};
-use super::{Export, ExportError, ExportLimits, QueryIngress, RefusalRetention, RequestKey};
+use super::{Export, ExportError, QueryIngress, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
-use crate::observe;
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, IdentityPort, ProofPurpose,
 };
@@ -26,7 +25,7 @@ use futures_util::{
     future::{OptionFuture, Shared},
     stream::FuturesUnordered,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc::error::TrySendError;
@@ -93,7 +92,7 @@ impl<
     ReplyGuard,
 >
     Export<
-        LegacyInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>,
+        CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>,
         Declarations,
         ExportRequest<
             Target,
@@ -121,48 +120,18 @@ where
     /// Construct one cold actor export with explicit limits and typed policies.
     /// Node certifies targets and opens declarations before Work. Provider facts
     /// are retained independently; these callbacks run outside Behavior folds.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each limit, declaration and typed policy is an independent explicit export input"
-    )]
     pub fn new(
-        key: impl Into<String>,
-        limits: ExportLimits,
-        json: json::Limits,
-        decode: Decode,
+        inputs: CallbackExportInputs<
+            Decode,
+            Verify,
+            Protect,
+            Receipt,
+            CurrentRequest,
+            CurrentReply,
+        >,
         declarations: Declarations,
-        verify: Verify,
-        protect: Protect,
-        same_request: fn(&Receipt, &Receipt) -> bool,
-        current_request: CurrentRequest,
-        current_reply: CurrentReply,
     ) -> Self {
-        let (withdrawal_authority, withdrawal_intent) = observe::pair();
-        let (withdrawal_publication, withdrawal) = observe::pair();
-        Self {
-            inputs: (
-                key.into(),
-                limits,
-                json,
-                decode,
-                verify,
-                protect,
-                same_request,
-                current_request,
-                current_reply,
-            ),
-            declarations,
-            startup: None,
-            withdrawal,
-            withdrawal_publication: Some(withdrawal_publication),
-            withdrawal_receipt: Cell::new(None),
-            withdrawal_authority: Some(withdrawal_authority),
-            withdrawal_intent,
-            ingress: Arc::new(Mutex::new(Vec::new())),
-            entries: RefCell::new(Vec::new()),
-            active: None,
-            declaration: Cell::new(None),
-        }
+        Self::cold(inputs, declarations)
     }
 }
 
@@ -1067,17 +1036,7 @@ impl<
     ReplyGuard,
 > Exports<Root, Event, Families, Endpoint>
     for Export<
-        (
-            String,
-            ExportLimits,
-            json::Limits,
-            Decode,
-            Verify,
-            Protect,
-            fn(&Receipt, &Receipt) -> bool,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>,
         Declarations,
         ExportRequest<
             Target,

@@ -12,7 +12,7 @@ use super::{
 use crate::actors::ActorExt;
 use crate::observe;
 use crate::remote::identity::IdentityPreflight;
-use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics};
+use crate::remote::{CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics};
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,
@@ -310,16 +310,32 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
                     let maximum = NonZeroUsize::MIN;
                     let mut export =
                             Export::new(
-                                PATH,
-                                ExportLimits {
-                                    refusals: RefusalRetention::Retain,
-                                    queued_queries: maximum,
-                                    retained_queries: maximum,
-                                    retained_requests: maximum,
-                                    diagnostics: maximum,
+                                CallbackExportInputs {
+                                    key: PATH.to_owned(),
+                                    limits: ExportLimits {
+                                        refusals: RefusalRetention::Retain,
+                                        queued_queries: maximum,
+                                        retained_queries: maximum,
+                                        retained_requests: maximum,
+                                        diagnostics: maximum,
+                                    },
+                                    json_limits: limits(),
+                                    decode: |_: &[u8]| Ok::<_, Never>(()),
+                                    verify: async |_: &[u8], _: &[u8]| {
+                                        let (entered, released) = verification.take().unwrap();
+                                        entered.send(()).unwrap();
+                                        released.await.unwrap();
+                                        Ok::<_, Never>(())
+                                    },
+                                    protect: async |_: &[u8], (): &()| {
+                                        Ok::<Box<[u8]>, Never>(Box::from([]))
+                                    },
+                                    same_request: |(), ()| true,
+                                    current_request,
+                                    current_reply: |(): &(), _: &str, _: MailAddr| {
+                                        Ok::<_, Never>(())
+                                    },
                                 },
-                                limits(),
-                                |_: &[u8]| Ok::<_, Never>(()),
                                 submission(
                                     |()| Ok(|| CounterMessage::Increment),
                                     |(): &(),
@@ -329,16 +345,6 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
                                         Ok::<Box<[u8]>, Never>(Box::from([]))
                                     },
                                 ),
-                                async |_: &[u8], _: &[u8]| {
-                                    let (entered, released) = verification.take().unwrap();
-                                    entered.send(()).unwrap();
-                                    released.await.unwrap();
-                                    Ok::<_, Never>(())
-                                },
-                                async |_: &[u8], (): &()| Ok::<Box<[u8]>, Never>(Box::from([])),
-                                |(), ()| true,
-                                current_request,
-                                |(): &(), _: &str, _: MailAddr| Ok::<_, Never>(()),
                             );
                     let target = application.root().established_recipient();
                     let controls = export
@@ -474,14 +480,42 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                     };
                     let maximum = NonZeroUsize::new(2).unwrap();
                     let mut export = Export::new(
-                        "bombay/withdrawal/allocation",
-                        ExportLimits {
-                            refusals: RefusalRetention::Retain, queued_queries: maximum,
-                            retained_queries: maximum, retained_requests: maximum, diagnostics: maximum,
+                        CallbackExportInputs {
+                            key: "bombay/withdrawal/allocation".to_owned(),
+                            limits: ExportLimits {
+                                refusals: RefusalRetention::Retain, queued_queries: maximum,
+                                retained_queries: maximum, retained_requests: maximum, diagnostics: maximum,
+                            },
+                            json_limits: limits(),
+                            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<Command>>(bytes)
+                                .map(|request| request.operation),
+                            verify: async |bytes: &[u8], proof: &[u8]| {
+                                let original = ProtectedMessage { protected: bytes.into(), proof: proof.into() };
+                                let verified = recorded::verify::<Command>(&original, slice::from_ref(&record), binding).await;
+                                if let Ok(receipt) = &verified {
+                                    *originals.borrow_mut() = Some(request_originals(bytes, proof, receipt));
+                                }
+                                verified
+                            },
+                            protect: async |_: &[u8], _: &recorded::Receipt<Command>| {
+                                let original = gate.borrow_mut().take().expect("one actual protection producer");
+                                let mut original = pin!(original);
+                                poll_fn(|context| {
+                                    let observed = original.as_mut().poll(context);
+                                    if observed.is_pending()
+                                        && let Some(publication) = entered.borrow_mut().take()
+                                    {
+                                        let published = publication.send(());
+                                        published.expect("the real Pending poll has an independent observer");
+                                    }
+                                    observed
+                                }).await.expect("only an explicit release could complete protection");
+                                Ok::<_, Never>(Box::<[u8]>::from([181_u8]))
+                            },
+                            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                            current_request: &current,
+                            current_reply: &current,
                         },
-                        limits(),
-                        |bytes: &[u8]| serde_json::from_slice::<ReadRequest<Command>>(bytes)
-                            .map(|request| request.operation),
                         reply(
                             |command| match command {
                                 Command::Increment => Ok(move |reply_to: EstablishedRecipient<CounterProcessed>| {
@@ -495,31 +529,6 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                                 Ok::<_, Never>(encoding)
                             },
                         ),
-                        async |bytes: &[u8], proof: &[u8]| {
-                            let original = ProtectedMessage { protected: bytes.into(), proof: proof.into() };
-                            let verified = recorded::verify::<Command>(&original, slice::from_ref(&record), binding).await;
-                            if let Ok(receipt) = &verified {
-                                *originals.borrow_mut() = Some(request_originals(bytes, proof, receipt));
-                            }
-                            verified
-                        },
-                        async |_: &[u8], _: &recorded::Receipt<Command>| {
-                            let original = gate.borrow_mut().take().expect("one actual protection producer");
-                            let mut original = pin!(original);
-                            poll_fn(|context| {
-                                let observed = original.as_mut().poll(context);
-                                if observed.is_pending()
-                                    && let Some(publication) = entered.borrow_mut().take()
-                                {
-                                    let published = publication.send(());
-                                    published.expect("the real Pending poll has an independent observer");
-                                }
-                                observed
-                            }).await.expect("only an explicit release could complete protection");
-                            Ok::<_, Never>(Box::<[u8]>::from([181_u8]))
-                        },
-                        |left, right| recorded::identity(left) == recorded::identity(right),
-                        &current, &current,
                     );
                     let controls = export.preflight(&application, &target, &mut Vec::new(), &mut IdentityPreflight::new(None)).unwrap();
                     <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(&mut export, session)

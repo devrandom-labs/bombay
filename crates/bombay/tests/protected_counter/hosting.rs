@@ -9,7 +9,7 @@ use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{ClassifySettlement, EstablishedRecipient, SettlementStatus};
 use bombay::prelude::Completion;
-use bombay::remote::ExportError;
+use bombay::remote::{ExportClientError, ExportError};
 use bombay::{ActorRetirement, ApplicationParts, ApplicationScope, Hosts, WorkOutcome};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -734,11 +734,11 @@ fn unhosted_export_clients_preserve_exact_application_ownership() {
             Some((address_b, 2))
         );
         let offered_recipient = offered_b.as_ref().ok().map(|(recipient, _)| recipient);
-        let refused_recipient = challenged.as_ref().err().map(|(target, _)| target);
+        let refused_recipient = challenged.as_ref().err().map(|error| &error.target);
         let associated_recipient = published_a.as_ref().map(|reply| reply.message.target.recipient());
         assert_eq!(refused_recipient, offered_recipient);
-        assert!(matches!(&challenged, Err((_, ExportError::UnownedTarget))));
-        assert!(matches!(&challenged_external, Err((target, ExportError::UnownedTarget)) if target == &external_recipient));
+        assert!(matches!(&challenged, Err(ExportClientError { target: _, cause: ExportError::UnownedTarget })));
+        assert!(matches!(&challenged_external, Err(ExportClientError { target, cause: ExportError::UnownedTarget }) if target == &external_recipient));
         let (before_refusals_address, after_foreign_address, external_address, after_external_address) = allocation_observation;
         assert_eq!(after_foreign_address.0, before_refusals_address.0 + 1);
         assert_eq!(after_external_address.0, external_address.0 + 1);

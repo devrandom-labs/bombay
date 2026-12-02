@@ -10,6 +10,8 @@ use bombay::{
     ActorRetirement, ActorRetirementReport, ApplicationParts, CompletedApplicationWork,
     RetirementOutcome, WorkOutcome,
 };
+#[cfg(feature = "axum")]
+use bombay::{HttpInputs, HttpStagingRejection};
 use core::future::{Future, ready};
 use core::num::NonZeroUsize;
 use core::task::{Context, Poll, Waker};
@@ -890,7 +892,16 @@ async fn http_binding_refusal_returns_whole_inputs_for_real_retry_and_joined_ret
         families: (),
     } = outcome.into_parts();
     let WorkOutcome::StagingRejected {
-        inputs: Ok((application, router, returned_address, error)),
+        inputs:
+            HttpStagingRejection::Bind {
+                inputs:
+                    HttpInputs {
+                        application,
+                        router,
+                        address: returned_address,
+                    },
+                cause: error,
+            },
     } = work
     else {
         panic!("the actual cold declaration, original router and address survive refusal");

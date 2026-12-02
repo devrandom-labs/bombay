@@ -13,17 +13,17 @@ mod verification;
 
 mod client;
 pub use client::{
-    Client, ClientError, ClientLimits, ClientProtocol, ClientResponse as Response, IdentityClient,
-    IdentityClientConfig, IdentityClientInputs, IdentityReplyRefusal, IdentityRequestRefusal,
-    OutgoingOperation,
+    CallbackClientInputs, Client, ClientError, ClientLimits, ClientProtocol,
+    ClientResponse as Response, IdentityClient, IdentityClientConfig, IdentityClientInputs,
+    IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
 };
 
 pub(crate) use export::Exports;
 pub use export::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportProtocol, ExportRefusals,
-    ExportRequest as Request, IdentityExport, IdentityExportConfig, IdentityExportInputs,
-    OperationDeclaration, ReceivedPair, RefusalRetention, Reply, RequestKey, RequestParts, Stop,
-    Submission, reply, stop, submission,
+    Attempt, CallbackExportInputs, Export, ExportClientError, ExportError, ExportLimits,
+    ExportPanics, ExportProtocol, ExportRefusals, ExportRequest as Request, IdentityExport,
+    IdentityExportConfig, IdentityExportInputs, OperationDeclaration, ReceivedPair,
+    RefusalRetention, Reply, RequestKey, RequestParts, Stop, Submission, reply, stop, submission,
 };
 
 /// Select Send or Administer for a Submission declaration.
@@ -37,5 +37,7 @@ pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::{ProducerPanics, verify};
 
 #[cfg(not(bombay_layer_check))]
-pub use crate::application::node::{IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeParts};
+pub use crate::application::node::{
+    IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeOpenError, NodeParts,
+};
 pub use crate::domain::wire::{Metadata, json};

@@ -6,8 +6,8 @@ use crate::actors::ActorExt;
 use crate::address::MailAddr;
 use crate::ports::identity::{DeploymentId, DeploymentMode, IdentityStartupError, NodeAid};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, IdentityDeployment, NodeParts, RefusalRetention,
-    submission,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, IdentityDeployment,
+    NodeParts, RefusalRetention, submission,
 };
 use crate::{
     Application, ApplicationParts, CompletedWork, RetirementAssessment, TrySendError, WorkOutcome,
@@ -205,27 +205,29 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
             .await
             .unwrap();
         let export = Export::new(
-            "bombay/legacy-startup",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: NonZeroUsize::MIN,
-                retained_queries: NonZeroUsize::MIN,
-                retained_requests: NonZeroUsize::MIN,
-                diagnostics: NonZeroUsize::MIN,
+            CallbackExportInputs {
+                key: "bombay/legacy-startup".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: NonZeroUsize::MIN,
+                    retained_queries: NonZeroUsize::MIN,
+                    retained_requests: NonZeroUsize::MIN,
+                    diagnostics: NonZeroUsize::MIN,
+                },
+                json_limits: limits(),
+                decode: |_: &[u8]| Ok::<_, Infallible>(()),
+                verify: async |_: &[u8], _: &[u8]| Ok::<_, Infallible>(()),
+                protect: async |_: &[u8], (): &()| Ok::<_, Infallible>(Box::default()),
+                same_request: |(): &(), (): &()| true,
+                current_request: |(): &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
+                current_reply: |(): &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
             },
-            limits(),
-            |_: &[u8]| Ok::<_, Infallible>(()),
             submission(
                 |()| Ok::<_, ()>(|| CounterMessage::Increment),
                 |(): &(), _: &Attempt<Result<(), TrySendError<CounterMessage>>>| {
                     Ok::<_, Infallible>(b"{}".to_vec().into_boxed_slice())
                 },
             ),
-            async |_: &[u8], _: &[u8]| Ok::<_, Infallible>(()),
-            async |_: &[u8], (): &()| Ok::<_, Infallible>(Box::default()),
-            |(): &(), (): &()| true,
-            |(): &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
-            |(): &(), _: &str, _: MailAddr| Ok::<_, Infallible>(()),
         );
         let mut node = node.exports(export, async |application| {
             Ok::<_, Infallible>(application.root().established_recipient())

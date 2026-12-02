@@ -3,8 +3,9 @@ use super::{counter, custody, protocol};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
-    Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
-    NetworkLayout, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    Attempt, CallbackExportInputs, CredentialSource, Export, ExportLimits, ExportPanics,
+    ExportRefusals, Network, NetworkLayout, NodeParts, ProducerPanics, RefusalRetention,
+    RequestParts, reply,
 };
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -143,16 +144,49 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         };
         let maximum = NonZeroUsize::new(2).unwrap();
         let export = Export::new(
-            "bombay/security/matched",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
+            CallbackExportInputs {
+                key: "bombay/security/matched".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    let original = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    let registered = requests.borrow();
+                    recorded::verify::<CounterOperation>(&original, &registered, binding)
+                        .into_inner()
+                },
+                protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterOperation>| {
+                    let reply: ReadReply<u64, CounterOperation> =
+                        serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                    let original = recorded::projection(receipt);
+                    if reply.bombay != original.bombay
+                        || reply.kind != Purpose::ReadReply
+                        || reply.operation != original.operation
+                    {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let proof = Box::<[u8]>::from([37_u8, 41]);
+                    protected_replies.borrow_mut().push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok(proof)
+                },
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes),
             reply(
                 |request: ReadRequest<CounterOperation>| match request.operation {
                     CounterOperation::Read => {
@@ -170,34 +204,6 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
                     .map(Vec::into_boxed_slice)
                 },
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                let original = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                let registered = requests.borrow();
-                recorded::verify::<CounterOperation>(&original, &registered, binding).into_inner()
-            },
-            async |bytes: &[u8], receipt: &recorded::Receipt<CounterOperation>| {
-                let reply: ReadReply<u64, CounterOperation> =
-                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-                let original = recorded::projection(receipt);
-                if reply.bombay != original.bombay
-                    || reply.kind != Purpose::ReadReply
-                    || reply.operation != original.operation
-                {
-                    return Err(VerificationError::Invalid);
-                }
-                let proof = Box::<[u8]>::from([37_u8, 41]);
-                protected_replies.borrow_mut().push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok(proof)
-            },
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let mut node = node.exports(export, async |application| {
             Ok::<_, Never>(application.root().established_recipient())

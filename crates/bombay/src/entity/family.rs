@@ -11,6 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::task::JoinError;
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
+use tokio::task::JoinHandle;
 
 use behavior::{
     ActionItem, AllocationRejection, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements,
@@ -606,6 +609,8 @@ mod application_families_sealed {
 
 /// Static application family product and its live/shutdown projections.
 pub trait EntityApplicationFamilies<Hosts>: application_families_sealed::Sealed {
+    /// Host custody retained before native startup.
+    type PreparedHosts: From<Hosts> + Send + Sync + 'static;
     type Receptionists: Clone + Send + 'static;
     /// Original role-indexed shutdown receiving results, including exact receiving failures.
     /// An unfinished tail is a receiving failure, never a fabricated completed report.
@@ -618,6 +623,7 @@ impl<Hosts> EntityApplicationFamilies<Hosts> for ()
 where
     Hosts: Send + Sync + 'static,
 {
+    type PreparedHosts = Hosts;
     type Receptionists = ();
     type Shutdowns = ();
 }
@@ -638,6 +644,7 @@ where
     Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
     Tail: EntityApplicationFamilies<Hosts>,
 {
+    type PreparedHosts = Arc<Hosts>;
     type Receptionists = (Role, Entities<D>, Tail::Receptionists);
     type Shutdowns = (
         Result<(Role, FamilyRetirement<D::Id>), RecvError>,
@@ -731,6 +738,16 @@ pub(crate) trait InstallEntityFamilies<Hosts>: EntityApplicationFamilies<Hosts> 
         executor: Handle,
         mailbox_capacity: MailboxCapacity,
     ) -> Self::Installed;
+
+    #[cfg(not(bombay_layer_check))]
+    #[cfg(feature = "axum")]
+    fn install_prepared(
+        self,
+        hosts: &Self::PreparedHosts,
+        allocations: ApplicationAddresses,
+        executor: Handle,
+        mailbox_capacity: MailboxCapacity,
+    ) -> Self::Installed;
 }
 
 impl<Hosts> InstallEntityFamilies<Hosts> for ()
@@ -742,6 +759,17 @@ where
     fn install(
         self,
         _: Arc<Hosts>,
+        _: ApplicationAddresses,
+        _: Handle,
+        _: MailboxCapacity,
+    ) -> Self::Installed {
+    }
+
+    #[cfg(not(bombay_layer_check))]
+    #[cfg(feature = "axum")]
+    fn install_prepared(
+        self,
+        _: &Self::PreparedHosts,
         _: ApplicationAddresses,
         _: Handle,
         _: MailboxCapacity,
@@ -789,6 +817,18 @@ where
         let tail = tail.install(hosts, allocations, executor, mailbox_capacity);
         (role, family, tail)
     }
+
+    #[cfg(not(bombay_layer_check))]
+    #[cfg(feature = "axum")]
+    fn install_prepared(
+        self,
+        hosts: &Self::PreparedHosts,
+        allocations: ApplicationAddresses,
+        executor: Handle,
+        mailbox_capacity: MailboxCapacity,
+    ) -> Self::Installed {
+        self.install(Arc::clone(hosts), allocations, executor, mailbox_capacity)
+    }
 }
 
 pub(crate) trait InstalledEntityFamilies {
@@ -804,6 +844,16 @@ pub(crate) trait InstalledEntityFamilies {
     );
 
     fn shutdown(self, publications: Self::ShutdownPublications) -> impl Future<Output = ()> + Send;
+
+    #[cfg(not(bombay_layer_check))]
+    #[cfg(feature = "axum")]
+    fn retire_unstarted(
+        executor: Handle,
+        installed: Self,
+        publications: Self::ShutdownPublications,
+    ) -> Option<JoinHandle<()>>
+    where
+        Self: Sized + 'static;
 }
 
 impl InstalledEntityFamilies for () {
@@ -821,6 +871,16 @@ impl InstalledEntityFamilies for () {
     }
 
     async fn shutdown(self, (): Self::ShutdownPublications) {}
+
+    #[cfg(not(bombay_layer_check))]
+    #[cfg(feature = "axum")]
+    fn retire_unstarted(
+        _: Handle,
+        _installed: Self,
+        _publications: Self::ShutdownPublications,
+    ) -> Option<JoinHandle<()>> {
+        None
+    }
 }
 
 impl<Role, D, Tail> InstalledEntityFamilies for (Role, InstalledEntityFamily<D>, Tail)
@@ -877,5 +937,18 @@ where
             Err(head) => drop(head),
         }
         tail.shutdown(tail_publications).await;
+    }
+
+    #[cfg(not(bombay_layer_check))]
+    #[cfg(feature = "axum")]
+    fn retire_unstarted(
+        executor: Handle,
+        installed: Self,
+        publications: Self::ShutdownPublications,
+    ) -> Option<JoinHandle<()>>
+    where
+        Self: 'static,
+    {
+        Some(executor.spawn(installed.shutdown(publications)))
     }
 }

@@ -7,6 +7,21 @@ use std::cell::OnceCell;
 use std::future::Future;
 use std::time::Duration;
 
+/// Owned construction inputs for a callback-based remote client.
+#[must_use]
+pub struct CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply> {
+    pub key: String,
+    pub limits: ClientLimits,
+    pub json_limits: json::Limits,
+    pub timeout: Duration,
+    pub encode: Encode,
+    pub protect: Protect,
+    pub verify: Verify,
+    pub decode: Decode,
+    pub current_request: CurrentRequest,
+    pub current_reply: CurrentReply,
+}
+
 pub(super) struct ClientOrigin<'a, Requests: Protocol<Addr = MailAddr>> {
     pub(super) request: &'a User<MailAddr, Requests::Msg>,
     runtime: &'a str,
@@ -151,18 +166,7 @@ impl<
     RequestGuard,
     ReplyGuard,
 > ClientInputs<Requests>
-    for (
-        String,
-        ClientLimits,
-        json::Limits,
-        Duration,
-        Encode,
-        Protect,
-        Verify,
-        Decode,
-        CurrentRequest,
-        CurrentReply,
-    )
+    for CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>
 where
     Requests: Protocol<Addr = MailAddr>,
     Encode: Fn(
@@ -201,19 +205,19 @@ where
         Self: 'a;
 
     fn key(&self) -> &str {
-        &self.0
+        &self.key
     }
 
     fn limits(&self) -> ClientLimits {
-        self.1
+        self.limits
     }
 
     fn json_limits(&self) -> json::Limits {
-        self.2
+        self.json_limits
     }
 
     fn timeout(&self) -> Duration {
-        self.3
+        self.timeout
     }
 
     fn preflight<Root: Protocol<Addr = MailAddr>, Event, Families>(
@@ -235,7 +239,7 @@ where
             Err(cause) => return Outgoing::Refused(cause),
         };
         Outgoing::Encoded {
-            result: (self.4)(origin.request, origin.runtime, origin.target),
+            result: (self.encode)(origin.request, origin.runtime, origin.target),
             guard: Some(permission),
         }
     }
@@ -245,14 +249,14 @@ where
         encoded: &'wire [u8],
         origin: &ClientOrigin<'wire, Requests>,
     ) -> impl Future<Output = Result<Box<[u8]>, ProtectionError>> + 'wire {
-        (self.5)(encoded, origin.request)
+        (self.protect)(encoded, origin.request)
     }
 
     fn request_permission(
         &self,
         origin: &ClientOrigin<'_, Requests>,
     ) -> Result<RequestGuard, RequestError> {
-        (self.8)(origin.request, origin.runtime, origin.target)
+        (self.current_request)(origin.request, origin.runtime, origin.target)
     }
 
     fn verify<'wire>(
@@ -262,7 +266,7 @@ where
         _denial: Option<AuthorizationDenial>,
         _origin: &ClientOrigin<'wire, Requests>,
     ) -> impl Future<Output = Result<Receipt, VerificationError>> + 'wire {
-        (self.6)(protected, proof)
+        (self.verify)(protected, proof)
     }
 
     fn issue(
@@ -280,7 +284,8 @@ where
         _denial: Option<AuthorizationDenial>,
         origin: &ClientOrigin<'_, Requests>,
     ) -> Result<ReplyAuthority<ReplyGuard, ReplyError>, ReplyError> {
-        (self.9)(receipt, origin.request, origin.runtime, origin.target).map(ReplyAuthority::Reply)
+        (self.current_reply)(receipt, origin.request, origin.runtime, origin.target)
+            .map(ReplyAuthority::Reply)
     }
 
     fn decode(
@@ -289,6 +294,6 @@ where
         protected: &[u8],
         request: &User<MailAddr, Requests::Msg>,
     ) -> Result<Message, DecodingError> {
-        (self.7)(receipt, protected, request)
+        (self.decode)(receipt, protected, request)
     }
 }

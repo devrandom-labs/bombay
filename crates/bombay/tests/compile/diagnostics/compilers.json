@@ -11,7 +11,7 @@
       "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)"
     }
   },
-  "patch_sha256": "60747cdc1dbea9e677ff1c662b78cf5c6b18601b3b5c691081b8b709eff5e5e6",
+  "patch_sha256": "dca67b90854a139651bc0719c590c81dc536a6bcd77ba873a9429e323d4d3600",
   "snapshots": {
     "crates/bombay-engine/tests/compile/fail/no_lifecycle_controls.stderr": {
       "canonical_sha256": "5d145eae289ac35d7f1b4eeb9739cfcfc8b263ebdc13222ba8365ea59f591afc",
@@ -44,24 +44,14 @@
       "fixture_sha256": "1517738a69e4bfc32d7dfdcb121593db9723a75af570c1bd91a3eeffdc0b14dc"
     },
     "crates/bombay/tests/compile/fail/axum_wrong_root_protocol.stderr": {
-      "canonical_sha256": "6ae13f7bbaf85dc1252f1ce002869af4a40cfe59c49621a198845baea258805c",
-      "minimum_sha256": "d867f3780c2ea4eb61d18e221eefec44c4089b5bbf91644d485739c6e775065e",
+      "canonical_sha256": "8f7316aa0d6bfbf25b3567ec2348faf6bc0d8a8759b6639307c28350a71d78d3",
+      "minimum_sha256": "446494ab387cd38846bcd485ea48b7a56b4b2a8142b783b0305702477fedc44a",
       "fixture_sha256": "96fd653d844fefd02c926d58584ef9bb2c598d8054170c159ecc7ed99ca00be2"
     },
     "crates/bombay/tests/compile/fail/entity_lifecycle_representation_is_private.stderr": {
       "canonical_sha256": "5bbcf40359567a7f76fd41dd62cab12ef55de853a905efd3c0035a3e8e63f2b6",
       "minimum_sha256": "fe1a489d3a19b4f1c51a811bf02c82c8a2c45e5b60213278d37981f258e0651a",
       "fixture_sha256": "d01e2a73da8f8ee2d86b6483aed12903e266e02a28a7709a094888fc18c2a689"
-    },
-    "crates/bombay/tests/compile/fail/remote_client_requires_verification.stderr": {
-      "canonical_sha256": "7c0bcb79869de9081c9f0b310083ba4d85f85de2374204479b591d8239fcaf6d",
-      "minimum_sha256": "f70e51d843fa4610fe49639770e73263a67f94b55c353bf3034f619a69cb4aea",
-      "fixture_sha256": "9dc7fe2f01ae539641957ffa0d766eca52db7d58e4bbf59bdf027ab74a2b6f65"
-    },
-    "crates/bombay/tests/compile/fail/remote_export_requires_verification.stderr": {
-      "canonical_sha256": "615b968b3477c134af04a3241ec20d34da35ce48b7b9e9518d41ca1097e07ae0",
-      "minimum_sha256": "01e20ac03f1cc0f1bbdc7410b0e7cb53f2fc97f46169cab371f9fe3a6c5a2513",
-      "fixture_sha256": "f98735601e19a98f2f8a52f5e0991a1ef6d1b46ecff692b4ca8272ef2bdffce4"
     },
     "crates/bombay/tests/compile/fail/remote_export_withdrawal_reuse.stderr": {
       "canonical_sha256": "c7e6d14f312f0cbe6514fa7d5aa0191561eea0402a819e8dab0b1c9e44c13ea7",

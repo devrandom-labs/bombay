@@ -274,6 +274,34 @@ impl<App> fmt::Debug for IdentityNodeOpenError<App> {
     }
 }
 
+/// The original inputs and observed refusal from opening a native Node.
+pub struct NodeOpenError<App> {
+    pub application: App,
+    pub network: Network,
+    pub cause: NodeStartupRefusal,
+}
+
+impl<App> fmt::Display for NodeOpenError<App> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.cause, formatter)
+    }
+}
+
+impl<App> fmt::Debug for NodeOpenError<App> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NodeOpenError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<App> Error for NodeOpenError<App> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Families> {
     /// Open one private network connection for this Application.
     ///
@@ -294,10 +322,14 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     pub async fn open_node(
         self,
         network: Network,
-    ) -> Result<Node<Root, Spaces, Members, Families>, (Self, Network, NodeStartupRefusal)> {
+    ) -> Result<Node<Root, Spaces, Members, Families>, NodeOpenError<Self>> {
         match TransportSession::open(&network).await {
             Ok(session) => Ok(self.with_session(session, None)),
-            Err(cause) => Err((self, network, cause)),
+            Err(cause) => Err(NodeOpenError {
+                application: self,
+                network,
+                cause,
+            }),
         }
     }
 

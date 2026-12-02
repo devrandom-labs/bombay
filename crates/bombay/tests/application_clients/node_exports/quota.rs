@@ -10,8 +10,8 @@ use super::{peer, protocol, same_counter, wire};
 use bombay::actors::ActorExt;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
-    ProducerPanics, RefusalRetention, RequestParts, reply,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use protocol::{
@@ -172,20 +172,27 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
         Ok::<_, wire::Refusal>(guard)
     };
     let export = Export::new(
-        peer::COUNTER,
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: NonZeroUsize::new(match quantity {
-                QuotaRequests::Repeat | QuotaRequests::DistinctFull => 1,
-                QuotaRequests::DistinctRoom => 2,
-            })
-            .unwrap(),
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: peer::COUNTER.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: NonZeroUsize::new(match quantity {
+                    QuotaRequests::Repeat | QuotaRequests::DistinctFull => 1,
+                    QuotaRequests::DistinctRoom => 2,
+                })
+                .unwrap(),
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: wire::decode_counter,
+            verify: &verify,
+            protect: &protect,
+            same_request: same_counter,
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        wire::decode_counter,
         reply(
             |input| {
                 wire::counter_read(input).map(|command| {
@@ -197,11 +204,6 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
             },
             wire::value,
         ),
-        &verify,
-        &protect,
-        same_counter,
-        &current,
-        &current,
     );
     let (published, configured) = oneshot::channel();
     let mut node = node.exports(export, async |application| {

@@ -12,7 +12,8 @@ use crate::application::node::Binding as NodeBinding;
 use crate::application::{Application, ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{BehaviorBase, Never, User};
 use crate::remote::{
-    Attempt, Export, ExportLimits, NodeCloseError, NodeParts, RefusalRetention, reply, submission,
+    Attempt, CallbackExportInputs, Export, ExportLimits, NodeCloseError, NodeParts,
+    RefusalRetention, reply, submission,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment, RetirementOutcome,
@@ -147,16 +148,54 @@ async fn joined_node_extraction_transfers_each_original_panic() {
                 }
             };
         let export = Export::new(
-            "bombay/node-extraction/counter",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
+            CallbackExportInputs {
+                key: "bombay/node-extraction/counter".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    recorded::verify::<CounterOperation>(
+                        &ProtectedMessage {
+                            protected: bytes.into(),
+                            proof: proof.into(),
+                        },
+                        &records,
+                        binding,
+                    )
+                    .await
+                },
+                protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterOperation>| {
+                    let reply: ReadReply<u64, CounterOperation> =
+                        serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                    if reply.bombay != recorded::projection(receipt).bombay
+                        || reply.kind != Purpose::ReadReply
+                        || reply.operation != CounterOperation::Read
+                    {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let mut replies = protected_replies.borrow_mut();
+                    if replies.len() >= maximum.get() {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let proof = Box::<[u8]>::from([13, 17]);
+                    replies.push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok(proof)
+                },
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes),
             reply(
                 |request: ReadRequest<CounterOperation>| match request.operation {
                     CounterOperation::Read => {
@@ -173,40 +212,6 @@ async fn joined_node_extraction_transfers_each_original_panic() {
                     .map(Vec::into_boxed_slice)
                 },
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                recorded::verify::<CounterOperation>(
-                    &ProtectedMessage {
-                        protected: bytes.into(),
-                        proof: proof.into(),
-                    },
-                    &records,
-                    binding,
-                )
-                .await
-            },
-            async |bytes: &[u8], receipt: &recorded::Receipt<CounterOperation>| {
-                let reply: ReadReply<u64, CounterOperation> =
-                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-                if reply.bombay != recorded::projection(receipt).bombay
-                    || reply.kind != Purpose::ReadReply
-                    || reply.operation != CounterOperation::Read
-                {
-                    return Err(VerificationError::Invalid);
-                }
-                let mut replies = protected_replies.borrow_mut();
-                if replies.len() >= maximum.get() {
-                    return Err(VerificationError::Invalid);
-                }
-                let proof = Box::<[u8]>::from([13, 17]);
-                replies.push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok(proof)
-            },
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let node = Application::new(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -384,11 +389,18 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
             retained_queries: maximum, retained_requests: maximum, diagnostics: maximum,
         };
         let mut sibling = Export::new(
-            "bombay/notification/sibling", bounds, limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<()>>(bytes).map(|request| request.operation),
+            CallbackExportInputs {
+                key: "bombay/notification/sibling".to_owned(),
+                limits: bounds,
+                json_limits: limits(),
+                decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<()>>(bytes).map(|request| request.operation),
+                verify: &verify,
+                protect: &protect,
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
+            },
             submission(|()| Ok::<_, ()>(|| CounterMessage::Increment), &encode),
-            &verify, &protect,
-            |left, right| recorded::identity(left) == recorded::identity(right), &current, &current,
         );
         let withdraw = sibling.take_withdrawal().expect("one real sibling withdrawal authority");
         let observation = RefCell::new(Box::pin(withdraw()));
@@ -403,18 +415,25 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         let decoder_allocation = ptr::from_ref(decoder.as_ref());
         let decoder = RefCell::new(Some(decoder));
         let first = Export::new(
-            "bombay/notification/decoder", bounds, limits(),
-            |_: &[u8]| -> Result<(), Never> {
-                let mut observation = observation.borrow_mut();
-                let mut context = Context::from_waker(&waker);
-                let observed = observation.as_mut().poll(&mut context);
-                *first_poll.borrow_mut() = Some(observed);
-                let original = decoder.borrow_mut().take().expect("one original decoder cause");
-                panic_any(original);
+            CallbackExportInputs {
+                key: "bombay/notification/decoder".to_owned(),
+                limits: bounds,
+                json_limits: limits(),
+                decode: |_: &[u8]| -> Result<(), Never> {
+                    let mut observation = observation.borrow_mut();
+                    let mut context = Context::from_waker(&waker);
+                    let observed = observation.as_mut().poll(&mut context);
+                    *first_poll.borrow_mut() = Some(observed);
+                    let original = decoder.borrow_mut().take().expect("one original decoder cause");
+                    panic_any(original);
+                },
+                verify: &verify,
+                protect: &protect,
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
             submission(|()| Ok::<_, ()>(|| CounterMessage::Increment), &encode),
-            &verify, &protect,
-            |left, right| recorded::identity(left) == recorded::identity(right), &current, &current,
         );
         let scope = ApplicationScope::new();
         let mut exports = scope.external::<CreatorExports>().unwrap();

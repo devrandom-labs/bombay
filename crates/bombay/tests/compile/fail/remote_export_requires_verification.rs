@@ -1,6 +1,6 @@
 use bombay::actors::ActorExt;
 use bombay::behavior::Never;
-use bombay::remote::{Export, ExportLimits, Network, json, reply, stop};
+use bombay::remote::{CallbackExportInputs, Export, ExportLimits, Network, json, reply, stop};
 use bombay::{Application, MailAddr};
 
 #[path = "../../../../../examples/counter/src/counter.rs"]
@@ -49,10 +49,28 @@ async fn configured(
         }
     };
     let export = Export::new(
-        protocol::KEY,
-        counts,
-        framing,
-        |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
+        CallbackExportInputs {
+            key: protocol::KEY.to_owned(),
+            limits: counts,
+            json_limits: framing,
+            decode: |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
+            protect: async |bytes: &[u8], receipt: &Receipt| {
+                let parsed: protocol::Response = serde_json::from_slice(bytes)
+                    .map_err(|cause| deployment::Refusal::Json { cause })?;
+                if parsed.bombay != *receipt.metadata()
+                    || parsed.operation != receipt.operation()
+                    || parsed.kind != Purpose::Reply
+                {
+                    return Err(deployment::Refusal::Scope);
+                }
+                configured.protect(Purpose::Reply, bytes)
+            },
+            same_request: |left: &Receipt, right: &Receipt| {
+                left.operation() == right.operation() && left.metadata() == right.metadata()
+            },
+            current_request: &current,
+            current_reply: &current,
+        },
         (
             reply(protocol::increment, protocol::processed),
             (
@@ -60,22 +78,6 @@ async fn configured(
                 stop(protocol::stop, protocol::stopped),
             ),
         ),
-        async |bytes: &[u8], receipt: &Receipt| {
-            let parsed: protocol::Response = serde_json::from_slice(bytes)
-                .map_err(|cause| deployment::Refusal::Json { cause })?;
-            if parsed.bombay != *receipt.metadata()
-                || parsed.operation != receipt.operation()
-                || parsed.kind != Purpose::Reply
-            {
-                return Err(deployment::Refusal::Scope);
-            }
-            configured.protect(Purpose::Reply, bytes)
-        },
-        |left: &Receipt, right: &Receipt| {
-            left.operation() == right.operation() && left.metadata() == right.metadata()
-        },
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         Ok::<_, Never>(application.root().established_recipient())

@@ -6,8 +6,9 @@ use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::lifecycle::{TaskResult, TaskState};
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, IngressError, Metadata,
-    NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, json, reply, try_retain, verify,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals,
+    IngressError, Metadata, NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, json,
+    reply, try_retain, verify,
 };
 use bombay::{
     ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, ApplicationCleanupError,
@@ -472,19 +473,38 @@ async fn read_counter<Receipt>(
     };
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        "bombay/replay/read",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/replay/read".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                allocations
+                    .borrow_mut()
+                    .push((bytes.as_ptr(), proof.as_ptr()));
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                provider(&original, &records.borrow(), binding).await
+            },
+            protect: async |_: &[u8], _: &Receipt| {
+                protected.set(protected.get() + 1);
+                Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+            },
+            same_request,
+            current_request: &current,
+            current_reply: &current,
         },
         reply(
             |CounterOperation::Read| {
@@ -506,23 +526,6 @@ async fn read_counter<Receipt>(
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            allocations
-                .borrow_mut()
-                .push((bytes.as_ptr(), proof.as_ptr()));
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            provider(&original, &records.borrow(), binding).await
-        },
-        async |_: &[u8], _: &Receipt| {
-            protected.set(protected.get() + 1);
-            Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
-        },
-        same_request,
-        &current,
-        &current,
     );
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
@@ -798,19 +801,38 @@ async fn read_ledger<Receipt>(
     };
     let maximum = NonZeroUsize::new(2).unwrap();
     let export = Export::new(
-        "bombay/replay/read",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-        },
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes)
-                .map(|request| request.operation)
+        CallbackExportInputs {
+            key: "bombay/replay/read".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                allocations
+                    .borrow_mut()
+                    .push((bytes.as_ptr(), proof.as_ptr()));
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                provider(&original, &records.borrow(), binding).await
+            },
+            protect: async |_: &[u8], _: &Receipt| {
+                protected.set(protected.get() + 1);
+                Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
+            },
+            same_request,
+            current_request: &current,
+            current_reply: &current,
         },
         reply(
             |LedgerOperation::Read| {
@@ -840,23 +862,6 @@ async fn read_ledger<Receipt>(
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            allocations
-                .borrow_mut()
-                .push((bytes.as_ptr(), proof.as_ptr()));
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            provider(&original, &records.borrow(), binding).await
-        },
-        async |_: &[u8], _: &Receipt| {
-            protected.set(protected.get() + 1);
-            Ok::<_, Never>(Box::<[u8]>::from([13_u8, 17]))
-        },
-        same_request,
-        &current,
-        &current,
     );
     let node = Application::new(
         MailLedger {

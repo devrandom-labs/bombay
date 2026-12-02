@@ -16,8 +16,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
-    ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
+    Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, Completion,
@@ -496,10 +496,17 @@ async fn refused(stage: RefusalStage) {
         diagnostics: maximum,
     };
     let counter = Export::new(
-        peer::COUNTER,
-        export_limits,
-        limits(),
-        wire::decode_counter,
+        CallbackExportInputs {
+            key: peer::COUNTER.to_owned(),
+            limits: export_limits,
+            json_limits: limits(),
+            decode: wire::decode_counter,
+            verify: &verify_counter,
+            protect: &protect_counter,
+            same_request: super::same_counter,
+            current_request: &current_request,
+            current_reply: &current_reply,
+        },
         (
             reply(
                 wire::increment,
@@ -514,30 +521,27 @@ async fn refused(stage: RefusalStage) {
                 stop(wire::counter_stop, wire::stopped),
             ),
         ),
-        &verify_counter,
-        &protect_counter,
-        super::same_counter,
-        &current_request,
-        &current_reply,
     );
     let key = match stage {
         RefusalStage::Declaration => "",
         _ => peer::LEDGER,
     };
     let ledger = Export::new(
-        key,
-        export_limits,
-        limits(),
-        |bytes| wire::decode_ledger(bytes, &ledger_allocation),
+        CallbackExportInputs {
+            key: key.to_owned(),
+            limits: export_limits,
+            json_limits: limits(),
+            decode: |bytes: &[u8]| wire::decode_ledger(bytes, &ledger_allocation),
+            verify: &verify_ledger,
+            protect: &protect_ledger,
+            same_request: super::same_ledger,
+            current_request: &current_ledger,
+            current_reply: &current_ledger,
+        },
         (
             submission(wire::append, wire::appended),
             reply(wire::ledger_read, wire::receipts),
         ),
-        &verify_ledger,
-        &protect_ledger,
-        super::same_ledger,
-        &current_ledger,
-        &current_ledger,
     );
     let binding = RefCell::new(None);
     let (published, received) = oneshot::channel();

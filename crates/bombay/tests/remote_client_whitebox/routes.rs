@@ -4,7 +4,7 @@ use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::remote::export::Exports;
-use crate::remote::{Attempt, json};
+use crate::remote::{Attempt, CallbackClientInputs, json};
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use futures_util::FutureExt;
 use futures_util::future::Either;
@@ -69,58 +69,63 @@ async fn unmatched() {
     // not learn identity or a receipt from network input. No response exists.
     let mut client = Client::new(
         source,
-        "bombay/outbound/no-queryable",
-        ClientLimits {
-            concurrent_requests: maximum,
-            retained_requests: maximum,
-            retained_responses: maximum,
+        CallbackClientInputs {
+            key: "bombay/outbound/no-queryable".to_owned(),
+            limits: ClientLimits {
+                concurrent_requests: maximum,
+                retained_requests: maximum,
+                retained_responses: maximum,
+            },
+            json_limits: limits,
+            timeout: Duration::from_secs(20),
+            encode: |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
+                encodings.set(encodings.get() + 1);
+                if original.from != target_address
+                    || actual_target != target_address
+                    || actual_runtime != runtime
+                    || original.message.as_ptr() != original_address
+                    || original.message.as_ref() != original_bytes.as_slice()
+                {
+                    return Err("the actual accepted original does not match this route");
+                }
+                Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
+            },
+            protect: async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
+                protections.set(protections.get() + 1);
+                if bytes != b"{\"read\":1}"
+                    || original.message.as_ptr() != original_address
+                    || original.from != target_address
+                {
+                    return Err("the finite request policy refuses different originals");
+                }
+                Ok(Box::<[u8]>::from([29, 31]))
+            },
+            verify: async |_: &[u8], _: &[u8]| {
+                verifications.set(verifications.get() + 1);
+                Err::<Never, _>("no reply pair is configured in this no-Queryable trace")
+            },
+            decode: |receipt: &Never,
+                     _: &[u8],
+                     _: &User<MailAddr, Box<[u8]>>|
+             -> Result<(), &'static str> { match *receipt {} },
+            current_request: |original: &User<MailAddr, Box<[u8]>>,
+                              actual_runtime: &str,
+                              actual_target| {
+                if original.from == target_address
+                    && actual_target == target_address
+                    && actual_runtime == runtime
+                {
+                    Ok(())
+                } else {
+                    Err("this request route is not configured")
+                }
+            },
+            current_reply: |receipt: &Never,
+                            _: &User<MailAddr, Box<[u8]>>,
+                            _: &str,
+                            _: MailAddr|
+             -> Result<(), &'static str> { match *receipt {} },
         },
-        limits,
-        Duration::from_secs(20),
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            encodings.set(encodings.get() + 1);
-            if original.from != target_address
-                || actual_target != target_address
-                || actual_runtime != runtime
-                || original.message.as_ptr() != original_address
-                || original.message.as_ref() != original_bytes.as_slice()
-            {
-                return Err("the actual accepted original does not match this route");
-            }
-            Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
-        },
-        async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
-            protections.set(protections.get() + 1);
-            if bytes != b"{\"read\":1}"
-                || original.message.as_ptr() != original_address
-                || original.from != target_address
-            {
-                return Err("the finite request policy refuses different originals");
-            }
-            Ok(Box::<[u8]>::from([29, 31]))
-        },
-        async |_: &[u8], _: &[u8]| {
-            verifications.set(verifications.get() + 1);
-            Err::<Never, _>("no reply pair is configured in this no-Queryable trace")
-        },
-        |receipt: &Never, _: &[u8], _: &User<MailAddr, Box<[u8]>>| -> Result<(), &'static str> {
-            match *receipt {}
-        },
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            if original.from == target_address
-                && actual_target == target_address
-                && actual_runtime == runtime
-            {
-                Ok(())
-            } else {
-                Err("this request route is not configured")
-            }
-        },
-        |receipt: &Never,
-         _: &User<MailAddr, Box<[u8]>>,
-         _: &str,
-         _: MailAddr|
-         -> Result<(), &'static str> { match *receipt {} },
     );
     let declared = <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
         MessageProtocol<MailAddr, ()>,
@@ -318,64 +323,69 @@ async fn no_get() {
     let permissions = Cell::new(0usize);
     let mut client = Client::new(
         source,
-        "bombay/outbound/no-get-beside-pending-get",
-        ClientLimits {
-            concurrent_requests: NonZeroUsize::new(1).unwrap(),
-            retained_requests: NonZeroUsize::new(2).unwrap(),
-            retained_responses: NonZeroUsize::new(1).unwrap(),
-        },
-        limits(),
-        Duration::from_secs(20),
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            encodings.set(encodings.get() + 1);
-            if original.from != target_address
-                || actual_target != target_address
-                || actual_runtime != runtime
-            {
-                return Err("the original source route differs");
-            }
-            match original.message.as_ref() {
-                [17, 19, 23] if original.message.as_ptr() == read_address => {
-                    Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
+        CallbackClientInputs {
+            key: "bombay/outbound/no-get-beside-pending-get".to_owned(),
+            limits: ClientLimits {
+                concurrent_requests: NonZeroUsize::new(1).unwrap(),
+                retained_requests: NonZeroUsize::new(2).unwrap(),
+                retained_responses: NonZeroUsize::new(1).unwrap(),
+            },
+            json_limits: limits(),
+            timeout: Duration::from_secs(20),
+            encode: |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
+                encodings.set(encodings.get() + 1);
+                if original.from != target_address
+                    || actual_target != target_address
+                    || actual_runtime != runtime
+                {
+                    return Err("the original source route differs");
                 }
-                [41, 43, 47] if original.message.as_ptr() == notice_address => Ok(None),
-                _ => Err("neither configured original was preserved"),
-            }
+                match original.message.as_ref() {
+                    [17, 19, 23] if original.message.as_ptr() == read_address => {
+                        Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
+                    }
+                    [41, 43, 47] if original.message.as_ptr() == notice_address => Ok(None),
+                    _ => Err("neither configured original was preserved"),
+                }
+            },
+            protect: async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
+                protections.set(protections.get() + 1);
+                if bytes == b"{\"read\":1}"
+                    && original.from == target_address
+                    && original.message.as_ptr() == read_address
+                {
+                    Ok(Box::<[u8]>::from([29, 31]))
+                } else {
+                    Err("only the configured Read has an outgoing proof")
+                }
+            },
+            verify: async |_: &[u8], _: &[u8]| {
+                verifications.set(verifications.get() + 1);
+                Err::<Never, _>("no reply exists without a Queryable")
+            },
+            decode: |receipt: &Never,
+                     _: &[u8],
+                     _: &User<MailAddr, Box<[u8]>>|
+             -> Result<(), &'static str> { match *receipt {} },
+            current_request: |original: &User<MailAddr, Box<[u8]>>,
+                              actual_runtime: &str,
+                              actual_target| {
+                permissions.set(permissions.get() + 1);
+                if original.from == target_address
+                    && actual_target == target_address
+                    && actual_runtime == runtime
+                {
+                    Ok(())
+                } else {
+                    Err("the accepted original is not this actual target")
+                }
+            },
+            current_reply: |receipt: &Never,
+                            _: &User<MailAddr, Box<[u8]>>,
+                            _: &str,
+                            _: MailAddr|
+             -> Result<(), &'static str> { match *receipt {} },
         },
-        async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
-            protections.set(protections.get() + 1);
-            if bytes == b"{\"read\":1}"
-                && original.from == target_address
-                && original.message.as_ptr() == read_address
-            {
-                Ok(Box::<[u8]>::from([29, 31]))
-            } else {
-                Err("only the configured Read has an outgoing proof")
-            }
-        },
-        async |_: &[u8], _: &[u8]| {
-            verifications.set(verifications.get() + 1);
-            Err::<Never, _>("no reply exists without a Queryable")
-        },
-        |receipt: &Never, _: &[u8], _: &User<MailAddr, Box<[u8]>>| -> Result<(), &'static str> {
-            match *receipt {}
-        },
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            permissions.set(permissions.get() + 1);
-            if original.from == target_address
-                && actual_target == target_address
-                && actual_runtime == runtime
-            {
-                Ok(())
-            } else {
-                Err("the accepted original is not this actual target")
-            }
-        },
-        |receipt: &Never,
-         _: &User<MailAddr, Box<[u8]>>,
-         _: &str,
-         _: MailAddr|
-         -> Result<(), &'static str> { match *receipt {} },
     );
     let declared = <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
         MessageProtocol<MailAddr, ()>,
@@ -583,81 +593,88 @@ async fn later_queryable() {
     let maximum = NonZeroUsize::new(1).unwrap();
     let mut client = Client::new(
         source,
-        key,
-        ClientLimits {
-            concurrent_requests: maximum,
-            retained_requests: maximum,
-            retained_responses: maximum,
-        },
-        limits(),
-        Duration::from_secs(20),
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            encodings.set(encodings.get() + 1);
-            if original.from == target_address
-                && actual_target == target_address
-                && actual_runtime == runtime
-                && original.message.as_ptr() == original_address
-                && original.message.as_ref() == [17, 19, 23]
-            {
-                Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
-            } else {
-                Err("the complete configured original differs")
-            }
-        },
-        async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
-            protections.set(protections.get() + 1);
-            if bytes == b"{\"read\":1}"
-                && original.message.as_ptr() == original_address
-                && original.from == target_address
-            {
-                Ok(Box::<[u8]>::from([29, 31]))
-            } else {
-                Err("only the configured original request protects")
-            }
-        },
-        async |bytes: &[u8], proof: &[u8]| {
-            verifications.set(verifications.get() + 1);
-            // Unit deliberately discharges validation only after BOTH exact
-            // independently configured original slices match. Wire stays owned.
-            if bytes == b"{\"value\":7}" && proof == [37, 41] {
-                Ok(())
-            } else {
-                Err("the independently configured reply pair differs")
-            }
-        },
-        |(): &(), bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
-            decodings.set(decodings.get() + 1);
-            if bytes == b"{\"value\":7}"
-                && original.message.as_ptr() == original_address
-                && original.message.as_ref() == [17, 19, 23]
-                && original.from == target_address
-            {
-                Ok(())
-            } else {
-                Err("the checked reply is not for this original request")
-            }
-        },
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            permissions.set(permissions.get() + 1);
-            if original.from == target_address
-                && actual_target == target_address
-                && actual_runtime == runtime
-            {
-                Ok(())
-            } else {
-                Err("this actual request route is not configured")
-            }
-        },
-        |(): &(), original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            reply_permissions.set(reply_permissions.get() + 1);
-            if original.from == target_address
-                && actual_target == target_address
-                && actual_runtime == runtime
-            {
-                Ok(())
-            } else {
-                Err("this actual reply route is not configured")
-            }
+        CallbackClientInputs {
+            key: key.to_owned(),
+            limits: ClientLimits {
+                concurrent_requests: maximum,
+                retained_requests: maximum,
+                retained_responses: maximum,
+            },
+            json_limits: limits(),
+            timeout: Duration::from_secs(20),
+            encode: |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
+                encodings.set(encodings.get() + 1);
+                if original.from == target_address
+                    && actual_target == target_address
+                    && actual_runtime == runtime
+                    && original.message.as_ptr() == original_address
+                    && original.message.as_ref() == [17, 19, 23]
+                {
+                    Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
+                } else {
+                    Err("the complete configured original differs")
+                }
+            },
+            protect: async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
+                protections.set(protections.get() + 1);
+                if bytes == b"{\"read\":1}"
+                    && original.message.as_ptr() == original_address
+                    && original.from == target_address
+                {
+                    Ok(Box::<[u8]>::from([29, 31]))
+                } else {
+                    Err("only the configured original request protects")
+                }
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                verifications.set(verifications.get() + 1);
+                // Unit deliberately discharges validation only after BOTH exact
+                // independently configured original slices match. Wire stays owned.
+                if bytes == b"{\"value\":7}" && proof == [37, 41] {
+                    Ok(())
+                } else {
+                    Err("the independently configured reply pair differs")
+                }
+            },
+            decode: |(): &(), bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
+                decodings.set(decodings.get() + 1);
+                if bytes == b"{\"value\":7}"
+                    && original.message.as_ptr() == original_address
+                    && original.message.as_ref() == [17, 19, 23]
+                    && original.from == target_address
+                {
+                    Ok(())
+                } else {
+                    Err("the checked reply is not for this original request")
+                }
+            },
+            current_request: |original: &User<MailAddr, Box<[u8]>>,
+                              actual_runtime: &str,
+                              actual_target| {
+                permissions.set(permissions.get() + 1);
+                if original.from == target_address
+                    && actual_target == target_address
+                    && actual_runtime == runtime
+                {
+                    Ok(())
+                } else {
+                    Err("this actual request route is not configured")
+                }
+            },
+            current_reply: |(): &(),
+                            original: &User<MailAddr, Box<[u8]>>,
+                            actual_runtime: &str,
+                            actual_target| {
+                reply_permissions.set(reply_permissions.get() + 1);
+                if original.from == target_address
+                    && actual_target == target_address
+                    && actual_runtime == runtime
+                {
+                    Ok(())
+                } else {
+                    Err("this actual reply route is not configured")
+                }
+            },
         },
     );
     let declared = <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
@@ -913,58 +930,63 @@ async fn closed_session() {
     // not learn identity or a receipt from network input. No response exists.
     let mut client = Client::new(
         source,
-        "bombay/outbound/no-queryable",
-        ClientLimits {
-            concurrent_requests: maximum,
-            retained_requests: maximum,
-            retained_responses: maximum,
+        CallbackClientInputs {
+            key: "bombay/outbound/no-queryable".to_owned(),
+            limits: ClientLimits {
+                concurrent_requests: maximum,
+                retained_requests: maximum,
+                retained_responses: maximum,
+            },
+            json_limits: limits,
+            timeout: Duration::from_secs(20),
+            encode: |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
+                encodings.set(encodings.get() + 1);
+                if original.from != target_address
+                    || actual_target != target_address
+                    || actual_runtime != runtime
+                    || original.message.as_ptr() != original_address
+                    || original.message.as_ref() != original_bytes.as_slice()
+                {
+                    return Err("the actual accepted original does not match this route");
+                }
+                Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
+            },
+            protect: async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
+                protections.set(protections.get() + 1);
+                if bytes != b"{\"read\":1}"
+                    || original.message.as_ptr() != original_address
+                    || original.from != target_address
+                {
+                    return Err("the finite request policy refuses different originals");
+                }
+                Ok(Box::<[u8]>::from([29, 31]))
+            },
+            verify: async |_: &[u8], _: &[u8]| {
+                verifications.set(verifications.get() + 1);
+                Err::<Never, _>("no reply pair is configured in this no-Queryable trace")
+            },
+            decode: |receipt: &Never,
+                     _: &[u8],
+                     _: &User<MailAddr, Box<[u8]>>|
+             -> Result<(), &'static str> { match *receipt {} },
+            current_request: |original: &User<MailAddr, Box<[u8]>>,
+                              actual_runtime: &str,
+                              actual_target| {
+                if original.from == target_address
+                    && actual_target == target_address
+                    && actual_runtime == runtime
+                {
+                    Ok(())
+                } else {
+                    Err("this request route is not configured")
+                }
+            },
+            current_reply: |receipt: &Never,
+                            _: &User<MailAddr, Box<[u8]>>,
+                            _: &str,
+                            _: MailAddr|
+             -> Result<(), &'static str> { match *receipt {} },
         },
-        limits,
-        Duration::from_secs(20),
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            encodings.set(encodings.get() + 1);
-            if original.from != target_address
-                || actual_target != target_address
-                || actual_runtime != runtime
-                || original.message.as_ptr() != original_address
-                || original.message.as_ref() != original_bytes.as_slice()
-            {
-                return Err("the actual accepted original does not match this route");
-            }
-            Ok(Some(Box::<[u8]>::from(b"{\"read\":1}".as_slice())))
-        },
-        async |bytes: &[u8], original: &User<MailAddr, Box<[u8]>>| {
-            protections.set(protections.get() + 1);
-            if bytes != b"{\"read\":1}"
-                || original.message.as_ptr() != original_address
-                || original.from != target_address
-            {
-                return Err("the finite request policy refuses different originals");
-            }
-            Ok(Box::<[u8]>::from([29, 31]))
-        },
-        async |_: &[u8], _: &[u8]| {
-            verifications.set(verifications.get() + 1);
-            Err::<Never, _>("no reply pair is configured in this no-Queryable trace")
-        },
-        |receipt: &Never, _: &[u8], _: &User<MailAddr, Box<[u8]>>| -> Result<(), &'static str> {
-            match *receipt {}
-        },
-        |original: &User<MailAddr, Box<[u8]>>, actual_runtime: &str, actual_target| {
-            if original.from == target_address
-                && actual_target == target_address
-                && actual_runtime == runtime
-            {
-                Ok(())
-            } else {
-                Err("this request route is not configured")
-            }
-        },
-        |receipt: &Never,
-         _: &User<MailAddr, Box<[u8]>>,
-         _: &str,
-         _: MailAddr|
-         -> Result<(), &'static str> { match *receipt {} },
     );
     let declared = <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
         MessageProtocol<MailAddr, ()>,

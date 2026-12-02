@@ -23,6 +23,7 @@ pub use identity::{
     ClientProtocol, IdentityClient, IdentityClientConfig, IdentityClientInputs,
     IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
 };
+pub use inputs::CallbackClientInputs;
 use inputs::{ClientInputs, ClientOrigin, Outgoing, ReplyAuthority, ReplyPayload};
 use std::cell::{OnceCell, RefCell};
 use std::error::Error as StdError;
@@ -33,7 +34,6 @@ use std::num::NonZeroUsize;
 use std::panic::resume_unwind;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -376,7 +376,7 @@ where
     }
 }
 
-/// Explicit outgoing operation and retained-original maxima; no defaults.
+/// Explicit outgoing operation and retained-original maxima.
 ///
 /// These count limits do not bound aggregate bytes, provider allocations or the
 /// already accepted unread prefix retained by the original closed source.
@@ -393,6 +393,32 @@ pub struct ClientLimits {
     /// for diagnostics: total native custody is this count plus at most one.
     /// Later overflow originals are explicitly discharged.
     pub retained_responses: NonZeroUsize,
+}
+
+impl ClientLimits {
+    /// A small workload with one active request, four acquired source rows,
+    /// and one charged response per query. The first refused response still
+    /// has its independent diagnostic slot.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            concurrent_requests: const {
+                NonZeroUsize::new(1).expect("standard concurrent requests is positive")
+            },
+            retained_requests: const {
+                NonZeroUsize::new(4).expect("standard retained requests is positive")
+            },
+            retained_responses: const {
+                NonZeroUsize::new(1).expect("standard retained responses is positive")
+            },
+        }
+    }
+}
+
+impl Default for ClientLimits {
+    fn default() -> Self {
+        Self::standard()
+    }
 }
 
 /// A cold outgoing source, explicit policies, and bounded acquired request custody.
@@ -498,18 +524,7 @@ impl<
 >
     Client<
         Requests,
-        (
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>,
         Receipt,
         Message,
         EncodingError,
@@ -555,48 +570,11 @@ where
     /// Real Gets await the first successfully observed matching native route.
     /// This does not promise identity, delivery or continued route availability;
     /// later route loss retains the ordinary native Get and EOF outcomes.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the source, destination, limits and independent typed policies are explicit inputs"
-    )]
     pub fn new(
         source: ExternalActor<Requests>,
-        key: impl Into<String>,
-        limits: ClientLimits,
-        json_limits: json::Limits,
-        timeout: Duration,
-        encode: Encode,
-        protect: Protect,
-        verify: Verify,
-        decode: Decode,
-        current_request: CurrentRequest,
-        current_reply: CurrentReply,
+        inputs: CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>,
     ) -> Self {
-        Self {
-            source,
-            inputs: (
-                key.into(),
-                limits,
-                json_limits,
-                timeout,
-                encode,
-                protect,
-                verify,
-                decode,
-                current_request,
-                current_reply,
-            ),
-            requests: RefCell::new(Vec::new()),
-            querier: None,
-            listener: None,
-            listener_creation: None,
-            visibility: RefCell::new(None),
-            listener_withdrawal: None,
-            startup: None,
-            withdrawal: None,
-            joined: None,
-            source_eof: None,
-        }
+        Self::from_inputs(source, inputs)
     }
 }
 
@@ -1295,18 +1273,7 @@ impl<
 > Exports<Root, Event, Families, EstablishedRecipient<Target>>
     for Client<
         Requests,
-        (
-            String,
-            ClientLimits,
-            json::Limits,
-            Duration,
-            Encode,
-            Protect,
-            Verify,
-            Decode,
-            CurrentRequest,
-            CurrentReply,
-        ),
+        CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>,
         Receipt,
         Message,
         EncodingError,

@@ -7,7 +7,6 @@ use std::num::NonZeroUsize;
 
 /// Explicit maxima for one protected message and its separate proof.
 ///
-/// These inputs select acceptance policy; no default values are supplied.
 /// Parser states and logical nesting are different quantities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -23,6 +22,27 @@ pub struct Limits {
     pub nesting: NonZeroUsize,
     /// Maximum native parser states, including its non-container states.
     pub parser_states: NonZeroUsize,
+}
+
+impl Limits {
+    /// A small protected message with at most 8,192 input bytes, 64 proof
+    /// bytes, 1,024 bytes per token, eight nested containers, and 32 parser states.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            input_bytes: const { NonZeroUsize::new(8_192).expect("standard input bytes is positive") },
+            proof_bytes: const { NonZeroUsize::new(64).expect("standard proof bytes is positive") },
+            token_bytes: const { NonZeroUsize::new(1_024).expect("standard token bytes is positive") },
+            nesting: const { NonZeroUsize::new(8).expect("standard nesting is positive") },
+            parser_states: const { NonZeroUsize::new(32).expect("standard parser states is positive") },
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::standard()
+    }
 }
 
 /// A local syntax or limit refusal; original buffers remain with their caller.

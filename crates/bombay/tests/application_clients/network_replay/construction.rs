@@ -6,7 +6,9 @@ use super::{assert_completed, assert_notifications, configuration, limits, recor
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
-use bombay::remote::{Export, ExportLimits, NodeParts, RefusalRetention, reply};
+use bombay::remote::{
+    CallbackExportInputs, Export, ExportLimits, NodeParts, RefusalRetention, reply,
+};
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
@@ -53,16 +55,53 @@ async fn recorded_counter_joined_node_issues_export() {
             }
         };
     let export = Export::new(
-        "bombay/public/counter",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: "bombay/public/counter".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                recorded::verify::<CounterOperation>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records,
+                    COUNTER_BINDING,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterOperation>| {
+                let reply: ReadReply<u64, CounterOperation> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if reply.bombay == recorded::projection(receipt).bombay
+                    && reply.kind == Purpose::ReadReply
+                    && reply.operation == CounterOperation::Read
+                {
+                    let mut replies = protected_replies.borrow_mut();
+                    if replies.len() >= maximum.get() {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let proof = Box::<[u8]>::from([13, 17]);
+                    replies.push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok(proof)
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes),
         reply(
             |request: ReadRequest<CounterOperation>| match request.operation {
                 CounterOperation::Read => {
@@ -79,41 +118,6 @@ async fn recorded_counter_joined_node_issues_export() {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            recorded::verify::<CounterOperation>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records,
-                COUNTER_BINDING,
-            )
-            .await
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<CounterOperation>| {
-            let reply: ReadReply<u64, CounterOperation> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if reply.bombay == recorded::projection(receipt).bombay
-                && reply.kind == Purpose::ReadReply
-                && reply.operation == CounterOperation::Read
-            {
-                let mut replies = protected_replies.borrow_mut();
-                if replies.len() >= maximum.get() {
-                    return Err(VerificationError::Invalid);
-                }
-                let proof = Box::<[u8]>::from([13, 17]);
-                replies.push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok(proof)
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -203,16 +207,53 @@ async fn scheduled_counter_joined_node_issues_export() {
             }
         };
     let export = Export::new(
-        "bombay/public/counter",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: "bombay/public/counter".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                scheduled::verify::<CounterOperation>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records,
+                    COUNTER_BINDING,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], receipt: &scheduled::Receipt<CounterOperation>| {
+                let reply: ReadReply<u64, CounterOperation> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if reply.bombay == scheduled::projection(receipt).bombay
+                    && reply.kind == Purpose::ReadReply
+                    && reply.operation == CounterOperation::Read
+                {
+                    let mut replies = protected_replies.borrow_mut();
+                    if replies.len() >= maximum.get() {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let proof = Box::<[u8]>::from([13, 17]);
+                    replies.push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok(proof)
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
+            same_request: |left, right| scheduled::identity(left) == scheduled::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes),
         reply(
             |request: ReadRequest<CounterOperation>| match request.operation {
                 CounterOperation::Read => {
@@ -229,41 +270,6 @@ async fn scheduled_counter_joined_node_issues_export() {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            scheduled::verify::<CounterOperation>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records,
-                COUNTER_BINDING,
-            )
-            .await
-        },
-        async |bytes: &[u8], receipt: &scheduled::Receipt<CounterOperation>| {
-            let reply: ReadReply<u64, CounterOperation> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if reply.bombay == scheduled::projection(receipt).bombay
-                && reply.kind == Purpose::ReadReply
-                && reply.operation == CounterOperation::Read
-            {
-                let mut replies = protected_replies.borrow_mut();
-                if replies.len() >= maximum.get() {
-                    return Err(VerificationError::Invalid);
-                }
-                let proof = Box::<[u8]>::from([13, 17]);
-                replies.push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok(proof)
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
-        |left, right| scheduled::identity(left) == scheduled::identity(right),
-        &current,
-        &current,
     );
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -353,16 +359,53 @@ async fn recorded_ledger_public_node_issues_export() {
             }
         };
     let export = Export::new(
-        "bombay/public/ledger",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: "bombay/public/ledger".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                recorded::verify::<LedgerOperation>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records,
+                    LEDGER_BINDING,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<LedgerOperation>| {
+                let reply: ReadReply<Vec<u64>, LedgerOperation> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if reply.bombay == recorded::projection(receipt).bombay
+                    && reply.kind == Purpose::ReadReply
+                    && reply.operation == LedgerOperation::Read
+                {
+                    let mut replies = protected_replies.borrow_mut();
+                    if replies.len() >= maximum.get() {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let proof = Box::<[u8]>::from([13, 17]);
+                    replies.push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok(proof)
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
+            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes),
         reply(
             |request: ReadRequest<LedgerOperation>| match request.operation {
                 LedgerOperation::Read => Ok::<_, ReadRequest<LedgerOperation>>(LedgerCommand::Read),
@@ -384,41 +427,6 @@ async fn recorded_ledger_public_node_issues_export() {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            recorded::verify::<LedgerOperation>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records,
-                LEDGER_BINDING,
-            )
-            .await
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<LedgerOperation>| {
-            let reply: ReadReply<Vec<u64>, LedgerOperation> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if reply.bombay == recorded::projection(receipt).bombay
-                && reply.kind == Purpose::ReadReply
-                && reply.operation == LedgerOperation::Read
-            {
-                let mut replies = protected_replies.borrow_mut();
-                if replies.len() >= maximum.get() {
-                    return Err(VerificationError::Invalid);
-                }
-                let proof = Box::<[u8]>::from([13, 17]);
-                replies.push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok(proof)
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
-        |left, right| recorded::identity(left) == recorded::identity(right),
-        &current,
-        &current,
     );
     let node = Application::new(
         MailLedger {
@@ -513,16 +521,53 @@ async fn scheduled_ledger_public_node_issues_export() {
             }
         };
     let export = Export::new(
-        "bombay/public/ledger",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: "bombay/public/ledger".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                scheduled::verify::<LedgerOperation>(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    &records,
+                    LEDGER_BINDING,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], receipt: &scheduled::Receipt<LedgerOperation>| {
+                let reply: ReadReply<Vec<u64>, LedgerOperation> =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if reply.bombay == scheduled::projection(receipt).bombay
+                    && reply.kind == Purpose::ReadReply
+                    && reply.operation == LedgerOperation::Read
+                {
+                    let mut replies = protected_replies.borrow_mut();
+                    if replies.len() >= maximum.get() {
+                        return Err(VerificationError::Invalid);
+                    }
+                    let proof = Box::<[u8]>::from([13, 17]);
+                    replies.push(ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.clone(),
+                    });
+                    Ok(proof)
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
+            same_request: |left, right| scheduled::identity(left) == scheduled::identity(right),
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<ReadRequest<LedgerOperation>>(bytes),
         reply(
             |request: ReadRequest<LedgerOperation>| match request.operation {
                 LedgerOperation::Read => Ok::<_, ReadRequest<LedgerOperation>>(LedgerCommand::Read),
@@ -544,41 +589,6 @@ async fn scheduled_ledger_public_node_issues_export() {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            scheduled::verify::<LedgerOperation>(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                &records,
-                LEDGER_BINDING,
-            )
-            .await
-        },
-        async |bytes: &[u8], receipt: &scheduled::Receipt<LedgerOperation>| {
-            let reply: ReadReply<Vec<u64>, LedgerOperation> =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if reply.bombay == scheduled::projection(receipt).bombay
-                && reply.kind == Purpose::ReadReply
-                && reply.operation == LedgerOperation::Read
-            {
-                let mut replies = protected_replies.borrow_mut();
-                if replies.len() >= maximum.get() {
-                    return Err(VerificationError::Invalid);
-                }
-                let proof = Box::<[u8]>::from([13, 17]);
-                replies.push(ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.clone(),
-                });
-                Ok(proof)
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
-        |left, right| scheduled::identity(left) == scheduled::identity(right),
-        &current,
-        &current,
     );
     let node = Application::new(
         MailLedger {

@@ -11,8 +11,8 @@ use crate::application::{
     Application, ApplicationClient, ApplicationParts, CompletedWork, MailboxCapacity,
 };
 use crate::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeCloseError,
-    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, submission,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, submission,
 };
 use crate::{ActorRetirement, MailAddr, TrySendError, WorkOutcome};
 use behavior::{EstablishedRecipient, Never, User};
@@ -482,18 +482,25 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
                 };
             let maximum = NonZeroUsize::new(2).unwrap();
             let export = Export::new(
-                "bombay/close/outcome",
-                ExportLimits {
-                    refusals: RefusalRetention::Retain,
-                    queued_queries: maximum,
-                    retained_queries: maximum,
-                    retained_requests: maximum,
-                    diagnostics: maximum,
-                },
-                limits(),
-                |bytes: &[u8]| {
-                    serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                        .map(|request| request.operation)
+                CallbackExportInputs {
+                    key: "bombay/close/outcome".to_owned(),
+                    limits: ExportLimits {
+                        refusals: RefusalRetention::Retain,
+                        queued_queries: maximum,
+                        retained_queries: maximum,
+                        retained_requests: maximum,
+                        diagnostics: maximum,
+                    },
+                    json_limits: limits(),
+                    decode: |bytes: &[u8]| {
+                        serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                            .map(|request| request.operation)
+                    },
+                    verify: &verify,
+                    protect: &protect,
+                    same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                    current_request: &current,
+                    current_reply: &current,
                 },
                 reply(
                     |CounterOperation::Read| {
@@ -512,11 +519,6 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
                         .map(Vec::into_boxed_slice)
                     },
                 ),
-                &verify,
-                &protect,
-                |left, right| recorded::identity(left) == recorded::identity(right),
-                &current,
-                &current,
             );
             let node = Application::new(Counter::new().stop_on_shutdown())
                 .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -736,18 +738,25 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                         };
                     let maximum = NonZeroUsize::new(2).unwrap();
                     let export = Export::new(
-                        "bombay/native-close/outcome",
-                        ExportLimits {
-                            refusals: RefusalRetention::Retain,
-                            queued_queries: maximum,
-                            retained_queries: maximum,
-                            retained_requests: maximum,
-                            diagnostics: maximum,
-                        },
-                        limits(),
-                        |bytes: &[u8]| {
-                            serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                                .map(|request| request.operation)
+                        CallbackExportInputs {
+                            key: "bombay/native-close/outcome".to_owned(),
+                            limits: ExportLimits {
+                                refusals: RefusalRetention::Retain,
+                                queued_queries: maximum,
+                                retained_queries: maximum,
+                                retained_requests: maximum,
+                                diagnostics: maximum,
+                            },
+                            json_limits: limits(),
+                            decode: |bytes: &[u8]| {
+                                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                                    .map(|request| request.operation)
+                            },
+                            verify: &verify,
+                            protect: &protect,
+                            same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                            current_request: &current,
+                            current_reply: &current,
                         },
                         reply(
                             |CounterOperation::Read| {
@@ -766,11 +775,6 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                                 .map(Vec::into_boxed_slice)
                             },
                         ),
-                        &verify,
-                        &protect,
-                        |left, right| recorded::identity(left) == recorded::identity(right),
-                        &current,
-                        &current,
                     );
                     let node = Application::new(Counter::new().stop_on_shutdown())
                         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
@@ -1065,19 +1069,36 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
             Ok(())
         };
         let export = Export::new(
-            "bombay/decoder-unwind",
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes: &[u8]| -> Result<(), Never> {
-                decoded_allocation.set(Some(bytes.as_ptr()));
-                let original = cause.take().expect("one original decoder panic allocation");
-                panic_any(original);
+            CallbackExportInputs {
+                key: "bombay/decoder-unwind".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| -> Result<(), Never> {
+                    decoded_allocation.set(Some(bytes.as_ptr()));
+                    let original = cause.take().expect("one original decoder panic allocation");
+                    panic_any(original);
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    verifications.set(verifications.get() + 1);
+                    let original = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    recorded::verify::<()>(&original, &requests.borrow(), binding).await
+                },
+                protect: async |_: &[u8], _: &recorded::Receipt<()>| {
+                    protections.set(protections.get() + 1);
+                    Err::<Box<[u8]>, ()>(())
+                },
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
             submission(
                 |()| {
@@ -1092,21 +1113,6 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
                     Ok::<_, Never>(Box::<[u8]>::default())
                 },
             ),
-            async |bytes: &[u8], proof: &[u8]| {
-                verifications.set(verifications.get() + 1);
-                let original = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                recorded::verify::<()>(&original, &requests.borrow(), binding).await
-            },
-            async |_: &[u8], _: &recorded::Receipt<()>| {
-                protections.set(protections.get() + 1);
-                Err::<Box<[u8]>, ()>(())
-            },
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let node = Application::new(MailLedger {
             entries: Vec::new(),
@@ -1479,20 +1485,39 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                         Ok::<_, VerificationError>(PermissionLoan { claims, release })
                     };
                 let export = Export::new(
-                    "bombay/second-full-unwind",
-                    ExportLimits {
-                        refusals: RefusalRetention::Retain,
-                        queued_queries: maximum,
-                        retained_queries: maximum,
-                        retained_requests: maximum,
-                        diagnostics: maximum,
-                    },
-                    limits(),
-                    |bytes: &[u8]| {
-                        decoded_allocation.set(Some(bytes.as_ptr()));
-                        let ReadRequest { operation: (), .. } =
-                            serde_json::from_slice::<ReadRequest<()>>(bytes)?;
-                        Ok::<_, serde_json::Error>(())
+                    CallbackExportInputs {
+                        key: "bombay/second-full-unwind".to_owned(),
+                        limits: ExportLimits {
+                            refusals: RefusalRetention::Retain,
+                            queued_queries: maximum,
+                            retained_queries: maximum,
+                            retained_requests: maximum,
+                            diagnostics: maximum,
+                        },
+                        json_limits: limits(),
+                        decode: |bytes: &[u8]| {
+                            decoded_allocation.set(Some(bytes.as_ptr()));
+                            let ReadRequest { operation: (), .. } =
+                                serde_json::from_slice::<ReadRequest<()>>(bytes)?;
+                            Ok::<_, serde_json::Error>(())
+                        },
+                        verify: async |bytes: &[u8], proof: &[u8]| {
+                            verified_allocations.set(Some((bytes.as_ptr(), proof.as_ptr())));
+                            let original = ProtectedMessage {
+                                protected: bytes.into(),
+                                proof: proof.into(),
+                            };
+                            recorded::verify::<()>(&original, &requests.borrow(), binding).await
+                        },
+                        protect: async |_: &[u8], _: &recorded::Receipt<()>| {
+                            protections.set(protections.get() + 1);
+                            Err::<Box<[u8]>, ()>(())
+                        },
+                        same_request: |left, right| {
+                            recorded::identity(left) == recorded::identity(right)
+                        },
+                        current_request: &current_request,
+                        current_reply: &current,
                     },
                     reply(
                         |()| {
@@ -1506,21 +1531,6 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                             Ok::<_, Never>(Box::<[u8]>::default())
                         },
                     ),
-                    async |bytes: &[u8], proof: &[u8]| {
-                        verified_allocations.set(Some((bytes.as_ptr(), proof.as_ptr())));
-                        let original = ProtectedMessage {
-                            protected: bytes.into(),
-                            proof: proof.into(),
-                        };
-                        recorded::verify::<()>(&original, &requests.borrow(), binding).await
-                    },
-                    async |_: &[u8], _: &recorded::Receipt<()>| {
-                        protections.set(protections.get() + 1);
-                        Err::<Box<[u8]>, ()>(())
-                    },
-                    |left, right| recorded::identity(left) == recorded::identity(right),
-                    &current_request,
-                    &current,
                 );
                 let node = Application::new(Counter::new().stop_on_shutdown())
                     .mailbox_capacity(MailboxCapacity::new(2).unwrap())
@@ -1930,20 +1940,45 @@ async fn discharged_refusal_panic_preserves_joined_node_finalization() {
             Ok(())
         };
         let export = Export::new(
-            "bombay/refusal-disposal-unwind",
-            ExportLimits {
-                refusals: RefusalRetention::Discharge,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: NonZeroUsize::new(1).unwrap(),
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes: &[u8]| {
-                decodings.set(decodings.get() + 1);
-                let ReadRequest { operation: (), .. } =
-                    serde_json::from_slice::<ReadRequest<()>>(bytes)?;
-                Ok::<_, serde_json::Error>(())
+            CallbackExportInputs {
+                key: "bombay/refusal-disposal-unwind".to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Discharge,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: NonZeroUsize::new(1).unwrap(),
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    decodings.set(decodings.get() + 1);
+                    let ReadRequest { operation: (), .. } =
+                        serde_json::from_slice::<ReadRequest<()>>(bytes)?;
+                    Ok::<_, serde_json::Error>(())
+                },
+                verify: |bytes: &[u8], proof: &[u8]| {
+                    verifications.set(verifications.get() + 1);
+                    let request = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    let verified = recorded::verify::<()>(&request, &records.borrow(), binding)
+                        .into_inner()
+                        .map_err(|source| RefusalDisposal {
+                            source,
+                            cause: &cause,
+                            disposals: &disposals,
+                            invalid: &invalid,
+                        });
+                    ready(verified)
+                },
+                protect: async |_: &[u8], _: &recorded::Receipt<()>| {
+                    protections.set(protections.get() + 1);
+                    Err::<Box<[u8]>, ()>(())
+                },
+                same_request: |left, right| recorded::identity(left) == recorded::identity(right),
+                current_request: &current,
+                current_reply: &current,
             },
             submission(
                 |()| {
@@ -1958,29 +1993,6 @@ async fn discharged_refusal_panic_preserves_joined_node_finalization() {
                     Err::<Box<[u8]>, ()>(())
                 },
             ),
-            |bytes: &[u8], proof: &[u8]| {
-                verifications.set(verifications.get() + 1);
-                let request = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                let verified = recorded::verify::<()>(&request, &records.borrow(), binding)
-                    .into_inner()
-                    .map_err(|source| RefusalDisposal {
-                        source,
-                        cause: &cause,
-                        disposals: &disposals,
-                        invalid: &invalid,
-                    });
-                ready(verified)
-            },
-            async |_: &[u8], _: &recorded::Receipt<()>| {
-                protections.set(protections.get() + 1);
-                Err::<Box<[u8]>, ()>(())
-            },
-            |left, right| recorded::identity(left) == recorded::identity(right),
-            &current,
-            &current,
         );
         let node = Application::new(MailLedger {
             entries: Vec::new(),

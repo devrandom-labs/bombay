@@ -18,6 +18,7 @@ pub use declaration::{
     OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
 };
 pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
+pub use inputs::CallbackExportInputs;
 pub use request::{ExportPanics, ExportRefusals, ExportRequest, ReceivedPair, RequestParts};
 use std::cell::{Cell, RefCell};
 use std::collections::TryReserveError;
@@ -64,6 +65,42 @@ pub enum ExportError {
     IngressClosed,
 }
 
+/// Refusal to establish an export reply client, with its original target.
+pub struct ExportClientError<Target: Protocol<Addr = MailAddr>> {
+    pub target: EstablishedRecipient<Target>,
+    pub cause: ExportError,
+}
+
+impl<Target> fmt::Display for ExportClientError<Target>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.cause, formatter)
+    }
+}
+
+impl<Target> fmt::Debug for ExportClientError<Target>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExportClientError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Target> Error for ExportClientError<Target>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     /// Read an actor's address after checking its association with this Application.
     ///
@@ -103,7 +140,7 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         target: EstablishedRecipient<TargetProtocol>,
     ) -> Result<
         ApplicationClient<EstablishedRecipient<TargetProtocol>, Replies>,
-        (EstablishedRecipient<TargetProtocol>, ExportError),
+        ExportClientError<TargetProtocol>,
     >
     where
         TargetProtocol: Protocol<Addr = MailAddr>,
@@ -112,10 +149,13 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         Replies::Msg: Send,
     {
         if let Err(cause) = self.actor_address(&target) {
-            return Err((target, cause));
+            return Err(ExportClientError { target, cause });
         }
         self.client_to(target)
-            .map_err(|(target, cause)| (target, ExportError::Endpoint { cause }))
+            .map_err(|(target, cause)| ExportClientError {
+                target,
+                cause: ExportError::Endpoint { cause },
+            })
     }
 }
 
@@ -186,7 +226,7 @@ pub enum RefusalRetention {
     Discharge,
 }
 
-/// Explicit query/request maxima and ordinary refusal disposition; no defaults.
+/// Explicit query/request maxima and ordinary refusal disposition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportLimits {
     pub queued_queries: NonZeroUsize,
@@ -195,6 +235,32 @@ pub struct ExportLimits {
     pub diagnostics: NonZeroUsize,
     pub refusals: RefusalRetention,
 }
+impl ExportLimits {
+    /// A small workload with three queued queries, three retained queries,
+    /// three retained requests (including keyed requests), and three diagnostic
+    /// slots. Ordinary refusal originals are discharged after their leases end.
+    #[must_use]
+    pub const fn standard() -> Self {
+        Self {
+            queued_queries: const { NonZeroUsize::new(3).expect("standard queued queries is positive") },
+            retained_queries: const {
+                NonZeroUsize::new(3).expect("standard retained queries is positive")
+            },
+            retained_requests: const {
+                NonZeroUsize::new(3).expect("standard retained requests is positive")
+            },
+            diagnostics: const { NonZeroUsize::new(3).expect("standard diagnostics is positive") },
+            refusals: RefusalRetention::Discharge,
+        }
+    }
+}
+
+impl Default for ExportLimits {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
 /// One runtime-issued request reference for its target protocol and issuing export.
 /// Fields and construction stay private; a key carries no reply or lifecycle authority.
 /// Keys are observations, not inputs for admission or lookup. Callers cannot
@@ -241,18 +307,22 @@ pub struct ExportLimits {
 ///     json: bombay::remote::json::Limits,
 /// ) {
 /// #   let mut export = bombay::remote::Export::new(
-/// #       "shop/counter", limits, json,
-/// #       |_: &[u8]| Ok::<_, ()>(1_u8),
+/// #       bombay::remote::CallbackExportInputs {
+/// #           key: "shop/counter".to_owned(),
+/// #           limits,
+/// #           json_limits: json,
+/// #           decode: |_: &[u8]| Ok::<_, ()>(1_u8),
+/// #           verify: async |_: &[u8], _: &[u8]| Ok::<_, ()>(()),
+/// #           protect: async |_: &[u8], _: &()| Ok::<_, ()>(Box::<[u8]>::from([2_u8])),
+/// #           same_request: |left: &(), right: &()| left == right,
+/// #           current_request: |_: &(), _: &str, _: bombay::MailAddr| Ok::<_, ()>(()),
+/// #           current_reply: |_: &(), _: &str, _: bombay::MailAddr| Ok::<_, ()>(()),
+/// #       },
 /// #       bombay::remote::submission::<_, CounterProtocol, _, _>(
 /// #           |message: u8| Ok::<_, u8>(move || message),
 /// #           |_: &(), _: &bombay::remote::Attempt<Result<(), bombay::TrySendError<u8>>>|
 /// #               Ok::<_, ()>(Box::<[u8]>::from([1_u8])),
 /// #       ),
-/// #       async |_: &[u8], _: &[u8]| Ok::<_, ()>(()),
-/// #       async |_: &[u8], _: &()| Ok::<_, ()>(Box::<[u8]>::from([2_u8])),
-/// #       |left: &(), right: &()| left == right,
-/// #       |_: &(), _: &str, _: bombay::MailAddr| Ok::<_, ()>(()),
-/// #       |_: &(), _: &str, _: bombay::MailAddr| Ok::<_, ()>(()),
 /// #   );
 ///     export.attempt(key);
 /// }

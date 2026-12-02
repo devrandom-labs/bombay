@@ -3,8 +3,9 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::*;
 use bombay::remote::{
-    Client, ClientLimits, Export, ExportLimits, NodeCloseError, NodeExecutionRefusal, NodeParts,
-    NodeStartupRefusal, RefusalRetention, json, reply, stop,
+    CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export, ExportLimits,
+    NodeCloseError, NodeExecutionRefusal, NodeOpenError, NodeParts, NodeStartupRefusal,
+    RefusalRetention, json, reply, stop,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirementReport, ApplicationParts, ApplicationScope,
@@ -320,7 +321,7 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
     let node = Application::new(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
-        .map_err(|(_application, _network, cause)| Refusal::Startup { cause })?;
+        .map_err(|NodeOpenError { cause, .. }| Refusal::Startup { cause })?;
     let runtime = node.runtime_id();
     let current = |receipt: &Receipt, runtime: &str, target: MailAddr| {
         let identity = identity.borrow();
@@ -339,16 +340,47 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
     };
     let maximum = NonZeroUsize::new(3).expect("constant capacity is positive");
     let export = Export::new(
-        protocol::KEY,
-        ExportLimits {
-            refusals: RefusalRetention::Discharge,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: protocol::KEY.to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Discharge,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                identity
+                    .borrow()
+                    .as_ref()
+                    .ok_or(Refusal::NotConfigured)?
+                    .verify(Purpose::Request, bytes, proof)
+                    .map_err(|cause| Refusal::Deployment { cause })
+            },
+            protect: async |bytes: &[u8], receipt: &Receipt| {
+                let parsed: protocol::Response =
+                    serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
+                if parsed.bombay != *receipt.metadata()
+                    || parsed.operation != receipt.operation()
+                    || parsed.kind != Purpose::Reply
+                {
+                    return Err(Refusal::Scope);
+                }
+                identity
+                    .borrow()
+                    .as_ref()
+                    .ok_or(Refusal::NotConfigured)?
+                    .protect(Purpose::Reply, bytes)
+                    .map_err(|cause| Refusal::Deployment { cause })
+            },
+            same_request: |left: &Receipt, right: &Receipt| {
+                left.operation() == right.operation() && left.metadata() == right.metadata()
+            },
+            current_request: &current,
+            current_reply: &current,
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
         (
             reply(protocol::increment, protocol::processed),
             (
@@ -356,35 +388,6 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
                 stop(protocol::stop, protocol::stopped),
             ),
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            identity
-                .borrow()
-                .as_ref()
-                .ok_or(Refusal::NotConfigured)?
-                .verify(Purpose::Request, bytes, proof)
-                .map_err(|cause| Refusal::Deployment { cause })
-        },
-        async |bytes: &[u8], receipt: &Receipt| {
-            let parsed: protocol::Response =
-                serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
-            if parsed.bombay != *receipt.metadata()
-                || parsed.operation != receipt.operation()
-                || parsed.kind != Purpose::Reply
-            {
-                return Err(Refusal::Scope);
-            }
-            identity
-                .borrow()
-                .as_ref()
-                .ok_or(Refusal::NotConfigured)?
-                .protect(Purpose::Reply, bytes)
-                .map_err(|cause| Refusal::Deployment { cause })
-        },
-        |left: &Receipt, right: &Receipt| {
-            left.operation() == right.operation() && left.metadata() == right.metadata()
-        },
-        &current,
-        &current,
     );
     let mut node = node.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -469,91 +472,95 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
         .with_root(caller)
         .open_node(network)
         .await
-        .map_err(|(_application, _network, cause)| Refusal::Startup { cause })?;
+        .map_err(|NodeOpenError { cause, .. }| Refusal::Startup { cause })?;
     let runtime = node.runtime_id();
     let client = Client::new(
         requests,
-        protocol::KEY,
-        ClientLimits {
-            concurrent_requests: NonZeroUsize::new(1).expect("constant capacity is positive"),
-            retained_requests: NonZeroUsize::new(4).expect("constant capacity is positive"),
-            retained_responses: NonZeroUsize::new(1).expect("constant capacity is positive"),
-        },
-        limits(),
-        wait,
-        |original: &User<MailAddr, Operation>, _: &str, _: MailAddr| {
-            let identity = identity.borrow();
-            let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-            let metadata = identity
-                .metadata(original.message)
-                .map_err(|cause| Refusal::Deployment { cause })?;
-            protocol::request(metadata, original.message)
-                .map(Some)
-                .map_err(|cause| Refusal::Protocol { cause })
-        },
-        async |bytes: &[u8], _: &User<MailAddr, Operation>| {
-            identity
-                .borrow()
-                .as_ref()
-                .ok_or(Refusal::NotConfigured)?
-                .protect(Purpose::Request, bytes)
-                .map_err(|cause| Refusal::Deployment { cause })
-        },
-        async |bytes: &[u8], proof: &[u8]| {
-            identity
-                .borrow()
-                .as_ref()
-                .ok_or(Refusal::NotConfigured)?
-                .verify(Purpose::Reply, bytes, proof)
-                .map_err(|cause| Refusal::Deployment { cause })
-        },
-        |receipt: &Receipt, bytes: &[u8], original: &User<MailAddr, Operation>| {
-            let parsed: protocol::Response =
-                serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
-            if parsed.bombay != *receipt.metadata()
-                || parsed.kind != Purpose::Reply
-                || parsed.operation != receipt.operation()
-                || original.message != parsed.operation
-            {
-                return Err(Refusal::Scope);
-            }
-            Ok(protocol::Reply {
-                operation: parsed.operation,
-                sequence: parsed.bombay.request_sequence,
-                value: parsed.value,
-            })
-        },
-        |original: &User<MailAddr, Operation>, runtime: &str, target: MailAddr| {
-            let identity = identity.borrow();
-            let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-            if original.from == target
-                && identity.caller().runtime == runtime
-                && identity.caller().actor == target.0
-            {
-                Ok(())
-            } else {
-                Err(Refusal::Scope)
-            }
-        },
-        |receipt: &Receipt,
-         original: &User<MailAddr, Operation>,
-         runtime: &str,
-         target: MailAddr| {
-            let identity = identity.borrow();
-            let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-            let metadata = identity
-                .metadata(receipt.operation())
-                .map_err(|cause| Refusal::Deployment { cause })?;
-            if original.from == target
-                && identity.caller().runtime == runtime
-                && identity.caller().actor == target.0
-                && receipt.metadata() == metadata
-                && original.message == receipt.operation()
-            {
-                Ok(())
-            } else {
-                Err(Refusal::Scope)
-            }
+        CallbackClientInputs {
+            key: protocol::KEY.to_owned(),
+            limits: ClientLimits {
+                concurrent_requests: NonZeroUsize::new(1).expect("constant capacity is positive"),
+                retained_requests: NonZeroUsize::new(4).expect("constant capacity is positive"),
+                retained_responses: NonZeroUsize::new(1).expect("constant capacity is positive"),
+            },
+            json_limits: limits(),
+            timeout: wait,
+            encode: |original: &User<MailAddr, Operation>, _: &str, _: MailAddr| {
+                let identity = identity.borrow();
+                let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
+                let metadata = identity
+                    .metadata(original.message)
+                    .map_err(|cause| Refusal::Deployment { cause })?;
+                protocol::request(metadata, original.message)
+                    .map(Some)
+                    .map_err(|cause| Refusal::Protocol { cause })
+            },
+            protect: async |bytes: &[u8], _: &User<MailAddr, Operation>| {
+                identity
+                    .borrow()
+                    .as_ref()
+                    .ok_or(Refusal::NotConfigured)?
+                    .protect(Purpose::Request, bytes)
+                    .map_err(|cause| Refusal::Deployment { cause })
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                identity
+                    .borrow()
+                    .as_ref()
+                    .ok_or(Refusal::NotConfigured)?
+                    .verify(Purpose::Reply, bytes, proof)
+                    .map_err(|cause| Refusal::Deployment { cause })
+            },
+            decode: |receipt: &Receipt, bytes: &[u8], original: &User<MailAddr, Operation>| {
+                let parsed: protocol::Response =
+                    serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
+                if parsed.bombay != *receipt.metadata()
+                    || parsed.kind != Purpose::Reply
+                    || parsed.operation != receipt.operation()
+                    || original.message != parsed.operation
+                {
+                    return Err(Refusal::Scope);
+                }
+                Ok(protocol::Reply {
+                    operation: parsed.operation,
+                    sequence: parsed.bombay.request_sequence,
+                    value: parsed.value,
+                })
+            },
+            current_request: |original: &User<MailAddr, Operation>,
+                              runtime: &str,
+                              target: MailAddr| {
+                let identity = identity.borrow();
+                let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
+                if original.from == target
+                    && identity.caller().runtime == runtime
+                    && identity.caller().actor == target.0
+                {
+                    Ok(())
+                } else {
+                    Err(Refusal::Scope)
+                }
+            },
+            current_reply: |receipt: &Receipt,
+                            original: &User<MailAddr, Operation>,
+                            runtime: &str,
+                            target: MailAddr| {
+                let identity = identity.borrow();
+                let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
+                let metadata = identity
+                    .metadata(receipt.operation())
+                    .map_err(|cause| Refusal::Deployment { cause })?;
+                if original.from == target
+                    && identity.caller().runtime == runtime
+                    && identity.caller().actor == target.0
+                    && receipt.metadata() == metadata
+                    && original.message == receipt.operation()
+                {
+                    Ok(())
+                } else {
+                    Err(Refusal::Scope)
+                }
+            },
         },
     );
     let mut node = node.exports(client, async |application| {

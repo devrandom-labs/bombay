@@ -8,8 +8,9 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
-    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export,
+    ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, ProducerPanics,
+    RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
@@ -154,7 +155,7 @@ async fn read(fault: ProviderFault) {
             &protocol::EndpointRole::Receiver,
         ))
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "the actual receiving Counter Node opens: {cause}; source: {:?}",
                 cause.source()
@@ -163,16 +164,68 @@ async fn read(fault: ProviderFault) {
     let address = protocol::listener_address(receiver.listen_addresses().await);
     let receiver_id = receiver.runtime_id();
     let export = Export::new(
-        "bombay/outbound/read",
-        ExportLimits {
-            refusals: RefusalRetention::Retain,
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
+        CallbackExportInputs {
+            key: "bombay/outbound/read".to_owned(),
+            limits: ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            json_limits: limits(),
+            decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest>(bytes),
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                receiver_verifications.set(receiver_verifications.get() + 1);
+                recorded::verify(
+                    &ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    },
+                    records,
+                )
+                .await
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt| {
+                receiver_protections.set(receiver_protections.get() + 1);
+                let parsed: ReadReply =
+                    serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                if parsed.bombay != recorded::projection(receipt).0.bombay
+                    || parsed.kind != Purpose::ReadReply
+                    || parsed.operation != CounterOperation::Read
+                {
+                    return Err(VerificationError::Invalid);
+                }
+                recorded::protect(bytes, receipt, records).await
+            },
+            same_request: |left, right| {
+                recorded::projection(left).1 == recorded::projection(right).1
+            },
+            current_request: |receipt: &recorded::Receipt, runtime: &str, target: MailAddr| {
+                let actual = recorded::projection(receipt).0;
+                if claims.borrow().as_ref() == Some(&actual.bombay)
+                    && actual.kind == Purpose::Request
+                    && actual.operation == CounterOperation::Read
+                    && actual.bombay.runtime_generation.as_ref() == runtime
+                    && actual.bombay.actor_generation == target.0
+                {
+                    Ok(())
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
+            current_reply: |receipt: &recorded::Receipt, runtime: &str, target: MailAddr| {
+                let actual = recorded::projection(receipt).0;
+                if claims.borrow().as_ref() == Some(&actual.bombay)
+                    && actual.bombay.runtime_generation.as_ref() == runtime
+                    && actual.bombay.actor_generation == target.0
+                {
+                    Ok(())
+                } else {
+                    Err(VerificationError::Invalid)
+                }
+            },
         },
-        limits(),
-        |bytes: &[u8]| serde_json::from_slice::<ReadRequest>(bytes),
         reply(
             |request: ReadRequest| match request.operation {
                 CounterOperation::Read => Ok::<_, ReadRequest>(move |reply_to| {
@@ -191,54 +244,6 @@ async fn read(fault: ProviderFault) {
                 .map(Vec::into_boxed_slice)
             },
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            receiver_verifications.set(receiver_verifications.get() + 1);
-            recorded::verify(
-                &ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                },
-                records,
-            )
-            .await
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt| {
-            receiver_protections.set(receiver_protections.get() + 1);
-            let parsed: ReadReply =
-                serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-            if parsed.bombay != recorded::projection(receipt).0.bombay
-                || parsed.kind != Purpose::ReadReply
-                || parsed.operation != CounterOperation::Read
-            {
-                return Err(VerificationError::Invalid);
-            }
-            recorded::protect(bytes, receipt, records).await
-        },
-        |left, right| recorded::projection(left).1 == recorded::projection(right).1,
-        |receipt: &recorded::Receipt, runtime: &str, target: MailAddr| {
-            let actual = recorded::projection(receipt).0;
-            if claims.borrow().as_ref() == Some(&actual.bombay)
-                && actual.kind == Purpose::Request
-                && actual.operation == CounterOperation::Read
-                && actual.bombay.runtime_generation.as_ref() == runtime
-                && actual.bombay.actor_generation == target.0
-            {
-                Ok(())
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
-        |receipt: &recorded::Receipt, runtime: &str, target: MailAddr| {
-            let actual = recorded::projection(receipt).0;
-            if claims.borrow().as_ref() == Some(&actual.bombay)
-                && actual.bombay.runtime_generation.as_ref() == runtime
-                && actual.bombay.actor_generation == target.0
-            {
-                Ok(())
-            } else {
-                Err(VerificationError::Invalid)
-            }
-        },
     );
     let mut receiver = receiver.exports(export, async |application| {
         let target = application.root().established_recipient();
@@ -298,153 +303,155 @@ async fn read(fault: ProviderFault) {
             *claims.borrow_mut() = Some(declared);
             let client = Client::new(
                 requests,
-                "bombay/outbound/read",
-                ClientLimits {
-                    concurrent_requests: maximum,
-                    retained_requests: maximum,
-                    retained_responses: maximum,
-                },
-                limits(),
-                Duration::from_secs(20),
-                move |original: &User<MailAddr, CounterServiceInput>,
-                      runtime: &str,
-                      target: MailAddr| {
-                    if original.from != target
-                        || caller_identity.borrow().as_deref() != Some(runtime)
-                    {
-                        return Err(VerificationError::Invalid);
-                    }
-                    match original.message {
-                        CounterServiceInput::Verify(sequence)
-                            if sequence == logical.identity.sequence =>
+                CallbackClientInputs {
+                    key: "bombay/outbound/read".to_owned(),
+                    limits: ClientLimits {
+                        concurrent_requests: maximum,
+                        retained_requests: maximum,
+                        retained_responses: maximum,
+                    },
+                    json_limits: limits(),
+                    timeout: Duration::from_secs(20),
+                    encode: move |original: &User<MailAddr, CounterServiceInput>,
+                          runtime: &str,
+                          target: MailAddr| {
+                        if original.from != target
+                            || caller_identity.borrow().as_deref() != Some(runtime)
                         {
-                            let bytes = serde_json::to_vec(&ReadRequestRef {
-                                bombay: claims
-                                    .borrow()
-                                    .as_ref()
-                                    .expect("the actual configured claims"),
-                                kind: Purpose::Request,
-                                operation: CounterOperation::Read,
-                            })
-                            .map_err(VerificationError::Declaration)?
-                            .into_boxed_slice();
-                            encoded
-                                .borrow_mut()
-                                .push((original.from, sequence, bytes.to_vec()));
-                            Ok(Some(bytes))
+                            return Err(VerificationError::Invalid);
                         }
-                        CounterServiceInput::ProtectedConsumed {
-                            correlation,
-                            purpose,
-                        } if correlation == logical.identity.sequence
-                            && purpose == requester::CounterProofPurpose::ReadReply =>
+                        match original.message {
+                            CounterServiceInput::Verify(sequence)
+                                if sequence == logical.identity.sequence =>
+                            {
+                                let bytes = serde_json::to_vec(&ReadRequestRef {
+                                    bombay: claims
+                                        .borrow()
+                                        .as_ref()
+                                        .expect("the actual configured claims"),
+                                    kind: Purpose::Request,
+                                    operation: CounterOperation::Read,
+                                })
+                                .map_err(VerificationError::Declaration)?
+                                .into_boxed_slice();
+                                encoded
+                                    .borrow_mut()
+                                    .push((original.from, sequence, bytes.to_vec()));
+                                Ok(Some(bytes))
+                            }
+                            CounterServiceInput::ProtectedConsumed {
+                                correlation,
+                                purpose,
+                            } if correlation == logical.identity.sequence
+                                && purpose == requester::CounterProofPurpose::ReadReply =>
+                            {
+                                acknowledged
+                                    .borrow_mut()
+                                    .push((original.from, correlation, purpose));
+                                Ok(None)
+                            }
+                            _ => Err(VerificationError::Invalid),
+                        }
+                    },
+                    protect: move |bytes: &[u8], original: &User<MailAddr, CounterServiceInput>| {
+                        let producer = match original.message {
+                            CounterServiceInput::Verify(sequence)
+                                if sequence == logical.identity.sequence =>
+                            {
+                                recorded::protect_request(
+                                    bytes,
+                                    claims
+                                        .borrow()
+                                        .as_ref()
+                                        .expect("the actual configured claims"),
+                                    logical,
+                                    records,
+                                )
+                            }
+                            _ => ready(Err(VerificationError::Invalid)),
+                        };
+                        let cause = match fault {
+                            ProviderFault::ProtectionDisposal => protection_cause.borrow_mut().take(),
+                            ProviderFault::Healthy | ProviderFault::VerificationDisposal => None,
+                        };
+                        ProviderDisposal {
+                            producer: Box::pin(producer),
+                            cause,
+                            polls: protection_polls,
+                            disposals: protection_disposals,
+                        }
+                    },
+                    verify: move |bytes: &[u8], proof: &[u8]| {
+                        let producer = recorded::verify(
+                            &ProtectedMessage {
+                                protected: bytes.into(),
+                                proof: proof.into(),
+                            },
+                            records,
+                        );
+                        let cause = match fault {
+                            ProviderFault::VerificationDisposal => {
+                                verification_cause.borrow_mut().take()
+                            }
+                            ProviderFault::Healthy | ProviderFault::ProtectionDisposal => None,
+                        };
+                        ProviderDisposal {
+                            producer: Box::pin(producer),
+                            cause,
+                            polls: verification_polls,
+                            disposals: verification_disposals,
+                        }
+                    },
+                    decode: move |receipt: &recorded::Receipt,
+                          bytes: &[u8],
+                          original: &User<MailAddr, CounterServiceInput>| {
+                        let parsed: ReadReply =
+                            serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
+                        let (protected, scope) = recorded::projection(receipt);
+                        if protected.bombay != parsed.bombay
+                            || claims.borrow().as_ref() != Some(&parsed.bombay)
+                            || protected.kind != Purpose::ReadReply
+                            || parsed.kind != Purpose::ReadReply
+                            || protected.operation != CounterOperation::Read
+                            || parsed.operation != CounterOperation::Read
+                            || scope != logical
+                            || !matches!(original.message, CounterServiceInput::Verify(sequence) if sequence == logical.identity.sequence)
                         {
-                            acknowledged
-                                .borrow_mut()
-                                .push((original.from, correlation, purpose));
-                            Ok(None)
+                            return Err(VerificationError::Invalid);
                         }
-                        _ => Err(VerificationError::Invalid),
-                    }
-                },
-                move |bytes: &[u8], original: &User<MailAddr, CounterServiceInput>| {
-                    let producer = match original.message {
-                        CounterServiceInput::Verify(sequence)
-                            if sequence == logical.identity.sequence =>
+                        checked.borrow_mut().push((scope, parsed.value));
+                        Ok(ReaderReply {
+                            scope,
+                            meaning: CounterProtectedMeaning::ReadReply(parsed.value),
+                        })
+                    },
+                    current_request: move |original: &User<MailAddr, CounterServiceInput>,
+                          runtime: &str,
+                          target: MailAddr| {
+                        if original.from == target
+                            && caller_identity.borrow().as_deref() == Some(runtime)
                         {
-                            recorded::protect_request(
-                                bytes,
-                                claims
-                                    .borrow()
-                                    .as_ref()
-                                    .expect("the actual configured claims"),
-                                logical,
-                                records,
-                            )
+                            Ok(())
+                        } else {
+                            Err(VerificationError::Invalid)
                         }
-                        _ => ready(Err(VerificationError::Invalid)),
-                    };
-                    let cause = match fault {
-                        ProviderFault::ProtectionDisposal => protection_cause.borrow_mut().take(),
-                        ProviderFault::Healthy | ProviderFault::VerificationDisposal => None,
-                    };
-                    ProviderDisposal {
-                        producer: Box::pin(producer),
-                        cause,
-                        polls: protection_polls,
-                        disposals: protection_disposals,
-                    }
-                },
-                move |bytes: &[u8], proof: &[u8]| {
-                    let producer = recorded::verify(
-                        &ProtectedMessage {
-                            protected: bytes.into(),
-                            proof: proof.into(),
-                        },
-                        records,
-                    );
-                    let cause = match fault {
-                        ProviderFault::VerificationDisposal => {
-                            verification_cause.borrow_mut().take()
+                    },
+                    current_reply: move |receipt: &recorded::Receipt,
+                          original: &User<MailAddr, CounterServiceInput>,
+                          runtime: &str,
+                          target: MailAddr| {
+                        let (protected, scope) = recorded::projection(receipt);
+                        if original.from == target
+                            && caller_identity.borrow().as_deref() == Some(runtime)
+                            && scope == logical
+                            && claims.borrow().as_ref() == Some(&protected.bombay)
+                            && protected.kind == Purpose::ReadReply
+                        {
+                            Ok(())
+                        } else {
+                            Err(VerificationError::Invalid)
                         }
-                        ProviderFault::Healthy | ProviderFault::ProtectionDisposal => None,
-                    };
-                    ProviderDisposal {
-                        producer: Box::pin(producer),
-                        cause,
-                        polls: verification_polls,
-                        disposals: verification_disposals,
-                    }
-                },
-                move |receipt: &recorded::Receipt,
-                      bytes: &[u8],
-                      original: &User<MailAddr, CounterServiceInput>| {
-                    let parsed: ReadReply =
-                        serde_json::from_slice(bytes).map_err(VerificationError::Declaration)?;
-                    let (protected, scope) = recorded::projection(receipt);
-                    if protected.bombay != parsed.bombay
-                        || claims.borrow().as_ref() != Some(&parsed.bombay)
-                        || protected.kind != Purpose::ReadReply
-                        || parsed.kind != Purpose::ReadReply
-                        || protected.operation != CounterOperation::Read
-                        || parsed.operation != CounterOperation::Read
-                        || scope != logical
-                        || !matches!(original.message, CounterServiceInput::Verify(sequence) if sequence == logical.identity.sequence)
-                    {
-                        return Err(VerificationError::Invalid);
-                    }
-                    checked.borrow_mut().push((scope, parsed.value));
-                    Ok(ReaderReply {
-                        scope,
-                        meaning: CounterProtectedMeaning::ReadReply(parsed.value),
-                    })
-                },
-                move |original: &User<MailAddr, CounterServiceInput>,
-                      runtime: &str,
-                      target: MailAddr| {
-                    if original.from == target
-                        && caller_identity.borrow().as_deref() == Some(runtime)
-                    {
-                        Ok(())
-                    } else {
-                        Err(VerificationError::Invalid)
-                    }
-                },
-                move |receipt: &recorded::Receipt,
-                      original: &User<MailAddr, CounterServiceInput>,
-                      runtime: &str,
-                      target: MailAddr| {
-                    let (protected, scope) = recorded::projection(receipt);
-                    if original.from == target
-                        && caller_identity.borrow().as_deref() == Some(runtime)
-                        && scope == logical
-                        && claims.borrow().as_ref() == Some(&protected.bombay)
-                        && protected.kind == Purpose::ReadReply
-                    {
-                        Ok(())
-                    } else {
-                        Err(VerificationError::Invalid)
-                    }
+                    },
                 },
             );
             let mut caller = caller.exports(client, async |application| {

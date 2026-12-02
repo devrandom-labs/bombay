@@ -507,8 +507,9 @@ cold application.
 All entry points select descendant custody from the application's topology.
 Use `execute_with(work)` and `execute()` without retirement type arguments.
 The same selection applies to `execute_axum(address, router)` and
-`run_axum(address, router)`. Declaring Entity families keeps the same
-`execute_with(work)` and `run_with(work)` names and retains their family results. The [entry-point regressions](../crates/bombay/tests/application_outcome.rs)
+`run_axum(address, router)`. Declaring Entity families keeps the same entry
+points for ordinary work and HTTP. Both retain the selected family shutdown
+results. The [entry-point regressions](../crates/bombay/tests/application_outcome.rs)
 exercise local non-Send work, cold cancellation/retry, initialization refusal
 and original-router recovery on HTTP bind refusal.
 
@@ -529,13 +530,28 @@ There is no automatic current-thread default, scheduler enum, or blocking
 supplied-Work/HTTP twin. A synchronous supplied-Work caller may explicitly own
 its Tokio host and call `block_on` on the same async method.
 
-With `axum`, `execute_axum` and async `run_axum` use that same ownership path.
-Bind occurs before staging and returns the actual cold application, original
-router, address, and native bind error on failure. The router is invoked once
-only after activation. Acquired HTTP Work owns the original Router/Listener pair. Work output is the
-exact bare `Result<(), io::Error>` from serving; raw root and cleanup facts coexist with it. Graceful serving
-completion is not proof that the root result is successful. Axum owns HTTP
-extraction/responses; Bombay adds no projected aggregate `AxumRunError`.
+With `axum`, `execute_axum` checks the Tokio host when called. The first poll of
+`run_axum` makes the same check. `HttpOpenError` returns the untouched
+`HttpInputs { application, router, address }` and the original host error.
+Unpolled paired execution returns those same cold inputs through receiving.
+Bind runs before composition. `HttpStagingRejection::Bind` keeps the cold inputs
+and socket error. `HttpStagingRejection::Compose` keeps the remaining
+declarations, including the uninstalled families, and the bound
+`HttpWork { router, listener }`.
+
+After root startup the router receives the live application handle, including
+the typed receptionists selected with `application.entities(role)`. The router
+runs once and graceful serving follows the original root termination
+observation. The exact serving result, root retirement, notifications, and
+family shutdowns are available through `HttpOutcome`.
+
+If installation or native setup unwinds, a retained receiver returns
+`WorkOutcome::Prepared` with the composed actor, scope, uninvoked router,
+original listener, and prepared hosts. Empty-family applications return the
+owned topology. Applications with families return the shared topology in an
+`Arc`. Installation unwind closes the cleanup and family receipt channels.
+Native setup unwind after nonempty installation retires those families and
+returns their reports. Empty-family setup unwind reports closed cleanup.
 
 ## Remote declarations, verification and ingress retention
 
@@ -589,6 +605,8 @@ selects each file or base64 value independently. Bombay maps these inputs to its
 private TLS configuration.
 Build topology, children and Entity families with ordinary Application first. The returned
 `remote::Node` owns that declaration and one private fresh network connection.
+A refusal returns `remote::NodeOpenError { application, network, cause }` with
+the original values.
 Await the complete application with
 `node.run_with(|application| async move { ... }).await`.
 Work receives the same inferred Application handle as local execution and can
@@ -624,6 +642,9 @@ only after checking its association with that Application; foreign actors and
 external reply endpoints return `ExportError::UnownedTarget`. Association survives
 actor retirement, and the runtime ID survives connection close. These projections
 do not grant operation permission or establish readiness.
+`application.export_client(recipient)` returns
+`remote::ExportClientError { target, cause }` on association or reply endpoint
+refusal, retaining the original recipient.
 
 Declared Entity families use that same Node path. Work selects their existing
 receptionists with `application.entities(role)`; receiving retains the actual
@@ -631,9 +652,10 @@ family shutdown results alongside the root, Work and notifications.
 
 The cold service merged through PR387 attaches declarations with
 `node.exports(exports, binding)`. The asynchronous binding returns the actual
-root/child target proofs after staging. `Export::new` selects explicit limits,
-wire decoding, operation declarations, verification/protection, request identity
-and current request/reply permission. `reply`, `submission` and `stop` each
+root/child target proofs after staging. Construct an export with
+`Export::new(CallbackExportInputs { key, limits, json_limits, decode, verify, protect, same_request, current_request, current_reply }, declarations)`.
+`key` is an owned `String`. These fields are also available by name when
+consuming the export's original inputs. `reply`, `submission` and `stop` each
 take operation selection and wire encoding; they require no terminal reporting
 callback. Existing actor behaviors and their `ActorExt` policies stay unchanged.
 
@@ -665,6 +687,9 @@ completed invalid request need not exclude a later valid one, while replay
 references stay stable. Discharge deliberately gives up later inspection of
 those refusal originals; its extracted rows have storage order, not request
 chronology. These request-count limits are not aggregate byte or CPU bounds.
+For small workloads, `ExportLimits::standard()` and `Default` select three
+queued queries, three retained queries, three retained requests, three
+diagnostic slots, and `Discharge`.
 
 The local outgoing slice attaches a `Client` through the same
 `node.exports(client, binding)` owner. The binding returns the actual actor
@@ -673,32 +698,37 @@ association. Construct the source with `ApplicationScope::external` before
 building the actor, and give its recipient to that actor's typed send lane.
 The actor returns ordinary `Actions`; Work contains no network loop.
 
-`Client::new` takes the original source, query key, required `ClientLimits`,
-separate `json::Limits`, native query timeout, and the concrete encoder,
-protector, verifier, decoder and current request/reply permission policies.
-For example, with caller-supplied nonzero maxima:
+`Client::new` takes the original source and `CallbackClientInputs`.
+Use an owned query key and supply the limits, deadline and policies as named
+fields. The same names apply when consuming the original inputs. Inline
+closures in either constructor may need explicit parameter types such as
+`|bytes: &[u8]|` so the callbacks can borrow inputs for each invocation.
 
 ```text
 let client = Client::new(
     source,
-    key,
-    ClientLimits {
-        concurrent_requests,
-        retained_requests,
-        retained_responses,
+    CallbackClientInputs {
+        key: key.to_owned(),
+        limits: ClientLimits::standard(),
+        json_limits: json::Limits::standard(),
+        timeout: query_timeout,
+        encode,
+        protect,
+        verify,
+        decode,
+        current_request,
+        current_reply,
     },
-    json_limits,
-    query_timeout,
-    encode,
-    protect,
-    verify,
-    decode,
-    current_request,
-    current_reply,
 );
 let mut node = node.exports(client, binding);
 let outcome = node.run().await?;
 ```
+
+`ClientLimits::standard()` and `Default` select one active request,
+four acquired source rows, and one charged response per query.
+`json::Limits::standard()` and `Default` admit up to 8,192 input bytes,
+64 proof bytes, 1,024 bytes per token, eight nested containers, and
+32 parser states. Applications can supply other explicit limits.
 
 The encoder's `Ok(None)` selects no Get, for example for a protocol
 acknowledgment. A real Get waits for the first successfully observed matching

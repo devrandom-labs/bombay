@@ -12,8 +12,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
-    RefusalRetention, RequestParts, reply,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals,
+    NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
@@ -115,49 +115,51 @@ async fn isolated_deployments() {
                 Ok(())
             };
         let export = Export::new(
-            COUNTER,
-            ExportLimits {
-                refusals: RefusalRetention::Retain,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-            },
-            limits(),
-            |bytes| {
-                decoded.set(decoded.get() + 1);
-                wire::decode_counter(bytes)
+            CallbackExportInputs {
+                key: COUNTER.to_owned(),
+                limits: ExportLimits {
+                    refusals: RefusalRetention::Retain,
+                    queued_queries: maximum,
+                    retained_queries: maximum,
+                    retained_requests: maximum,
+                    diagnostics: maximum,
+                },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| {
+                    decoded.set(decoded.get() + 1);
+                    wire::decode_counter(bytes)
+                },
+                verify: async |bytes: &[u8], proof: &[u8]| {
+                    observed.borrow_mut().push((bytes.as_ptr(), proof.as_ptr()));
+                    let original = ProtectedMessage {
+                        protected: bytes.into(),
+                        proof: proof.into(),
+                    };
+                    let catalog = catalog.borrow();
+                    let result = match catalog.iter().find(|(_, registered)| {
+                        registered.protected.as_ref() == bytes && registered.proof.as_ref() == proof
+                    }) {
+                        Some((trusted, registered)) => recorded::verify::<CounterInput>(
+                            &original,
+                            std::slice::from_ref(registered),
+                            *trusted,
+                        )
+                        .into_inner(),
+                        None => Err(protocol::VerificationError::Invalid),
+                    };
+                    if result.is_ok() {
+                        authenticated.set(authenticated.get() + 1);
+                    }
+                    result
+                },
+                protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
+                    wire::protect(bytes, recorded::projection(receipt), &protected, maximum)
+                },
+                same_request: same_counter,
+                current_request: &current,
+                current_reply: &current,
             },
             reply(wire::increment, wire::processed),
-            async |bytes: &[u8], proof: &[u8]| {
-                observed.borrow_mut().push((bytes.as_ptr(), proof.as_ptr()));
-                let original = ProtectedMessage {
-                    protected: bytes.into(),
-                    proof: proof.into(),
-                };
-                let catalog = catalog.borrow();
-                let result = match catalog.iter().find(|(_, registered)| {
-                    registered.protected.as_ref() == bytes && registered.proof.as_ref() == proof
-                }) {
-                    Some((trusted, registered)) => recorded::verify::<CounterInput>(
-                        &original,
-                        std::slice::from_ref(registered),
-                        *trusted,
-                    )
-                    .into_inner(),
-                    None => Err(protocol::VerificationError::Invalid),
-                };
-                if result.is_ok() {
-                    authenticated.set(authenticated.get() + 1);
-                }
-                result
-            },
-            async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
-                wire::protect(bytes, recorded::projection(receipt), &protected, maximum)
-            },
-            same_counter,
-            &current,
-            &current,
         );
         let (published, configured) = oneshot::channel();
         let mut node = node.exports(export, async |application| {
@@ -577,7 +579,7 @@ async fn overlapping_counters() {
     let assigned = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "the assigned Counter Node opens: {cause}; source: {:?}",
                 cause.source()
@@ -587,7 +589,7 @@ async fn overlapping_counters() {
     let other = Application::new(Counter::new().stop_on_shutdown())
         .open_node(configuration(&other_address, &EndpointRole::Receiver))
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!(
                 "the other Counter Node opens: {cause}; source: {:?}",
                 cause.source()
@@ -648,12 +650,46 @@ async fn overlapping_counters() {
             )
         };
     let export = Export::new(
-        ASSIGNED,
-        export_limits,
-        limits(),
-        |bytes| {
-            decoded.set(decoded.get() + 1);
-            wire::decode_counter(bytes)
+        CallbackExportInputs {
+            key: ASSIGNED.to_owned(),
+            limits: export_limits,
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                decoded.set(decoded.get() + 1);
+                wire::decode_counter(bytes)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let result = recorded::verify::<CounterInput>(
+                    &original,
+                    &requests.borrow(),
+                    wire::binding("counter"),
+                )
+                .into_inner();
+                let scope = result.as_ref().ok().map(|receipt| {
+                    serde_json::to_vec(&recorded::projection(receipt).bombay)
+                        .expect("actual receipt metadata serializes for observation")
+                });
+                originals
+                    .borrow_mut()
+                    .push((bytes.as_ptr(), proof.as_ptr(), scope));
+                let first = first.borrow_mut().take();
+                if let Some((entered, released)) = first {
+                    let announced = entered.send(());
+                    let released = released.await;
+                    transfers.borrow_mut().push((announced, released));
+                }
+                result
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
+                wire::protect(bytes, recorded::projection(receipt), &protected, maximum)
+            },
+            same_request: same_counter,
+            current_request: &current,
+            current_reply: &current,
         },
         (
             reply(
@@ -681,46 +717,53 @@ async fn overlapping_counters() {
                 wire::value,
             ),
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let result = recorded::verify::<CounterInput>(
-                &original,
-                &requests.borrow(),
-                wire::binding("counter"),
-            )
-            .into_inner();
-            let scope = result.as_ref().ok().map(|receipt| {
-                serde_json::to_vec(&recorded::projection(receipt).bombay)
-                    .expect("actual receipt metadata serializes for observation")
-            });
-            originals
-                .borrow_mut()
-                .push((bytes.as_ptr(), proof.as_ptr(), scope));
-            let first = first.borrow_mut().take();
-            if let Some((entered, released)) = first {
-                let announced = entered.send(());
-                let released = released.await;
-                transfers.borrow_mut().push((announced, released));
-            }
-            result
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
-            wire::protect(bytes, recorded::projection(receipt), &protected, maximum)
-        },
-        same_counter,
-        &current,
-        &current,
     );
     let other_export = Export::new(
-        OTHER,
-        export_limits,
-        limits(),
-        |bytes| {
-            other_decoded.set(other_decoded.get() + 1);
-            wire::decode_counter(bytes)
+        CallbackExportInputs {
+            key: OTHER.to_owned(),
+            limits: export_limits,
+            json_limits: limits(),
+            decode: |bytes: &[u8]| {
+                other_decoded.set(other_decoded.get() + 1);
+                wire::decode_counter(bytes)
+            },
+            verify: async |bytes: &[u8], proof: &[u8]| {
+                let original = ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                };
+                let result = recorded::verify::<CounterInput>(
+                    &original,
+                    &requests.borrow(),
+                    wire::binding("counter"),
+                )
+                .into_inner();
+                let scope = result.as_ref().ok().map(|receipt| {
+                    serde_json::to_vec(&recorded::projection(receipt).bombay)
+                        .expect("actual receipt metadata serializes for observation")
+                });
+                other_originals
+                    .borrow_mut()
+                    .push((bytes.as_ptr(), proof.as_ptr(), scope));
+                let first = other_first.borrow_mut().take();
+                if let Some((entered, released)) = first {
+                    let announced = entered.send(());
+                    let released = released.await;
+                    other_transfers.borrow_mut().push((announced, released));
+                }
+                result
+            },
+            protect: async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
+                wire::protect(
+                    bytes,
+                    recorded::projection(receipt),
+                    &other_protected,
+                    maximum,
+                )
+            },
+            same_request: same_counter,
+            current_request: &other_current,
+            current_reply: &current,
         },
         (
             reply(
@@ -748,43 +791,6 @@ async fn overlapping_counters() {
                 wire::value,
             ),
         ),
-        async |bytes: &[u8], proof: &[u8]| {
-            let original = ProtectedMessage {
-                protected: bytes.into(),
-                proof: proof.into(),
-            };
-            let result = recorded::verify::<CounterInput>(
-                &original,
-                &requests.borrow(),
-                wire::binding("counter"),
-            )
-            .into_inner();
-            let scope = result.as_ref().ok().map(|receipt| {
-                serde_json::to_vec(&recorded::projection(receipt).bombay)
-                    .expect("actual receipt metadata serializes for observation")
-            });
-            other_originals
-                .borrow_mut()
-                .push((bytes.as_ptr(), proof.as_ptr(), scope));
-            let first = other_first.borrow_mut().take();
-            if let Some((entered, released)) = first {
-                let announced = entered.send(());
-                let released = released.await;
-                other_transfers.borrow_mut().push((announced, released));
-            }
-            result
-        },
-        async |bytes: &[u8], receipt: &recorded::Receipt<CounterInput>| {
-            wire::protect(
-                bytes,
-                recorded::projection(receipt),
-                &other_protected,
-                maximum,
-            )
-        },
-        same_counter,
-        &other_current,
-        &current,
     );
     let (configured, inputs) = oneshot::channel();
     let (other_bound, other_binding) = oneshot::channel();

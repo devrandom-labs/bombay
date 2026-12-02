@@ -11,7 +11,9 @@ use crate::actors::ActorExt;
 use crate::application::execution::ApplicationWorkPresence;
 use crate::application::work::invoke;
 use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
-use crate::remote::{Export, ExportLimits, NodeParts, RefusalRetention, reply};
+use crate::remote::{
+    CallbackExportInputs, Export, ExportLimits, NodeParts, RefusalRetention, reply,
+};
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, ApplicationHandle, ApplicationParts,
     ApplicationScope, MailAddr, RetirementAssessment, WorkOutcome,
@@ -383,13 +385,22 @@ async fn public_binding_refusal(disposal: Option<Arc<Vec<u8>>>) {
         };
         let maximum = NonZeroUsize::new(2).unwrap();
         let mut export = Export::new(
-            "bombay/binding-disposal/read",
-            ExportLimits { refusals: RefusalRetention::Retain,
-queued_queries: maximum, retained_queries: maximum,
-                retained_requests: maximum, diagnostics: maximum },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation),
+            CallbackExportInputs {
+                key: "bombay/binding-disposal/read".to_owned(),
+                limits: ExportLimits { refusals: RefusalRetention::Retain,
+    queued_queries: maximum, retained_queries: maximum,
+                    retained_requests: maximum, diagnostics: maximum },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation),
+                verify: &verify,
+                protect: &protect,
+                same_request: |left: &recorded::Receipt<CounterOperation>, right: &recorded::Receipt<CounterOperation>| {
+                    recorded::identity(left) == recorded::identity(right)
+                },
+                current_request: &current,
+                current_reply: &current,
+            },
             reply(
                 |CounterOperation::Read| Ok::<_, CounterOperation>(|reply_to: EstablishedRecipient<CounterValue>| {
                     constructions.set(constructions.get() + 1);
@@ -403,11 +414,6 @@ queued_queries: maximum, retained_queries: maximum,
                     }).map(Vec::into_boxed_slice)
                 },
             ),
-            &verify, &protect,
-            |left: &recorded::Receipt<CounterOperation>, right: &recorded::Receipt<CounterOperation>| {
-                recorded::identity(left) == recorded::identity(right)
-            },
-            &current, &current,
         );
         let withdraw = export.take_withdrawal()
             .expect("the cold export retains its exact withdrawal authority");
@@ -567,13 +573,22 @@ async fn public_binding_target_survives_disposal_with_genuine_work_absence() {
         };
         let maximum = NonZeroUsize::new(2).unwrap();
         let export = Export::new(
-            "bombay/binding-disposal/absent-read",
-            ExportLimits { refusals: RefusalRetention::Retain,
-queued_queries: maximum, retained_queries: maximum,
-                retained_requests: maximum, diagnostics: maximum },
-            limits(),
-            |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
-                .map(|request| request.operation),
+            CallbackExportInputs {
+                key: "bombay/binding-disposal/absent-read".to_owned(),
+                limits: ExportLimits { refusals: RefusalRetention::Retain,
+    queued_queries: maximum, retained_queries: maximum,
+                    retained_requests: maximum, diagnostics: maximum },
+                json_limits: limits(),
+                decode: |bytes: &[u8]| serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation),
+                verify: &verify,
+                protect: &protect,
+                same_request: |left: &recorded::Receipt<CounterOperation>, right: &recorded::Receipt<CounterOperation>| {
+                    recorded::identity(left) == recorded::identity(right)
+                },
+                current_request: &current,
+                current_reply: &current,
+            },
             reply(
                 |CounterOperation::Read| Ok::<_, CounterOperation>(|reply_to: EstablishedRecipient<CounterValue>| {
                     constructions.set(constructions.get() + 1);
@@ -587,11 +602,6 @@ queued_queries: maximum, retained_queries: maximum,
                     }).map(Vec::into_boxed_slice)
                 },
             ),
-            &verify, &protect,
-            |left: &recorded::Receipt<CounterOperation>, right: &recorded::Receipt<CounterOperation>| {
-                recorded::identity(left) == recorded::identity(right)
-            },
-            &current, &current,
         );
         let cause = Arc::new(vec![241_u8, 251]);
         let expected_cause = Arc::clone(&cause);

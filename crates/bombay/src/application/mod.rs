@@ -26,6 +26,8 @@ pub use crate::interface::{
 };
 pub use composition::{ApplicationBehavior, ApplicationDefinitionError, ApplicationStagingError};
 pub use execution::{ApplicationCleanupError, RunError};
+#[cfg(feature = "axum")]
+pub use http::{HttpInputs, HttpOpenError, HttpOutcome, HttpStagingRejection, HttpWork};
 pub use outcome::{
     ApplicationOutcome, ApplicationParts, ApplicationRetirement, CompletedApplicationWork,
 };

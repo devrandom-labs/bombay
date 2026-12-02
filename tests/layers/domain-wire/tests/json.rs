@@ -12,6 +12,33 @@ const LIMITS: Limits = Limits {
 };
 
 #[test]
+fn standard_limits_accept_their_exact_bounds() {
+    let limits = Limits::standard();
+    assert_eq!(Limits::default(), limits);
+    assert_eq!(limits.input_bytes.get(), 8_192);
+    assert_eq!(limits.proof_bytes.get(), 64);
+    assert_eq!(limits.token_bytes.get(), 1_024);
+    assert_eq!(limits.nesting.get(), 8);
+    assert_eq!(limits.parser_states.get(), 32);
+
+    let nested = br#"{"payload":[[[[[[[]]]]]]]}"#;
+    let mut protected = nested.to_vec();
+    protected.resize(8_192, b' ');
+    check(&protected, &[0; 64], &limits).expect("exact input, proof and nesting fit");
+    protected.push(b' ');
+    assert!(matches!(
+        check(&protected, &[], &limits),
+        Err(Error::InputBytes)
+    ));
+    assert!(matches!(
+        check(nested, &[0; 65], &limits),
+        Err(Error::ProofBytes)
+    ));
+    let deeper = br#"{"payload":[[[[[[[[]]]]]]]]}"#;
+    assert!(matches!(check(deeper, &[], &limits), Err(Error::Nesting)));
+}
+
+#[test]
 fn only_top_level_bombay_keys_require_object_values() {
     for protected in [
         br#"{"bombay":{}}"#.as_slice(),

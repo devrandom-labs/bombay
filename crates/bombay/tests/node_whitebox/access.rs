@@ -10,8 +10,8 @@ use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
-    Attempt, CredentialSource, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
-    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    Attempt, CallbackExportInputs, CredentialSource, Export, ExportLimits, ExportPanics, Metadata,
+    NetworkLayout, NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -236,19 +236,44 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 };
             let maximum = NonZeroUsize::new(1).unwrap();
             let export = Export::new(
-                PROTECTED,
-                ExportLimits {
-                    refusals: RefusalRetention::Retain,
-                    queued_queries: maximum,
-                    retained_queries: maximum,
-                    retained_requests: maximum,
-                    diagnostics: maximum,
-                },
-                limits(),
-                |bytes| {
-                    decoded.set(decoded.get() + 1);
-                    serde_json::from_slice::<ReadRequest<Operation>>(bytes)
-                        .map(|request| request.bombay.request_sequence)
+                CallbackExportInputs {
+                    key: PROTECTED.to_owned(),
+                    limits: ExportLimits {
+                        refusals: RefusalRetention::Retain,
+                        queued_queries: maximum,
+                        retained_queries: maximum,
+                        retained_requests: maximum,
+                        diagnostics: maximum,
+                    },
+                    json_limits: limits(),
+                    decode: |bytes: &[u8]| {
+                        decoded.set(decoded.get() + 1);
+                        serde_json::from_slice::<ReadRequest<Operation>>(bytes)
+                            .map(|request| request.bombay.request_sequence)
+                    },
+                    verify: async |bytes: &[u8], proof: &[u8]| {
+                        verified.set(verified.get() + 1);
+                        let original = ProtectedMessage {
+                            protected: bytes.into(),
+                            proof: proof.into(),
+                        };
+                        recorded::verify::<Operation>(&original, &records.borrow(), BINDING)
+                            .into_inner()
+                    },
+                    protect: async |_: &[u8], _: &recorded::Receipt<Operation>| {
+                        protected.set(protected.get() + 1);
+                        Ok::<_, Never>(Box::<[u8]>::from([13, 17]))
+                    },
+                    same_request: |left, right| {
+                        recorded::identity(left) == recorded::identity(right)
+                    },
+                    current_request: |receipt: &recorded::Receipt<Operation>,
+                                      actual_runtime: &str,
+                                      target: MailAddr| {
+                        checked.set(checked.get() + 1);
+                        current(receipt, actual_runtime, target)
+                    },
+                    current_reply: &current,
                 },
                 reply(
                     |request_sequence| {
@@ -268,25 +293,6 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                             .map(Vec::into_boxed_slice)
                     },
                 ),
-                async |bytes: &[u8], proof: &[u8]| {
-                    verified.set(verified.get() + 1);
-                    let original = ProtectedMessage {
-                        protected: bytes.into(),
-                        proof: proof.into(),
-                    };
-                    recorded::verify::<Operation>(&original, &records.borrow(), BINDING)
-                        .into_inner()
-                },
-                async |_: &[u8], _: &recorded::Receipt<Operation>| {
-                    protected.set(protected.get() + 1);
-                    Ok::<_, Never>(Box::<[u8]>::from([13, 17]))
-                },
-                |left, right| recorded::identity(left) == recorded::identity(right),
-                |receipt: &recorded::Receipt<Operation>, actual_runtime: &str, target: MailAddr| {
-                    checked.set(checked.get() + 1);
-                    current(receipt, actual_runtime, target)
-                },
-                &current,
             );
             let (configured, request) = oneshot::channel();
             let mut node = node.exports(export, async |application| {
@@ -693,7 +699,9 @@ async fn node_addresses_preserve_listener_ownership_and_cardinality() {
     let mut receiver = Application::new(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
-        .unwrap_or_else(|(_, _, cause)| panic!("the two-listener Node opens: {cause}"));
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
+            panic!("the two-listener Node opens: {cause}")
+        });
     let mut addresses = receiver.listen_addresses().await;
     let mut refusals = Vec::new();
     for address in &addresses {
@@ -716,7 +724,7 @@ async fn node_addresses_preserve_listener_ownership_and_cardinality() {
             &EndpointRole::Caller,
         ))
         .await
-        .unwrap_or_else(|(_, _, cause)| {
+        .unwrap_or_else(|NodeOpenError { cause, .. }| {
             panic!("the caller connects using returned metadata: {cause}")
         });
     let caller_addresses = caller.listen_addresses().await;

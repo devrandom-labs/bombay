@@ -1,6 +1,7 @@
 //! Private sole-custody law; this does not claim native completion or Node cleanup.
 use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::{Attempt, Export, ExportLimits, ReceivedPair, RefusalRetention, submission};
+use crate::remote::CallbackExportInputs;
 use crate::remote::json;
 use crate::remote::verification::Panics;
 use crate::{MailAddr, TrySendError};
@@ -22,33 +23,35 @@ fn discharge_preserves_a_request_until_its_last_producer_ends() {
     let disposed = Cell::new(0);
     let maximum = NonZeroUsize::new(1).unwrap();
     let export = Export::new(
-        "custody/refusal",
-        ExportLimits {
-            queued_queries: maximum,
-            retained_queries: maximum,
-            retained_requests: maximum,
-            diagnostics: maximum,
-            refusals: RefusalRetention::Discharge,
+        CallbackExportInputs {
+            key: "custody/refusal".to_owned(),
+            limits: ExportLimits {
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+                refusals: RefusalRetention::Discharge,
+            },
+            json_limits: json::Limits {
+                input_bytes: maximum,
+                proof_bytes: maximum,
+                token_bytes: maximum,
+                nesting: maximum,
+                parser_states: maximum,
+            },
+            decode: |_: &[u8]| Ok::<_, ()>(7_u8),
+            verify: async |_: &[u8], _: &[u8]| Err::<(), _>(Refusal(&disposed)),
+            protect: async |_: &[u8], (): &()| Ok::<_, ()>(Box::<[u8]>::from([2_u8])),
+            same_request: |(): &(), (): &()| true,
+            current_request: |(): &(), _: &str, _: MailAddr| Ok::<_, ()>(()),
+            current_reply: |(): &(), _: &str, _: MailAddr| Ok::<_, ()>(()),
         },
-        json::Limits {
-            input_bytes: maximum,
-            proof_bytes: maximum,
-            token_bytes: maximum,
-            nesting: maximum,
-            parser_states: maximum,
-        },
-        |_: &[u8]| Ok::<_, ()>(7_u8),
         submission::<_, MessageProtocol<MailAddr, u8>, _, _>(
             |message: u8| Ok::<_, u8>(move || message),
             |(): &(), _: &Attempt<Result<(), TrySendError<u8>>>| {
                 Ok::<_, ()>(Box::<[u8]>::from([1_u8]))
             },
         ),
-        async |_: &[u8], _: &[u8]| Err::<(), _>(Refusal(&disposed)),
-        async |_: &[u8], (): &()| Ok::<_, ()>(Box::<[u8]>::from([2_u8])),
-        |(): &(), (): &()| true,
-        |(): &(), _: &str, _: MailAddr| Ok::<_, ()>(()),
-        |(): &(), _: &str, _: MailAddr| Ok::<_, ()>(()),
     );
     // Deliberate private-owner state, not fabricated network acceptance evidence.
     let request = ExportRequest {

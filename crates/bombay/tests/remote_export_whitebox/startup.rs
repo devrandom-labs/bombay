@@ -15,6 +15,7 @@ use super::{
     query_replies, reply,
 };
 use crate::actors::ActorExt;
+use crate::remote::CallbackExportInputs;
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,
@@ -147,18 +148,27 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
                     let maximum = NonZeroUsize::new(2).unwrap();
                     let reads = |path: &str| {
                         Export::new(
-                            path,
-                            ExportLimits {
-                                refusals: RefusalRetention::Retain,
-                                queued_queries: maximum,
-                                retained_queries: maximum,
-                                retained_requests: maximum,
-                                diagnostics: maximum,
-                            },
-                            limits(),
-                            |bytes: &[u8]| {
-                                serde_json::from_slice::<ReadRequest<Command>>(bytes)
-                                    .map(|request| request.operation)
+                            CallbackExportInputs {
+                                key: path.to_owned(),
+                                limits: ExportLimits {
+                                    refusals: RefusalRetention::Retain,
+                                    queued_queries: maximum,
+                                    retained_queries: maximum,
+                                    retained_requests: maximum,
+                                    diagnostics: maximum,
+                                },
+                                json_limits: limits(),
+                                decode: |bytes: &[u8]| {
+                                    serde_json::from_slice::<ReadRequest<Command>>(bytes)
+                                        .map(|request| request.operation)
+                                },
+                                verify: &verify,
+                                protect: &protect,
+                                same_request: |left, right| {
+                                    recorded::identity(left) == recorded::identity(right)
+                                },
+                                current_request: &current,
+                                current_reply: &current,
                             },
                             reply(
                                 |command| match command {
@@ -171,11 +181,6 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
                                     )
                                 },
                             ),
-                            &verify,
-                            &protect,
-                            |left, right| recorded::identity(left) == recorded::identity(right),
-                            &current,
-                            &current,
                         )
                     };
                     // This private declaration law does not claim public target preflight.
@@ -262,7 +267,7 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
                     .map(|export| {
                         let (inputs, _declarations, startup, withdrawal, diagnostics, requests) =
                             export.into_parts();
-                        (inputs.0, startup, withdrawal, diagnostics, requests)
+                        (inputs.key, startup, withdrawal, diagnostics, requests)
                     });
                     let control_released = control_allocations.each_ref().map(Weak::strong_count);
                     let control_owners = (
@@ -389,7 +394,7 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
                                     diagnostics,
                                     requests,
                                 ) = export.into_parts();
-                                (inputs.0, startup, withdrawal, diagnostics, requests)
+                                (inputs.key, startup, withdrawal, diagnostics, requests)
                             });
                         let released = allocations.each_ref().map(Weak::strong_count);
                         observations.push((
