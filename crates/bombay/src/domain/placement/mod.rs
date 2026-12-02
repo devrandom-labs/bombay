@@ -1,1 +1,20 @@
 //! Pure `sans-IO` ownership-grant, eligibility, and failover state machines (`ADR 0001` Layer 2a).
+
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "the standalone placement layer verifies the decisions before the authority wiring in #483"
+)]
+
+mod constraints;
+mod grant;
+
+pub use crate::domain::durable::HostingEpoch as OwnershipEpoch;
+pub use constraints::{
+    Affinity, Candidacy, Candidate, Durability, EligibilityRefusal, FamilyPolicy, PlacementMode,
+    PlacementPolicy, ReplicationMode, Resources,
+};
+pub use grant::{
+    AuthorityView, FenceRefusal, Holder, Lease, Ownership, PlacementClaim, PlacementGrant,
+    PlacementRefusal, PlacementRequest, PlacementScope,
+};

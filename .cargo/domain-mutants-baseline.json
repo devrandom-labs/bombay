@@ -96,6 +96,14 @@
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/reminder.rs::ineligible": 1,
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::SchemaUpcaster<'steps, Value, Error>::read": 11,
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::StoredRecord<'record>::version": 2,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/constraints.rs::Affinity::check_occupants": 2,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/constraints.rs::Candidacy<'input>::eligible": 13,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::AuthorityView<'_>::check": 1,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::AuthorityView<'_>::decide": 1,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Lease::check_expiry": 4,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Lease::renew": 1,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Ownership::fenced_lease": 2,
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::expiry": 1,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::<impl StdError for Error>::source": 1,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::<impl fmt::Display for Error>::fmt": 1,
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::check": 28,
@@ -219,6 +227,16 @@
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/reminder.rs::ReminderUpdate<'scope, 'view>::key",
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/reminder.rs::ReminderUpdate<'scope, 'view>::next",
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/reminder.rs::ReplayLimitOutOfRange::max_ticks",
-    "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/reminder.rs::StopEvidence<'view>::from_stop"
+    "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/reminder.rs::StopEvidence<'view>::from_stop",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::AuthorityView<'_>::grant",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Lease::epoch",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Lease::expires_at",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Lease::from_stored",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Lease::holder",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::Ownership::lease",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::PlacementGrant::claim",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::PlacementGrant::expires_at",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::PlacementGrant::into_claim",
+    "tests/layers/domain-placement/src/../../../../crates/bombay/src/domain/placement/grant.rs::issue"
   ]
 }
