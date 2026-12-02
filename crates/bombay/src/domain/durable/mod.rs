@@ -3,6 +3,7 @@
 mod command;
 mod dedup;
 mod epoch;
+mod outbox;
 mod schema;
 
 pub use command::{
@@ -18,6 +19,13 @@ pub use dedup::{
     TransientResult,
 };
 pub use epoch::{EpochMismatch, HostingEpoch};
+pub use outbox::{
+    ExternalEffectContract, OutboxAuthority, OutboxClaim, OutboxDecision, OutboxDeliveryToken,
+    OutboxEvent, OutboxHead, OutboxIntent, OutboxProgress, OutboxQuarantine, OutboxRefusal,
+    OutboxRelayMachine, OutboxRoute, OutboxStamp, OutboxTime, OutboxUpdate, PoisonDisposition,
+    PriorPublication, PublicationAck, PublicationConfirmation, PublicationObservation,
+    PublicationRefusal, ReconciliationObservation, UncertainPublication,
+};
 pub use schema::{
     HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine, SchemaUpcaster,
     SchemaVersion, StoredRecord, Upcast,
