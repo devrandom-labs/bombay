@@ -9,7 +9,7 @@ fail() { echo "measure-test: $1"; cat "$work/out"; exit 1; }
 expect() { grep -Fx -- "$1" "$work/out" > /dev/null || fail "missing: $1"; }
 reject() { if grep -F -- "$1" "$work/out" > /dev/null; then fail "unexpected: $1"; fi; }
 
-unset HARNESS_LANES HARNESS_REPO
+unset HARNESS_LANES HARNESS_REPO HARNESS_MAIN
 mkdir -p "$work/bin" "$work/lane copies"/{runtime,domain,nix}/.cache
 cat > "$work/bin/date" <<'STUB'
 #!/bin/sh
@@ -46,13 +46,21 @@ case "$*" in
       exit 0
     fi
     cat "$REVIEWS" ;;
-  'run list -R devrandom-labs/bombay --workflow checks.yml --branch main --limit 3 --json databaseId,event,status,conclusion,createdAt,headSha')
+  'run list -R devrandom-labs/bombay --workflow checks.yml --branch main --event schedule --status completed --limit 100 --json databaseId,event,status,conclusion,createdAt,headSha')
     printf 'call\n' >> "$RUN_CALLS"
     if [ "${RUN_TRUNCATE:-0}" = 1 ] && [ "$(wc -l < "$RUN_CALLS")" -eq 1 ]; then
       printf '[{"databaseId":'
       exit 0
     fi
-    echo '[{"databaseId":7,"event":"schedule","status":"completed","conclusion":"success","createdAt":"2025-11-10T09:00:00Z","headSha":"abcd1234abcd"}]' ;;
+    cat "$SCHEDULED_RUNS" ;;
+  'run list -R devrandom-labs/bombay --workflow checks.yml --branch main --event workflow_dispatch --status completed --limit 100 --json databaseId,event,status,conclusion,createdAt,headSha')
+    [ "${DISPATCH_FAIL:-0}" = 0 ] || exit 1
+    cat "$DISPATCHED_RUNS" ;;
+  'api repos/devrandom-labs/bombay/compare/abcd1234abcd...main?per_page=1')
+    [ "${COMPARE_FAIL:-0}" = 0 ] || exit 1
+    printf '{"status":"%s","ahead_by":12}\n' "${COMPARE_STATUS:-ahead}" ;;
+  'api repos/devrandom-labs/bombay/compare/defa5678defa...main?per_page=1')
+    echo '{"status":"identical","ahead_by":0}' ;;
   *) exit 98 ;;
 esac
 STUB
@@ -81,6 +89,11 @@ mkdir "$HARNESS_STATE"
 } > "$HARNESS_STATE/host-series.tsv"
 
 export REVIEWS="$work/reviews.json" RUN_CALLS="$work/run-calls" REVIEW_CALLS="$work/review-calls"
+export SCHEDULED_RUNS="$work/scheduled-runs.json" DISPATCHED_RUNS="$work/dispatched-runs.json"
+cat > "$SCHEDULED_RUNS" <<'FIXTURE'
+[{"databaseId":7,"event":"schedule","status":"completed","conclusion":"success","createdAt":"2025-11-10T09:00:00Z","headSha":"abcd1234abcd"}]
+FIXTURE
+printf '[]\n' > "$DISPATCHED_RUNS"
 cat > "$REVIEWS" <<'FIXTURE'
 [
   {"number":28,"title":"Quality review runtime 2025-45","body":"Steps reviewed: 100\nSteps with a High or Medium finding: 42"},
@@ -180,6 +193,9 @@ Steps with a High or Medium finding: 3
 
 EXPECTED
 expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
+expect '  age: 5h 0m'
+expect '  main commits since run: 12'
+reject 'WARNING:'
 expect 'runtime: session starts 1, merged 1 (by the run 1, without a PR 0), planned 0, gate requests 1, gates 3 = 37 minutes (failed 2), main advanced during a gate 1, merge turn waits 1 = 8 minutes, later/waiting 0, set aside 0, failed/blocked 0, parks 0'
 expect '  recorded status: full gate for #8'
 expect 'domain: session starts 1, merged 0 (by the run 0, without a PR 0), planned 0, gate requests 0, gates 0 = 0 minutes (failed 0), main advanced during a gate 0, merge turn waits 0 = 0 minutes, later/waiting 1, set aside 1, failed/blocked 1, parks 1'
@@ -196,6 +212,44 @@ diff -u <(printf '%s\n' runtime domain adapters nix) <(lanes) || fail 'wrong def
 RUN_TRUNCATE=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'truncated Checks response was not retried'
 [ "$(wc -l < "$RUN_CALLS")" -eq 2 ] || fail 'truncated Checks response: expected one retry'
 expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
+jq '.[0].conclusion = "cancelled"' "$SCHEDULED_RUNS" > "$work/cancelled-runs.json"
+SCHEDULED_RUNS="$work/cancelled-runs.json" bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'cancelled Checks response failed'
+expect '  WARNING: no completed Checks run of main with a result'
+reject '  7 schedule'
+
+jq '.[0].createdAt = "2025-11-09T12:00:00Z"' "$SCHEDULED_RUNS" > "$work/threshold-runs.json"
+SCHEDULED_RUNS="$work/threshold-runs.json" bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'threshold Checks response failed'
+expect '  age: 26h 0m'
+reject 'WARNING:'
+
+jq '.[0].createdAt = "2025-11-09T11:59:59Z"' "$SCHEDULED_RUNS" > "$work/stale-runs.json"
+SCHEDULED_RUNS="$work/stale-runs.json" bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'stale Checks response failed'
+expect '  WARNING: last completed Checks run of main is older than 26 hours'
+expect '  main commits since run: 12'
+
+cat > "$work/manual-runs.json" <<'FIXTURE'
+[
+  {"databaseId":9,"event":"workflow_dispatch","status":"completed","conclusion":"skipped","createdAt":"2025-11-10T13:30:00Z","headSha":"abcd1234abcd"},
+  {"databaseId":8,"event":"workflow_dispatch","status":"completed","conclusion":"failure","createdAt":"2025-11-10T12:50:00Z","headSha":"defa5678defa"}
+]
+FIXTURE
+DISPATCHED_RUNS="$work/manual-runs.json" bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'manual Checks response failed'
+expect '  8 workflow_dispatch completed failure 2025-11-10T12:50:00Z defa5678'
+expect '  age: 1h 10m'
+expect '  main commits since run: 0'
+reject '  7 schedule'
+reject '  9 workflow_dispatch'
+
+if COMPARE_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'failed commit comparison returned success'; fi
+expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
+expect '  main commits since run: unavailable'
+if COMPARE_STATUS=diverged bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'diverged commit comparison returned success'; fi
+expect '  main commits since run: unavailable'
+if DISPATCH_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'unreadable manual runs returned success'; fi
+expect 'Checks runs: unavailable'
+reject '  7 schedule'
+reject 'WARNING:'
+
 : > "$REVIEW_CALLS"
 REVIEW_TRUNCATE=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'truncated quality review response was not retried'
 [ "$(wc -l < "$REVIEW_CALLS")" -eq 2 ] || fail 'truncated quality review response: expected one retry'
