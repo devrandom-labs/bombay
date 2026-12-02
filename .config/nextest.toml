@@ -1,3 +1,53 @@
+# Trybuild suites of one package share the generated project
+# target/tests/trybuild/<package>. Its cross-process lock did not stop one
+# suite from substituting another's fixtures under CI contention (#555), so at
+# most one Trybuild test runs at a time. Every other test keeps full
+# parallelism. architecture/trybuild-group.sh keeps the filter below equal to
+# the set of test functions that build trybuild::TestCases.
+[test-groups]
+trybuild = { max-threads = 1 }
+
+[[profile.default.overrides]]
+test-group = "trybuild"
+filter = """
+(binary_id(=bombay-engine::compile) & test(=driver_surface_conformance))
+| (binary_id(=bombay-rs::activation_authoring) & test(=active_behavior_cannot_be_initialized_twice))
+| (binary_id(=bombay-rs::actor_interface) & test(=interface_denies_lifecycle_and_receive_authority_duplication))
+| (binary_id(=bombay-rs::actor_ref_authoring) & test(=actor_reference_and_installed_authority_remain_distinct))
+| (binary_id(=bombay-rs::actor_spaces) & test(=actor_spaces_compile_contract))
+| (binary_id(=bombay-rs::application_children) & test(=application_children_are_checked_from_caller_syntax))
+| (binary_id(=bombay-rs::application_clients) & test(=application_shutdown_requires_its_original_event_capability))
+| (binary_id(=bombay-rs::application_clients) & test(=root_clients_preserve_authority_and_protocol_denials))
+| (binary_id(=bombay-rs::application_scope_authority) & test(=application_scope_and_early_receiving_authority_are_affine))
+| (binary_id(=bombay-rs::application_shutdown) & test(=shutdown_requires_a_present_unambiguous_lane))
+| (binary_id(=bombay-rs::application_topology) & test(=topology_inference_rejects_forged_roles_and_incomplete_declarations))
+| (binary_id(=bombay-rs::application_topology) & test(=topology_rejects_invalid_entity_class_sources))
+| (binary_id(=bombay-rs::application_topology) & test(=topology_rejects_missing_capabilities_and_invalid_custody))
+| (binary_id(=bombay-rs::axum) & test(=axum_protocol_inversion_is_compile_checked))
+| (binary_id(=bombay-rs::cold_member_retirement) & test(=cold_topology_accepts_actual_member_types_without_annotations))
+| (binary_id(=bombay-rs::cold_member_retirement) & test(=cold_topology_rejects_incomplete_births_hosts_and_roles))
+| (binary_id(=bombay-rs::entity_authoring) & test(=entity_identity_is_nominally_typed_by_domain_family))
+| (binary_id(=bombay-rs::entity_configuration) & test(=invalid_or_mutated_directory_configuration_cannot_be_forged))
+| (binary_id(=bombay-rs::entity_machine_boundary) & test(=entity_has_no_second_machine_dependency))
+| (binary_id(=bombay-rs::entity_public_surface) & test(=lifecycle_representation_is_private_to_the_entity_owner))
+| (binary_id(=bombay-rs::entity_public_surface) & test(=ordinary_and_advanced_entity_exports_remain_addressable))
+| (binary_id(=bombay-rs::infallible_testing) & test(=infallible_test_extraction_is_statically_bounded))
+| (binary_id(=bombay-rs::interpreter_selection) & test(=native_interpreter_rejects_absence_and_wrong_owner))
+| (binary_id(=bombay-rs::macro_last_authoring) & test(=owning_macro_receiver_mismatch_is_rejected_at_the_authored_method))
+| (binary_id(=bombay-rs::node_borrowing) & test(=node_work_retains_caller_values_and_keeps_transport_private))
+| (binary_id(=bombay-rs::outer_authoring) & test(=actor_facade_compile_contract))
+| (binary_id(=bombay-rs::prelude_levels) & test(=ordinary_prelude_keeps_foundational_mechanisms_deliberate))
+| (binary_id(=bombay-rs::remote_surface) & test(=client_limits_require_response_capacity))
+| (binary_id(=bombay-rs::remote_surface) & test(=remote_operations_require_verification_and_typed_completion))
+| (binary_id(=bombay-rs::remote_surface) & test(=transport_is_private))
+| (binary_id(=bombay-rs::run_with) & test(=run_with_protocol_is_compile_checked))
+| (binary_id(=bombay-rs::stash_limits) & test(=finite_stashes_preserve_static_capabilities))
+| (binary_id(=bombay-rs::template_authoring) & test(=behavior_layer_authoring_contract))
+| (binary_id(=bombay-rs::terminal_projection) & test(=projection_shape_is_compile_checked))
+| (binary_id(=bombay-rs::worker_factory) & test(=worker_factory_rejects_invalid_capabilities))
+| (binary_id(=observe-tests::observe_contract) & test(=observe_authority_is_affine_at_the_public_compilation_boundary))
+"""
+
 [profile.mutants]
 inherits = "default"
 # A law-inverting mutant may suppress the event an oracle awaits. Terminate
@@ -6,6 +56,7 @@ inherits = "default"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [profile.domain-mutants]
+inherits = "default"
 # Dropping the parser's EOF arm leaves a test looping. Fail that test before
 # cargo-mutants reaches its campaign timeout.
 slow-timeout = { period = "5s", terminate-after = 1 }

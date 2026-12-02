@@ -24,6 +24,9 @@ use std::io;
 use std::net::SocketAddr;
 use tokio::runtime::{Handle, TryCurrentError};
 
+#[cfg(test)]
+mod startup;
+
 #[allow(
     private_bounds,
     reason = "the running application and its launch proof remain private"
@@ -189,7 +192,12 @@ where
             (self, router, address),
             (),
             async |(application, _, address): &(Self, Router, SocketAddr)| {
-                (bind_listener(*address).await, application.allocations())
+                let listener = bind_listener(*address).await;
+                #[cfg(test)]
+                if let Ok(listener) = &listener {
+                    startup::record_prebind(listener);
+                }
+                (listener, application.allocations())
             },
             |original_work: ApplicationWorkPublication<_, _, _, _, _, _>,
              startup_inputs,

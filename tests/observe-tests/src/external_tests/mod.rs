@@ -16,6 +16,7 @@ pub(super) fn wait_for_thread_registrations<O>(
         let registrations = lock(observation.slot.waiters());
         let observed_thread_order =
             registrations
+                .entries
                 .iter()
                 .filter_map(|registration| match registration {
                     Waiter::Thread(thread) => Some(thread.id()),

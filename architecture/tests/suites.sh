@@ -14,6 +14,7 @@ suites=(
   graph-converters
   graph
   graph-ready
+  open-prs
   measure
   cards
   gate-times
@@ -29,4 +30,5 @@ suites=(
   owner-registry
   host-series
   diagnostics
+  trybuild-group
 )

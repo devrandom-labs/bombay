@@ -9,7 +9,8 @@ use crate::RetirementOutcome;
 use crate::actors::ActorExt;
 use crate::application::{Application, ApplicationClient, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportLimits, Metadata, NodeCloseError, RefusalRetention, reply, submission,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeCloseError,
+    ProducerPanics, RefusalRetention, RequestParts, reply, submission,
 };
 use crate::{ActorRetirement, MailAddr, TrySendError, WorkOutcome};
 use behavior::{EstablishedRecipient, Never, User};
@@ -1194,7 +1195,7 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
             panic!("one original verified request survives finalization");
         };
         let receipt = row
-            .2
+            .verified
             .as_ref()
             .expect("verification returned")
             .as_ref()
@@ -1234,22 +1235,29 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
             custody.unread_owner_cancellation.is_none() && custody.retirement_failures.is_empty()
         );
         assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
-        assert!(diagnostics.is_empty() && row.0.is_none());
-        assert_eq!(row.1.0.as_ref(), expected.protected.as_ref());
-        assert_eq!(row.1.1.as_ref(), expected.proof.as_ref());
-        assert_eq!(Some(row.1.0.as_ptr()), decoded_allocation.get());
+        assert!(diagnostics.is_empty() && row.key.is_none());
+        assert_eq!(row.received.protected.as_ref(), expected.protected.as_ref());
+        assert_eq!(row.received.proof.as_ref(), expected.proof.as_ref());
+        assert_eq!(
+            Some(row.received.protected.as_ptr()),
+            decoded_allocation.get()
+        );
         assert_eq!(&recorded::projection(receipt).bombay, claims);
         assert_eq!(recorded::projection(receipt).kind, Purpose::Request);
-        assert!(row.3.is_none() && row.4.is_none());
-        assert!(row.5.is_none() && row.6.is_none() && row.7.is_empty());
-        assert!(row.8.0.is_none() && row.8.1.is_none() && row.8.2.is_none());
+        assert!(row.decoded.is_none() && row.native.is_none());
+        assert!(row.encoding.is_none() && row.protection.is_none() && row.publications.is_empty());
         assert!(
-            row.9.0.is_none()
-                && row.9.1.is_none()
-                && row.9.2.is_none()
-                && row.9.3.is_none()
-                && row.9.4.is_none()
-                && row.9.5.is_none()
+            row.refusals.request.is_none()
+                && row.refusals.reply.is_none()
+                && row.refusals.export.is_none()
+        );
+        assert!(
+            row.panics.verification.factory.is_none()
+                && row.panics.verification.poll.is_none()
+                && row.panics.verification.disposal.is_none()
+                && row.panics.protection.factory.is_none()
+                && row.panics.protection.poll.is_none()
+                && row.panics.protection.disposal.is_none()
         );
     })
     .await
@@ -1625,18 +1633,18 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                 let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
                 let [request] = <[_; 1]>::try_from(rows)
                     .unwrap_or_else(|_| panic!("one actual protected query is retained"));
-                let (
-                    canonical,
-                    original,
+                let RequestParts {
+                    key: canonical,
+                    received: original,
                     verified,
                     decoded,
-                    native_reply,
-                    encoded,
-                    protected,
-                    published,
+                    native: native_reply,
+                    encoding: encoded,
+                    protection: protected,
+                    publications: published,
                     refusals,
                     panics,
-                ) = request
+                } = request
                     .try_into_parts()
                     .unwrap_or_else(|_| panic!("joined disposal releases every request producer"));
                 let receipt = verified.expect("actual verification completed").unwrap();
@@ -1740,13 +1748,13 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                 assert!(cause.is_none());
                 assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
                 assert!(diagnostics.is_empty() && canonical.is_some());
-                assert_eq!(original.0.as_ref(), expected.protected.as_ref());
-                assert_eq!(original.1.as_ref(), expected.proof.as_ref());
+                assert_eq!(original.protected.as_ref(), expected.protected.as_ref());
+                assert_eq!(original.proof.as_ref(), expected.proof.as_ref());
                 assert_eq!(
                     verified_allocations.get(),
-                    Some((original.0.as_ptr(), original.1.as_ptr()))
+                    Some((original.protected.as_ptr(), original.proof.as_ptr()))
                 );
-                assert_eq!(decoded_allocation.get(), Some(original.0.as_ptr()));
+                assert_eq!(decoded_allocation.get(), Some(original.protected.as_ptr()));
                 assert_eq!(&recorded::projection(&receipt).bombay, claims);
                 assert_eq!(recorded::projection(&receipt).kind, Purpose::Request);
                 assert!(decoded.is_none());
@@ -1755,8 +1763,29 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                 assert!(published.is_empty() && wire.is_empty() && ordinary_tail.is_empty());
                 assert_eq!(encodings.get(), 0);
                 assert_eq!(protections.get(), 0);
-                assert!(matches!(refusals, (None, None, None)));
-                assert!(matches!(panics, (None, None, None, None, None, None)));
+                assert!(matches!(
+                    refusals,
+                    ExportRefusals {
+                        request: None,
+                        reply: None,
+                        export: None
+                    }
+                ));
+                assert!(matches!(
+                    panics,
+                    ExportPanics {
+                        verification: ProducerPanics {
+                            factory: None,
+                            poll: None,
+                            disposal: None
+                        },
+                        protection: ProducerPanics {
+                            factory: None,
+                            poll: None,
+                            disposal: None
+                        }
+                    }
+                ));
                 let (constructor, client, admission, received, tail) =
                     native_reply.expect("the actual second Full remains outside its producer");
                 let Attempt::Returned(Ok(client)) = client else {

@@ -10,7 +10,8 @@ use super::{peer, protocol, same_ledger, wire};
 use bombay::RetirementOutcome;
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, RefusalRetention, json, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
+    RefusalRetention, json, submission,
 };
 use bombay::{ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment};
 use protocol::{
@@ -336,8 +337,8 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
         panic!("the actual query retains one original Request");
     };
     if expected.is_err() {
-        assert_eq!(request.1.0, original.protected);
-        assert_eq!(request.1.1, original.proof);
+        assert_eq!(request.received.protected, original.protected);
+        assert_eq!(request.received.proof, original.proof);
         let registry = requests.borrow();
         let [registered] = registry.as_slice() else {
             panic!("the actual provider owns exactly the transmitted pair");
@@ -345,22 +346,38 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
         assert_eq!(registered.protected, original.protected);
         assert_eq!(registered.proof, original.proof);
         assert!(matches!(
-            (&expected, &request.8),
+            (&expected, &request.refusals),
             (
                 Err(json::Error::Nesting),
-                (
-                    None,
-                    None,
-                    Some(ExportError::Json {
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: Some(ExportError::Json {
                         cause: json::Error::Nesting
                     })
-                )
+                }
             )
         ));
-        assert!(request.0.is_none() && request.2.is_none() && request.3.is_none());
-        assert!(request.4.is_none() && request.5.is_none() && request.6.is_none());
-        assert!(request.7.is_empty() && samples.is_empty());
-        assert!(matches!(&request.9, (None, None, None, None, None, None)));
+        assert!(request.key.is_none() && request.verified.is_none() && request.decoded.is_none());
+        assert!(
+            request.native.is_none() && request.encoding.is_none() && request.protection.is_none()
+        );
+        assert!(request.publications.is_empty() && samples.is_empty());
+        assert!(matches!(
+            &request.panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        ));
         assert!(observations.borrow().is_empty() && replies.borrow().is_empty());
         assert_eq!(constructors.get(), 0);
         assert!(allocation.borrow().is_none());
@@ -395,9 +412,12 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
         .protected
         .windows(unicode.len())
         .any(|window| window == unicode);
-    let input_pointers = (request.1.0.as_ptr(), request.1.1.as_ptr());
-    assert_eq!(request.1.0, original.protected);
-    assert_eq!(request.1.1, original.proof);
+    let input_pointers = (
+        request.received.protected.as_ptr(),
+        request.received.proof.as_ptr(),
+    );
+    assert_eq!(request.received.protected, original.protected);
+    assert_eq!(request.received.proof, original.proof);
     assert_eq!(input_pointers, observed_pointers);
     assert_ne!(original.protected.as_ref(), compact.as_slice());
     assert!(original.protected.starts_with(b"\t "));
@@ -417,7 +437,7 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
         assert_eq!(registered.proof, original.proof);
     }
     let receipt = request
-        .2
+        .verified
         .as_ref()
         .expect("actual verification returned")
         .as_ref()
@@ -431,11 +451,32 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
     assert_eq!(receipt_binding, &binding);
     assert_eq!(receipt_sequence, sequence);
     assert_eq!(proof, original.proof.as_ref());
-    assert!(request.0.is_some() && request.3.is_none());
-    assert!(matches!(&request.8, (None, None, None)));
-    assert!(matches!(&request.9, (None, None, None, None, None, None)));
+    assert!(request.key.is_some() && request.decoded.is_none());
+    assert!(matches!(
+        &request.refusals,
+        ExportRefusals {
+            request: None,
+            reply: None,
+            export: None
+        }
+    ));
+    assert!(matches!(
+        &request.panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     let (unsent, sender, admission) = request
-        .4
+        .native
         .as_ref()
         .expect("the actual Submission retains its native facts");
     let Attempt::Returned(Ok(sender)) = sender else {
@@ -447,18 +488,18 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
     let constructed = constructors.get();
     assert_eq!(constructed, 1);
     let encoded = request
-        .5
+        .encoding
         .as_ref()
         .expect("actual admission encoding was attempted")
         .as_ref()
         .expect("actual admission encoding succeeded");
     let protected = request
-        .6
+        .protection
         .as_ref()
         .expect("actual reply protection was attempted")
         .as_ref()
         .expect("actual reply protection succeeded");
-    let [published] = request.7.as_slice() else {
+    let [published] = request.publications.as_slice() else {
         panic!("one actual publication remains");
     };
     assert!(published.is_ok());

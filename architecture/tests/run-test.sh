@@ -1003,6 +1003,18 @@ cards outside the run of this lane that block open cards:
   #77 not in the project blocks 1
 EXPECTED
 
+name="rolling upgrades can select cards before the supervisor passes --arg assignee"
+printf '{"items":[%s,%s,%s]}\n' "$(card 1)" \
+  "$(card 2 | jq -c '.assignees = ["operator"]')" \
+  "$(card 3 | jq -c '.assignees = ["joeldsouzax"]')" > rolling.json
+rolling_next() { jq -er --arg lane studio --arg mode next --arg skip '' "$@" -f "$backlog" rolling.json; }
+HARNESS_ASSIGNEE=operator rolling_next --arg assignee fixture-assignee > out || fail "$name: explicit assignee failed"
+expect "$name" '^#1[[:space:]]'
+HARNESS_ASSIGNEE=operator rolling_next > out || fail "$name: environment assignee failed"
+expect "$name" '^#2[[:space:]]'
+(unset HARNESS_ASSIGNEE; rolling_next) > out || fail "$name: default assignee failed"
+expect "$name" '^#3[[:space:]]'
+
 name="status lists the lane's loop cards and their loop dependencies"
 case_number=$((case_number + 1))
 dir=$work/status-loops; mkdir -p "$dir"; cd "$dir"
@@ -1085,11 +1097,13 @@ expect "$name" 'waiting 1 minutes: gate busy'
 grep -q 'set aside' "$dir/out" && fail "$name: a card with an open change was set aside"
 sed -n 2p "$dir/prompts" | grep -q 'card #1 in' || fail "$name: prompt 2 does not name #1"
 
-name="a waiting card is never set aside"
-run_case "$name" 1 'waiting 1 x|merged pr 3|blocked a|blocked b' RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" RUN_OPEN=false
+name="a waiting card sleeps when it owns the open change"
+run_case "$name" 1 'waiting 1 x|merged pr 3|blocked a|blocked b' RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" \
+  RUN_OPEN=true RUN_BRANCH='echo x/1-y'
 sessions "$name" 4
 expect "$name" 'waiting 1 minutes: x'
 grep -q 'set aside' "$dir/out" && fail "$name: a waiting card was set aside"
+[ "$(cat "$dir/sleeps")" = 1 ] || fail "$name: the card did not sleep for one minute"
 sed -n 2p "$dir/prompts" | grep -q 'card #1 in' || fail "$name: prompt 2 does not name #1"
 
 name="minutes with a leading zero"
@@ -1171,7 +1185,9 @@ grep -q 'waited six times' "$dir/out" && fail "$name: the old wait count was res
 name="a second waiting card sleeps while the first one is set aside"
 # The second card takes GitHub away for two sleeps. Its wait must sleep once;
 # the next GitHub read then stops the run before the first card's long wait.
-run_case "$name" 2 'later 120 first|nogh2:waiting 1 second' RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" RUN_OPEN=false RUN_ITEMS=items.json RUN_RETRIES=1
+before 2 'touch open'
+run_case "$name" 2 'later 120 first|nogh2:waiting 1 second' RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" \
+  RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y' RUN_ITEMS=items.json RUN_RETRIES=1
 sessions "$name" 2
 expect "$name" 'set aside #1 for 120 minutes: first'
 expect "$name" 'waiting 1 minutes: second'
@@ -1189,7 +1205,10 @@ sed -n 3p "$dir/prompts" | grep -q 'card #2 in' || fail "$name: the second card 
 [ "$(cat "$dir/session.times")" = "$(printf '0\n0\n1\n120')" ] || fail "$name: the deadlines changed"
 
 name="after a sleep the card that slept is next, before the set-aside card"
-run_case "$name" 1 'later 1 n|waiting 2 gate|merged pr 5|blocked a|blocked b' RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" RUN_OPEN=false
+dir=$work/case$((case_number + 1)); mkdir -p "$dir"
+echo 'rm -f open' > "$dir/poll.1"
+run_case "$name" 1 'later 1 n|open:waiting 2 gate|merged pr 5|blocked a|blocked b' RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" \
+  RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y'
 sessions "$name" 5
 for prompt in '1 #1' '2 #2' '3 #2' '4 #1' '5 #2'; do
   read -r line card_number <<< "$prompt"
@@ -1245,6 +1264,16 @@ if command -v git > /dev/null; then
     git fetch -q origin main
     sed 's/say "session on /say "main session on /' architecture/run.sh > next.sh
   }
+
+  name="a clean detached worktree runs the next ready card immediately after STEP waiting"
+  supervisor_repo
+  git switch -q --detach origin/main
+  SUPERVISOR=architecture/run.sh run_case "$name" 1 'waiting 60 for Joel|blocked b|blocked a' \
+    RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 RUN_RETRY_WAIT=3600 PATH="$work/sleep:$PATH"
+  expect "$name" 'set aside #1 for 60 minutes: for Joel'
+  sessions "$name" 3; order 1 2 1
+  [ "$(cat "$dir/session.times")" = "$(printf '0\n0\n3600')" ] || fail "$name: the wait delayed ready work"
+
   no_restart() {
     grep -q 'started again with the supervisor of main' "$dir/out" && fail "$name: the supervisor restarted"
     grep -q 'main session on' "$dir/out" && fail "$name: the new supervisor ran"
@@ -2920,8 +2949,10 @@ STUB
 
   name="restart keeps the sleeping card next after the set-aside deadline"
   supervisor_repo
+  before 2 'touch open'
+  echo 'rm -f open' > poll.1
   SUPERVISOR=architecture/run.sh run_case "$name" 1 'later 5 x|main:waiting 10 y|blocked a|blocked b' \
-    RUN_SYNC=1 RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" RUN_OPEN=false
+    RUN_SYNC=1 RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y'
   sessions "$name" 4
   for prompt in '1 #1' '2 #2' '3 #2' '4 #1'; do
     read -r line card_number <<< "$prompt"
@@ -3290,8 +3321,10 @@ sessions "$name" 6; order 1 2 3 4 1 2
 
 name="a sleep keeps its card next when several set-aside deadlines end"
 aside_fixture
-ITEMS="$dir/initial.json" RUN_OPEN=false run_case "$name" 1 'later 1 first|later 2 second|waiting 3 host|blocked c|blocked a|blocked b' \
-  RUN_ITEMS=items.json RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
+echo 'rm -f open' > poll.1
+ITEMS="$dir/initial.json" run_case "$name" 1 'later 1 first|later 2 second|open:waiting 3 host|blocked c|blocked a|blocked b' \
+  RUN_ITEMS=items.json RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/3-y' \
+  RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
 sessions "$name" 6; order 1 2 3 3 1 2
 [ "$(cat "$dir/session.times")" = "$(printf '0\n0\n0\n180\n180\n180')" ] || fail "$name: a set-aside card displaced the sleeping card"
 
@@ -3310,21 +3343,25 @@ RUN_OPEN=false run_case "$name" 1 'later 1 first|takes 60:planned|blocked a|bloc
 sessions "$name" 4; order 1 2 1 2
 [ "$(cat "$dir/session.times")" = "$(printf '0\n0\n60\n60')" ] || fail "$name: a ready card was held past its deadline"
 
-for mode in aside waiting open_later; do
+for mode in aside aside_waiting open_waiting open_later; do
   for minutes in 720 721 99999 missing; do
     name="$mode minutes: $minutes uses its limit or the default"
     ending=later; opened=false; cap=720; action='set aside #1 for'
     case "$mode" in
-      waiting) ending=waiting; cap=120; action=waiting ;;
+      aside_waiting) ending=waiting; cap=120 ;;
+      open_waiting) ending=waiting; opened=true; cap=120; action=waiting ;;
       open_later) opened=true; cap=120; action=waiting ;;
     esac
     value=$minutes; expected=$cap
-    if [ "$minutes" = missing ]; then value=; expected=30; fi
+    if [ "$minutes" = missing ]; then
+      value=; expected=30
+      if [ "$mode" = aside_waiting ]; then action=waiting; fi
+    fi
     ONCE=--once RUN_OPEN=false run_case "$name" 0 "$ending $value" RUN_OPEN="$opened" RUN_CLOCK=60 \
       RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
     sessions "$name" 1
     grep -Fq "$action $expected minutes:" "$dir/out" || fail "$name: the minutes changed"
-    if [ "$mode" = aside ]; then
+    if [ "$action" != waiting ]; then
       [ ! -e "$dir/sleeps" ] || fail "$name: --once slept after setting a card aside"
     else
       [ "$(cat "$dir/sleeps")" = "$((expected * 60))" ] || fail "$name: the sleep changed"
@@ -3596,6 +3633,14 @@ for kind in later waiting; do
   [ "$(cat "$dir/sleeps")" = 1800 ] || fail "$name: nonnumeric sleep changed"
 done
 
+name="checks remains nonnumeric on the STEP waiting path of a clean worktree"
+checks_fixture
+ONCE=--once run_case "$name" 0 'waiting checks r' RUN_OPEN=false RUN_CHECKS="bash $work/gh.sh" \
+  STUB_RUNS=runs.json RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 PATH="$work/sleep:$PATH"
+sessions "$name" 1
+expect "$name" 'waiting 30 minutes: r'
+[ "$(cat "$dir/sleeps")" = 1800 ] || fail "$name: nonnumeric sleep changed"
+
 name="Checks later with another open owner sets aside without sleeping under once"
 checks_fixture
 echo x/1-y > branch
@@ -3622,7 +3667,10 @@ for mode in clean slept open idle; do
   before 2 'cp next-runs.json runs.json'
   script='later checks r|planned|blocked a|blocked b'; opened=false
   case "$mode" in
-    slept) script='later checks r|waiting 0 r|blocked b|blocked a' ;;
+    slept)
+      script='later checks r|open:waiting 0 r|blocked b|blocked a'
+      opened="bash $work/open.sh"
+      echo 'rm -f open' > poll.1 ;;
     open)
       script='later checks r|open:planned|blocked b|blocked a'
       opened="bash $work/open.sh" ;;
@@ -3630,8 +3678,8 @@ for mode in clean slept open idle; do
       script='later checks r|open:blocked b|blocked a'
       opened="bash $work/open.sh" ;;
   esac
-  RUN_OPEN=false run_case "$name" 1 "$script" RUN_OPEN="$opened" RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json \
-    PATH="$work/sleep:$PATH"
+  RUN_OPEN=false run_case "$name" 1 "$script" RUN_OPEN="$opened" RUN_BRANCH='echo x/2-y' \
+    RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json PATH="$work/sleep:$PATH"
   if [ "$mode" = idle ]; then sessions "$name" 3; order 1 2 1
   elif [ "$mode" = clean ]; then sessions "$name" 4; order 1 2 1 2
   else sessions "$name" 4; order 1 2 2 1; fi
@@ -3931,10 +3979,13 @@ ONCE=--once run_case "$name" 0 'later 721 r' RUN_OPEN=true RUN_BRANCH='cat branc
 sessions "$name" 1; order 1
 expect "$name" 'set aside #1 for 720 minutes: r'
 [ ! -e "$dir/sleeps" ] || fail "$name: another owner slept"
-name="P3: STEP waiting still sleeps with another owner at the result line"
-ONCE=--once run_case "$name" 0 'open:waiting 1 r' RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y' \
-  RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 PATH="$work/sleep:$PATH"
-[ "$(cat "$dir/sleeps")" = 60 ] || fail "$name: waiting became later"
+name="P3: STEP waiting lets the new owner work immediately"
+before 2 'rm -f open'
+run_case "$name" 1 'open:waiting 1 r|blocked owner|blocked waiting' RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y' \
+  RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 RUN_RETRY_WAIT=60 PATH="$work/sleep:$PATH"
+sessions "$name" 3; order 1 2 1
+expect "$name" 'set aside #1 for 1 minutes: r'
+[ "$(cat "$dir/session.times")" = "$(printf '0\n0\n60')" ] || fail "$name: the wait delayed the new owner"
 name="P3: no open change still sets the card aside"
 ONCE=--once run_case "$name" 0 'later 1 r' RUN_OPEN=false RUN_BRANCH='echo x/2-y' PATH="$work/sleep:$PATH"
 sessions "$name" 1; order 1
@@ -4021,16 +4072,18 @@ name="Q4: --once weekly review does not announce a card session"
 ONCE=--once run_case "$name" 0 'reviewed 0' RUN_REVIEW=1 RUN_WEEK=2026-46 RUN_OPEN=true RUN_BRANCH='echo x/2-y'
 sessions "$name" 1
 ! grep -q 'taking #' "$dir/out" || fail "$name: announced an unstarted card"
-name="Q6: waiting sleeps before a newly ready owner takes the next session"
+name="Q6: waiting lets a newly ready owner work before the wait expires"
 aside_fixture
 printf '{"items":[%s,%s]}' "$(card 1)" "$(card 2)" > ready.json
 jq '(.items[1].labels)=["needs-joel"]' ready.json > initial.json
+touch open
+before 2 'rm -f open'
 ITEMS="$dir/initial.json" run_case "$name" 1 'waiting 60 r|blocked owner|blocked first' RUN_ITEMS=items.json \
-  RUN_OPEN=true RUN_BRANCH='echo x/2-y' RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 POLL_READY_AT=1 PATH="$work/sleep:$PATH"
+  RUN_OPEN="bash $work/open.sh" RUN_BRANCH='echo x/2-y' RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 RUN_RETRY_WAIT=600 \
+  POLL_READY_AT=1 PATH="$work/sleep:$PATH"
 sessions "$name" 3; order 1 2 1
-[ "$(cat "$dir/sleeps")" = 3600 ] || fail "$name: waiting did not sleep 60 minutes"
-[ "$(cat "$dir/session.times")" = "$(printf '0\n3600\n3600')" ] || fail "$name: owner did not follow the sleep"
-! grep -q 'set aside' "$dir/.cache/run.history" || fail "$name: waiting was set aside"
+expect "$name" 'set aside #1 for 60 minutes: r'
+[ "$(cat "$dir/session.times")" = "$(printf '0\n600\n3600')" ] || fail "$name: the wait delayed the newly ready owner"
 # End open-change cases.
 
 # Label-held cards and backlog polling. All changes use the existing clock,
@@ -4409,6 +4462,34 @@ sessions "$name" 2; order 1 2
 ! grep -q 'returned #' "$dir/out" || fail "$name: absent blocker returned a card"
 
 for done in merged linux-owed; do
+  name="an unboarded blocker returns its card only after reaching $done"
+  dir=$work/case$((case_number + 1)); mkdir -p "$dir"
+  printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" > "$dir/initial.json"
+  before 2 'jq '\''.items += [{content:{number:9},kind:"Milestone",status:"Active"}]'\'' items.json > items.new; mv items.new items.json'
+  if [ "$done" = merged ]; then
+    before 3 'jq '\''(.items[3].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
+    message='returned #1: #9 is merged'
+  else
+    before 3 'jq '\''(.items[3].labels)=["linux-owed"]'\'' items.json > items.new; mv items.new items.json'
+    message='returned #1: #9 only owes its Linux check'
+  fi
+  ITEMS="$dir/initial.json" run_case "$name" 1 'blocked #9: waiting|blocked second|blocked third|blocked done' RUN_ITEMS=items.json
+  sessions "$name" 4; order 1 2 3 1
+  [ "$(grep -Fxc "run: $message" "$dir/out")" -eq 1 ] || fail "$name: return was not printed once"
+  grep -q '^  #1 T1 card 1: blocked done$' "$dir/out" || fail "$name: new park missing from summary"
+done
+
+name="a card that merges while parked does not return when its blocker finishes"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir"
+printf '{"items":[%s,%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" "$(card 9)" \
+  | jq '(.items[3].kind)="Milestone"' > "$dir/initial.json"
+before 2 'jq '\''(.items[0].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
+before 3 'jq '\''(.items[3].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
+ITEMS="$dir/initial.json" run_case "$name" 1 'blocked #9: waiting|blocked second|blocked third' RUN_ITEMS=items.json
+sessions "$name" 3; order 1 2 3
+! grep -q 'returned #1:' "$dir/out" || fail "$name: a merged card was reported as returned"
+
+for done in merged linux-owed; do
   name="a blocker already $done at the park cannot return the card"
   dir=$work/case$((case_number + 1)); mkdir -p "$dir"
   jq --arg done "$done" '(.items[1]) |= (if $done == "merged" then .status="Merged" else .labels=["linux-owed"] end)' "$work/items.json" > "$dir/initial.json"
@@ -4442,6 +4523,15 @@ for reason in 'no card' 'no #2 x' '#2x' '2 x' '#1 x' '#001 x' '#9 x'; do
   grep -q '^  #1 ' "$dir/out" || fail "$name: ineligible park left the summary"
 done
 
+for reason in 'no card' 'no #2 x' '#2x' '2 x' '#1 x' '#001 x'; do
+  name="an open card with block reason $reason stays parked"
+  before 2 'jq '\''(.items[1].status)="Merged" | (.items[0].labels)=["linux-owed"]'\'' items.json > items.new; mv items.new items.json'
+  run_case "$name" 1 "blocked $reason|blocked other|blocked again" RUN_ITEMS=items.json
+  sessions "$name" 2; order 1 2
+  ! grep -q 'returned #' "$dir/out" || fail "$name: invalid blocker returned a card"
+  grep -q '^  #1 ' "$dir/out" || fail "$name: open card left the summary"
+done
+
 name="a blocker merged during the lead still uses the last board read at the park"
 before 1 'jq '\''(.items[1].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
 before 2 'jq '\''(.items[0].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
@@ -4472,6 +4562,49 @@ sessions "$name" 4; order 1 2 1 3
 restarted_once
 expect "$name" 'returned #1: #2 is merged'
 ! grep -q '^  #1 ' "$dir/out" || fail "$name: returned card stayed in the summary after restart"
+
+name="a park behind an already merged blocker stays parked after restart"
+supervisor_repo
+printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" \
+  | jq '(.items[1].status)="Merged"' > initial.json
+ITEMS="$dir/initial.json" SUPERVISOR=architecture/run.sh run_case "$name" 1 \
+  'blocked #2: already done|main:planned|blocked other|blocked extra' RUN_ITEMS=items.json RUN_SYNC=1
+sessions "$name" 3; order 1 3 3
+restarted_once
+! grep -q 'returned #1:' "$dir/out" || fail "$name: restart returned a deliberately parked card"
+expect "$name" '^  #1 T1 card 1: blocked #2: already done$'
+
+name="reload recovers an untracked blocker for a parked card"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/.cache"
+cat > "$dir/.cache/old" <<'STATE'
+parked=1,3
+parked_text[1]='  #1 T1 card 1: blocked #9: waiting\n'
+parked_text[3]='  #3 T3 card 3: blocked #9: already done\n'
+parked_text[4]='  #4 T4 card 4: blocked #9: stale entry\n'
+parked_behind[3]=''
+parked_lines="${parked_text[1]}${parked_text[3]}"
+STATE
+printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" > "$dir/initial.json"
+before 1 'jq '\''.items += [{content:{number:9},status:"Merged"}]'\'' items.json > items.new; mv items.new items.json'
+ITEMS="$dir/initial.json" run_case "$name" 1 'blocked other|blocked done' RUN_ITEMS=items.json RUN_STATE=.cache/old
+sessions "$name" 2; order 2 1
+expect "$name" '^run: returned #1: #9 is merged$'
+! grep -q 'returned #4:' "$dir/out" || fail "$name: a stale entry returned a card"
+! grep -q '^  #1 T1 card 1: blocked #9' "$dir/out" || fail "$name: recovered park stayed in the summary"
+expect "$name" '^  #3 T3 card 3: blocked #9: already done$'
+
+name="reload keeps a legacy self-block parked even when the card is linux-owed"
+dir=$work/case$((case_number + 1)); mkdir -p "$dir/.cache"
+cat > "$dir/.cache/old" <<'STATE'
+parked=1
+parked_text[1]='  #1 T1 card 1: blocked #1: itself\n'
+parked_lines=${parked_text[1]}
+STATE
+jq '(.items[0].labels)=["linux-owed"]' "$work/items.json" > "$dir/initial.json"
+ITEMS="$dir/initial.json" run_case "$name" 1 'blocked other|blocked extra' RUN_ITEMS=items.json RUN_STATE=.cache/old
+sessions "$name" 1; order 2
+! grep -q 'returned #1:' "$dir/out" || fail "$name: self-blocked card returned"
+expect "$name" '^  #1 T1 card 1: blocked #1: itself$'
 
 name="older supervisor state without parked blockers still loads"
 supervisor_repo

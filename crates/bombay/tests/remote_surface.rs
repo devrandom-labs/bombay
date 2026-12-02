@@ -1,10 +1,19 @@
 #![cfg(feature = "remote")]
 
-use bombay::remote::ExportError;
+use bombay::remote::{ExportError, ReceivedPair};
 use std::error::Error;
 use std::io;
 use std::ptr;
 use std::sync::Arc;
+
+#[test]
+fn received_pair_debug_redacts_both_buffers() {
+    let received = ReceivedPair {
+        protected: Box::new([5, 13]),
+        proof: Box::new([17, 19, 23]),
+    };
+    assert_eq!(format!("{received:?}"), "ReceivedPair { .. }");
+}
 
 #[test]
 fn withdrawal_failure_keeps_its_source_out_of_display() {

@@ -22,7 +22,14 @@ Decide and act, then report with a decision number:
 - a question that a lead put under `needs-joel` and that is a choice of
   procedure, not one of Joel's decisions below: answer it on the card, remove
   the label, and start the run again when it parked the card;
-- a new card for a failure or a finding that has no card.
+- a new card for a failure or a finding that has no card;
+- the route of a hidden-DTO gate hit (`pub-result-tuple`,
+  `tuple-parameter-packing`, `tuple-struct-field`, `suppressed-dto-lint`,
+  `callback-soup`, `single-letter-generics`, a `Design:` ratchet hit on a
+  hidden-DTO counter, or Clippy `type_complexity` / `too_many_arguments`):
+  always extraction of the named domain struct in the owning lane, as that
+  lane's step or a card for it. Never ask Joel to excuse a tuple, and never
+  weaken the gate (AGENTS.md, Steps, Reviews & Merge).
 
 Joel decides, on a card with the alternatives and a recommendation
 (`needs-joel`): product, scope, stack, a quality limit, a test oracle, a rule

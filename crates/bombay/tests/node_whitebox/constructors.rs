@@ -9,7 +9,8 @@ use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, Metadata, RefusalRetention, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, Completion, RetirementAssessment,
@@ -369,25 +370,37 @@ async fn constructor_refusal() {
         .to_bytes();
     let mut keys = Vec::new();
     for (index, request) in retained_requests.into_iter().enumerate() {
-        let (
+        let RequestParts {
             key,
-            raw,
+            received: raw,
             verified,
             decoded,
             native,
             encoding,
             protection,
-            published,
-            (request_refusal, reply_refusal, refusal),
-            (
-                verification_factory,
-                verification_poll,
-                verification_disposal,
-                protection_factory,
-                protection_poll,
-                protection_disposal,
-            ),
-        ) = request
+            publications: published,
+            refusals:
+                ExportRefusals {
+                    request: request_refusal,
+                    reply: reply_refusal,
+                    export: refusal,
+                },
+            panics:
+                ExportPanics {
+                    verification:
+                        ProducerPanics {
+                            factory: verification_factory,
+                            poll: verification_poll,
+                            disposal: verification_disposal,
+                        },
+                    protection:
+                        ProducerPanics {
+                            factory: protection_factory,
+                            poll: protection_poll,
+                            disposal: protection_disposal,
+                        },
+                },
+        } = request
             .try_into_parts()
             .unwrap_or_else(|_| panic!("joined cleanup releases every actual request loan"));
         assert!(
@@ -400,13 +413,13 @@ async fn constructor_refusal() {
         );
         let originals = requests.borrow();
         assert_eq!(originals.len(), 2);
-        assert_eq!(raw.0, originals[index].protected);
-        assert_eq!(raw.1, originals[index].proof);
+        assert_eq!(raw.protected, originals[index].protected);
+        assert_eq!(raw.proof, originals[index].proof);
         let receipt = verified
             .expect("actual verification")
             .expect("actual receipt");
         let scope = recorded::projection(&receipt);
-        let declared: ReadRequest<Append> = serde_json::from_slice(&raw.0).unwrap();
+        let declared: ReadRequest<Append> = serde_json::from_slice(&raw.protected).unwrap();
         assert_eq!(scope.bombay, declared.bombay);
         assert_eq!(scope.kind, declared.kind);
         assert_eq!(scope.operation, declared.operation);

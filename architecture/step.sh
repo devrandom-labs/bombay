@@ -108,7 +108,7 @@ fi
 
 hook_source() {
   # The step rules are mandatory, including on lines with inline suppressions.
-  git cat-file blob "$1" | sed 's/ast-grep-ignore/ast-grep-review/g'
+  git cat-file blob "$1" | bash "$here/design/deignore.sh" --normalize-comment-nul
 }
 
 test_path() {
@@ -126,17 +126,19 @@ unreachable_count() {
     awk 'END { print NR + 0 }'
 }
 
-added_ranges() {
+changed_ranges() {
   # Compare the blobs paired by rename detection. A new file is all new lines.
+  # A deletion of old lines falls between new lines <line> and <line + 1>.
   if [[ $1 != 100* ]]; then
     git cat-file blob "$3" | awk 'END { if (NR) print 1, NR }'
     return
   fi
-  git diff --no-color --no-ext-diff --no-textconv -U0 --inter-hunk-context=0 "$2" "$3" |
+  git diff --text --no-color --no-ext-diff --no-textconv -U0 --inter-hunk-context=0 "$2" "$3" |
     awk '/^@@ -[0-9]/ {
       fields = split(substr($3, 2), range, ",")
       count = fields == 1 ? 1 : range[2]
       if (count > 0) print range[1], range[1] + count - 1
+      else print range[1], range[1] + 1, "deleted"
     }'
 }
 
@@ -174,7 +176,7 @@ design_findings() {
         head_count=$((head_count + count))
       fi
       if [[ $new_mode == 100* && $old_blob != "$new_blob" ]] && production_path "$path"; then
-        ranges=$(added_ranges "$old_mode" "$old_blob" "$new_blob")
+        ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
         [[ -n $ranges ]] || continue
         if [[ -z $work ]]; then
           work=$(mktemp -d)

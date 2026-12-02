@@ -10,6 +10,16 @@ def primitive:
   | gsub("(?<before>^|[<&])(?:(?:r#)?[[:alpha:]_][[:alnum:]_]*::)+"; "\(.before)")
   | select(test("^(" + $types + "|Option<" + $types + ">)$"));
 
+# A file root names its module: the file stem, or the directory of a mod.rs or lib.rs.
+def module_name:
+  split("/") | if (.[-1] | test("^(mod|lib|main)[.]rs$")) and length > 1 then .[-2] else .[-1] | sub("[.]rs$"; "") end;
+
+# Name the item that holds a hidden DTO so that one row does not group every file.
+def place($m; $file):
+  if $m.OWNER then "on \($m.OWNER.text | whitespace)"
+  elif $m.SCOPE then "in \($m.SCOPE.text | whitespace)"
+  else "in \($file | module_name)" end;
+
 def record($signal; $key):
   [$signal, $key, .file, (.range.start.line + 1)];
 
@@ -26,6 +36,14 @@ def match_records:
       record("condition"; .text | whitespace)
     elif .ruleId == "state-comparison" then
       record("state-literal"; $m.LITERAL.text)
+    elif .ruleId == "dto-tuple-field" then
+      record("hidden-dto"; "field \($m.NAME.text): \($m.TUPLE.text | whitespace)")
+    elif .ruleId == "dto-tuple-return" then
+      record("hidden-dto"; "return \($m.NAME.text) -> \($m.TUPLE.text | whitespace)")
+    elif .ruleId == "dto-suppressed-lint" then
+      record("hidden-dto"; "suppressed clippy::\($m.LINT.text | ltrimstr("r#")) \(place($m; .file))")
+    elif .ruleId == "dto-tuple-index" then
+      record("hidden-dto"; "tuple-index .\($m.IDX.text) \(place($m; .file))")
     elif .ruleId == "same-name" or .ruleId == "module" then
       record(.ruleId; $m.NAME.text)
     else empty end;

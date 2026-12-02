@@ -514,10 +514,10 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         let [expected] = expected.as_slice() else {
             panic!("one independently configured protected request remains");
         };
-        assert!(first_request.0.is_none());
-        assert_eq!(first_request.1.0.as_ref(), expected.protected.as_ref());
-        assert_eq!(first_request.1.1.as_ref(), expected.proof.as_ref());
-        let receipt = first_request.2.as_ref().expect("the original verification returned").as_ref().unwrap();
+        assert!(first_request.key.is_none());
+        assert_eq!(first_request.received.protected.as_ref(), expected.protected.as_ref());
+        assert_eq!(first_request.received.proof.as_ref(), expected.proof.as_ref());
+        let receipt = first_request.verified.as_ref().expect("the original verification returned").as_ref().unwrap();
         assert_eq!(recorded::projection(receipt).bombay.actor_generation, addresses[0].0);
         assert_eq!(recorded::projection(receipt).kind, Purpose::Request);
     })).await.expect("the complete two-cause trace and unconditional rescue finish");

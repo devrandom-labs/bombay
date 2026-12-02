@@ -5,16 +5,20 @@ set -uo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=architecture/project.env
 . "$here/project.env"
+# shellcheck source=architecture/read-retry.sh
+. "$here/read-retry.sh"
 
-pages=$(gh api graphql --paginate -F query=@"$here/board.graphql" \
-  -f login="$HARNESS_PROJECT_OWNER" -F number="$HARNESS_PROJECT_NUMBER") || exit 1
+read_board() {
+  local pages
+  pages=$(gh api graphql --paginate -F query=@"$here/board.graphql" \
+    -f login="$HARNESS_PROJECT_OWNER" -F number="$HARNESS_PROJECT_NUMBER") || return 1
 
-jq -s '
+  jq -es '
   if any(.[]; has("errors")) then error("board: GraphQL errors") else . end
   | map(.data.organization.projectV2.items) as $pages
   | $pages[0].totalCount as $total
   | [$pages[].nodes[]] as $nodes
-  | if any($pages[]; .totalCount != $total)
+  | if ($total | type) != "number" or any($pages[]; .totalCount != $total)
        or ($nodes | length) != $total then error("board: incomplete item count")
     elif ($nodes | map(.id) | unique | length) != $total then error("board: duplicate item IDs")
     else {
@@ -41,4 +45,6 @@ jq -s '
                   | if type == "number" then . + 0 else . end)))
         | with_entries(select(.value != null and .value != []))]
     } end
-' <<< "$pages"
+  ' <<< "$pages"
+}
+read_retry read_board

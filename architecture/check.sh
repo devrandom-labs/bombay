@@ -31,6 +31,7 @@ run_rules() (
   ignore_host_git_config
   ast-grep scan --config architecture/sgconfig.yml "${scope[@]}"
   ast-grep scan --config architecture/sgconfig.yml --filter '^no-((axum|tokio-listener)-outside-http|zenoh-outside-remote)$' crates examples tests
+  bash architecture/trybuild-group.sh
 
   echo "architecture: rules pass for ${scope[*]}"
 )

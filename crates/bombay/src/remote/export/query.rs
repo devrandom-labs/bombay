@@ -1,11 +1,12 @@
 use super::declaration::{Commands, Delivery, Reception, Target as ActorTarget};
-use super::request::{Custody, ExportRequest, Identity, discard_query};
+use super::request::{Custody, ExportRequest, Identity, ReceivedPair};
 use super::{Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::observe;
+use crate::remote::ingress::Charged;
 use crate::remote::verification::{poll_verification, provide};
 use crate::remote::{IngressError, json, try_retain};
 use crate::{ActorRetirementReport, InstalledActor};
@@ -51,6 +52,13 @@ pub(crate) trait Exports<Root: Protocol<Addr = MailAddr>, Event, Families, Targe
         runtime: String,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()>;
+}
+
+struct RequestRoute<'route, Target: Protocol<Addr = MailAddr>, Control> {
+    issuer: Weak<Semaphore>,
+    interface: &'route ActorInterface<EstablishedRecipient<Target>>,
+    control: &'route Control,
+    runtime: &'route str,
 }
 
 #[allow(
@@ -160,7 +168,6 @@ where
         }
     }
     #[expect(
-        clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::await_holding_refcell_ref,
         reason = "explicit inputs and one producer preserve immutable receipt/encoding and exclusive native custody across awaits; authority guards end before each await"
@@ -168,16 +175,19 @@ where
     async fn request<Control>(
         &self,
         row: usize,
-        issuer: Weak<Semaphore>,
-        interface: &ActorInterface<EstablishedRecipient<Target>>,
-        control: &Control,
-        runtime: &str,
+        route: RequestRoute<'_, Target, Control>,
         ending: impl Future<Output = ActorRetirementReport>,
         joined: Shared<oneshot::Receiver<()>>,
     ) where
         Declarations: Delivery<Native, Control>,
         Control: Retirement,
     {
+        let RequestRoute {
+            issuer,
+            interface,
+            control,
+            runtime,
+        } = route;
         let custody = Rc::clone(
             &self.entries.borrow()[row]
                 .as_ref()
@@ -186,23 +196,20 @@ where
         );
         let (key, _, limits, _, verify, protect, same_request, current_request, current_reply) =
             &self.inputs;
-        if let Err(cause) = json::check(&custody.original.0, &custody.original.1, limits) {
+        if let Err(cause) =
+            json::check(&custody.original.protected, &custody.original.proof, limits)
+        {
             *custody.refusal.borrow_mut() = Some(ExportError::Json { cause });
             return;
         }
         provide(
-            || verify(&custody.original.0, &custody.original.1),
+            || verify(&custody.original.protected, &custody.original.proof),
             &custody.verified,
-            &custody.verification_factory,
-            &custody.verification_poll,
-            &custody.verification_disposal,
+            &custody.verification_panics,
             joined.clone(),
         )
         .await;
-        if custody.verification_factory.borrow().is_some()
-            || custody.verification_poll.borrow().is_some()
-            || custody.verification_disposal.borrow().is_some()
-        {
+        if !custody.verification_panics.is_empty() {
             return;
         }
         let verified = custody.verified.borrow();
@@ -240,7 +247,8 @@ where
                     .expect("issued keys keep their occupied positions")
                     .custody,
             );
-            match compare_protected_bytes(&original.original.0, &custody.original.0) {
+            match compare_protected_bytes(&original.original.protected, &custody.original.protected)
+            {
                 PayloadMatch::IdenticalBytes => {}
                 PayloadMatch::ConflictingBytes => {
                     *custody.refusal.borrow_mut() = Some(ExportError::Conflict);
@@ -366,9 +374,7 @@ where
         provide(
             || protect(encoded, receipt),
             &custody.protection,
-            &custody.protection_factory,
-            &custody.protection_poll,
-            &custody.protection_disposal,
+            &custody.protection_panics,
             joined,
         )
         .await;
@@ -383,7 +389,7 @@ where
             let identity = custody.identity.borrow();
             let original = match &*identity {
                 Identity::Unassigned => {
-                    discard_query(custody.query.borrow_mut().take());
+                    drop(custody.query.borrow_mut().take());
                     continue;
                 }
                 Identity::Canonical(_) => Rc::clone(custody),
@@ -400,17 +406,16 @@ where
             let verified = original.verified.borrow();
             let encoded = original.encoding.borrow();
             let protected = original.protection.borrow();
-            if original.protection_factory.borrow().is_none()
-                && original.protection_poll.borrow().is_none()
-                && original.protection_disposal.borrow().is_none()
+            if original.protection_panics.is_empty()
                 && let (Some(Ok(receipt)), Some(Ok(encoded)), Some(Ok(proof))) =
                     (verified.as_ref(), encoded.as_ref(), protected.as_ref())
             {
                 match (self.inputs.8)(receipt, runtime, address) {
                     Ok(permission) => {
-                        if let Some((query, _permit)) = custody.query.borrow().as_ref() {
+                        if let Some(query) = custody.query.borrow().as_ref() {
                             custody.publications.borrow_mut().push(
                                 query
+                                    .original
                                     .reply(&self.inputs.0, encoded.to_vec())
                                     .attachment(proof.to_vec())
                                     .wait(),
@@ -421,7 +426,7 @@ where
                     Err(cause) => *custody.reply_refusal.borrow_mut() = Some(cause),
                 }
             }
-            discard_query(custody.query.borrow_mut().take());
+            drop(custody.query.borrow_mut().take());
         }
     }
     fn discharge(&self) {
@@ -440,12 +445,8 @@ where
                 if custody.completed.borrow().is_none()
                     || custody.query.borrow().is_some()
                     || !matches!(*custody.identity.borrow(), Identity::Unassigned)
-                    || custody.verification_factory.borrow().is_some()
-                    || custody.verification_poll.borrow().is_some()
-                    || custody.verification_disposal.borrow().is_some()
-                    || custody.protection_factory.borrow().is_some()
-                    || custody.protection_poll.borrow().is_some()
-                    || custody.protection_disposal.borrow().is_some()
+                    || !custody.verification_panics.is_empty()
+                    || !custody.protection_panics.is_empty()
                 {
                     continue;
                 }
@@ -457,10 +458,10 @@ where
             // if any private producer still owns its original facts.
             match original.try_into_parts() {
                 Err(original) => self.entries.borrow_mut()[row] = Some(original),
-                Ok(original) => {
+                Ok(parts) => {
                     // No entries/custody loan survives here. The slot is vacant
                     // before user Drop; only serving's caught poll calls this.
-                    drop(original);
+                    drop(parts);
                 }
             }
         }
@@ -480,7 +481,7 @@ where
             ReplyError,
         >,
     ) -> Option<Native> {
-        *custody.decoded.borrow_mut() = Some((self.inputs.3)(&custody.original.0));
+        *custody.decoded.borrow_mut() = Some((self.inputs.3)(&custody.original.protected));
         let decoded = custody.decoded.borrow_mut().take();
         let input = match decoded {
             Some(Ok(input)) => input,
@@ -500,10 +501,15 @@ where
     }
 
     fn retain_query(&self, query: Query, permit: OwnedSemaphorePermit) -> Option<usize> {
+        let charged = Charged {
+            original: query,
+            permit,
+        };
+        let query = &charged.original;
         let vacancy = self.entries.borrow().iter().position(Option::is_none);
         if vacancy.is_none() && self.entries.borrow().len() == self.inputs.1.retained_requests.get()
         {
-            discard_query(Some((query, permit)));
+            drop(charged);
             retain_diagnostic(
                 &self.ingress,
                 self.inputs.1.diagnostics.get(),
@@ -525,7 +531,7 @@ where
             None
         };
         if let Some(cause) = refusal {
-            discard_query(Some((query, permit)));
+            drop(charged);
             retain_diagnostic(
                 &self.ingress,
                 self.inputs.1.diagnostics.get(),
@@ -533,7 +539,7 @@ where
             );
             return None;
         }
-        let raw = query
+        let protected = query
             .payload()
             .map(|bytes| bytes.to_bytes().into_owned().into_boxed_slice())
             .unwrap_or_default();
@@ -541,7 +547,10 @@ where
             .attachment()
             .map(|bytes| bytes.to_bytes().into_owned().into_boxed_slice())
             .unwrap_or_default();
-        let original = Some(ExportRequest::new((raw, proof), (query, permit)));
+        let original = Some(ExportRequest::new(
+            ReceivedPair { protected, proof },
+            charged,
+        ));
         Some(if let Some(row) = vacancy {
             self.entries.borrow_mut()[row] = original;
             row
@@ -594,15 +603,17 @@ where
                         continue;
                     };
                     let custody = Rc::clone(&self.entries.borrow()[row].as_ref().expect("new requests occupy their selected position").custody);
-                    let issuer = issuer.clone();
-                    let interface = &interface;
-                    let control = &control;
-                    let runtime = &runtime;
+                    let route = RequestRoute {
+                        issuer: issuer.clone(),
+                        interface: &interface,
+                        control: &control,
+                        runtime: &runtime,
+                    };
                     let export = &*self;
                     let ending = application.retirement();
                     let joined = joined.clone();
                     requests.push(async move {
-                        let mut operation = pin!(export.request(row, issuer, interface, control, runtime, ending, joined));
+                        let mut operation = pin!(export.request(row, route, ending, joined));
                         poll_fn(|cx| poll_verification(operation.as_mut(), &mut custody.completed.borrow_mut(), cx)).await;
                     });
                 }
@@ -611,7 +622,7 @@ where
         self.undeclare().await;
         incoming.close();
         while let Ok(original) = incoming.try_recv() {
-            discard_query(Some(original));
+            drop(original);
         }
         while let Some(()) = requests.next().await {
             self.publish(&runtime, address);
@@ -627,7 +638,7 @@ where
     async fn drain(&self) {
         for request in self.entries.borrow().iter().flatten() {
             let custody = Rc::clone(&request.custody);
-            discard_query(custody.query.borrow_mut().take());
+            drop(custody.query.borrow_mut().take());
             if let Some(native) = custody.native.borrow_mut().as_mut()
                 && let Some(draining) = self.declarations.drain(native)
             {
@@ -787,7 +798,7 @@ where
                                     (ExportError::IngressClosed, original)
                                 }
                             };
-                            discard_query(Some(original));
+                            drop(original);
                             cause
                         }
                     };
@@ -813,7 +824,7 @@ where
         if let Some((mut incoming, _)) = self.active.take() {
             incoming.close();
             while let Ok(original) = incoming.try_recv() {
-                discard_query(Some(original));
+                drop(original);
             }
         }
         self.complete_withdrawal();

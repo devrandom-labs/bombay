@@ -8,7 +8,7 @@ use super::query::Exports;
 use super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
-use crate::remote::{Network, json};
+use crate::remote::{ExportPanics, ExportRefusals, Network, ProducerPanics, RequestParts, json};
 use crate::{
     ActorFailureAssessment, Application, ApplicationHandle, Completion, MailAddr, MailboxCapacity,
     RetirementAssessment, TrySendError,
@@ -464,13 +464,23 @@ async fn redeclared_counter() {
             }
         }
     }
-    let (key, raw, verified, input, native, encoding, protection, publications, refusals, panics) =
-        processing;
+    let RequestParts {
+        key,
+        received: raw,
+        verified,
+        decoded: input,
+        native,
+        encoding,
+        protection,
+        publications,
+        refusals,
+        panics,
+    } = processing;
     let key = key.expect("the runtime issued the processing key");
     let receipt = verified
         .unwrap_or_else(|| panic!("the actual processing verification remains"))
         .unwrap_or_else(|_| panic!("the configured processing proof verifies"));
-    let after = request_originals(&raw.0, &raw.1, &receipt);
+    let after = request_originals(&raw.protected, &raw.proof, &receipt);
     assert_eq!(after, before[0]);
     assert!(
         input.is_none()
@@ -478,8 +488,28 @@ async fn redeclared_counter() {
             && protection.as_ref().is_some_and(Result::is_ok)
     );
     assert!(
-        matches!(refusals, (None, None, None))
-            && matches!(panics, (None, None, None, None, None, None))
+        matches!(
+            refusals,
+            ExportRefusals {
+                request: None,
+                reply: None,
+                export: None
+            }
+        ) && matches!(
+            panics,
+            ExportPanics {
+                verification: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                },
+                protection: ProducerPanics {
+                    factory: None,
+                    poll: None,
+                    disposal: None
+                }
+            }
+        )
     );
     assert_eq!(publications.len(), 1);
     assert!(publications.iter().all(Result::is_ok));
@@ -504,19 +534,50 @@ async fn redeclared_counter() {
     let mut recipients = Vec::new();
     for (
         index,
-        (key, raw, verified, input, native, encoding, protection, publications, refusals, panics),
+        RequestParts {
+            key,
+            received: raw,
+            verified,
+            decoded: input,
+            native,
+            encoding,
+            protection,
+            publications,
+            refusals,
+            panics,
+        },
     ) in read_rows.into_iter().enumerate()
     {
         keys.push(key.expect("the actual read or duplicate key remains"));
         let receipt = verified
             .unwrap_or_else(|| panic!("the original read verification remains"))
             .unwrap_or_else(|_| panic!("the configured Read proof verifies"));
-        let after = request_originals(&raw.0, &raw.1, &receipt);
+        let after = request_originals(&raw.protected, &raw.proof, &receipt);
         assert_eq!(after, before[index + 1]);
         assert!(input.is_none());
         assert!(
-            matches!(refusals, (None, None, None))
-                && matches!(panics, (None, None, None, None, None, None))
+            matches!(
+                refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            ) && matches!(
+                panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            )
         );
         assert_eq!(publications.len(), 1);
         assert!(publications.iter().all(Result::is_ok));
@@ -1224,12 +1285,22 @@ queued_queries: maximum, retained_queries: maximum,
     let notifications = notifications.expect("both original notification receipts remain");
     let [request] =
         <[_; 1]>::try_from(requests).unwrap_or_else(|_| panic!("one actual retained request"));
-    let (key, raw, receipt, decoded, native, encoding, protection, publications, refusals, panics) =
-        request;
+    let RequestParts {
+        key,
+        received: raw,
+        verified: receipt,
+        decoded,
+        native,
+        encoding,
+        protection,
+        publications,
+        refusals,
+        panics,
+    } = request;
     let receipt = receipt
         .expect("the provider result remains")
         .unwrap_or_else(|_| panic!("the real nominal provider accepts"));
-    let after = request_originals(&raw.0, &raw.1, &receipt);
+    let after = request_originals(&raw.protected, &raw.proof, &receipt);
     let expected_originals = [after];
     let before = before.into_inner();
     cleanup.expect("the actual Application cleanup joins");
@@ -1259,15 +1330,29 @@ queued_queries: maximum, retained_queries: maximum,
     assert_eq!(decoded_count.get(), 1);
     assert_eq!(constructed.get(), 1);
     assert_eq!(before.as_slice(), expected_originals);
-    assert!(matches!(panics, (None, None, None, None, None, None)));
+    assert!(matches!(
+        panics,
+        ExportPanics {
+            verification: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            },
+            protection: ProducerPanics {
+                factory: None,
+                poll: None,
+                disposal: None
+            }
+        }
+    ));
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
     assert_eq!(diagnostics.len(), 0);
     assert_eq!(replies.len(), 1);
     assert_eq!(ordinary_tail.as_slice(), []);
     match expiry {
         Expiry::Decode | Expiry::Construction => {
-            assert!(matches!(&refusals.0, Some(Expired)));
-            assert!(refusals.1.is_none() && refusals.2.is_none());
+            assert!(matches!(&refusals.request, Some(Expired)));
+            assert!(refusals.reply.is_none() && refusals.export.is_none());
             assert!(encoding.is_none() && protection.is_none());
             assert_eq!(publications.len(), 0);
             assert_eq!(replies[0].len(), 0);
@@ -1294,7 +1379,9 @@ queued_queries: maximum, retained_queries: maximum,
             assert!(key.is_some() && decoded.is_none() && constructor.is_none());
             assert!(matches!(sender, Attempt::Returned(Ok(_))));
             assert!(matches!(admission, Attempt::Returned(Ok(()))));
-            assert!(refusals.0.is_none() && refusals.1.is_none() && refusals.2.is_none());
+            assert!(
+                refusals.request.is_none() && refusals.reply.is_none() && refusals.export.is_none()
+            );
             assert_eq!(encoded.as_ref(), expected.as_slice());
             assert_eq!(proof.as_ref(), [13, 17]);
             assert_eq!(publications.len(), 1);
@@ -1891,30 +1978,50 @@ queued_queries: maximum, retained_queries: maximum,
         assert_eq!(proof.as_ref(), [13, 17]);
         let [request] = <[_; 1]>::try_from(requests)
             .unwrap_or_else(|_| panic!("one actual original request remains"));
-        let (
+        let RequestParts {
             key,
-            original,
-            receipt,
-            input,
+            received: original,
+            verified: receipt,
+            decoded: input,
             native,
             encoding,
             protection,
             publications,
             refusals,
             panics,
-        ) = request;
+        } = request;
         let receipt = receipt
             .expect("the provider result remains")
             .unwrap_or_else(|_| panic!("the exact registered proof verifies"));
-        let after = request_originals(&original.0, &original.1, &receipt);
+        let after = request_originals(&original.protected, &original.proof, &receipt);
         let expected_originals = [after];
-        assert_eq!(original.0, records[0].protected);
-        assert_eq!(original.1, records[0].proof);
+        assert_eq!(original.protected, records[0].protected);
+        assert_eq!(original.proof, records[0].proof);
         assert_eq!(originals, expected_originals);
         assert!(key.is_some() && input.is_none());
         assert!(
-            matches!(refusals, (None, None, None))
-                && matches!(panics, (None, None, None, None, None, None))
+            matches!(
+                refusals,
+                ExportRefusals {
+                    request: None,
+                    reply: None,
+                    export: None
+                }
+            ) && matches!(
+                panics,
+                ExportPanics {
+                    verification: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    },
+                    protection: ProducerPanics {
+                        factory: None,
+                        poll: None,
+                        disposal: None
+                    }
+                }
+            )
         );
         assert!(
             encoding.as_ref().is_some_and(Result::is_ok)

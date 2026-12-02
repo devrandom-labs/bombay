@@ -39,6 +39,39 @@ impl Drop for NonCloneDrop {
 }
 
 #[test]
+fn affine_future_cancels_with_distinct_waker_clones() {
+    let (publisher, mut observation) = affine_pair();
+    let (waker, probe) = CountWake::distinct_clones();
+
+    let pending = poll_once(Pin::new(&mut observation), &waker);
+    assert!(pending.is_pending());
+    drop(observation);
+    publisher.complete(9);
+
+    assert_eq!(probe.count(), 0, "cancelled waker fired");
+}
+
+#[test]
+fn affine_future_migrates_with_distinct_waker_clones() {
+    let (publisher, mut observation) = affine_pair();
+    let (old_waker, old_probe) = CountWake::distinct_clones();
+    let (current_waker, current_probe) = CountWake::distinct_clones();
+
+    let pending = poll_once(Pin::new(&mut observation), &old_waker);
+    assert!(pending.is_pending());
+    let pending = poll_once(Pin::new(&mut observation), &current_waker);
+    assert!(pending.is_pending());
+    let pending = poll_once(Pin::new(&mut observation), &current_waker);
+    assert!(pending.is_pending());
+    publisher.complete(9);
+
+    assert_eq!(old_probe.count(), 0, "migrated-away waker fired");
+    assert_eq!(current_probe.count(), 1, "current waker must fire once");
+    let outcome = poll_once(Pin::new(&mut observation), &current_waker);
+    assert_eq!(outcome, Poll::Ready(9));
+}
+
+#[test]
 fn completed_affine_observation_moves_non_clone_outcome() {
     let (publisher, observation) = affine_pair();
     publisher.complete(MoveOnly("owned".to_owned()));

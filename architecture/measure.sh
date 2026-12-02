@@ -23,6 +23,8 @@ here=$(cd -- "$(dirname -- "$0")" > /dev/null && pwd) || exit 1
 worktrees=$(cd -- "$worktrees" > /dev/null && pwd) || exit 1
 # shellcheck source=architecture/project.env
 if [ -f "$here/project.env" ]; then . "$here/project.env"; fi
+# shellcheck source=architecture/read-retry.sh
+. "$here/read-retry.sh"
 repo=${HARNESS_REPO:-devrandom-labs/bombay}
 format_time() { # epoch, format, optional -u
   local epoch=$1 format=$2
@@ -58,14 +60,49 @@ github_list() {
   fi
 }
 echo
+echo '== open pull requests =='
+if ! bash "$here/open-prs.sh"; then
+  echo 'open pull requests: unavailable'
+  result=1
+fi
+echo
 echo '== closed and merged in the window =='
 github_list 'pull requests merged' pr list -R "$repo" --state merged \
   --search "merged:$window_utc" --limit 100 --json number,title
 github_list 'cards closed' issue list -R "$repo" --state closed \
   --search "closed:$window_utc" --limit 100 --json number,title
+
+# shellcheck disable=SC2329 # Called through read_retry.
+read_github_array() {
+  gh "$@" | jq -ecs '
+    if length == 1 and (.[0] | type) == "array" then .[0]
+    else error("expected one GitHub JSON array") end'
+}
+
+echo
+echo '== quality reviews =='
+if ! { reviews=$(read_retry read_github_array issue list -R "$repo" --state closed \
+    --search 'in:title "Quality review" sort:created-desc' --limit 100 --json number,title,body) &&
+  jq -er '
+    def count($label):
+      [scan("(?m)^" + $label + " ([0-9]+)\\r?$") | .[0] | tonumber]
+      | if length == 1 then .[0] else error("expected one " + $label + " count") end;
+    [ .[] | . + (.title | capture("^Quality review [^ ]+ (?<week>[0-9]{4}-(0[1-9]|[1-4][0-9]|5[0-3]))$")) ]
+    | group_by(.week) | last // []
+    | if length == 0 then "No closed quality reviews"
+      else .[0].week as $week
+      | map(.number as $issue | .body | try (split("\n") | .[0:2] | join("\n") | {
+          reviewed: count("Steps reviewed:"), findings: count("Steps with a High or Medium finding:")
+        }) catch error("quality review #\($issue): \(.)"))
+      | "ISO week: \($week)", "Steps reviewed: \(map(.reviewed) | add)",
+        "Steps with a High or Medium finding: \(map(.findings) | add)"
+      end' <<< "$reviews"; }; then
+  echo 'quality reviews: unavailable'
+  result=1
+fi
 echo
 echo '== Checks runs of main (latest 3) =='
-if ! { runs=$(gh run list -R "$repo" --workflow checks.yml --branch main --limit 3 \
+if ! { runs=$(read_retry read_github_array run list -R "$repo" --workflow checks.yml --branch main --limit 3 \
     --json databaseId,event,status,conclusion,createdAt,headSha) &&
     jq -er 'arrays | if length == 0 then "  none" else
       .[] | "  \(.databaseId) \(.event) \(.status) \(.conclusion) \(.createdAt) \(.headSha[0:8])" end' <<< "$runs"; }; then

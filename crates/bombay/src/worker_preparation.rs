@@ -233,7 +233,7 @@ mod tests {
 
     use crate::capabilities::RetireCapabilities;
     use crate::launch::{OwnedTask, spawn_owned_with};
-    use crate::local::environment::LocalResidual;
+    use crate::local::environment::{LocalResidual, RetirementResources};
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
     use crate::local::settlement::ActionSettlementOf;
     use crate::local::settlement::{CapabilityRetirement, CommitActions};
@@ -2904,14 +2904,18 @@ mod tests {
                     received_source,
                     source_index,
                     acquired_ingress,
-                    ingress,
-                    activation_tasks,
-                    descendants:
-                        ((joined_work, mut rejected, operations), work_controls, work_failures),
-                    capability_failures,
-                    terminal_report,
-                    retirement_failures,
-                    unread_owner_cancellation,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            activation_tasks,
+                            descendants:
+                                ((joined_work, mut rejected, operations), work_controls, work_failures),
+                            capability_failures,
+                            terminal_report,
+                            retirement_failures,
+                            unread_owner_cancellation,
+                            ..
+                        },
                     ..
                 },
         } = joined

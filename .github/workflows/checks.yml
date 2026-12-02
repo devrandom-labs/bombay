@@ -1,12 +1,10 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * *'
@@ -16,15 +14,109 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    name: Classify CI scope
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]] \
+            || ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          range="HEAD^1..HEAD"
+          if ! git -c core.quotepath=false diff --no-renames --name-only -z "$range" \
+            > "$RUNNER_TEMP/changed.paths" || [[ ! -s "$RUNNER_TEMP/changed.paths" ]]; then
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mode=$(LC_ALL=C awk -v RS='\0' -v range="$range" '
+            {
+              if ($0 !~ /^(architecture\/|\.agents\/|\.claude\/|\.gitignore$)/) {
+                full = 1
+              }
+            }
+            END {
+              selected = (NR > 0 && !full) ? "harness" : "full"
+              printf "Classified %d changed path(s) (%s): mode=%s\n", NR, range, selected > "/dev/stderr"
+              print selected
+            }
+          ' "$RUNNER_TEMP/changed.paths")
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  harness_checks:
+    name: Flake shard (harness-only)
+    needs: scope
+    if: needs.scope.outputs.mode == 'harness'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+            keep-env-derivations = true
+            keep-outputs = true
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-${{ runner.os }}-harness-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: |
+            nix-${{ runner.os }}-harness-
+            nix-${{ runner.os }}-static-and-lint-
+            nix-${{ runner.os }}-
+          gc-max-store-size-linux: 1G
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-harness-
+          purge-created: 0
+          purge-primary-key: never
+
+      - name: Build harness rules and self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix build --no-link -L \
+            .#checks.x86_64-linux.architecture-rules \
+            .#checks.x86_64-linux.architecture-tests
+
   flake_shards:
     name: Flake shard (${{ matrix.shard }})
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: write
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         include:
           - shard: static-and-lint
@@ -43,8 +135,6 @@ jobs:
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-test-1
-              bombay-child-no-default-features
-              bombay-child-all-features
           - shard: workspace-tests-2
             verify_exhaustiveness: "false"
             derivations: >-
@@ -55,6 +145,7 @@ jobs:
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-test-3
+              bombay-child-no-default-features
           - shard: examples
             verify_exhaustiveness: "false"
             derivations: >-
@@ -83,6 +174,7 @@ jobs:
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-protected-counter
+              bombay-child-all-features
           - shard: coverage
             verify_exhaustiveness: "false"
             derivations: >-
@@ -166,8 +258,10 @@ jobs:
 
   fuzz_and_miri:
     name: Fuzz and Miri campaigns
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       actions: write
       contents: read
@@ -240,34 +334,54 @@ jobs:
           retention-days: 14
 
   checks:
-    name: Nix Flake Check
+    # GitHub counts a skipped job as passing, so reserve the required name for eligible runs.
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'Nix Flake Check (draft)' || 'Nix Flake Check' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
+      - scope
+      - harness_checks
       - flake_shards
       - fuzz_and_miri
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     permissions:
       contents: read
     steps:
-      - name: Verify all parallel flake shards and fuzz campaigns succeeded
+      - name: Verify required CI shards succeeded for the classified scope
         shell: bash
         run: |
           set -euo pipefail
+          mode="${{ needs.scope.outputs.mode }}"
+          echo "mode=$mode"
+          echo "scope=${{ needs.scope.result }}"
+          echo "harness_checks=${{ needs.harness_checks.result }}"
           echo "flake_shards=${{ needs.flake_shards.result }}"
           echo "fuzz_and_miri=${{ needs.fuzz_and_miri.result }}"
-          if [[ "${{ needs.flake_shards.result }}" != "success" || "${{ needs.fuzz_and_miri.result }}" != "success" ]]; then
+          if [[ "${{ needs.scope.result }}" != "success" ]]; then
             exit 1
           fi
+          case "$mode" in
+            harness)
+              [[ "${{ needs.harness_checks.result }}" == "success" ]]
+              ;;
+            full)
+              [[ "${{ needs.flake_shards.result }}" == "success" && "${{ needs.fuzz_and_miri.result }}" == "success" ]]
+              ;;
+            *)
+              exit 1
+              ;;
+          esac
 
   incoming_schedules:
     name: Incoming schedules (${{ matrix.profile }})
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         profile: [debug, release]
     env:
@@ -308,7 +422,7 @@ jobs:
             crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions \
             .github/workflows/checks.yml > "$evidence/inputs.sha256"
           campaign=(cargo test --locked "${profile_args[@]}" -p bombay-rs
-            --all-features --lib remote::export::query::schedule
+            --all-features --lib export::query::schedule::
             -- --nocapture --test-threads=1)
           printf '%q ' "${campaign[@]}" > "$evidence/command.txt"
           printf '\n' >> "$evidence/command.txt"
@@ -409,12 +523,14 @@ jobs:
 
   native_tls_research:
     name: Native TLS research (${{ matrix.profile }})
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
     strategy:
-      fail-fast: false
+      fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
         profile: [debug, release]
     env:

@@ -1,7 +1,7 @@
 //! Generation-safe completion publication and observation.
 
 use core::hash::{BuildHasherDefault, Hash, Hasher};
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 #[cfg(loom)]
 use loom::sync::atomic::AtomicUsize;
 use std::collections::HashMap;
@@ -74,7 +74,7 @@ use loom::sync::Mutex;
 #[cfg(loom)]
 use loom::sync::RwLock;
 #[cfg(loom)]
-use loom::thread::{Thread, current, park};
+use loom::thread::{Thread, ThreadId, current, park};
 #[cfg(not(loom))]
 use parking_lot::Mutex;
 #[cfg(not(loom))]
@@ -82,7 +82,7 @@ use parking_lot::RwLock;
 #[cfg(not(loom))]
 use std::cell::UnsafeCell;
 #[cfg(not(loom))]
-use std::thread::{Thread, current, park, park_timeout};
+use std::thread::{Thread, ThreadId, current, park, park_timeout};
 #[cfg(not(loom))]
 use triomphe::Arc;
 
@@ -136,11 +136,15 @@ const HAS_WAITER: usize = 1 << 1;
 /// the validity gate is `COMPLETED` for readers, `OUTCOME_VALID` for droppers.
 const OUTCOME_VALID: usize = 1 << 2;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RegistrationId(NonZeroU64);
+
 /// A registered waiter: either a blocked thread (sync [`Observation::wait`])
 /// or an async waker ([`Observation::register_waker`]).
 enum Waiter {
     Thread(Thread),
     Waker {
+        id: RegistrationId,
         waker: Waker,
         ownership: WakerOwnership,
     },
@@ -149,6 +153,16 @@ enum Waiter {
 enum WakerOwnership {
     Futures(NonZeroUsize),
     Persistent { future_owners: usize },
+}
+
+impl WakerOwnership {
+    fn make_persistent(&mut self) {
+        if let Self::Futures(future_owners) = self {
+            *self = Self::Persistent {
+                future_owners: future_owners.get(),
+            };
+        }
+    }
 }
 
 /// Inline-first waiter storage.
@@ -195,6 +209,10 @@ impl Waiters {
                 };
             }
         }
+    }
+
+    fn remove_thread(&mut self, thread_id: ThreadId) {
+        self.retain(|waiter| !matches!(waiter, Waiter::Thread(thread) if thread.id() == thread_id));
     }
 
     fn retain_mut(&mut self, mut keep: impl FnMut(&mut Waiter) -> bool) {
@@ -247,6 +265,119 @@ impl DerefMut for Waiters {
     }
 }
 
+#[derive(Default)]
+struct Registry {
+    last_id: u64,
+    entries: Waiters,
+}
+
+impl Registry {
+    fn next_id(&mut self) -> RegistrationId {
+        let id = self
+            .last_id
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .expect("waker registration IDs exhausted");
+        self.last_id = id.get();
+        RegistrationId(id)
+    }
+
+    fn matching_waker(
+        &mut self,
+        shares_wake: impl Fn(&Waker) -> bool,
+    ) -> Option<(RegistrationId, &mut WakerOwnership)> {
+        self.entries.iter_mut().find_map(|waiter| match waiter {
+            Waiter::Waker {
+                id,
+                waker,
+                ownership,
+            } if shares_wake(waker) => Some((*id, ownership)),
+            Waiter::Thread(_) | Waiter::Waker { .. } => None,
+        })
+    }
+
+    fn join(
+        &mut self,
+        current: Option<RegistrationId>,
+        incoming: &Waker,
+        cloned: Option<&Waker>,
+    ) -> Option<RegistrationId> {
+        let shares_wake = |waker: &Waker| {
+            waker.will_wake(incoming) || cloned.is_some_and(|cloned| waker.will_wake(cloned))
+        };
+        if let Some(current) = current
+            && self.entries.iter().any(|waiter| {
+                matches!(waiter, Waiter::Waker { id, waker, .. } if *id == current && shares_wake(waker))
+            })
+        {
+            return Some(current);
+        }
+        let (id, ownership) = self.matching_waker(shares_wake)?;
+        match ownership {
+            WakerOwnership::Futures(future_owners) => {
+                *future_owners = future_owners
+                    .checked_add(1)
+                    .expect("waker registration count overflowed");
+            }
+            WakerOwnership::Persistent { future_owners } => {
+                *future_owners = future_owners
+                    .checked_add(1)
+                    .expect("waker registration count overflowed");
+            }
+        }
+        Some(id)
+    }
+
+    fn transfer(
+        &mut self,
+        current: &mut Option<RegistrationId>,
+        id: RegistrationId,
+    ) -> Option<Waker> {
+        if *current == Some(id) {
+            return None;
+        }
+        current
+            .replace(id)
+            .and_then(|previous| self.release(previous))
+    }
+
+    fn release(&mut self, target: RegistrationId) -> Option<Waker> {
+        let mut retired = None;
+        self.entries.retain_mut(|waiter| {
+            let Waiter::Waker {
+                id,
+                waker,
+                ownership,
+            } = waiter
+            else {
+                return true;
+            };
+            if *id != target {
+                return true;
+            }
+            match ownership {
+                WakerOwnership::Futures(future_owners) => {
+                    if let Some(remaining) = NonZeroUsize::new(future_owners.get() - 1) {
+                        *future_owners = remaining;
+                        true
+                    } else {
+                        // The caller drops the retired waker after unlocking.
+                        retired = Some(mem::replace(waker, Waker::noop().clone()));
+                        false
+                    }
+                }
+                WakerOwnership::Persistent { future_owners } => {
+                    *future_owners = future_owners
+                        .checked_sub(1)
+                        .expect("future waker ownership was not registered");
+                    true
+                }
+            }
+        });
+        retired
+    }
+}
+
 /// Per-subject completion cell: a lock-free outcome publication point plus a
 /// mutex-protected waiter registry.
 ///
@@ -278,7 +409,7 @@ struct Slot<O> {
     outcome: UnsafeCell<MaybeUninit<O>>,
     // One waiter is retained inline in the slot allocation. Fan-out promotes
     // to a Vec only for a second distinct waiter.
-    waiters: Mutex<Waiters>,
+    waiters: Mutex<Registry>,
 }
 
 // SAFETY: the outcome cell is written exactly once, before the COMPLETED bit
@@ -293,34 +424,33 @@ impl<O> Slot<O> {
         Self {
             state: AtomicUsize::new(0),
             outcome: UnsafeCell::new(MaybeUninit::uninit()),
-            waiters: Mutex::new(Waiters::Empty),
+            waiters: Mutex::new(Registry::default()),
         }
     }
 
-    /// Borrow the outcome cell.
+    /// Clone the shared outcome while the cell read is tracked under Loom.
     ///
     /// # Safety
     /// The caller must have observed the COMPLETED bit (Acquire or stronger);
     /// the single write happens-before that bit is set (Release RMW), so the
-    /// cell holds a valid outcome.
-    #[cfg(not(loom))]
-    unsafe fn outcome_ref(&self) -> &O {
-        // SAFETY: gated by the caller via the COMPLETED bit (invariant 2).
-        unsafe { (*self.outcome.get()).assume_init_ref() }
-    }
-
-    /// Borrow the outcome cell (loom-checked access).
-    ///
-    /// # Safety
-    /// Same gating as the non-loom branch; loom additionally verifies the
-    /// access against its scheduling model.
-    #[cfg(loom)]
-    unsafe fn outcome_ref(&self) -> &O {
-        self.outcome.with(|ptr| {
-            // SAFETY: same gating as the non-loom branch; loom additionally
-            // verifies the access against its scheduling model.
-            unsafe { (*ptr).assume_init_ref() }
-        })
+    /// cell holds a valid outcome while the shared observation is live.
+    /// The waiter lock must be released because `O::clone` can reenter Observe.
+    unsafe fn clone_outcome(&self) -> O
+    where
+        O: Clone,
+    {
+        #[cfg(not(loom))]
+        {
+            // SAFETY: gated by the caller via the COMPLETED bit (invariant 2).
+            unsafe { (*self.outcome.get()).assume_init_ref() }.clone()
+        }
+        #[cfg(loom)]
+        {
+            self.outcome.with(|ptr| {
+                // SAFETY: same contract as the non-loom branch.
+                unsafe { (*ptr).assume_init_ref() }.clone()
+            })
+        }
     }
 
     /// Write the outcome cell.
@@ -408,99 +538,56 @@ impl<O> Slot<O> {
         }
     }
 
-    fn waiters(&self) -> &Mutex<Waiters> {
+    fn waiters(&self) -> &Mutex<Registry> {
         &self.waiters
     }
 
     /// Install or migrate one future's logical waker registration.
-    ///
-    /// `previous` is the future's currently installed waker, if any. A
-    /// migration first installs the replacement and then removes one logical
-    /// owner from the previous physical entry under the same lock. Shared
-    /// task wakers remain deduplicated and sibling ownership remains counted,
-    /// while the migrating future leaves no stale registration behind.
-    fn update_future_waker(&self, previous: Option<&Waker>, next: Waker) -> Option<Waker> {
-        if self.state.load(Ordering::Acquire) & COMPLETED != 0 {
-            return None;
+    fn update_future_waker(&self, current: &mut Option<RegistrationId>, waker: &Waker) {
+        let previous = self.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
+        if previous & COMPLETED != 0 {
+            return;
         }
-        self.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
-        let mut waiters = lock(self.waiters());
-        if self.state.load(Ordering::Acquire) & COMPLETED != 0 {
-            return None;
-        }
-        if previous.is_some_and(|waker| waker.will_wake(&next)) {
-            return Some(next);
+        if previous & HAS_WAITER != 0 {
+            let mut registry = lock(self.waiters());
+            if self.state.load(Ordering::Acquire) & COMPLETED != 0 {
+                return;
+            }
+            if let Some(id) = registry.join(*current, waker, None) {
+                let retired = registry.transfer(current, id);
+                drop(registry);
+                drop(retired);
+                return;
+            }
         }
 
-        let joined_ownership = waiters.iter_mut().find_map(|waiter| match waiter {
-            Waiter::Waker { waker, ownership } if waker.will_wake(&next) => Some(ownership),
-            Waiter::Thread(_) | Waiter::Waker { .. } => None,
-        });
-        match joined_ownership {
-            Some(ownership) => match ownership {
-                WakerOwnership::Futures(future_owners) => {
-                    *future_owners = future_owners
-                        .checked_add(1)
-                        .expect("waker registration count overflowed");
-                }
-                WakerOwnership::Persistent { future_owners } => {
-                    *future_owners = future_owners
-                        .checked_add(1)
-                        .expect("waker registration count overflowed");
-                }
-            },
-            None => waiters.push(Waiter::Waker {
-                waker: next.clone(),
+        // Clone before changing ownership: user code can run or panic here.
+        let cloned = waker.clone();
+        let mut registry = lock(self.waiters());
+        if self.state.load(Ordering::Acquire) & COMPLETED != 0 {
+            return;
+        }
+        // A waker's clones can match each other even when the original does not.
+        let retired = if let Some(id) = registry.join(*current, waker, Some(&cloned)) {
+            registry.transfer(current, id)
+        } else {
+            let id = registry.next_id();
+            // Releasing the sole previous entry first keeps migration inline.
+            let retired = registry.transfer(current, id);
+            registry.entries.push(Waiter::Waker {
+                id,
+                waker: cloned,
                 ownership: WakerOwnership::Futures(NonZeroUsize::MIN),
-            }),
-        }
-
-        if let Some(previous) = previous {
-            Self::remove_future_waker_owner(&mut waiters, previous);
-        }
-        Some(next)
+            });
+            retired
+        };
+        drop(registry);
+        drop(retired);
     }
 
-    /// Remove one future's logical ownership of its current waker.
-    fn deregister_future_waker(&self, waker: &Waker) {
-        let mut waiters = lock(self.waiters());
-        Self::remove_future_waker_owner(&mut waiters, waker);
-    }
-
-    fn remove_future_waker_owner(waiters: &mut Waiters, target: &Waker) {
-        let mut remaining_target = Some(target);
-        waiters.retain_mut(|waiter| {
-            let Waiter::Waker { waker, ownership } = waiter else {
-                return true;
-            };
-            let Some(target) = remaining_target else {
-                return true;
-            };
-            if !waker.will_wake(target) {
-                return true;
-            }
-            remaining_target = None;
-            match ownership {
-                WakerOwnership::Futures(future_owners) => {
-                    if let Some(remaining) = future_owners
-                        .get()
-                        .checked_sub(1)
-                        .and_then(NonZeroUsize::new)
-                    {
-                        *future_owners = remaining;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                WakerOwnership::Persistent { future_owners } => {
-                    *future_owners = future_owners
-                        .checked_sub(1)
-                        .expect("future waker ownership was not registered");
-                    true
-                }
-            }
-        });
+    fn deregister_future_waker(&self, id: RegistrationId) {
+        let retired = lock(self.waiters()).release(id);
+        drop(retired);
     }
 
     /// Publish the terminal outcome and notify every registered waiter.
@@ -523,7 +610,7 @@ impl<O> Slot<O> {
         if previous & HAS_WAITER != 0 {
             let waiters = {
                 let mut waiters = lock(self.waiters());
-                mem::take(&mut *waiters)
+                mem::take(&mut waiters.entries)
             };
             let mut first_panic = None;
             waiters.for_each(|waiter| {
@@ -570,7 +657,8 @@ impl<O> Slot<O> {
             // is retained in the pool or fired across generations. No waiter
             // can be in flight: a live waiter holds an observation Arc, and
             // pooled slots have none.
-            *lock(self.waiters()) = Waiters::Empty;
+            let registry = mem::take(&mut *lock(self.waiters()));
+            drop(registry);
         }
         self.state.store(0, Ordering::Release);
     }
@@ -595,18 +683,23 @@ struct SlotEntry<O> {
     slot: Arc<Slot<O>>,
 }
 
+struct InlineSlot<K, O> {
+    key: K,
+    entry: SlotEntry<O>,
+}
+
 /// Upper bound on recycled slots retained per space.
 const SLOT_POOL_CAP: usize = 128;
 
 /// Number of inline key entries before promoting to a hash map.
 const INLINE_CAP: usize = 4;
 
-/// Key-table storage: an inline vector of `(key, entry)` pairs for the
-/// common transient case (few live generations at once), promoting to a
-/// hash map at [`INLINE_CAP`] entries so retention-scale workloads stay
-/// O(1). The inline path avoids hashing and probing entirely.
+/// Key-table storage: an inline vector of slots for the common transient case
+/// (few live generations at once), promoting to a hash map at [`INLINE_CAP`]
+/// entries so retention-scale workloads stay O(1). The inline path avoids
+/// hashing and probing entirely.
 enum SmallMap<K, O> {
-    Inline(Vec<(K, SlotEntry<O>)>),
+    Inline(Vec<InlineSlot<K, O>>),
     Hash(HashMap<K, SlotEntry<O>, BuildRetainedKeyHasher>),
 }
 
@@ -619,7 +712,10 @@ impl<K, O> Default for SmallMap<K, O> {
 impl<K: Eq + Hash, O> SmallMap<K, O> {
     fn get(&self, key: &K) -> Option<&SlotEntry<O>> {
         match self {
-            Self::Inline(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, e)| e),
+            Self::Inline(entries) => entries
+                .iter()
+                .find(|slot| &slot.key == key)
+                .map(|slot| &slot.entry),
             Self::Hash(map) => map.get(key),
         }
     }
@@ -627,7 +723,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     /// Whether `key` has no entry.
     fn is_vacant(&self, key: &K) -> bool {
         match self {
-            Self::Inline(entries) => !entries.iter().any(|(k, _)| k == key),
+            Self::Inline(entries) => !entries.iter().any(|slot| &slot.key == key),
             Self::Hash(map) => !map.contains_key(key),
         }
     }
@@ -643,11 +739,15 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
                         INLINE_CAP * 2,
                         BuildRetainedKeyHasher::default(),
                     );
-                    map.extend(entries.drain(..));
+                    map.extend(
+                        entries
+                            .drain(..)
+                            .map(|InlineSlot { key, entry }| (key, entry)),
+                    );
                     map.insert(key, entry);
                     *self = Self::Hash(map);
                 } else {
-                    entries.push((key, entry));
+                    entries.push(InlineSlot { key, entry });
                 }
             }
             Self::Hash(map) => {
@@ -660,8 +760,8 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     fn remove_if(&mut self, key: &K, generation: usize) -> bool {
         match self {
             Self::Inline(entries) => {
-                if let Some(index) = entries.iter().position(|(k, _)| k == key)
-                    && entries[index].1.generation == generation
+                if let Some(index) = entries.iter().position(|slot| &slot.key == key)
+                    && entries[index].entry.generation == generation
                 {
                     entries.swap_remove(index);
                     return true;
@@ -940,7 +1040,7 @@ impl<O: Clone> Observation<O> {
     pub fn try_get(&self) -> Option<O> {
         if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // SAFETY: COMPLETED observed with Acquire (invariant 2).
-            Some(unsafe { self.slot.outcome_ref() }.clone())
+            Some(unsafe { self.slot.clone_outcome() })
         } else {
             None
         }
@@ -962,29 +1062,33 @@ impl<O: Clone> Observation<O> {
     #[must_use]
     pub fn wait(&self) -> O {
         loop {
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
-                // the outcome is present.
-                return unsafe { self.slot.outcome_ref() }.clone();
+            if let Some(outcome) = self.register_thread_or_get() {
+                return outcome;
             }
-            self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
-            let mut waiters = lock(self.slot.waiters());
-            let thread_id = current().id();
-            if !matches!(waiters.last(), Some(Waiter::Thread(t)) if t.id() == thread_id) {
-                waiters.push(Waiter::Thread(current()));
-            }
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so the
-                // outcome is present. Deregister: we are in the Vec, and a
-                // stale registration must not survive into a pooled slot.
-                waiters
-                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
-                drop(waiters);
-                return unsafe { self.slot.outcome_ref() }.clone();
-            }
-            drop(waiters);
             park();
         }
+    }
+
+    fn register_thread_or_get(&self) -> Option<O> {
+        if let Some(outcome) = self.try_get() {
+            return Some(outcome);
+        }
+        self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
+        let mut registry = lock(self.slot.waiters());
+        let waiters = &mut registry.entries;
+        let thread = current();
+        let thread_id = thread.id();
+        if !matches!(waiters.last(), Some(Waiter::Thread(last)) if last.id() == thread_id) {
+            waiters.push(Waiter::Thread(thread));
+        }
+        if self.slot.state.load(Ordering::Acquire) & COMPLETED == 0 {
+            return None;
+        }
+        waiters.remove_thread(thread_id);
+        // Cloning may re-enter the waiter registry.
+        drop(registry);
+        // SAFETY: COMPLETED observed with Acquire (invariant 2).
+        Some(unsafe { self.slot.clone_outcome() })
     }
 
     /// Block the current thread until completion or `timeout` elapses.
@@ -1014,32 +1118,13 @@ impl<O: Clone> Observation<O> {
 
     fn wait_until(&self, mut time_left: impl FnMut() -> Option<Duration>) -> Option<O> {
         loop {
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
-                // the outcome is present.
-                return Some(unsafe { self.slot.outcome_ref() }.clone());
+            if let Some(outcome) = self.register_thread_or_get() {
+                return Some(outcome);
             }
-            self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
-            let mut waiters = lock(self.slot.waiters());
-            let thread_id = current().id();
-            if !matches!(waiters.last(), Some(Waiter::Thread(t)) if t.id() == thread_id) {
-                waiters.push(Waiter::Thread(current()));
-            }
-            if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-                // SAFETY: COMPLETED observed with Acquire (invariant 2), so
-                // the outcome is present. Deregister: we are in the Vec, and
-                // a stale registration must not survive into a pooled slot.
-                waiters
-                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
-                drop(waiters);
-                return Some(unsafe { self.slot.outcome_ref() }.clone());
-            }
-            drop(waiters);
             let Some(remaining) = time_left().filter(|remaining| !remaining.is_zero()) else {
-                let mut waiters = lock(self.slot.waiters());
-                waiters
-                    .retain(|waiter| !matches!(waiter, Waiter::Thread(t) if t.id() == thread_id));
-                drop(waiters);
+                let mut registry = lock(self.slot.waiters());
+                registry.entries.remove_thread(current().id());
+                drop(registry);
                 return self.try_get();
             };
             #[cfg(not(loom))]
@@ -1079,39 +1164,45 @@ impl<O> Observation<O> {
     /// re-read the outcome (via [`Observation::try_get`] or
     /// [`Observation::into_outcome`]) after a wake.
     pub fn register_waker(&self, waker: &Waker) -> Poll<()> {
-        if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
+        let slot = &self.slot;
+        if slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             return Poll::Ready(());
         }
-        self.slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
-        let mut waiters = lock(self.slot.waiters());
-        if self.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
-            // We may still be registered; a later drain produces only a
-            // spurious wake, which callers must tolerate.
+        let previous = slot.state.fetch_or(HAS_WAITER, Ordering::AcqRel);
+        if previous & COMPLETED != 0 {
             return Poll::Ready(());
         }
-        // Registering a waker that will_wake an already-registered one is
-        // idempotent (the std-endorsed pattern behind `Waker::clone_from`):
-        // repeated polling of the same task never accumulates duplicates,
-        // and the re-registration path performs no clone and no allocation.
-        for waiter in waiters.iter_mut() {
-            if let Waiter::Waker {
-                waker: existing,
-                ownership,
-            } = waiter
-                && existing.will_wake(waker)
+        if previous & HAS_WAITER != 0 {
+            let mut registry = lock(slot.waiters());
+            if slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
+                return Poll::Ready(());
+            }
+            if let Some((_, ownership)) =
+                registry.matching_waker(|existing| existing.will_wake(waker))
             {
-                if let WakerOwnership::Futures(future_owners) = ownership {
-                    *ownership = WakerOwnership::Persistent {
-                        future_owners: future_owners.get(),
-                    };
-                }
+                ownership.make_persistent();
                 return Poll::Pending;
             }
         }
-        waiters.push(Waiter::Waker {
-            waker: waker.clone(),
-            ownership: WakerOwnership::Persistent { future_owners: 0 },
-        });
+
+        // A caller's clone can re-enter the registry.
+        let cloned = waker.clone();
+        let mut registry = lock(slot.waiters());
+        if slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
+            return Poll::Ready(());
+        }
+        if let Some((_, ownership)) = registry
+            .matching_waker(|existing| existing.will_wake(waker) || existing.will_wake(&cloned))
+        {
+            ownership.make_persistent();
+        } else {
+            let id = registry.next_id();
+            registry.entries.push(Waiter::Waker {
+                id,
+                waker: cloned,
+                ownership: WakerOwnership::Persistent { future_owners: 0 },
+            });
+        }
         Poll::Pending
     }
 }
@@ -1123,38 +1214,23 @@ impl<O> Observation<O> {
 /// and drop removes the one current logical owner.
 struct FutureRegistration<O> {
     slot: Arc<Slot<O>>,
-    waker: Option<Waker>,
+    id: Option<RegistrationId>,
 }
 
 impl<O> FutureRegistration<O> {
     fn new(slot: Arc<Slot<O>>) -> Self {
-        Self { slot, waker: None }
+        Self { slot, id: None }
     }
 
     fn update(&mut self, cx: &Context<'_>) {
-        if self
-            .waker
-            .as_ref()
-            .is_some_and(|waker| waker.will_wake(cx.waker()))
-        {
-            return;
-        }
-        // Clone before mutating the registry. If a user-provided RawWaker
-        // clone panics, the previous registration and local bookkeeping stay
-        // unchanged.
-        let next = cx.waker().clone();
-        let Some(next) = self.slot.update_future_waker(self.waker.as_ref(), next) else {
-            return;
-        };
-        let previous = self.waker.replace(next);
-        drop(previous);
+        self.slot.update_future_waker(&mut self.id, cx.waker());
     }
 }
 
 impl<O> Drop for FutureRegistration<O> {
     fn drop(&mut self) {
-        if let Some(waker) = &self.waker {
-            self.slot.deregister_future_waker(waker);
+        if let Some(id) = self.id {
+            self.slot.deregister_future_waker(id);
         }
     }
 }
@@ -1168,9 +1244,8 @@ pub struct ObservationFuture<O> {
     registration: FutureRegistration<O>,
 }
 
-// The outcome itself remains in the heap-stable `Slot`; moving this handle
-// moves only an `Arc` and optional `Waker`. Neither field points into the
-// future, so polling never establishes a self-reference.
+// The outcome remains in the heap-stable `Slot`. The handle holds an `Arc`
+// and an optional registration ID, so polling never creates a self-reference.
 impl<O> Unpin for ObservationFuture<O> {}
 
 impl<O: Clone> Future for ObservationFuture<O> {
@@ -1180,13 +1255,13 @@ impl<O: Clone> Future for ObservationFuture<O> {
         let this = self.get_mut();
         if this.registration.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // SAFETY: COMPLETED observed with Acquire.
-            let outcome = unsafe { this.registration.slot.outcome_ref() }.clone();
+            let outcome = unsafe { this.registration.slot.clone_outcome() };
             return Poll::Ready(outcome);
         }
         this.registration.update(cx);
         if this.registration.slot.state.load(Ordering::Acquire) & COMPLETED != 0 {
             // SAFETY: COMPLETED observed with Acquire.
-            let outcome = unsafe { this.registration.slot.outcome_ref() }.clone();
+            let outcome = unsafe { this.registration.slot.clone_outcome() };
             return Poll::Ready(outcome);
         }
         Poll::Pending
