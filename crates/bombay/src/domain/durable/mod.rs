@@ -4,6 +4,7 @@ mod command;
 mod dedup;
 mod epoch;
 mod outbox;
+mod reminder;
 mod schema;
 
 pub use command::{
@@ -15,8 +16,8 @@ pub use command::{
 pub use dedup::{
     CommandGeneration, CommandId, DeduplicationFence, DeduplicationKey, DeduplicationLookup,
     DeduplicationRecord, DeduplicationRefusal, DeduplicationStop, DeduplicationVerdict,
-    DeduplicationWindow, GenerationRetention, HorizonError, RecordedEvidence, StreamScope,
-    TransientResult,
+    DeduplicationWindow, GenerationRetention, HorizonError, OrdinaryCommandId, RecordedEvidence,
+    ReservedReminderCommand, ScopedDeduplicationStop, StreamScope, TransientResult,
 };
 pub use epoch::{EpochMismatch, HostingEpoch};
 pub use outbox::{
@@ -25,6 +26,14 @@ pub use outbox::{
     OutboxRelayMachine, OutboxRoute, OutboxStamp, OutboxTime, OutboxUpdate, PoisonDisposition,
     PriorPublication, PublicationAck, PublicationConfirmation, PublicationObservation,
     PublicationRefusal, ReconciliationObservation, UncertainPublication,
+};
+pub use reminder::{
+    CatchUpPolicy, IneligibleCommandGeneration, InvalidReminder, InvalidReminderGeneration,
+    PersistentTimestamp, ReminderAuthority, ReminderClaim, ReminderClaimWrite, ReminderConsumption,
+    ReminderConsumptionToken, ReminderCursor, ReminderDecision, ReminderDelivery,
+    ReminderGeneration, ReminderHead, ReminderKey, ReminderLookup, ReminderMutation,
+    ReminderPending, ReminderProgress, ReminderReceipt, ReminderRefusal, ReminderSchedule,
+    ReminderScheduleMachine, ReminderStop, ReminderUpdate, ReplayLimitOutOfRange,
 };
 pub use schema::{
     HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine, SchemaUpcaster,

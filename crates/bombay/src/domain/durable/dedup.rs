@@ -92,6 +92,49 @@ impl CommandId {
     }
 }
 
+pub(super) const REMINDER_DISCRIMINATOR_TAG: NonZeroU128 = NonZeroU128::MIN;
+
+/// A command ID admitted to the ordinary and outbox-recipient namespace.
+///
+/// ```compile_fail,E0423
+/// fn forge(id: bombay_domain_durable::CommandId) {
+///     let _forged = bombay_domain_durable::OrdinaryCommandId(id);
+/// }
+/// ```
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrdinaryCommandId(CommandId);
+
+impl TryFrom<CommandId> for OrdinaryCommandId {
+    type Error = ReservedReminderCommand;
+
+    fn try_from(id: CommandId) -> Result<Self, Self::Error> {
+        if id.discriminator().get() & REMINDER_DISCRIMINATOR_TAG.get() == 0 {
+            Ok(Self(id))
+        } else {
+            Err(ReservedReminderCommand { id })
+        }
+    }
+}
+
+impl OrdinaryCommandId {
+    pub const fn get(self) -> CommandId {
+        self.0
+    }
+}
+
+/// An ID with the discriminator bit reserved for reminders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservedReminderCommand {
+    id: CommandId,
+}
+
+impl ReservedReminderCommand {
+    pub const fn id(self) -> CommandId {
+        self.id
+    }
+}
+
 /// The stream and command identity of an authoritative deduplication lookup.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +296,27 @@ impl<'scope> DeduplicationWindow<'scope> {
         };
         DeduplicationVerdict::Stopped(stop)
     }
+
+    /// Classify a command and retain the exact offer even when admission stops.
+    ///
+    /// # Errors
+    /// Returns the observed stop with the key and bytes that were classified.
+    pub fn classify_scoped<'request, RecordedResult>(
+        &self,
+        key: &'request DeduplicationKey<'request>,
+        payload: &'request [u8],
+        lookup: DeduplicationLookup<'_, RecordedResult>,
+    ) -> Result<DeduplicationFence<'request>, ScopedDeduplicationStop<'request, RecordedResult>>
+    {
+        match self.classify(key, payload, lookup) {
+            DeduplicationVerdict::Fresh(fence) => Ok(fence),
+            DeduplicationVerdict::Stopped(stop) => Err(ScopedDeduplicationStop {
+                key: *key,
+                offered: payload,
+                stop,
+            }),
+        }
+    }
 }
 
 /// How a generation relates to the stream's watermarks.
@@ -387,6 +451,57 @@ impl<'request> DeduplicationFence<'request> {
             DeduplicationVerdict::Fresh(_) => Ok(()),
             DeduplicationVerdict::Stopped(stop) => Err(stop),
         }
+    }
+
+    /// Recheck this exact offer and preserve its correlation on refusal.
+    ///
+    /// # Errors
+    /// Returns the observed stop with this fence's key and bytes.
+    pub fn check_scoped<RecordedResult>(
+        &self,
+        window: &DeduplicationWindow<'_>,
+        lookup: DeduplicationLookup<'_, RecordedResult>,
+    ) -> Result<(), ScopedDeduplicationStop<'request, RecordedResult>> {
+        window
+            .classify_scoped(self.key, self.payload, lookup)
+            .map(drop)
+    }
+}
+
+/// A classified stop and the exact offer the window classified.
+///
+/// ```compile_fail,E0451
+/// fn forge(key: bombay_domain_durable::DeduplicationKey<'_>,
+///          stop: bombay_domain_durable::DeduplicationStop<()>) {
+///     let _forged = bombay_domain_durable::ScopedDeduplicationStop { key, offered: b"offer", stop };
+/// }
+/// ```
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScopedDeduplicationStop<'scope, RecordedResult> {
+    key: DeduplicationKey<'scope>,
+    offered: &'scope [u8],
+    stop: DeduplicationStop<RecordedResult>,
+}
+
+impl<'scope, RecordedResult> ScopedDeduplicationStop<'scope, RecordedResult> {
+    #[must_use]
+    pub const fn key(&self) -> &DeduplicationKey<'scope> {
+        &self.key
+    }
+
+    #[must_use]
+    pub const fn offered(&self) -> &'scope [u8] {
+        self.offered
+    }
+
+    #[must_use]
+    pub const fn stop(&self) -> &DeduplicationStop<RecordedResult> {
+        &self.stop
+    }
+
+    pub fn into_stop(self) -> DeduplicationStop<RecordedResult> {
+        self.stop
     }
 }
 
