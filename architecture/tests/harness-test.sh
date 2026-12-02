@@ -319,7 +319,7 @@ done
 expect_up() {
   expect "$(printf 'lane.sh\tstart\t%s\t--unless-stopped\n' studio server idle missing)
 $(printf 'host-series.sh\tstart\t%s\t%s\ngate-times.sh\tstart\t%s\t%s\nsession.sh\tloop\tstart' \
-    "$HARNESS_STATE" "$checkout" "$HARNESS_STATE" "$HARNESS_WORKTREES")" "$(cat "$fixture/calls")"
+    "$HARNESS_STATE" "$HARNESS_WORKTREES" "$HARNESS_STATE" "$HARNESS_WORKTREES")" "$(cat "$fixture/calls")"
 }
 
 started=$'studio: already runs\nserver: stopped by a person on 2026-11-20 10:00; start it with: bash architecture/lane.sh start server\nlane: 1 leftover Nix build folders; run in a terminal: bash lane.sh sweep\nidle: started\nmissing: started\nhost-series: started\ngate-times: already runs\nowner-loop: started'
