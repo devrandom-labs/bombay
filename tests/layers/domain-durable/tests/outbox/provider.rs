@@ -1,5 +1,5 @@
 use super::{
-    Attempt, Authority, Clear, Confirmed, DUE, DURABLE, Decision, EPOCH, Event,
+    Attempt, Authority, Claim, Clear, Confirmed, DUE, DURABLE, Decision, EPOCH, Event,
     ExternalEffectConfirmed, Head, HostingEpoch, IDEMPOTENT, NEXT_EPOCH, NOW, Progress,
     PublicationObservation, Quarantine, QuarantinePoison, RECONCILED, RecipientCommitted,
     ReconciliationObservation, Refusal, Refused, Stamp, TOKEN, Time, Token, UncertainPublication,
@@ -167,28 +167,94 @@ fn finite_provider_coverage_protects_both_arrival_orders() {
     assert_eq!(expired, Effect::Expired);
 }
 
+struct FiniteRetry {
+    provider: Provider,
+    row: Head<'static>,
+    deadline: Time,
+}
+
+impl FiniteRetry {
+    fn new(deadline: Time) -> Self {
+        let mut provider = Provider::default();
+        let original = restored(EPOCH, 1, Progress::Publishing(Clear));
+        let _first = provider.admit(*original.stamp(), Deadline::Enforced(deadline));
+        Self {
+            provider,
+            row: idempotent_retry(),
+            deadline,
+        }
+    }
+
+    fn claim(&mut self, now: Time) -> Option<Claim<'static>> {
+        let event = if now < self.deadline {
+            Event::Claim { now }
+        } else {
+            Event::QuarantineRetry
+        };
+        match decide(IDEMPOTENT, EPOCH, &self.row, event).expect("scheduled retry") {
+            Decision::Claim(claim) => {
+                self.persist(claim.update());
+                Some(claim)
+            }
+            Decision::Write(update) => {
+                self.persist(&update);
+                None
+            }
+            unexpected => panic!("expected claim or quarantine, got {unexpected:?}"),
+        }
+    }
+
+    fn submit(&mut self, claim: &Claim<'static>, now: Time) -> Option<usize> {
+        assert_eq!(claim.update().next(), &self.row);
+        assert_eq!(self.row.stamp().epoch(), EPOCH);
+        if now >= self.deadline {
+            self.row = record_unknown(IDEMPOTENT, &self.row, UncertainPublication::Quarantine);
+            return None;
+        }
+        Some(
+            self.provider
+                .admit(*self.row.stamp(), Deadline::Enforced(self.deadline)),
+        )
+    }
+
+    fn persist(&mut self, update: &Update<'static>) {
+        let admitted = update.check(authority(EPOCH), &self.row);
+        assert_eq!(admitted, Ok(()));
+        self.row = *update.next();
+    }
+}
+
 #[test]
 fn losing_provider_coverage_before_claim_or_before_admission_quarantines_the_retry() {
-    let mut provider = Provider::default();
-    let original = restored(EPOCH, 1, Progress::Publishing(Clear));
-    let _first = provider.admit(*original.stamp(), Deadline::Enforced(DEADLINE));
-    let scheduled = idempotent_retry();
-    let expired_before_claim = decide(IDEMPOTENT, NEXT_EPOCH, &scheduled, Event::QuarantineRetry);
     let quarantine = Progress::Quarantined(Quarantine::Unresolved);
-    let terminal = check_write(expired_before_claim, &scheduled, NEXT_EPOCH, quarantine);
+    let mut expired = FiniteRetry::new(DEADLINE);
+    let no_claim = expired.claim(DEADLINE);
+    assert_eq!(no_claim, None);
+    assert_eq!(expired.row.progress(), quarantine);
+    assert_eq!(expired.provider.admitted.len(), 1);
     assert_eq!(
-        decide(IDEMPOTENT, NEXT_EPOCH, &terminal, NOW),
+        decide(IDEMPOTENT, EPOCH, &expired.row, NOW),
         Err(Refusal::WrongPhase {
             progress: quarantine
         })
     );
 
-    let held = claim(decide(IDEMPOTENT, EPOCH, &scheduled, NOW));
-    let active = held.update().next();
-    assert!(!provider.admitted[0].permitted_at(DEADLINE));
-    let terminal = record_unknown(IDEMPOTENT, active, UncertainPublication::Quarantine);
-    assert_eq!(terminal.progress(), quarantine);
-    assert_eq!(provider.admitted.len(), 1);
+    let mut delayed = FiniteRetry::new(DEADLINE);
+    let held = delayed.claim(DUE).expect("covered at claim");
+    let refused = delayed.submit(&held, DEADLINE);
+    assert_eq!(refused, None);
+    assert_eq!(delayed.row.progress(), quarantine);
+    assert_eq!(delayed.provider.admitted.len(), 1);
+
+    let mut covered = FiniteRetry::new(DEADLINE);
+    let held = covered.claim(DUE).expect("covered at claim");
+    let dispatched = covered.submit(&held, DUE);
+    assert_eq!(dispatched, Some(1));
+    assert_eq!(covered.provider.admitted.len(), 2);
+    for attempt in &covered.provider.admitted {
+        assert_eq!(attempt.attempt.token(), &TOKEN);
+        assert!(!attempt.permitted_at(DEADLINE));
+    }
 }
 
 fn reconcile(
@@ -300,6 +366,7 @@ fn enforced_expiry_and_an_authoritative_absence_allow_a_fresh_external_attempt()
 struct Report {
     attempt: Stamp<'static>,
     observation: PublicationObservation,
+    evidence: &'static [u8],
 }
 
 struct Ledger {
@@ -338,6 +405,7 @@ fn late_evidence_survives_terminal_progress_and_a_lost_compare_and_write() {
     let receipt = Report {
         attempt: *initial.stamp(),
         observation: Confirmed(RecipientCommitted),
+        evidence: b"recipient result 7 at commit 81, original signature",
     };
     let retry = record_unknown(DURABLE, &initial, UncertainPublication::RetryAt(DUE));
     let claim = claim(decide(DURABLE, NEXT_EPOCH, &retry, NOW));
@@ -348,6 +416,7 @@ fn late_evidence_survives_terminal_progress_and_a_lost_compare_and_write() {
             evidence: Attempt,
             disposition: QuarantinePoison,
         },
+        evidence: b"attempt 3 refusal, original signature",
     };
     let mut ledger = Ledger {
         row: active,
@@ -367,10 +436,13 @@ fn late_evidence_survives_terminal_progress_and_a_lost_compare_and_write() {
     } = ledger;
     assert_eq!(restored_terminal, terminal);
     assert_eq!(restored_reports, [refusal, receipt]);
+    let reread = decide(DURABLE, NEXT_EPOCH, &restored_terminal, NOW);
+    assert_eq!(reread, Err(Refusal::WrongPhase { progress }));
 
     let receipt = Report {
         attempt: *active.stamp(),
         observation: Confirmed(RecipientCommitted),
+        evidence: b"recipient result 7 at commit 81, retry signature",
     };
     let mut ledger = Ledger {
         row: active,
@@ -388,4 +460,6 @@ fn late_evidence_survives_terminal_progress_and_a_lost_compare_and_write() {
     } = ledger;
     assert_eq!(restored_terminal, terminal);
     assert_eq!(restored_reports, [receipt, refusal]);
+    let reread = decide(DURABLE, NEXT_EPOCH, &restored_terminal, NOW);
+    assert_eq!(reread, Err(Refusal::WrongPhase { progress }));
 }

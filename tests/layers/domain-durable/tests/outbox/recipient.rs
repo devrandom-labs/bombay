@@ -56,6 +56,8 @@ pub(super) struct Offer {
     decision: Business,
 }
 
+struct ProposedDelivery(Offer);
+
 pub(super) fn offer(token: Token<'static>) -> Offer {
     Offer {
         delivery: Delivery {
@@ -156,6 +158,23 @@ impl Recipient {
         self.version
     }
 
+    fn propose(&self, request: Offer) -> Option<ProposedDelivery> {
+        if request.delivery.recipient != self.scope
+            || request.publisher != *request.delivery.token.origin().scope()
+            || request.epoch != self.epoch
+            || self.registration(request.delivery).is_some()
+            || self.occupied(request.proposed)
+            || !self.eligible_id(request.proposed)
+        {
+            return None;
+        }
+        Some(ProposedDelivery(request))
+    }
+
+    fn submit(&mut self, proposal: &ProposedDelivery, tx: Transaction) -> DeliveryResult<'_> {
+        self.deliver(proposal.0, tx)
+    }
+
     pub(super) fn deliver(
         &mut self,
         request: Offer,
@@ -185,25 +204,15 @@ impl Recipient {
             return DeliveryResult::EpochFenced;
         }
 
-        let occupied = |id| {
-            self.records.iter().any(|record| record.id == id)
-                || self
-                    .registrations
-                    .iter()
-                    .any(|registration| registration.id == id)
-        };
         let known = match lookup {
-            Lookup::Authoritative => self
-                .registrations
-                .iter()
-                .find(|row| row.delivery == request.delivery),
+            Lookup::Authoritative => self.registration(request.delivery),
             Lookup::TimedOut if self.defect == Defect::TimeoutMeansMissing => None,
             Lookup::TimedOut => return DeliveryResult::Unknown,
         };
         if let Some(known) = known {
             return self.replay(known.id, request.bytes);
         }
-        if self.defect == Defect::ResolveByProposedId && occupied(request.proposed) {
+        if self.defect == Defect::ResolveByProposedId && self.occupied(request.proposed) {
             return self.replay(request.proposed, request.bytes);
         }
         if self.registrations.len() >= self.capacity {
@@ -213,7 +222,7 @@ impl Recipient {
             .chain((1..=16).map(|discriminator| command(2, discriminator)));
         let Some(id) = candidates
             .into_iter()
-            .find(|id| self.eligible_id(*id) && !occupied(*id))
+            .find(|id| self.eligible_id(*id) && !self.occupied(*id))
         else {
             return DeliveryResult::Capacity;
         };
@@ -222,6 +231,17 @@ impl Recipient {
             id,
         };
         self.record(request, id, Some(registration), transaction)
+    }
+
+    fn registration(&self, delivery: Delivery) -> Option<&Registration> {
+        self.registrations
+            .iter()
+            .find(|row| row.delivery == delivery)
+    }
+
+    fn occupied(&self, id: CommandId) -> bool {
+        self.records.iter().any(|record| record.id == id)
+            || self.registrations.iter().any(|row| row.id == id)
     }
 
     fn ordinary(&mut self, request: Offer, transaction: Transaction) -> DeliveryResult<'_> {
@@ -392,7 +412,7 @@ enum OriginReply<'store> {
     Unknown,
 }
 impl Origin {
-    fn commit(&mut self, tx: Transaction) -> OriginReply<'_> {
+    fn commit(&mut self, tx: Transaction, effects: [&'static [u8]; 2]) -> OriginReply<'_> {
         if self.batch.is_none() && tx.committed() {
             let head = StreamHead::new(Some(EPOCH), StreamVersion::EMPTY);
             let loaded = ExecuteRequest::new((), EPOCH, ExecutionPolicy::Once)
@@ -414,10 +434,11 @@ impl Origin {
             self.batch = Some(OriginBatch {
                 bytes: b"place order",
                 answer,
-                intents: [
-                    Intent::new(TOKEN, DURABLE, PAYLOAD),
-                    Intent::new(SECOND, DURABLE, b"bill"),
-                ],
+                intents: std::array::from_fn(|ordinal| {
+                    let token =
+                        Token::new(ORIGIN_KEY, u32::try_from(ordinal).expect("two effects"));
+                    Intent::new(token, DURABLE, effects[ordinal])
+                }),
             });
         }
         match tx {
@@ -443,6 +464,14 @@ impl Origin {
     }
 }
 
+fn assert_intent(intent: &Intent<'static>, ordinal: u32, payload: &[u8]) {
+    assert_eq!(intent.token(), &Token::new(ORIGIN_KEY, ordinal));
+    assert_eq!(intent.token().origin(), &ORIGIN_KEY);
+    assert_eq!(intent.token().ordinal(), ordinal);
+    assert_eq!(intent.payload(), payload);
+    assert_eq!(intent.route(), &DURABLE);
+}
+
 #[test]
 fn two_origin_intents_share_the_command_commit_and_replay_its_original_bytes() {
     for tx in [
@@ -456,7 +485,7 @@ fn two_origin_intents_share_the_command_commit_and_replay_its_original_bytes() {
             reply: 42,
             receipt: CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(1)),
         };
-        let reply = origin.commit(tx);
+        let reply = origin.commit(tx, [PAYLOAD, b"bill"]);
         assert_eq!(
             reply,
             match tx {
@@ -476,15 +505,9 @@ fn two_origin_intents_share_the_command_commit_and_replay_its_original_bytes() {
         };
         assert_eq!(stop, DeduplicationStop::DuplicateRecorded(&expected));
         let original = batch.intents;
-        for (intent, token, payload) in [
-            (original[0], TOKEN, PAYLOAD),
-            (original[1], SECOND, &b"bill"[..]),
-        ] {
-            assert_eq!(intent.token(), &token);
-            assert_eq!(intent.token().origin(), &ORIGIN_KEY);
-            assert_eq!(intent.payload(), payload);
-        }
-        let duplicate = origin.commit(Transaction::Commit);
+        assert_intent(&original[0], 0, PAYLOAD);
+        assert_intent(&original[1], 1, b"bill");
+        let duplicate = origin.commit(Transaction::Commit, [b"later reserve", b"later bill"]);
         assert_eq!(duplicate, OriginReply::Committed(&expected));
         assert_eq!(
             origin.batch.as_ref().expect("retained origin").intents,
@@ -496,10 +519,13 @@ fn two_origin_intents_share_the_command_commit_and_replay_its_original_bytes() {
 #[test]
 fn competing_proposals_resolve_the_exact_pair_and_other_pairs_get_distinct_ids() {
     let mut recipient = Recipient::new(2);
-    let first = offer(TOKEN);
     let same = offer(TOKEN);
-    let other = offer(SECOND);
-    let lost = recipient.deliver(first, Transaction::LoseCommitReply);
+    let first = recipient.propose(offer(TOKEN)).expect("unused pair and ID");
+    let duplicate = recipient.propose(same).expect("same read before commit");
+    let other = recipient
+        .propose(offer(SECOND))
+        .expect("separate pair on the same read");
+    let lost = recipient.submit(&first, Transaction::LoseCommitReply);
     assert_eq!(lost, DeliveryResult::Unknown);
     let winner = &recipient.records[0].answer;
     let expected = CommandResult::Committed {
@@ -507,7 +533,7 @@ fn competing_proposals_resolve_the_exact_pair_and_other_pairs_get_distinct_ids()
         receipt: CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(1)),
     };
     assert_eq!(winner, &expected);
-    let replayed = recipient.deliver(same, Transaction::Commit);
+    let replayed = recipient.submit(&duplicate, Transaction::Commit);
     assert_eq!(replayed, DeliveryResult::Replayed(&expected));
     let conflicting = recipient.deliver(
         Offer {
@@ -517,7 +543,7 @@ fn competing_proposals_resolve_the_exact_pair_and_other_pairs_get_distinct_ids()
         Transaction::Commit,
     );
     assert_eq!(conflicting, DeliveryResult::Conflict);
-    let other_committed = recorded(recipient.deliver(other, Transaction::Commit));
+    let other_committed = recorded(recipient.submit(&other, Transaction::Commit));
     assert_ne!(other_committed, &expected);
     assert_eq!(recipient.version, 2);
     assert_eq!(recipient.executions, 2);
@@ -531,13 +557,16 @@ fn an_ordinary_command_and_delivery_cannot_share_an_id() {
     let mut recipient = Recipient::new(1);
     let first = offer(TOKEN);
     let other = offer(SECOND);
+    let delivery = recipient
+        .propose(first)
+        .expect("delivery also sees free ID");
     let expected = CommandResult::Committed {
         reply: 1,
         receipt: CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(1)),
     };
     let ordinary = recipient.ordinary(first, Transaction::Commit);
     assert_eq!(ordinary, DeliveryResult::Recorded(&expected));
-    let delivered = recipient.deliver(first, Transaction::Commit);
+    let delivered = recipient.submit(&delivery, Transaction::Commit);
     assert_ne!(recorded(delivered), &expected);
     assert_eq!(recipient.version, 2);
     assert_ne!(recipient.records[0].id, recipient.registrations[0].id);
@@ -545,6 +574,28 @@ fn an_ordinary_command_and_delivery_cannot_share_an_id() {
     assert_eq!(rejected, DeliveryResult::Capacity);
     let still_replayable = recipient.deliver(first, Transaction::Commit);
     assert!(matches!(still_replayable, DeliveryResult::Replayed(_)));
+}
+
+#[test]
+fn a_replacement_recipient_fences_a_prepared_delivery() {
+    let mut recipient = Recipient::new(1);
+    let prior = offer(TOKEN);
+    let proposal = recipient.propose(prior).expect("old owner can propose");
+    recipient.epoch = NEXT_EPOCH;
+    let rejected = recipient.submit(&proposal, Transaction::Commit);
+    assert_eq!(rejected, DeliveryResult::EpochFenced);
+    assert_eq!(recipient.executions, 0);
+    assert_eq!(recipient.registrations, []);
+    assert_eq!(recipient.records, []);
+    let accepted = recipient.deliver(
+        Offer {
+            epoch: NEXT_EPOCH,
+            ..prior
+        },
+        Transaction::Commit,
+    );
+    assert!(matches!(accepted, DeliveryResult::Recorded(_)));
+    assert_eq!(recipient.mutations(), 1);
 }
 
 #[test]
@@ -702,14 +753,13 @@ fn recipient_contract_witness_detects_the_required_transaction_defects() {
     assert_eq!(recipient.registrations.len(), 1);
     assert_eq!(recipient.records, []);
 
-    for (defect, request, lookup) in [
+    for (defect, request) in [
         (
             Defect::IgnoreEpoch,
             Offer {
                 epoch: NEXT_EPOCH,
                 ..offer(TOKEN)
             },
-            Lookup::Authoritative,
         ),
         (
             Defect::IgnorePublisher,
@@ -717,26 +767,46 @@ fn recipient_contract_witness_detects_the_required_transaction_defects() {
                 publisher: RECIPIENT,
                 ..offer(TOKEN)
             },
-            Lookup::Authoritative,
         ),
-        (Defect::TimeoutMeansMissing, offer(TOKEN), Lookup::TimedOut),
     ] {
         let mut recipient = Recipient::new(2);
         recipient.defect = defect;
-        let applied = recipient.receive(request, lookup, Transaction::Commit);
+        let applied = recipient.deliver(request, Transaction::Commit);
         assert!(matches!(applied, DeliveryResult::Recorded(_)));
         assert_eq!(recipient.mutations(), 1);
     }
 
     let mut recipient = Recipient::new(2);
     recipient.defect = Defect::ResolveByProposedId;
-    let applied = recipient.deliver(offer(TOKEN), Transaction::Commit);
+    let first = recipient.propose(offer(TOKEN)).expect("free ID");
+    let second = recipient.propose(offer(SECOND)).expect("same free ID");
+    let applied = recipient.submit(&first, Transaction::Commit);
     assert!(matches!(applied, DeliveryResult::Recorded(_)));
-    let confused = recipient.deliver(offer(SECOND), Transaction::Commit);
+    let confused = recipient.submit(&second, Transaction::Commit);
     assert!(matches!(
         confused,
         DeliveryResult::Replayed(CommandResult::Committed { reply: 1, .. })
     ));
     assert_eq!(recipient.registrations.len(), 1);
     assert_eq!(recipient.mutations(), 1);
+}
+
+#[test]
+fn treating_a_timed_out_lookup_as_a_miss_can_repeat_a_committed_delivery() {
+    let mut recipient = Recipient::new(2);
+    let first = recipient.deliver(offer(TOKEN), Transaction::LoseCommitReply);
+    assert_eq!(first, DeliveryResult::Unknown);
+    let uncertain = recipient.receive(offer(TOKEN), Lookup::TimedOut, Transaction::Commit);
+    assert_eq!(uncertain, DeliveryResult::Unknown);
+    assert_eq!(recipient.mutations(), 1);
+    assert_eq!(recipient.registrations.len(), 1);
+
+    recipient.defect = Defect::TimeoutMeansMissing;
+    let applied = recipient.receive(offer(TOKEN), Lookup::TimedOut, Transaction::Commit);
+    assert!(matches!(applied, DeliveryResult::Recorded(_)));
+    assert_eq!(recipient.mutations(), 2);
+    assert_eq!(
+        recipient.registrations[0].delivery,
+        recipient.registrations[1].delivery
+    );
 }

@@ -530,6 +530,11 @@ fn restoration_validates_phase_revision_and_recovery_contract() {
         (DURABLE, Progress::Ready, 1),
         (DURABLE, Progress::Publishing(Clear), 0),
         (DURABLE, Progress::Reconciling, 1),
+        (
+            DURABLE,
+            Progress::Quarantined(Quarantine::RevisionExhausted(Clear)),
+            u64::MAX - 1,
+        ),
         (RECONCILED, Progress::Publishing(Unresolved), 1),
         (
             RECONCILED,

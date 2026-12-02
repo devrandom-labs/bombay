@@ -20,13 +20,11 @@ pub use dedup::{
 };
 pub use epoch::{EpochMismatch, HostingEpoch};
 pub use outbox::{
-    Authority as OutboxAuthority, Claim as OutboxClaim, Decision as OutboxDecision,
-    DeliveryToken as OutboxDeliveryToken, Event as OutboxEvent, ExternalEffectContract,
-    Head as OutboxHead, Intent as OutboxIntent, OutboxUpdate, PoisonDisposition, PriorPublication,
-    Progress as OutboxProgress, PublicationAck, PublicationConfirmation, PublicationObservation,
-    PublicationRefusal, Quarantine as OutboxQuarantine, ReconciliationObservation,
-    Refusal as OutboxRefusal, Relay as OutboxRelayMachine, Route as OutboxRoute,
-    Stamp as OutboxStamp, Time as OutboxTime, UncertainPublication,
+    ExternalEffectContract, OutboxAuthority, OutboxClaim, OutboxDecision, OutboxDeliveryToken,
+    OutboxEvent, OutboxHead, OutboxIntent, OutboxProgress, OutboxQuarantine, OutboxRefusal,
+    OutboxRelayMachine, OutboxRoute, OutboxStamp, OutboxTime, OutboxUpdate, PoisonDisposition,
+    PriorPublication, PublicationAck, PublicationConfirmation, PublicationObservation,
+    PublicationRefusal, ReconciliationObservation, UncertainPublication,
 };
 pub use schema::{
     HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine, SchemaUpcaster,

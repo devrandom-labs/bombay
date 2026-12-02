@@ -9,12 +9,12 @@ use super::epoch::{EpochMismatch, HostingEpoch};
 /// One effect in the origin command's committed intent list.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeliveryToken<'scope> {
+pub struct OutboxDeliveryToken<'scope> {
     origin: DeduplicationKey<'scope>,
     ordinal: u32,
 }
 
-impl<'scope> DeliveryToken<'scope> {
+impl<'scope> OutboxDeliveryToken<'scope> {
     pub const fn new(origin: DeduplicationKey<'scope>, ordinal: u32) -> Self {
         Self { origin, ordinal }
     }
@@ -47,7 +47,7 @@ pub enum ExternalEffectContract {
 /// A destination and the proof required to advance its checkpoint.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Route<'scope> {
+pub enum OutboxRoute<'scope> {
     Durable {
         recipient: StreamScope<'scope>,
         acknowledgement: PublicationAck,
@@ -61,16 +61,16 @@ pub enum Route<'scope> {
 /// The origin's immutable delivery, borrowing the exact stored bytes.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Intent<'scope> {
-    token: DeliveryToken<'scope>,
-    route: Route<'scope>,
+pub struct OutboxIntent<'scope> {
+    token: OutboxDeliveryToken<'scope>,
+    route: OutboxRoute<'scope>,
     payload: &'scope [u8],
 }
 
-impl<'scope> Intent<'scope> {
+impl<'scope> OutboxIntent<'scope> {
     pub const fn new(
-        token: DeliveryToken<'scope>,
-        route: Route<'scope>,
+        token: OutboxDeliveryToken<'scope>,
+        route: OutboxRoute<'scope>,
         payload: &'scope [u8],
     ) -> Self {
         Self {
@@ -80,11 +80,11 @@ impl<'scope> Intent<'scope> {
         }
     }
     #[must_use]
-    pub const fn token(&self) -> &DeliveryToken<'scope> {
+    pub const fn token(&self) -> &OutboxDeliveryToken<'scope> {
         &self.token
     }
     #[must_use]
-    pub const fn route(&self) -> &Route<'scope> {
+    pub const fn route(&self) -> &OutboxRoute<'scope> {
         &self.route
     }
     #[must_use]
@@ -96,9 +96,9 @@ impl<'scope> Intent<'scope> {
 /// An absolute relay deadline on the interpreter's Unix time scale.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Time(u64);
+pub struct OutboxTime(u64);
 
-impl Time {
+impl OutboxTime {
     pub const fn from_unix_millis(value: u64) -> Self {
         Self(value)
     }
@@ -112,7 +112,7 @@ impl Time {
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoisonDisposition {
-    RetryAfter(Time),
+    RetryAfter(OutboxTime),
     Quarantine,
     DeadLetter,
 }
@@ -137,17 +137,28 @@ pub enum PriorPublication {
 /// The durable progress of one immutable intent.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Progress {
+pub enum OutboxProgress {
     Ready,
     Publishing(PriorPublication),
-    RetryAt { due: Time, prior: PriorPublication },
+    RetryAt {
+        due: OutboxTime,
+        prior: PriorPublication,
+    },
     Reconciling,
     Published(PublicationConfirmation),
-    Quarantined(Quarantine),
+    Quarantined(OutboxQuarantine),
     DeadLettered,
 }
 
-impl Progress {
+impl OutboxProgress {
+    fn permits_revision(self, revision: u64) -> bool {
+        match self {
+            Self::Ready => revision == 0,
+            Self::Quarantined(OutboxQuarantine::RevisionExhausted(_)) => revision == u64::MAX,
+            _ => revision != 0,
+        }
+    }
+
     /// The uncertainty a final revision must carry if it cannot schedule more work.
     fn unfinished(self) -> Option<PriorPublication> {
         match self {
@@ -161,7 +172,7 @@ impl Progress {
 
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Quarantine {
+pub enum OutboxQuarantine {
     Poison(PriorPublication),
     Unresolved,
     RevisionExhausted(PriorPublication),
@@ -170,14 +181,18 @@ pub enum Quarantine {
 /// Exact correlation for a durable row, a publication attempt or a status query.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp<'scope> {
-    token: DeliveryToken<'scope>,
+pub struct OutboxStamp<'scope> {
+    token: OutboxDeliveryToken<'scope>,
     epoch: HostingEpoch,
     revision: u64,
 }
 
-impl<'scope> Stamp<'scope> {
-    pub const fn new(token: DeliveryToken<'scope>, epoch: HostingEpoch, revision: u64) -> Self {
+impl<'scope> OutboxStamp<'scope> {
+    pub const fn new(
+        token: OutboxDeliveryToken<'scope>,
+        epoch: HostingEpoch,
+        revision: u64,
+    ) -> Self {
         Self {
             token,
             epoch,
@@ -185,7 +200,7 @@ impl<'scope> Stamp<'scope> {
         }
     }
     #[must_use]
-    pub const fn token(&self) -> &DeliveryToken<'scope> {
+    pub const fn token(&self) -> &OutboxDeliveryToken<'scope> {
         &self.token
     }
     pub const fn epoch(&self) -> HostingEpoch {
@@ -200,44 +215,48 @@ impl<'scope> Stamp<'scope> {
 /// A row read from storage. The relay validates its shape against the intent.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Head<'scope> {
-    stamp: Stamp<'scope>,
-    progress: Progress,
+pub struct OutboxHead<'scope> {
+    stamp: OutboxStamp<'scope>,
+    progress: OutboxProgress,
 }
 
 /// Authoritative epoch read for the exact origin stream.
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Authority<'scope> {
+pub struct OutboxAuthority<'scope> {
     origin: StreamScope<'scope>,
     epoch: Option<HostingEpoch>,
 }
 
-impl<'scope> Authority<'scope> {
+impl<'scope> OutboxAuthority<'scope> {
     pub const fn new(origin: StreamScope<'scope>, epoch: Option<HostingEpoch>) -> Self {
         Self { origin, epoch }
     }
 
-    fn check(self, token: &DeliveryToken<'_>, epoch: HostingEpoch) -> Result<(), Refusal> {
+    fn check(
+        self,
+        token: &OutboxDeliveryToken<'_>,
+        epoch: HostingEpoch,
+    ) -> Result<(), OutboxRefusal> {
         if self.origin != *token.origin.scope() {
-            return Err(Refusal::WrongAuthorityScope);
+            return Err(OutboxRefusal::WrongAuthorityScope);
         }
-        epoch.check(self.epoch).map_err(Refusal::EpochFenced)
+        epoch.check(self.epoch).map_err(OutboxRefusal::EpochFenced)
     }
 }
 
-impl<'scope> Head<'scope> {
-    pub const fn ready(token: DeliveryToken<'scope>, epoch: HostingEpoch) -> Self {
-        Self::new(Stamp::new(token, epoch, 0), Progress::Ready)
+impl<'scope> OutboxHead<'scope> {
+    pub const fn ready(token: OutboxDeliveryToken<'scope>, epoch: HostingEpoch) -> Self {
+        Self::new(OutboxStamp::new(token, epoch, 0), OutboxProgress::Ready)
     }
-    pub const fn new(stamp: Stamp<'scope>, progress: Progress) -> Self {
+    pub const fn new(stamp: OutboxStamp<'scope>, progress: OutboxProgress) -> Self {
         Self { stamp, progress }
     }
     #[must_use]
-    pub const fn stamp(&self) -> &Stamp<'scope> {
+    pub const fn stamp(&self) -> &OutboxStamp<'scope> {
         &self.stamp
     }
-    pub const fn progress(&self) -> Progress {
+    pub const fn progress(&self) -> OutboxProgress {
         self.progress
     }
 }
@@ -246,7 +265,7 @@ impl<'scope> Head<'scope> {
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UncertainPublication {
-    RetryAt(Time),
+    RetryAt(OutboxTime),
     Reconcile,
     Quarantine,
 }
@@ -277,7 +296,7 @@ pub enum ReconciliationObservation {
     ConfirmedApplied,
     /// Prior admitted attempts are also incapable of applying later.
     ProvenNeverApplied {
-        retry_at: Time,
+        retry_at: OutboxTime,
     },
     Unknown,
     Quarantine,
@@ -285,45 +304,48 @@ pub enum ReconciliationObservation {
 
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event<'scope> {
+pub enum OutboxEvent<'scope> {
     Claim {
-        now: Time,
+        now: OutboxTime,
     },
     QuarantineRetry,
     Publication {
-        attempt: Stamp<'scope>,
+        attempt: OutboxStamp<'scope>,
         observation: PublicationObservation,
     },
     Recover {
-        attempt: Stamp<'scope>,
+        attempt: OutboxStamp<'scope>,
         disposition: UncertainPublication,
     },
     TakeReconciliation,
     Reconciliation {
-        attempt: Stamp<'scope>,
+        attempt: OutboxStamp<'scope>,
         observation: ReconciliationObservation,
     },
 }
 
 /// Pure per-intent decisions under one hosting epoch.
 #[must_use]
-pub struct Relay<'intent, 'scope> {
-    intent: &'intent Intent<'scope>,
+pub struct OutboxRelayMachine<'intent, 'scope> {
+    intent: &'intent OutboxIntent<'scope>,
     epoch: HostingEpoch,
 }
 
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub enum Decision<'scope> {
-    Claim(Claim<'scope>),
+pub enum OutboxDecision<'scope> {
+    Claim(OutboxClaim<'scope>),
     Write(OutboxUpdate<'scope>),
     AwaitAcknowledgement,
-    RetryAt(Time),
+    RetryAt(OutboxTime),
     QueryReconciliation,
     AwaitReconciliation,
 }
 
 /// The compare-and-write that must win before the adapter can admit a send.
+///
+/// A confirmed win gives the adapter permission to admit the send. If the
+/// write reply is lost, a matching reread only establishes the stored progress.
 ///
 /// ```compile_fail,E0451
 /// fn pass_progress_write_as_claim(update: bombay_domain_durable::OutboxUpdate<'_>) {
@@ -332,11 +354,11 @@ pub enum Decision<'scope> {
 /// ```
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub struct Claim<'scope> {
+pub struct OutboxClaim<'scope> {
     update: OutboxUpdate<'scope>,
 }
 
-impl<'scope> Claim<'scope> {
+impl<'scope> OutboxClaim<'scope> {
     #[must_use]
     pub const fn update(&self) -> &OutboxUpdate<'scope> {
         &self.update
@@ -356,30 +378,34 @@ impl<'scope> Claim<'scope> {
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct OutboxUpdate<'scope> {
-    expected: Stamp<'scope>,
-    next: Head<'scope>,
+    expected: OutboxStamp<'scope>,
+    next: OutboxHead<'scope>,
 }
 
 impl<'scope> OutboxUpdate<'scope> {
     #[must_use]
-    pub const fn expected(&self) -> &Stamp<'scope> {
+    pub const fn expected(&self) -> &OutboxStamp<'scope> {
         &self.expected
     }
     #[must_use]
-    pub const fn next(&self) -> &Head<'scope> {
+    pub const fn next(&self) -> &OutboxHead<'scope> {
         &self.next
     }
 
     /// # Errors
     ///
     /// Refuses a different scope, epoch, token or superseded stamp.
-    pub fn check(&self, authority: Authority<'_>, head: &Head<'_>) -> Result<(), Refusal> {
+    pub fn check(
+        &self,
+        authority: OutboxAuthority<'_>,
+        head: &OutboxHead<'_>,
+    ) -> Result<(), OutboxRefusal> {
         authority.check(&self.expected.token, self.next.stamp.epoch)?;
         if head.stamp.token != self.expected.token {
-            return Err(Refusal::WrongIntent);
+            return Err(OutboxRefusal::WrongIntent);
         }
         if head.stamp != self.expected {
-            return Err(Refusal::SupersededWrite);
+            return Err(OutboxRefusal::SupersededWrite);
         }
         Ok(())
     }
@@ -387,15 +413,15 @@ impl<'scope> OutboxUpdate<'scope> {
 
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub enum Refusal {
+pub enum OutboxRefusal {
     WrongAuthorityScope,
     EpochFenced(EpochMismatch),
     WrongIntent,
     HeadFromFutureOwner { head_epoch: HostingEpoch },
-    InvalidProgress { progress: Progress },
+    InvalidProgress { progress: OutboxProgress },
     StaleAttempt,
     SupersededWrite,
-    WrongPhase { progress: Progress },
+    WrongPhase { progress: OutboxProgress },
     UnexpectedConfirmation(PublicationConfirmation),
     UnavailableRecovery(UncertainPublication),
     UnresolvedPriorPublication,
@@ -403,8 +429,8 @@ pub enum Refusal {
     RevisionExhausted,
 }
 
-impl<'intent, 'scope> Relay<'intent, 'scope> {
-    pub const fn new(intent: &'intent Intent<'scope>, epoch: HostingEpoch) -> Self {
+impl<'intent, 'scope> OutboxRelayMachine<'intent, 'scope> {
+    pub const fn new(intent: &'intent OutboxIntent<'scope>, epoch: HostingEpoch) -> Self {
         Self { intent, epoch }
     }
 
@@ -414,49 +440,51 @@ impl<'intent, 'scope> Relay<'intent, 'scope> {
     /// Refuses invalid authority, stored progress, correlation or observations.
     pub fn decide(
         &self,
-        authority: Authority<'_>,
-        head: &Head<'_>,
-        event: Event<'_>,
-    ) -> Result<Decision<'scope>, Refusal> {
+        authority: OutboxAuthority<'_>,
+        head: &OutboxHead<'_>,
+        event: OutboxEvent<'_>,
+    ) -> Result<OutboxDecision<'scope>, OutboxRefusal> {
         authority.check(&self.intent.token, self.epoch)?;
         let revision = self.check_head(head)?;
-        let Head { stamp, progress } = *head;
+        let OutboxHead { stamp, progress } = *head;
         let route = &self.intent.route;
         let next = match (event, progress) {
-            (Event::Claim { .. }, Progress::Ready) => Progress::Publishing(NoUnresolvedAttempt),
-            (Event::Claim { now }, Progress::RetryAt { due, prior }) => {
+            (OutboxEvent::Claim { .. }, OutboxProgress::Ready) => {
+                OutboxProgress::Publishing(NoUnresolvedAttempt)
+            }
+            (OutboxEvent::Claim { now }, OutboxProgress::RetryAt { due, prior }) => {
                 if now < due {
-                    return Ok(Decision::RetryAt(due));
+                    return Ok(OutboxDecision::RetryAt(due));
                 }
-                Progress::Publishing(prior)
+                OutboxProgress::Publishing(prior)
             }
             (
-                Event::QuarantineRetry,
-                Progress::RetryAt {
+                OutboxEvent::QuarantineRetry,
+                OutboxProgress::RetryAt {
                     prior: Unresolved, ..
                 },
-            ) => Progress::Quarantined(Quarantine::Unresolved),
+            ) => OutboxProgress::Quarantined(OutboxQuarantine::Unresolved),
             (
-                Event::Publication {
+                OutboxEvent::Publication {
                     attempt,
                     observation,
                 },
-                Progress::Publishing(prior),
+                OutboxProgress::Publishing(prior),
             ) => {
                 self.check_report(stamp, attempt)?;
                 match observation {
+                    PublicationObservation::Confirmed(confirmation)
+                        if route.accepts(confirmation) =>
+                    {
+                        OutboxProgress::Published(confirmation)
+                    }
+                    PublicationObservation::Confirmed(TransportAccepted)
+                        if matches!(route, OutboxRoute::Durable { .. }) =>
+                    {
+                        return Ok(OutboxDecision::AwaitAcknowledgement);
+                    }
                     PublicationObservation::Confirmed(confirmation) => {
-                        if !route.accepts(confirmation) {
-                            return if matches!(
-                                (route, confirmation),
-                                (Route::Durable { .. }, TransportAccepted)
-                            ) {
-                                Ok(Decision::AwaitAcknowledgement)
-                            } else {
-                                Err(Refusal::UnexpectedConfirmation(confirmation))
-                            };
-                        }
-                        Progress::Published(confirmation)
+                        return Err(OutboxRefusal::UnexpectedConfirmation(confirmation));
                     }
                     PublicationObservation::Refused {
                         evidence,
@@ -466,101 +494,110 @@ impl<'intent, 'scope> Relay<'intent, 'scope> {
                 }
             }
             (
-                Event::Recover {
+                OutboxEvent::Recover {
                     attempt,
                     disposition,
                 },
-                Progress::Publishing(_),
+                OutboxProgress::Publishing(_),
             ) => {
                 if attempt != stamp {
-                    return Err(Refusal::StaleAttempt);
+                    return Err(OutboxRefusal::StaleAttempt);
                 }
                 route.recover(disposition)?
             }
-            (Event::TakeReconciliation, Progress::Reconciling) => {
+            (OutboxEvent::TakeReconciliation, OutboxProgress::Reconciling) => {
                 if stamp.epoch == self.epoch {
-                    return Ok(Decision::QueryReconciliation);
+                    return Ok(OutboxDecision::QueryReconciliation);
                 }
-                Progress::Reconciling
+                OutboxProgress::Reconciling
             }
             (
-                Event::Reconciliation {
+                OutboxEvent::Reconciliation {
                     attempt,
                     observation,
                 },
-                Progress::Reconciling,
+                OutboxProgress::Reconciling,
             ) => {
                 self.check_report(stamp, attempt)?;
                 match observation {
                     ReconciliationObservation::ConfirmedApplied => {
-                        Progress::Published(ExternalEffectConfirmed)
+                        OutboxProgress::Published(ExternalEffectConfirmed)
                     }
                     ReconciliationObservation::ProvenNeverApplied { retry_at } => {
-                        Progress::RetryAt {
+                        OutboxProgress::RetryAt {
                             due: retry_at,
                             prior: NoUnresolvedAttempt,
                         }
                     }
-                    ReconciliationObservation::Unknown => return Ok(Decision::AwaitReconciliation),
+                    ReconciliationObservation::Unknown => {
+                        return Ok(OutboxDecision::AwaitReconciliation);
+                    }
                     ReconciliationObservation::Quarantine => {
-                        Progress::Quarantined(Quarantine::Unresolved)
+                        OutboxProgress::Quarantined(OutboxQuarantine::Unresolved)
                     }
                 }
             }
-            _ => return Err(Refusal::WrongPhase { progress }),
+            _ => return Err(OutboxRefusal::WrongPhase { progress }),
         };
         Ok(self.propose(stamp, revision, next))
     }
 
-    fn check_head(&self, head: &Head<'_>) -> Result<u64, Refusal> {
-        let Head { stamp, progress } = *head;
+    fn check_head(&self, head: &OutboxHead<'_>) -> Result<u64, OutboxRefusal> {
+        let OutboxHead { stamp, progress } = *head;
         if stamp.token != self.intent.token {
-            return Err(Refusal::WrongIntent);
+            return Err(OutboxRefusal::WrongIntent);
         }
         if stamp.epoch > self.epoch {
-            return Err(Refusal::HeadFromFutureOwner {
+            return Err(OutboxRefusal::HeadFromFutureOwner {
                 head_epoch: stamp.epoch,
             });
         }
-        if (stamp.revision == 0) != matches!(progress, Progress::Ready)
-            || !self.intent.route.supports(progress)
-        {
-            return Err(Refusal::InvalidProgress { progress });
+        if !progress.permits_revision(stamp.revision) || !self.intent.route.supports(progress) {
+            return Err(OutboxRefusal::InvalidProgress { progress });
         }
         stamp
             .revision
             .checked_add(1)
             .ok_or_else(|| match progress.unfinished() {
-                Some(_) => Refusal::RevisionExhausted,
-                None => Refusal::WrongPhase { progress },
+                Some(_) => OutboxRefusal::RevisionExhausted,
+                None => OutboxRefusal::WrongPhase { progress },
             })
     }
 
-    fn check_report(&self, stamp: Stamp<'_>, attempt: Stamp<'_>) -> Result<(), Refusal> {
+    fn check_report(
+        &self,
+        stamp: OutboxStamp<'_>,
+        attempt: OutboxStamp<'_>,
+    ) -> Result<(), OutboxRefusal> {
         if attempt != stamp || stamp.epoch != self.epoch {
-            return Err(Refusal::StaleAttempt);
+            return Err(OutboxRefusal::StaleAttempt);
         }
         Ok(())
     }
 
-    fn propose(&self, stamp: Stamp<'_>, revision: u64, next: Progress) -> Decision<'scope> {
+    fn propose(
+        &self,
+        stamp: OutboxStamp<'_>,
+        revision: u64,
+        next: OutboxProgress,
+    ) -> OutboxDecision<'scope> {
         let next = if revision == u64::MAX
             && let Some(prior) = next.unfinished()
         {
-            Progress::Quarantined(Quarantine::RevisionExhausted(prior))
+            OutboxProgress::Quarantined(OutboxQuarantine::RevisionExhausted(prior))
         } else {
             next
         };
         // Borrow the intent's token so the proposal outlives the report and row views.
         let token = self.intent.token;
         let update = OutboxUpdate {
-            expected: Stamp::new(token, stamp.epoch, stamp.revision),
-            next: Head::new(Stamp::new(token, self.epoch, revision), next),
+            expected: OutboxStamp::new(token, stamp.epoch, stamp.revision),
+            next: OutboxHead::new(OutboxStamp::new(token, self.epoch, revision), next),
         };
-        if matches!(next, Progress::Publishing(_)) {
-            Decision::Claim(Claim { update })
+        if matches!(next, OutboxProgress::Publishing(_)) {
+            OutboxDecision::Claim(OutboxClaim { update })
         } else {
-            Decision::Write(update)
+            OutboxDecision::Write(update)
         }
     }
 }
@@ -569,25 +606,27 @@ fn poison(
     prior: PriorPublication,
     evidence: PublicationRefusal,
     disposition: PoisonDisposition,
-) -> Result<Progress, Refusal> {
+) -> Result<OutboxProgress, OutboxRefusal> {
     let prior = match evidence {
         PublicationRefusal::Attempt => prior,
         PublicationRefusal::Token | PublicationRefusal::RecordedRejection => NoUnresolvedAttempt,
     };
     match disposition {
         PoisonDisposition::RetryAfter(_) if evidence == PublicationRefusal::RecordedRejection => {
-            Err(Refusal::RecordedRejectionCannotRetry)
+            Err(OutboxRefusal::RecordedRejectionCannotRetry)
         }
-        PoisonDisposition::RetryAfter(due) => Ok(Progress::RetryAt { due, prior }),
-        PoisonDisposition::Quarantine => Ok(Progress::Quarantined(Quarantine::Poison(prior))),
+        PoisonDisposition::RetryAfter(due) => Ok(OutboxProgress::RetryAt { due, prior }),
+        PoisonDisposition::Quarantine => {
+            Ok(OutboxProgress::Quarantined(OutboxQuarantine::Poison(prior)))
+        }
         PoisonDisposition::DeadLetter if prior == Unresolved => {
-            Err(Refusal::UnresolvedPriorPublication)
+            Err(OutboxRefusal::UnresolvedPriorPublication)
         }
-        PoisonDisposition::DeadLetter => Ok(Progress::DeadLettered),
+        PoisonDisposition::DeadLetter => Ok(OutboxProgress::DeadLettered),
     }
 }
 
-impl Route<'_> {
+impl OutboxRoute<'_> {
     fn accepts(&self, confirmation: PublicationConfirmation) -> bool {
         matches!(
             (self, confirmation),
@@ -613,27 +652,31 @@ impl Route<'_> {
         )
     }
 
-    fn supports(&self, progress: Progress) -> bool {
+    fn supports(&self, progress: OutboxProgress) -> bool {
         match progress {
-            Progress::Published(confirmation) => self.accepts(confirmation),
-            Progress::Reconciling => self.reconciles(),
-            Progress::Publishing(Unresolved)
-            | Progress::RetryAt {
+            OutboxProgress::Published(confirmation) => self.accepts(confirmation),
+            OutboxProgress::Reconciling => self.reconciles(),
+            OutboxProgress::Publishing(Unresolved)
+            | OutboxProgress::RetryAt {
                 prior: Unresolved, ..
             } => !self.reconciles(),
             _ => true,
         }
     }
 
-    fn recover(&self, disposition: UncertainPublication) -> Result<Progress, Refusal> {
+    fn recover(&self, disposition: UncertainPublication) -> Result<OutboxProgress, OutboxRefusal> {
         match disposition {
-            UncertainPublication::RetryAt(due) if !self.reconciles() => Ok(Progress::RetryAt {
-                due,
-                prior: Unresolved,
-            }),
-            UncertainPublication::Reconcile if self.reconciles() => Ok(Progress::Reconciling),
-            UncertainPublication::Quarantine => Ok(Progress::Quarantined(Quarantine::Unresolved)),
-            _ => Err(Refusal::UnavailableRecovery(disposition)),
+            UncertainPublication::RetryAt(due) if !self.reconciles() => {
+                Ok(OutboxProgress::RetryAt {
+                    due,
+                    prior: Unresolved,
+                })
+            }
+            UncertainPublication::Reconcile if self.reconciles() => Ok(OutboxProgress::Reconciling),
+            UncertainPublication::Quarantine => {
+                Ok(OutboxProgress::Quarantined(OutboxQuarantine::Unresolved))
+            }
+            _ => Err(OutboxRefusal::UnavailableRecovery(disposition)),
         }
     }
 }

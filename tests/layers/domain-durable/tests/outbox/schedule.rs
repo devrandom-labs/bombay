@@ -310,7 +310,12 @@ fn simulate(steps: &[(usize, usize, Action)]) {
             }
             Action::TakeOverDuringClaim if expected.claims_available() => {
                 let first = claim(row.decide(owner, NOW));
+                let retired = owner;
                 owner = owner.checked_next().expect("bounded model");
+                let current = Authority::new(ORIGIN, Some(owner));
+                let stale = Relay::new(&row.intent, retired).decide(current, &row.head, NOW);
+                let mismatch = retired.check(Some(owner)).expect_err("replacement owner");
+                assert_eq!(stale, Err(Refusal::EpochFenced(mismatch)));
                 let refused = row.persist(owner, first.update(), Transaction::Commit);
                 assert!(matches!(refused, Err(Refusal::EpochFenced(_))));
             }
