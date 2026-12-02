@@ -1,7 +1,8 @@
 use bombay_domain_durable::{
-    CommandResult, CommitPosition, CommitReceipt, DeduplicationRecord, DeduplicationRefusal,
-    DeduplicationStop, DeduplicationVerdict, RecordedEvidence, ReminderReceipt,
-    ReminderStop as Stop, ResultRetention, ScopedDeduplicationStop,
+    CommandId, CommandResult, CommitPosition, CommitReceipt, DeduplicationRecord,
+    DeduplicationRefusal, DeduplicationStop, DeduplicationVerdict, OrdinaryCommandId,
+    RecordedEvidence, ReminderReceipt, ReminderStop as Stop, ResultRetention,
+    ScopedDeduplicationStop,
 };
 
 use super::{
@@ -58,6 +59,36 @@ fn matches_receipt(key: Key<'_>, stopped: &ScopedStop<'_>) {
 
 fn lower(generation: CommandGeneration) -> DeduplicationWindow<'static> {
     DeduplicationWindow::new(SCOPE, generation, None).expect("earlier valid horizon")
+}
+
+#[test]
+fn ordinary_admission_cannot_lookup_a_reminder_receipt() {
+    let token = Token::new(A, FIRST, 0, ISSUED);
+    let key = token.deduplication_key();
+    let horizon = window();
+    let record = result_from_record(&horizon, &key, ORIGINAL, A);
+    let mut reads = Vec::new();
+    let reserved = OrdinaryCommandId::try_from(token.command_id()).map(|ordinary| {
+        reads.push(ordinary.get());
+    });
+    assert_eq!(
+        reserved
+            .expect_err("reminders are refused at admission")
+            .id(),
+        token.command_id()
+    );
+    assert_eq!(reads, [] as [CommandId; 0]);
+    let ordinary = CommandId::new(ISSUED, super::NonZeroU128::MIN.saturating_add(1));
+    let admitted = OrdinaryCommandId::try_from(ordinary).map(|ordinary| {
+        reads.push(ordinary.get());
+    });
+    assert_eq!(admitted, Ok(()));
+    assert_eq!(reads, [ordinary]);
+    let retry = Lookup::Missing(A).classify_stop(&token, ORIGINAL, authority(OWNER), record);
+    let Stop::Command(stop) = retry else {
+        panic!("authorized reminder duplicate should retain its original result: {retry:?}");
+    };
+    matches_receipt(A, &stop);
 }
 
 #[test]

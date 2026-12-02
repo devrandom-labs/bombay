@@ -79,20 +79,28 @@ impl ReminderSchedule {
         }
     }
 
-    fn waiting_range(self, armed: u64, now: PersistentTimestamp) -> TickRange {
+    fn waiting_range(
+        self,
+        armed: u64,
+        now: PersistentTimestamp,
+    ) -> Result<TickRange, PersistentTimestamp> {
+        let due = self.deadline(armed);
+        let Some(elapsed) = now.0.checked_sub(due.0) else {
+            return Err(due);
+        };
         let Self::Periodic {
-            first,
             interval_ms,
             catch_up,
+            ..
         } = self
         else {
-            return TickRange {
+            return Ok(TickRange {
                 sequence: 0,
                 through: 0,
-            };
+            });
         };
-        // Called only after the armed occurrence is due.
-        let through = (now.0 - first.0) / interval_ms.get();
+        // The frontier lies between the armed deadline and the observed time.
+        let through = armed + elapsed / interval_ms.get();
         let sequence = match catch_up {
             CatchUpPolicy::SkipMissed => armed,
             CatchUpPolicy::CoalesceLatest => through,
@@ -102,7 +110,7 @@ impl ReminderSchedule {
                 armed.max(through.saturating_sub(distance))
             }
         };
-        TickRange { sequence, through }
+        Ok(TickRange { sequence, through })
     }
 
     fn after(self, claim: ReminderPending) -> ReminderCursor {
@@ -253,9 +261,10 @@ impl<'scope> ReminderConsumptionToken<'scope> {
     pub fn command_id(&self) -> CommandId {
         let generation = u128::from(self.generation.get().get()) << 65;
         let sequence = u128::from(self.sequence) << 1;
+        // The shifted fields occupy disjoint bits above the nonzero namespace tag.
         CommandId::new(
             self.command_generation,
-            REMINDER_DISCRIMINATOR_TAG | (generation | sequence),
+            REMINDER_DISCRIMINATOR_TAG | (generation + sequence),
         )
     }
 
@@ -720,13 +729,10 @@ impl<'scope> ReminderScheduleMachine<'scope> {
         commands: &DeduplicationWindow<'_>,
     ) -> ReminderDecision<'scope, 'view> {
         let range = match cursor {
-            ReminderCursor::Waiting { next } => {
-                let due = head.schedule.deadline(next);
-                if now < due {
-                    return ReminderDecision::WaitUntil(due);
-                }
-                head.schedule.waiting_range(next, now)
-            }
+            ReminderCursor::Waiting { next } => match head.schedule.waiting_range(next, now) {
+                Ok(range) => range,
+                Err(due) => return ReminderDecision::WaitUntil(due),
+            },
             ReminderCursor::Replay { next, through } => TickRange {
                 sequence: next,
                 through,

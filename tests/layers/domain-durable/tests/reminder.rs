@@ -591,6 +591,52 @@ fn first_claim_checks_authority_key_scope_and_retention_in_order() {
 }
 
 #[test]
+fn a_first_claim_cannot_cross_a_generation_or_cursor_change() {
+    let horizon = window();
+    let grid = periodic(10, 3, SkipMissed);
+    let row = schedule(A, FIRST, grid);
+    let proposal = update(poll(&row, EPOCH, 14, &horizon));
+    let newer = schedule(A, generation(2), grid);
+    let advanced = restore(A, grid, Progress::Cursor(Waiting { next: 1 }));
+    for changed in [newer, advanced] {
+        let check = proposal.check(authority(EPOCH), Lookup::Loaded(changed), &horizon);
+        assert_eq!(check, Err(Refusal::SupersededWrite));
+    }
+    let check = proposal.check(authority(EPOCH), Lookup::Loaded(row), &horizon);
+    assert_eq!(check, Ok(()));
+}
+
+#[test]
+fn adoption_cannot_cross_a_changed_claim_stamp_with_the_same_original_bytes() {
+    let horizon = window();
+    let grid = periodic(10, 3, SkipMissed);
+    let row = restore(A, grid, claimed(1, 2, EPOCH));
+    let proposal = update(poll(&row, OWNER, 0, &horizon));
+    let newer_frontier = restore(A, grid, claimed(1, 3, EPOCH));
+    let different_sequence = restore(A, grid, claimed(2, 2, EPOCH));
+    let adopted = restore(A, grid, claimed(1, 2, OWNER));
+    let different_generation = restore(
+        A,
+        grid,
+        Claimed(Claim::new(
+            Pending::new(1, 2, CommandGeneration::new(nz(2)), EPOCH),
+            ORIGINAL,
+        )),
+    );
+    for changed in [
+        newer_frontier,
+        different_sequence,
+        adopted,
+        different_generation,
+    ] {
+        let check = proposal.check(authority(OWNER), Lookup::Loaded(changed), &horizon);
+        assert_eq!(check, Err(Refusal::SupersededWrite));
+    }
+    let check = proposal.check(authority(OWNER), Lookup::Loaded(row), &horizon);
+    assert_eq!(check, Ok(()));
+}
+
+#[test]
 fn stale_adoption_is_retired_before_examining_retention() {
     let horizon = window();
     let closed = horizon.advance(ISSUED, Some(ISSUED)).expect("close window");
