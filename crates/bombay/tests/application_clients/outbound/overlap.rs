@@ -35,7 +35,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
 use tokio::sync::{mpsc, oneshot};
-use zenoh::try_init_log_from_env;
+use zenoh::init_log_from_env_or;
 
 #[path = "../protocol.rs"]
 #[expect(
@@ -242,7 +242,12 @@ async fn all_delivery_orders_preserve_processed_increments() {
 
 #[test]
 fn generated_delivery_orders_preserve_processed_increments() {
-    try_init_log_from_env();
+    init_log_from_env_or(concat!(
+        "zenoh::api::session=info,zenoh::net::runtime=trace,",
+        "zenoh_transport::unicast::manager=trace,",
+        "zenoh_transport::unicast::universal::transport=debug,",
+        "zenoh_transport::unicast::universal::link=trace,zenoh_link_tls::unicast=trace",
+    ));
     let orders = (
         sample::select(vec![
             vec![Delivery::Fresh(24), Delivery::Repeat],
@@ -1040,9 +1045,12 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     );
 
     assert!(incoming_cleanup.is_ok() && outgoing_cleanup.is_ok());
+    let receiver_close_source = receiver_closed.as_ref().err().and_then(Error::source);
+    let caller_close_source = caller_closed.as_ref().err().and_then(Error::source);
     assert!(
         receiver_closed.is_ok() && caller_closed.is_ok(),
-        "receiver native close: {receiver_closed:?}; caller native close: {caller_closed:?}"
+        "receiver native close: {receiver_closed:?}, id: {receiver_id}, source: {receiver_close_source:?}; \
+         caller native close: {caller_closed:?}, id: {caller_id}, source: {caller_close_source:?}"
     );
     assert!(
         receiver_poll.is_none()
