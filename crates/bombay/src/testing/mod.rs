@@ -1,10 +1,13 @@
-//! Pure-test helpers that preserve Bombay's exact static contracts.
+//! Test tools for Bombay behaviors and their configured capabilities.
 
 use core::convert::Infallible;
 
 use behavior::Never;
 
+mod capabilities;
 pub mod conformance;
+
+pub use capabilities::{PendingCapability, capability_host};
 
 /// Extract the value from a result whose error is statically uninhabited.
 ///

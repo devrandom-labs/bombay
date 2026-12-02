@@ -9,11 +9,12 @@ use crate::capabilities::{
 use crate::interface::ExternalActor;
 use crate::launch::{RootActor, spawn_root_with};
 use crate::local::endpoint::{ActorSpace, request_actor_shutdown};
-use crate::local::environment::LocalResidual;
+use crate::local::environment::{LocalResidual, RetirementResources};
 use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
 use crate::local::observation::TerminationObservations;
 use crate::local::reports::LocalTerminalReports;
 use crate::local::timers::LocalTimers;
+use crate::testing::capability_host;
 use crate::{ActorExecutionOutcome, MailboxCapacity};
 #[cfg(not(bombay_layer_check))]
 use crate::{ActorRetirement, Application, RetirementOutcome};
@@ -78,13 +79,13 @@ enum Resolution {
     Panic(Box<[u8]>),
 }
 
-struct Ticket {
+struct Gate {
     started: oneshot::Receiver<()>,
     release: oneshot::Sender<Resolution>,
     allocation: usize,
 }
 
-fn operation(correlation: u64, bytes: [u8; 2]) -> (Operation, Ticket) {
+fn operation(correlation: u64, bytes: [u8; 2]) -> (Operation, Gate) {
     let bytes = Box::<[u8]>::from(bytes);
     let allocation = bytes.as_ptr() as usize;
     let (started, reached) = oneshot::channel();
@@ -96,7 +97,7 @@ fn operation(correlation: u64, bytes: [u8; 2]) -> (Operation, Ticket) {
             started: Some(started),
             release: released,
         },
-        Ticket {
+        Gate {
             started: reached,
             release,
             allocation,
@@ -276,12 +277,15 @@ fn reply_endpoint() -> ExternalActor<Notices> {
         .expect("the notice recipient is established")
 }
 
-async fn launch(
+async fn launch<Services>(
     space: &ActorSpace<Commands>,
     address: MailAddr,
     recorder: Recorder,
-    provider: &Provider,
-) -> RecorderRoot {
+    provider: &Services,
+) -> RecorderRoot
+where
+    Services: Service<Operation, Uncertainty> + Clone + Sync + 'static,
+{
     let provider = provider.clone();
     let host = Arc::new((
         space.clone(),
@@ -378,9 +382,13 @@ async fn preparation_panic_keeps_the_unstarted_request_and_empty_reply() {
             residual:
                 LocalResidual::Retired {
                     interpretation,
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            activation_tasks,
+                            capability_failures,
+                            ..
+                        },
                     ..
                 },
             payload,
@@ -467,9 +475,13 @@ async fn provider_task_panic_reports_its_cause_and_joins_the_sibling() {
             behavior,
             residual:
                 LocalResidual::Retired {
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            activation_tasks,
+                            capability_failures,
+                            ..
+                        },
                     ..
                 },
             completion:
@@ -707,8 +719,12 @@ async fn late_external_completion_stays_with_retired_occurrence() {
             behavior,
             residual:
                 LocalResidual::Retired {
-                    ingress,
-                    capability_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            capability_failures,
+                            ..
+                        },
                     ..
                 },
             completion: Completion::Stopped,
@@ -732,9 +748,13 @@ async fn late_external_completion_stays_with_retired_occurrence() {
             behavior,
             residual:
                 LocalResidual::Retired {
-                    ingress,
-                    activation_tasks,
-                    capability_failures,
+                    resources:
+                        RetirementResources {
+                            ingress,
+                            activation_tasks,
+                            capability_failures,
+                            ..
+                        },
                     ..
                 },
             completion:
@@ -759,6 +779,124 @@ async fn late_external_completion_stays_with_retired_occurrence() {
     })
     .await
     .expect("the deterministic gates make progress");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
+    timeout(Duration::from_secs(10), async {
+        let space = ActorSpace::<Commands>::new();
+        let address = MailAddr(113);
+        let mut replies = reply_endpoint();
+        let (host, mut requests) = capability_host(mailbox());
+        let (original, original_gate) = operation(71, [11, 13]);
+        let mut old = launch(
+            &space,
+            address,
+            Recorder::new(Some(original), replies.recipient()),
+            &host,
+        )
+        .await;
+        let original = requests.recv().await.expect("capture the original request");
+        assert_eq!(original.operation().correlation, 71);
+        assert_eq!(original.operation().bytes.as_ref(), [11, 13]);
+        old.task.request_retirement();
+        let stopped = old.actor.termination().await;
+        assert_eq!(stopped, Err(Crash::Cancelled));
+        assert!(space.resolve(&address).is_none());
+
+        let (replacement, replacement_gate) = operation(71, [29, 31]);
+        let fresh = launch(
+            &space,
+            address,
+            Recorder::new(Some(replacement), replies.recipient()),
+            &host,
+        )
+        .await;
+        let replacement = requests
+            .recv()
+            .await
+            .expect("capture the replacement request");
+        assert_eq!(replacement.operation().correlation, 71);
+        assert_eq!(replacement.operation().bytes.as_ref(), [29, 31]);
+        assert_eq!(old.actor.address(), fresh.actor.address());
+        assert_ne!(old.actor, fresh.actor);
+
+        let sent = original.reject(Rejection::Missing);
+        assert!(sent.is_ok());
+        let (old_outcome, published) = old.task.finish().await;
+        published.expect("the original termination was published");
+        let Ok(ActorExecutionOutcome::Completed {
+            behavior,
+            residual: LocalResidual::Retired { resources, .. },
+            completion:
+                Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                    OwnerCancellation,
+                )),
+            ..
+        }) = old_outcome
+        else {
+            panic!("the original actor joins with its request");
+        };
+        assert_eq!(behavior.base().trace, []);
+        assert!(behavior.base().outcomes.is_empty());
+        assert!(resources.activation_tasks.is_empty());
+        assert!(resources.capability_failures.is_empty());
+        assert!(resources.ingress.user.is_empty());
+        expect_retired_rejection(&resources.ingress.control, original_gate.allocation);
+
+        let sent = replacement.uncertain(Uncertainty::Disconnected);
+        assert!(sent.is_ok());
+        let observed = notice(&mut replies).await;
+        assert_eq!(observed, Notice::Uncertain(71));
+        shutdown(&fresh);
+        let (fresh_outcome, published) = fresh.task.finish().await;
+        published.expect("the replacement termination was published");
+        let Ok(ActorExecutionOutcome::Completed {
+            behavior,
+            residual: LocalResidual::Retired { resources, .. },
+            completion: Completion::Stopped,
+            ..
+        }) = fresh_outcome
+        else {
+            panic!("the replacement joins after shutdown");
+        };
+        assert_eq!(behavior.base().trace, [Notice::Uncertain(71)]);
+        let [
+            Outcome::Uncertain {
+                operation: replacement,
+                reason: Uncertainty::Disconnected,
+            },
+        ] = behavior.base().outcomes.as_slice()
+        else {
+            panic!("the replacement receives exactly its own uncertainty");
+        };
+        assert_eq!(replacement.correlation, 71);
+        assert_eq!(replacement.bytes.as_ref(), [29, 31]);
+        assert_eq!(
+            replacement.bytes.as_ptr() as usize,
+            replacement_gate.allocation
+        );
+        assert!(resources.ingress.control.is_empty());
+        assert!(resources.ingress.user.is_empty());
+        assert!(resources.capability_failures.is_empty());
+    })
+    .await
+    .expect("both requests are independently settled and joined");
+}
+
+fn expect_retired_rejection(events: &[RecorderEvent], allocation: usize) {
+    let [
+        EventLayer::Inner(EventLayer::Owned(Outcome::Rejected {
+            operation,
+            reason: Rejection::Missing,
+        })),
+    ] = events
+    else {
+        panic!("exactly the original rejection remains in the old actor");
+    };
+    assert_eq!(operation.correlation, 71);
+    assert_eq!(operation.bytes.as_ref(), [11, 13]);
+    assert_eq!(operation.bytes.as_ptr() as usize, allocation);
 }
 
 #[cfg(not(bombay_layer_check))]
