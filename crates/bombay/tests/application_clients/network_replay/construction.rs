@@ -7,7 +7,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{Export, ExportLimits, RefusalRetention, reply};
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 
@@ -136,8 +136,17 @@ async fn recorded_counter_joined_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((expected, stopped, retired), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (expected, stopped, retired),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
     let target = bound
@@ -269,8 +278,17 @@ async fn scheduled_counter_joined_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((expected, stopped, retired), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (expected, stopped, retired),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
     let target = bound
@@ -412,8 +430,17 @@ async fn recorded_ledger_public_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((expected, stopped, retired), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (expected, stopped, retired),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
     let target = bound
@@ -555,8 +582,17 @@ async fn scheduled_ledger_public_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((expected, stopped, retired), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (expected, stopped, retired),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
     let target = bound

@@ -13,7 +13,10 @@ use bombay::remote::{
     Attempt, Export, ExportLimits, ExportPanics, Metadata, ProducerPanics, RefusalRetention,
     RequestParts, reply,
 };
-use bombay::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment, TrySendError};
+use bombay::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment, TrySendError,
+};
 use core::ops::AsyncFn;
 use serde::Serialize;
 use std::cell::{BorrowError, Cell, Ref, RefCell};
@@ -194,8 +197,17 @@ async fn borrowed_permission() {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalization remains acquired"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((original, ending, shutdown), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (original, ending, shutdown),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual Work and its Query ending remain acquired"));
     cleanup.expect("actual Application cleanup joins");
@@ -627,8 +639,17 @@ async fn counter_permissions<Receipt>(
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node finalization remains acquired"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((original, replies, primed, shutdown), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (original, replies, primed, shutdown),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work remains complete"));
     cleanup.expect("actual Application cleanup joins");
@@ -1067,8 +1088,17 @@ async fn ledger_permissions<Receipt>(
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node finalization remains acquired"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((original, replies, primed, caller, allocation, retirement), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (original, replies, primed, caller, allocation, retirement),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work remains complete"));
     cleanup.expect("actual Application cleanup joins");
@@ -1373,7 +1403,10 @@ mod delegation {
     use bombay::remote::{
         Attempt, Export, ExportLimits, ExportPanics, ProducerPanics, RefusalRetention, reply,
     };
-    use bombay::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
+    use bombay::{
+        ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+        RetirementAssessment,
+    };
     use core::ops::AsyncFn;
     use serde::{Deserialize, Serialize};
     use std::cell::{BorrowError, Ref, RefCell};
@@ -2120,8 +2153,17 @@ mod delegation {
         let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
             node.into_parts()
                 .unwrap_or_else(|_| panic!("all original Node finalization remains"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let ((originals, replies, shutdown), cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: (originals, replies, shutdown),
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the actual Work finishes before native cleanup"));
         cleanup.expect("actual Application cleanup joins");
@@ -2683,20 +2725,27 @@ mod delegation {
         let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
             node.into_parts()
                 .unwrap_or_else(|_| panic!("all original Node finalization remains"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (
-            (
-                originals,
-                replies,
-                authentication_observed,
-                released,
-                read,
-                progress,
-                unread,
-                shutdown,
-            ),
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output:
+                (
+                    originals,
+                    replies,
+                    authentication_observed,
+                    released,
+                    read,
+                    progress,
+                    unread,
+                    shutdown,
+                ),
             cleanup,
-        ) = work
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("Work and native Query endings remain acquired"));
         let (origin, native) = native.expect("the complete original Counter remains");

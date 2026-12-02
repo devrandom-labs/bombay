@@ -13,7 +13,8 @@ use bombay::behavior::{
 use bombay::prelude::*;
 use bombay::{
     ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport,
-    ApplicationLifecycle, InstalledActor, RetirementAssessment, TrySendError, WorkOutcome,
+    ApplicationLifecycle, ApplicationParts, InstalledActor, RetirementAssessment, TrySendError,
+    WorkOutcome,
 };
 use core::ops::AsyncFn;
 use futures_util::FutureExt;
@@ -1936,35 +1937,38 @@ async fn run_counter_profile<R>(
                 (CounterWorkCase::CounterBeforePublication, Some(Err(_)))
                     | (CounterWorkCase::CounterAfterPublication, Some(Ok(())))
             ));
-            let (
-                WorkOutcome::Interrupted { cleanup: Ok(()) },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = counter_product
+            let ApplicationParts {
+                disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = counter_product
             else {
                 panic!("original failed Work coexists with native and both notifications");
             };
             assert_cancelled_actor(origin, &retirement);
             for (execution, product, handoff, _) in &requester_products {
                 assert!(execution.is_ok());
-                let (
-                    WorkOutcome::Completed {
-                        cleanup: Ok(()),
-                        output: (publication, permission),
-                    },
-                    _root_report,
-                    Ok((origin, retirement)),
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                    (),
-                ) = product
+                let ApplicationParts {
+                    disposition:
+                        WorkOutcome::Completed {
+                            cleanup: Ok(()),
+                            output: (publication, permission),
+                        },
+                    root_report: _root_report,
+                    root: Ok((origin, retirement)),
+                    notifications:
+                        Ok(ActorNotificationReceipts {
+                            termination: Ok(()),
+                            retirement: Ok(()),
+                        }),
+                    families: (),
+                } = product
                 else {
                     panic!("outer Work fault retains requester native and notifications");
                 };
@@ -2021,16 +2025,17 @@ async fn run_counter_profile<R>(
                 (CounterWorkCase::RequesterBeforePublication, Some(Err(_)))
                     | (CounterWorkCase::RequesterAfterPublication, Some(Ok(())))
             ));
-            let (
-                WorkOutcome::Interrupted { cleanup: Ok(()) },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = product
+            let ApplicationParts {
+                disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = product
             else {
                 panic!("failed requester original native and both notifications");
             };
@@ -2049,19 +2054,21 @@ async fn run_counter_profile<R>(
             assert_eq!(pending.original.proof.as_ptr(), *proof);
             assert_eq!(pending.original.protected.as_ref(), byte.as_ref());
             assert_eq!(pending.original.proof.as_ref(), &[41]);
-            let (
-                WorkOutcome::Completed {
-                    cleanup: Ok(()),
-                    output: counter_work_receipts,
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = counter_product
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        cleanup: Ok(()),
+                        output: counter_work_receipts,
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = counter_product
             else {
                 panic!("remaining Counter cleanup conserves all acquired facts");
             };
@@ -2093,19 +2100,21 @@ async fn run_counter_profile<R>(
     // tests must inspect the actual Interrupted/cleanup/native products directly.
     // Every native product/full raw+R/native error is outside Work before assertions.
     assert!(counter_execution.is_ok());
-    let (
-        WorkOutcome::Completed {
-            output: (publication, permission),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = counter_product
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (publication, permission),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = counter_product
     else {
         panic!("actual Counter Work/native/notification outcomes remain distinct");
     };
@@ -2136,19 +2145,21 @@ async fn run_counter_profile<R>(
     {
         assert!(matches!(handoff, Some(Ok(()))));
         assert!(execution.is_ok());
-        let (
-            WorkOutcome::Completed {
-                output: (publication, permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = product
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = product
         else {
             panic!("original requester native and both notifications are required");
         };
@@ -2994,33 +3005,36 @@ async fn run_protected_counter_profile<R>(
             ptr::from_ref(payload.as_ref()).cast::<()>(),
             counter_fault_pointer
         );
-        let (
-            WorkOutcome::Interrupted { cleanup: Ok(()) },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = &counter_native
+        let ApplicationParts {
+            disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = &counter_native
         else {
             panic!("original Counter native and both notifications");
         };
         assert_cancelled_actor(*origin, retirement);
-        let (
-            WorkOutcome::Completed {
-                output: (publication, permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = sibling_native
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = sibling_native
         else {
             panic!("original sibling native and both notifications");
         };
@@ -3056,16 +3070,17 @@ async fn run_protected_counter_profile<R>(
         let payload = counter_execution
             .as_ref()
             .expect_err("original Counter Work panic");
-        let (
-            WorkOutcome::Interrupted { cleanup: Ok(()) },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = &counter_native
+        let ApplicationParts {
+            disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = &counter_native
         else {
             panic!("original Counter native and both notifications");
         };
@@ -3104,35 +3119,39 @@ async fn run_protected_counter_profile<R>(
         else {
             panic!("one original requester receiving owner");
         };
-        let (
-            WorkOutcome::Completed {
-                output: (publication, permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((requester_origin, requester_retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = native
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((requester_origin, requester_retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = native
         else {
             panic!("original requester Work/native/two notifications");
         };
-        let (
-            WorkOutcome::Completed {
-                output: (sibling_publication, sibling_permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((sibling_origin, sibling_retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = sibling_native
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (sibling_publication, sibling_permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((sibling_origin, sibling_retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = sibling_native
         else {
             panic!("original sibling Work/native/two notifications");
         };
@@ -3284,16 +3303,17 @@ async fn run_protected_counter_profile<R>(
         };
         let (fault_pointer, pointers) =
             first_requester_original_pointers.expect("original pointers before publication");
-        let (
-            outcome,
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = native
+        let ApplicationParts {
+            disposition: outcome,
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = native
         else {
             panic!("original requester native and both notifications");
         };
@@ -3372,19 +3392,21 @@ async fn run_protected_counter_profile<R>(
             .into_iter()
             .zip([audit_recipient, sibling_audit_recipient])
         {
-            let (
-                WorkOutcome::Completed {
-                    output: (publication, permission),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = native
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (publication, permission),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = native
             else {
                 panic!("remaining actual actor native and notifications");
             };
@@ -3661,19 +3683,21 @@ async fn run_protected_counter_profile<R>(
         panic!("complete actual service result retained");
     };
     let counters = [counter_native, sibling_native].map(|native| {
-        let (
-            WorkOutcome::Completed {
-                output: (publication, permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = native
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = native
         else {
             panic!("full Counter Work/native/two-notification outcomes");
         };
@@ -3704,19 +3728,21 @@ async fn run_protected_counter_profile<R>(
                 let consumed = (
                     acquired, begun, triggered, produced, delivered, stopped, permitted,
                 );
-                let (
-                    WorkOutcome::Completed {
-                        output: (publication, permission),
-                        cleanup: Ok(()),
-                    },
-                    _root_report,
-                    Ok((origin, retirement)),
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                    (),
-                ) = native
+                let ApplicationParts {
+                    disposition:
+                        WorkOutcome::Completed {
+                            output: (publication, permission),
+                            cleanup: Ok(()),
+                        },
+                    root_report: _root_report,
+                    root: Ok((origin, retirement)),
+                    notifications:
+                        Ok(ActorNotificationReceipts {
+                            termination: Ok(()),
+                            retirement: Ok(()),
+                        }),
+                    families: (),
+                } = native
                 else {
                     panic!("full requester Work/native/two-notification outcomes");
                 };
@@ -4378,19 +4404,21 @@ mod pending_verification {
                     .unwrap_or_else(|_| panic!("entered host"));
                 let execution = AssertUnwindSafe(execution).catch_unwind().await;
                 let native = receiving.await.into_parts();
-                let (
-                    WorkOutcome::Completed {
-                        output: stopped,
-                        cleanup: Ok(()),
-                    },
-                    _root_report,
-                    Ok((origin, retirement)),
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                    (),
-                ) = native
+                let ApplicationParts {
+                    disposition:
+                        WorkOutcome::Completed {
+                            output: stopped,
+                            cleanup: Ok(()),
+                        },
+                    root_report: _root_report,
+                    root: Ok((origin, retirement)),
+                    notifications:
+                        Ok(ActorNotificationReceipts {
+                            termination: Ok(()),
+                            retirement: Ok(()),
+                        }),
+                    families: (),
+                } = native
                 else {
                     panic!("actual native and both notification products");
                 };
@@ -4681,19 +4709,21 @@ mod full_retry {
                 });
             let execution = AssertUnwindSafe(execution).catch_unwind().await;
             let acquired = receiving.await.into_parts();
-            let (
-                WorkOutcome::Completed {
-                    output: stopped,
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = acquired
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: stopped,
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = acquired
             else {
                 panic!("actual native and both notification products");
             };
@@ -5813,19 +5843,21 @@ mod allocation_profile {
                 .unwrap_or_else(|_| panic!("entered host"));
             let execution = AssertUnwindSafe(execution).catch_unwind().await;
             let native = receiving.await.into_parts();
-            let (
-                WorkOutcome::Completed {
-                    output: stopped,
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = native
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: stopped,
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = native
             else {
                 panic!("actual full native and both notification products");
             };
@@ -6760,19 +6792,21 @@ mod proof_rotation {
             let (execution, acquired) =
                 tokio::join!(AssertUnwindSafe(execution).catch_unwind(), rotation);
             let counter_product = receiving.await.into_parts();
-            let (
-                WorkOutcome::Completed {
-                    output: (publication, permission),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = counter_product
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (publication, permission),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = counter_product
             else {
                 panic!("actual Counter native and both notification products");
             };
@@ -7026,19 +7060,21 @@ mod closed_counter {
             };
             let (execution, ()) = tokio::join!(AssertUnwindSafe(execution).catch_unwind(), service);
             let native = receiving.await.into_parts();
-            let (
-                WorkOutcome::Completed {
-                    output: (publication, permission),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, native_retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = native
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (publication, permission),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, native_retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = native
             else {
                 panic!("full original Work/native/two-notification products");
             };
@@ -7398,19 +7434,21 @@ mod stop_admission {
             sibling_requests,
         ) = service;
         let [target_retired, sibling_retired] = [target_native, sibling_native].map(|product| {
-            let (
-                WorkOutcome::Completed {
-                    output: (publication, continued),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = product
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (publication, continued),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = product
             else {
                 panic!("complete original Work/native/two-notification product");
             };
@@ -7795,19 +7833,21 @@ mod stop_admission {
             exports,
             values,
         ) = observations;
-        let (
-            WorkOutcome::Completed {
-                output: (publication, continued),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, native)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = native
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, continued),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, native)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = native
         else {
             panic!("complete parent Work/native/two-notification product");
         };
@@ -8256,20 +8296,30 @@ mod protected_application {
         });
         let (
             execution,
-            (
-                WorkOutcome::Completed {
-                    output:
-                        (receipt, expired_receipt, stale, unavailable, authorization, outcomes, stopped),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, native)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ),
+            ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output:
+                            (
+                                receipt,
+                                expired_receipt,
+                                stale,
+                                unavailable,
+                                authorization,
+                                outcomes,
+                                stopped,
+                            ),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, native)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            },
         ) = acquired
         else {
             panic!("all original Work/native/two-notification products");
@@ -8886,30 +8936,32 @@ mod protected_application {
         });
         let (
             execution,
-            (
-                WorkOutcome::Completed {
-                    output:
-                        (
-                            outcomes,
-                            refused,
-                            begun,
-                            denied,
-                            success,
-                            crossed_purpose,
-                            purpose_begun,
-                            read,
-                            stopped,
-                        ),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, native)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ),
+            ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output:
+                            (
+                                outcomes,
+                                refused,
+                                begun,
+                                denied,
+                                success,
+                                crossed_purpose,
+                                purpose_begun,
+                                read,
+                                stopped,
+                            ),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, native)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            },
         ) = acquired
         else {
             panic!("all original Work/native/two-notification products");

@@ -29,7 +29,10 @@ use bombay::entity::{
     EntityRetirementFailure, EntityShutdown, RetirementMode,
 };
 use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootOrigin, StopOnShutdown};
-use bombay::{ActorFailureAssessment, ActorRetirementReport, Application, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, ActorRetirementReport, Application, ApplicationParts,
+    CompletedApplicationWork, RetirementAssessment,
+};
 use tokio::runtime::Builder;
 use tokio::sync::Semaphore;
 
@@ -149,6 +152,10 @@ bombay::topology! {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep account passivation, reactivation, and complete retirement assertions together"
+)]
 fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
     let retired = Arc::new(Semaphore::new(0));
     let retirements = Arc::new(Mutex::new(Vec::new()));
@@ -201,11 +208,19 @@ fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
             drop((application, work));
             panic!("the explicit application host must be entered: {error}");
         });
-    let ((), retirement) = outcome.try_into_completed().unwrap_or_else(|_| {
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome.try_into_completed().unwrap_or_else(|_| {
         panic!("the original application work completes beside its joined cleanup");
     });
-    let (cleanup, _root_report, root_receiving, notification_receiving, shutdowns) =
-        retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: root_receiving,
+        notifications: notification_receiving,
+        families: shutdowns,
+    } = retirement.into_parts();
     cleanup.expect("the original application cleanup succeeds");
     let notifications = notification_receiving
         .expect("the existing cleanup owner transferred both original notifications");
@@ -547,7 +562,10 @@ fn entity_retirement_waits_for_callback_and_preserves_independent_observers() {
             assert_eq!(shutdown, Ok(()));
         }))
         .unwrap_or_else(|_| panic!("the application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the work completes"));
     assert!(retirement.cleanup().is_ok());
@@ -618,7 +636,10 @@ fn entity_retirement_keeps_callback_failure_in_the_family_outcome() {
             assert_eq!(shutdown, Ok(()));
         }))
         .unwrap_or_else(|_| panic!("the application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the work completes"));
     assert!(retirement.cleanup().is_ok());
@@ -711,7 +732,10 @@ fn entity_retirement_preserves_the_forced_fence_reason() {
             reason
         }))
         .unwrap_or_else(|_| panic!("the application starts"));
-    let (reason, retirement) = outcome
+    let CompletedApplicationWork {
+        output: reason,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the work completes"));
     assert!(retirement.cleanup().is_ok());
@@ -810,7 +834,10 @@ fn reactivated_entity_cannot_reuse_the_previous_retirement_fact() {
             assert_eq!(shutdown, Ok(()));
         }))
         .unwrap_or_else(|_| panic!("the application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the work completes"));
     assert!(retirement.cleanup().is_ok());
@@ -841,10 +868,10 @@ mod account_reports {
     mod tests {
         use super::*;
         use crate::{ACCOUNT_ID, AccountsRole, Root};
-        use bombay::Application;
         use bombay::entity::{
             DirectoryConfig, DrainStage, EntityCapacity, EntityShutdown, Refusal, RetirementMode,
         };
+        use bombay::{Application, CompletedApplicationWork};
         use core::num::{NonZeroU64, NonZeroUsize};
 
         #[test]
@@ -963,7 +990,10 @@ mod account_reports {
                     }),
                 )
                 .unwrap_or_else(|_| panic!("the application starts"));
-            let ((), retirement) = outcome
+            let CompletedApplicationWork {
+                output: (),
+                retirement,
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("the work completes beside original cleanup"));
             assert!(retirement.cleanup().is_ok());

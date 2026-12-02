@@ -3,7 +3,7 @@ use bombay::behavior::{
     CreationSettlement, Creations, CreationsSettled, ItemSettlement, MessageProtocol, SettledItem,
 };
 use bombay::prelude::*;
-use bombay::{ApplicationScope, MailboxCapacity};
+use bombay::{ApplicationScope, CompletedApplicationWork, MailboxCapacity};
 use communication::TrySendError;
 use std::ptr;
 use tokio::runtime::Builder;
@@ -180,7 +180,10 @@ async fn root_limit_preserves_rejection_retry_prefix_and_complete_retirement() {
     })
     .await
     .unwrap_or_else(|_| panic!("the native caller owns the application host"));
-    let (count, retirement) = outcome
+    let CompletedApplicationWork {
+        output: count,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work and retirement complete"));
     assert_eq!(count, 5);
@@ -245,7 +248,10 @@ async fn early_scope_limit_survives_root_assembly_and_shutdown_with_full_admissi
         })
         .await
         .unwrap_or_else(|_| panic!("the scoped application starts"));
-    let (document, retirement) = outcome
+    let CompletedApplicationWork {
+        output: document,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the saturated actor still retires"));
     assert_eq!(&*document, &[9]);
@@ -302,7 +308,10 @@ fn missing_host_returns_actor_configuration_and_original_work_for_retry() {
     let outcome = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|_| panic!("the same returned inputs retry"));
-    let (original, retirement) = outcome
+    let CompletedApplicationWork {
+        output: original,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("original work and joined retirement complete"));
     assert!(ptr::eq(identity, original.as_ptr()));
@@ -407,7 +416,10 @@ async fn fresh_child_inherits_the_limit_and_returns_original_documents_at_retire
         })
         .await
         .unwrap_or_else(|_| panic!("the library application starts on the native host"));
-    let (identities, retirement) = outcome
+    let CompletedApplicationWork {
+        output: identities,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the creator joins its complete child retirement"));
     assert!(retirement.cleanup().is_ok());

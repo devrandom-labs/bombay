@@ -28,7 +28,7 @@ use bombay::worker::{
     OrderedRoles, RestartLimit, RestartRelease, StartupLimit, StartupPlan, WorkerSource,
     WorkerSubmission,
 };
-use bombay::{Application, WorkerPreparationSource, WorkerPreparationStart};
+use bombay::{Application, ApplicationParts, WorkerPreparationSource, WorkerPreparationStart};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,7 +187,13 @@ fn run_supervision<Spaces, RootDescendants, ProxyDescendants>(
         .enable_all()
         .build()
         .expect("the synchronous caller owns its explicit current-thread host");
-    let (application_outcome, _root_report, native, notifications, ()) = application_host
+    let ApplicationParts {
+        disposition: application_outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = application_host
         .block_on(
             Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(
                 move |application| async move {

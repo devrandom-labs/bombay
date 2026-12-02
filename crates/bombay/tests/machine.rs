@@ -14,7 +14,8 @@ use bombay::composition::InputLimit;
 use bombay::prelude::{Crash, Exit, Machine, Move};
 use bombay::{
     ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement,
-    ApplicationScope, Completion, MailAddr, MailboxCapacity, RetirementAssessment, WorkOutcome,
+    ApplicationParts, ApplicationScope, Completion, MailAddr, MailboxCapacity,
+    RetirementAssessment, WorkOutcome,
 };
 use futures_util::FutureExt;
 use std::collections::BTreeMap;
@@ -105,7 +106,16 @@ fn native_refusal_preserves_progress_and_each_original_input() {
     let refused_pointer = refused.as_ptr();
     let suffix: Box<[u64]> = Box::from([19_u64]);
     let suffix_pointer = suffix.as_ptr();
-    let (execution, (work, published, native, notifications, ())) = host.block_on(async {
+    let (
+        execution,
+        ApplicationParts {
+            disposition: work,
+            root_report: published,
+            root: native,
+            notifications,
+            families: (),
+        },
+    ) = host.block_on(async {
         let prepared = ApplicationScope::new()
             .mailbox_capacity(capacity)
             .with_root(root)
@@ -334,7 +344,13 @@ async fn deposits(customer: Customer) {
     .await
     .expect("the actual Stop and joined retirement complete")
     .unwrap_or_else(|_| panic!("the finite Machine starts"));
-    let (work, published, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: published,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let WorkOutcome::Completed {
         output: (origins, admissions, stop, termination, report, mut receiver),
         cleanup,

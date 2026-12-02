@@ -9,8 +9,8 @@ use bombay::behavior::{
 };
 use bombay::prelude::*;
 use bombay::{
-    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, InstalledActor,
-    RetirementAssessment, WorkOutcome,
+    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ApplicationParts,
+    InstalledActor, RetirementAssessment, WorkOutcome,
 };
 use core::{
     future::Future,
@@ -358,29 +358,31 @@ fn service_requests_exact_child_stop_and_waits_for_joined_report() {
         })
         .into_parts();
     drop(host);
-    let (
-        WorkOutcome::Completed {
-            output:
-                (
-                    target_address,
-                    sibling_address,
-                    refused_attempts,
-                    target_replies,
-                    pending_reports,
-                    permitted,
-                    report,
-                    repeated,
-                ),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = originals
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output:
+                    (
+                        target_address,
+                        sibling_address,
+                        refused_attempts,
+                        target_replies,
+                        pending_reports,
+                        permitted,
+                        report,
+                        repeated,
+                    ),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = originals
     else {
         panic!("all original actor and notification products remain independent")
     };

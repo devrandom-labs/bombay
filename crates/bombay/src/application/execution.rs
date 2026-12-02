@@ -3,7 +3,9 @@ use super::{ApplicationScope, MailboxCapacity};
 use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::composition::ComposeApplication;
-use crate::application::{Application, ApplicationHandle, ApplicationOutcome, WorkOutcome};
+use crate::application::{
+    Application, ApplicationHandle, ApplicationOutcome, EntityStagingRejection, WorkOutcome,
+};
 use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
@@ -81,25 +83,24 @@ where
         self,
         work: ApplicationWorkPresence<(Work, Invoke), NoWork>,
         binding: Option<Binding>,
-    ) -> Result<
+    ) -> ::core::result::Result<
         (
-            impl Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
             (
-                impl Future<
+                impl ::core::future::Future<
                     Output = (
                         WorkOutcome<
                             Self,
                             ApplicationWorkPresence<(Work, Invoke), NoWork>,
-                            ApplicationWorkPresence<<WorkFuture as Future>::Output, NoWork>,
+                            ApplicationWorkPresence<WorkFuture::Output, NoWork>,
                             (),
-                            (
+                            EntityStagingRejection<
                                 Root,
                                 Spaces,
                                 Families,
                                 ApplicationWorkPresence<Work, NoWork>,
                                 StagingFailure,
-                                ApplicationScope,
-                            ),
+                            >,
                             (Actor, Arc<Spaces>, ApplicationScope),
                             ApplicationWorkPresence<(Work, Invoke), NoWork>,
                         >,
@@ -109,7 +110,7 @@ where
                                 RootOrigin<Root>,
                                 ActorRetirement<
                                     Actor,
-                                    <Spaces as ApplicationTopology<Root, Members>>::Descendants,
+                                    Spaces::Descendants,
                                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                                 >,
                             ),
@@ -118,7 +119,7 @@ where
                         Result<ActorNotificationReceipts, RecvError>,
                     ),
                 >,
-                impl Future<Output = Families::Shutdowns>,
+                impl ::core::future::Future<Output = Families::Shutdowns>,
             ),
         ),
         (
@@ -243,14 +244,16 @@ where
                             ApplicationWorkPresence::Supplied((work, invoke)) => {
                                 let rejection = ApplicationWorkPublication {
                                     publication: Some((
-                                        ApplicationWorkCustody::StagingRejected((
-                                            root,
-                                            spaces,
-                                            families,
-                                            ApplicationWorkPresence::Supplied(work),
-                                            failure,
-                                            scope,
-                                        )),
+                                        ApplicationWorkCustody::StagingRejected(
+                                            EntityStagingRejection {
+                                                root,
+                                                spaces,
+                                                families,
+                                                work: ApplicationWorkPresence::Supplied(work),
+                                                failure,
+                                                scope,
+                                            },
+                                        ),
                                         publication,
                                     )),
                                 };
@@ -260,14 +263,16 @@ where
                             ApplicationWorkPresence::Absent(absence) => {
                                 Err(ApplicationWorkPublication {
                                     publication: Some((
-                                        ApplicationWorkCustody::StagingRejected((
-                                            root,
-                                            spaces,
-                                            families,
-                                            ApplicationWorkPresence::Absent(absence),
-                                            failure,
-                                            scope,
-                                        )),
+                                        ApplicationWorkCustody::StagingRejected(
+                                            EntityStagingRejection {
+                                                root,
+                                                spaces,
+                                                families,
+                                                work: ApplicationWorkPresence::Absent(absence),
+                                                failure,
+                                                scope,
+                                            },
+                                        ),
                                         publication,
                                     )),
                                 })
@@ -337,31 +342,30 @@ where
     pub fn execute_with<Work, WorkFuture>(
         self,
         work: Work,
-    ) -> Result<
+    ) -> ::core::result::Result<
         (
-            impl Future<Output = ()>,
-            impl Future<
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<
                 Output = ApplicationOutcome<
                     WorkOutcome<
                         Self,
                         Work,
-                        <WorkFuture as Future>::Output,
+                        WorkFuture::Output,
                         (),
-                        (
+                        EntityStagingRejection<
                             Root,
                             Spaces,
                             (Role, Definition, DirectoryConfig, EntityCapacity, Tail),
                             Work,
                             StagingFailure,
-                            ApplicationScope,
-                        ),
+                        >,
                         (Actor, Arc<Spaces>, ApplicationScope),
                     >,
                     (
                         RootOrigin<Root>,
                         ActorRetirement<
                             Actor,
-                            <Spaces as ApplicationTopology<Root, Members>>::Descendants,
+                            Spaces::Descendants,
                             Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                         >,
                     ),
@@ -461,14 +465,13 @@ where
                 Work,
                 <WorkFuture as Future>::Output,
                 (),
-                (
+                EntityStagingRejection<
                     Root,
                     Spaces,
                     (Role, Definition, DirectoryConfig, EntityCapacity, Tail),
                     Work,
                     StagingFailure,
-                    ApplicationScope,
-                ),
+                >,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (
@@ -572,10 +575,10 @@ where
     pub fn execute_with<Work, WorkFuture>(
         self,
         work: Work,
-    ) -> Result<
+    ) -> ::core::result::Result<
         (
-            impl Future<Output = ()>,
-            impl Future<
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<
                 Output = ApplicationOutcome<
                     WorkOutcome<
                         Self,

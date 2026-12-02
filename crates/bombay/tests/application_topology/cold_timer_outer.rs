@@ -1,9 +1,9 @@
 use behavior::{
     BehaviorBase, ChildDelivery, ChildProduct, CreateChild, CreationSequence, Creations,
 };
-use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::prelude::*;
+use bombay::{ApplicationParts, CompletedWork, RetirementOutcome};
 use core::time::Duration;
 use std::collections::BTreeSet;
 use tokio::runtime::Builder;
@@ -110,7 +110,13 @@ fn cold_children_keep_original_root_through_timer_outer() {
         .enable_all()
         .build()
         .expect("caller-owned host");
-    let (outcome, _root_report, native, notifications, ()) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = host
         .block_on(application.run_with(|application| async move {
             let shutdown = application.lifecycle().shutdown();
             assert_eq!(shutdown, Ok(()));
@@ -123,7 +129,10 @@ fn cold_children_keep_original_root_through_timer_outer() {
         })
         .into_parts();
     drop(host);
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("complete original outcome");
     });

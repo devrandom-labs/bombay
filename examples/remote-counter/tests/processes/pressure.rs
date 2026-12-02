@@ -16,7 +16,8 @@ use bombay::remote::{
     ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
 use bombay::{
-    ActorFailureAssessment, ApplicationScope, MailboxCapacity, RetirementAssessment, TrySendError,
+    ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailboxCapacity,
+    RetirementAssessment, TrySendError,
 };
 use counter::{Counter, CounterMessage, CounterValue};
 use deployment::{Binding, Deployment, Operation, Purpose, Receipt, Role};
@@ -388,24 +389,31 @@ async fn held_receiver() {
     let (export, binding, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("receiver joins native cleanup before extraction"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let (
-        (
-            acknowledged,
-            admitted,
-            before,
-            notice,
-            notified,
-            release_notice,
-            released,
-            shutdown_notice,
-            admitted_after,
-            after,
-            control_closed,
-            shutdown,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                acknowledged,
+                admitted,
+                before,
+                notice,
+                notified,
+                release_notice,
+                released,
+                shutdown_notice,
+                admitted_after,
+                after,
+                control_closed,
+                shutdown,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the real release and shutdown Work completed"));
     let (origin, native) = native.expect("the actual original receiving Counter");
@@ -798,8 +806,17 @@ async fn waiting_caller() {
     let (client, bound, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("caller joins every native owner before extraction"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let (_absence, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: _absence,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual caller has genuine Work absence"));
     let report = report.expect("the independent caller retirement assessment");
@@ -1425,28 +1442,35 @@ async fn mailbox_receiver() {
     let (export, bound, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("all Node owners return after joined retirement"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let (
-        (
-            actor,
-            first,
-            second,
-            first_read,
-            before,
-            retry,
-            second_read,
-            after,
-            notice,
-            notified,
-            retirement,
-            tail,
-            eof,
-            _reader,
-            _input,
-            control_closed,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                actor,
+                first,
+                second,
+                first_read,
+                before,
+                retry,
+                second_read,
+                after,
+                notice,
+                notified,
+                retirement,
+                tail,
+                eof,
+                _reader,
+                _input,
+                control_closed,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual remote Stop and complete Work return"));
     let (inputs, declarations, declared, withdrawn, diagnostics, rows) = export.into_parts();

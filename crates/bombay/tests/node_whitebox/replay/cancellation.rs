@@ -15,6 +15,7 @@ use bombay::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
     reply, verify,
 };
+use bombay::{ApplicationParts, CompletedWork};
 use core::future::{Future, poll_fn};
 use core::ops::AsyncFn;
 use core::pin::pin;
@@ -336,22 +337,29 @@ async fn stashed_ledger_reads<Receipt>(
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the original cold Node finalizes"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            announcements,
-            encodings,
-            pending,
-            replies,
-            appended,
-            sender_origin,
-            append_allocation,
-            retirement,
-            reply_original,
-            reply_verification,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                announcements,
+                encodings,
+                pending,
+                replies,
+                appended,
+                sender_origin,
+                append_allocation,
+                retirement,
+                reply_original,
+                reply_verification,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete Ledger Work remains"));
     let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();

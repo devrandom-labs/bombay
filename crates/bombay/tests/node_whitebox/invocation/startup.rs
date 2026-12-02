@@ -13,8 +13,8 @@ use crate::application::work::invoke;
 use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
 use crate::remote::{Export, ExportLimits, RefusalRetention, reply};
 use crate::{
-    ActorFailureAssessment, ActorRetirement, Application, ApplicationHandle, ApplicationScope,
-    MailAddr, RetirementAssessment, WorkOutcome,
+    ActorFailureAssessment, ActorRetirement, Application, ApplicationHandle, ApplicationParts,
+    ApplicationScope, MailAddr, RetirementAssessment, WorkOutcome,
 };
 use behavior_actors::StopOnShutdown;
 use core::future::{Future, Ready, poll_fn, ready};
@@ -453,7 +453,13 @@ queued_queries: maximum, retained_queries: maximum,
         let settled = poll_fn(|context| {
             Poll::Ready(withdrawal.as_mut().poll(context))
         }).await;
-        let (work, root_report, native, notifications, ()) = outcome.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
         let application = application.borrow_mut().take()
             .expect("the actual binder acquired its root handle");
         let retired = application.retirement().await;
@@ -605,7 +611,13 @@ queued_queries: maximum, retained_queries: maximum,
         });
         let outcome = node.run().await
             .unwrap_or_else(|_| panic!("actual Node issues execution without supplied Work"));
-        let (work, root_report, native, notifications, ()) = outcome.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
         let application = application.borrow_mut().take()
             .expect("the actual binder acquired its root handle before Ready");
         let retired = application.retirement().await;

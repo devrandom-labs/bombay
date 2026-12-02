@@ -2,7 +2,7 @@
 //! messages, state, typed reply, domain error, and transition remain together.
 //! No reusable template is needed; the pure active fold remains the test oracle.
 
-use bombay::RetirementOutcome;
+use bombay::{ApplicationParts, CompletedWork, RetirementOutcome};
 use tokio::runtime::Builder;
 #[path = "../../../../examples/counter/src/counter.rs"]
 mod counter_actor;
@@ -15,6 +15,10 @@ use counter_actor::{Counter, CounterMessage, CounterValue};
 bombay::topology! { counter_application { root: Counter {} } }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep inferred counter reply and complete retirement custody assertions together"
+)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
@@ -24,7 +28,13 @@ fn inferred_counter_returns_reply_and_complete_retirement() {
         .enable_all()
         .build()
         .expect("the synchronous caller owns its explicit current-thread host");
-    let (application_outcome, _root_report, native, notifications, ()) = application_host
+    let ApplicationParts {
+        disposition: application_outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = application_host
         .block_on(
             Application::with_topology(
                 Counter::new().stop_on_shutdown(),
@@ -59,7 +69,10 @@ fn inferred_counter_returns_reply_and_complete_retirement() {
         })
         .into_parts();
     drop(application_host);
-    let ((), cleanup) = application_outcome
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = application_outcome
         .try_into_completed()
         .unwrap_or_else(|original| {
             drop(original);

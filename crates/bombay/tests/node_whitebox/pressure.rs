@@ -6,7 +6,7 @@ use super::protocol::{
 };
 use super::{LedgerCommand, MailLedger, Receipts};
 use crate::RetirementOutcome;
-use crate::application::{Application, MailboxCapacity};
+use crate::application::{Application, ApplicationParts, CompletedWork, MailboxCapacity};
 use crate::remote::{
     Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata,
     ProducerPanics, RefusalRetention, RequestParts, submission,
@@ -422,26 +422,33 @@ async fn verifier_capacity() {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("Node retains its actual close and export"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            originals,
-            first,
-            second,
-            overflow,
-            saturated,
-            refused,
-            permitted_reply,
-            permitted_end,
-            admission,
-            reply,
-            discovery,
-            (health_input, health_published, health_replies, health_end, health_closed),
-            live,
-            caller_closed,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                originals,
+                first,
+                second,
+                overflow,
+                saturated,
+                refused,
+                permitted_reply,
+                permitted_end,
+                admission,
+                reply,
+                discovery,
+                (health_input, health_published, health_replies, health_end, health_closed),
+                live,
+                caller_closed,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("Work retains its complete native observations"));
     cleanup.expect("the Application cleanup task joins");
@@ -963,10 +970,19 @@ async fn append_after_full(next_permission: Permission) {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the real Node acquired cleanup and close"));
-    let (work, root_report, native, notifications, ()) = outcome.into_parts();
-    let ((worker_entered, worker, prefix, full, observation, admission, reply, incoming), cleanup) =
-        work.try_into_completed()
-            .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (worker_entered, worker, prefix, full, observation, admission, reply, incoming),
+        cleanup,
+    } = work
+        .try_into_completed()
+        .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
     cleanup.expect("the Application cleanup task joins");
     closed.expect("the actual Node connection closes");
     let (_origin, native) = native.expect("the original Ledger retirement survives");

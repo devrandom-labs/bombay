@@ -4,7 +4,7 @@ use super::protocol::{EndpointRole, configuration};
 use super::{Counter, counter::CounterValue};
 use crate::actors::ActorExt;
 use crate::remote::ExportError;
-use crate::{Application, RetirementAssessment};
+use crate::{Application, ApplicationParts, CompletedWork, RetirementAssessment};
 use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -41,6 +41,10 @@ async fn runtime_identity_matches_its_owner_before_and_after_close() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end nested application address collision and custody check"
+)]
 async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     let outcome = tokio::time::timeout(Duration::from_secs(10), async {
         Application::new(Counter::new().stop_on_shutdown())
@@ -81,15 +85,31 @@ async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     })
     .await
     .expect("both actual applications join without a timing delay");
-    let (work, first_report, first_native, first_notifications, ()) = outcome.into_parts();
-    let ((first_address, second, first_shutdown, first_retirement), first_cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: first_report,
+        root: first_native,
+        notifications: first_notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (first_address, second, first_shutdown, first_retirement),
+        cleanup: first_cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("first actual Work completes"));
-    let (work, second_report, second_native, second_notifications, ()) = second.into_parts();
-    let (
-        (second_address, own, after_retirement, foreign, reply, second_shutdown, second_retirement),
-        second_cleanup,
-    ) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: second_report,
+        root: second_native,
+        notifications: second_notifications,
+        families: (),
+    } = second.into_parts();
+    let CompletedWork {
+        output:
+            (second_address, own, after_retirement, foreign, reply, second_shutdown, second_retirement),
+        cleanup: second_cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("second actual Work completes"));
     let (first_origin, first_native) = first_native.expect("first original root retirement");

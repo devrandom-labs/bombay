@@ -10,8 +10,8 @@ use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
 use crate::remote::{ExportPanics, ExportRefusals, Network, ProducerPanics, RequestParts, json};
 use crate::{
-    ActorFailureAssessment, Application, ApplicationHandle, Completion, MailAddr, MailboxCapacity,
-    RetirementAssessment, TrySendError,
+    ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
+    Completion, MailAddr, MailboxCapacity, RetirementAssessment, TrySendError,
 };
 use behavior::{Behavior, EstablishedRecipient, Never, User};
 use behavior_actors::StopOnShutdown;
@@ -419,10 +419,19 @@ async fn redeclared_counter() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Application enters its host"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((processing, read_rows, declarations, replies, origin, shutdown, sequence), cleanup) =
-        work.try_into_completed()
-            .unwrap_or_else(|_| panic!("actual Work and joined cleanup remain acquired"));
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (processing, read_rows, declarations, replies, origin, shutdown, sequence),
+        cleanup,
+    } = work
+        .try_into_completed()
+        .unwrap_or_else(|_| panic!("actual Work and joined cleanup remain acquired"));
     let closed = session.close().await;
     cleanup.expect("actual Application cleanup joins");
     closed.expect("the actual native Session closes");
@@ -803,8 +812,14 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                     })
                     .await
                     .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-                let (work, root_report, root, notifications, ()) = outcome.into_parts();
-                let (output, cleanup) = work
+                let ApplicationParts {
+                    disposition: work,
+                    root_report,
+                    root,
+                    notifications,
+                    families: (),
+                } = outcome.into_parts();
+                let CompletedWork { output, cleanup } = work
                     .try_into_completed()
                     .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
                 cleanup.expect("the actual Application cleanup joins");
@@ -927,17 +942,24 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Application host is entered"));
-    let (work, root_report, native_root, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            commitment,
-            admitted,
-            observed,
-            (constructor, client, admission, received, tail),
-            _shutdown,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native_root,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                commitment,
+                admitted,
+                observed,
+                (constructor, client, admission, received, tail),
+                _shutdown,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the finite owning observation survives actual cleanup"));
     cleanup.expect("the Application cleanup task joins");
@@ -1080,8 +1102,17 @@ async fn cancelled_native_wait_keeps_its_original_reply_client() {
     .await
     .expect("the native cancellation, fence and cleanup terminate")
     .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let (work, report, root, notifications, ()) = outcome.into_parts();
-    let (observations, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: observations,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete cancellation trace survives cleanup"));
     let (origin, root) = root.expect("the actual Counter retirement remains owned");
@@ -1256,21 +1287,28 @@ queued_queries: maximum, retained_queries: maximum,
                 (replies, admitted, fence, ordinary, startup, withdrawal, diagnostics, requests, shutdown)
             }
         }).await.unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            replies,
-            admitted,
-            fence,
-            mut ordinary,
-            startup,
-            withdrawal,
-            diagnostics,
-            requests,
-            shutdown,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                replies,
+                admitted,
+                fence,
+                mut ordinary,
+                startup,
+                withdrawal,
+                diagnostics,
+                requests,
+                shutdown,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("original Work and cleanup remain acquired"));
     let closed = session.close().await;
@@ -1508,8 +1546,14 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                 })
                 .await
                 .unwrap_or_else(|_| panic!("the actual Ledger Application starts"));
-                let (work, root_report, native, notifications, ()) = outcome.into_parts();
-                let (output, cleanup) = work
+                let ApplicationParts {
+                    disposition: work,
+                    root_report,
+                    root: native,
+                    notifications,
+                    families: (),
+                } = outcome.into_parts();
+                let CompletedWork { output, cleanup } = work
                     .try_into_completed()
                     .unwrap_or_else(|_| panic!("the original Ledger output survives cleanup"));
                 let (origin, native) = native.expect("the actual Ledger retirement survives");
@@ -1827,41 +1871,48 @@ queued_queries: maximum, retained_queries: maximum,
                 )
             }
         }).await.unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            origin,
-            records,
-            raw,
-            evidence,
-            fragments,
-            lengths,
-            bounds,
-            maximum,
-            charged,
-            waiting,
-            transfer,
-            queued,
-            dequeued,
-            observed,
-            allocations,
-            replies,
-            eof,
-            disconnected,
-            joined,
-            callback_eof,
-            released,
-            startup,
-            withdrawal,
-            diagnostics,
-            requests,
-            admitted,
-            fence,
-            mut ordinary,
-            shutdown,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                origin,
+                records,
+                raw,
+                evidence,
+                fragments,
+                lengths,
+                bounds,
+                maximum,
+                charged,
+                waiting,
+                transfer,
+                queued,
+                dequeued,
+                observed,
+                allocations,
+                replies,
+                eof,
+                disconnected,
+                joined,
+                callback_eof,
+                released,
+                startup,
+                withdrawal,
+                diagnostics,
+                requests,
+                admitted,
+                fence,
+                mut ordinary,
+                shutdown,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original work outcome survives complete cleanup"));
     let closed = session.close().await;

@@ -13,7 +13,10 @@ use crate::remote::{
     Attempt, CredentialSource, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
     ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
+use crate::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -439,8 +442,17 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 })
                 .await
                 .unwrap_or_else(|_| panic!("the actual Counter Node runs its ordinary Work"));
-            let (work, report, native, notes, ()) = outcome.into_parts();
-            let (observations, cleanup) = work
+            let ApplicationParts {
+                disposition: work,
+                root_report: report,
+                root: native,
+                notifications: notes,
+                families: (),
+            } = outcome.into_parts();
+            let CompletedWork {
+                output: observations,
+                cleanup,
+            } = work
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("actual Work and cleanup results are acquired"));
             let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node

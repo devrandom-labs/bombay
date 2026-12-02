@@ -14,7 +14,10 @@ use bombay::actors::ActorExt;
 use bombay::remote::{
     ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeStartupRefusal,
 };
-use bombay::{ActorFailureAssessment, Application, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedApplicationWork,
+    RetirementAssessment,
+};
 use counter::{Counter, CounterMessage};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -113,10 +116,19 @@ async fn host_refusal_returns_original_network_and_usable_application() {
             })
             .await
             .unwrap_or_else(|_| panic!("the returned Application remains executable"));
-        let (value, retirement) = outcome
+        let CompletedApplicationWork {
+            output: value,
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the original Counter work completes"));
-        let (cleanup, root_report, root, notifications, ()) = retirement.into_parts();
+        let ApplicationParts {
+            disposition: cleanup,
+            root_report,
+            root,
+            notifications,
+            families: (),
+        } = retirement.into_parts();
         let notifications = notifications.expect("original notification receipts");
         let root_report =
             root_report.expect("the recovered Application publishes its joined report");
@@ -187,10 +199,19 @@ async fn network_opens_actual_node_with_local_work_and_complete_retirement() {
             })
             .await
             .unwrap_or_else(|_| panic!("the existing Node execution starts"));
-        let ((value, acquired), retirement) = outcome
+        let CompletedApplicationWork {
+            output: (value, acquired),
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("actual Node work completes"));
-        let (cleanup, root_report, root, notifications, ()) = retirement.into_parts();
+        let ApplicationParts {
+            disposition: cleanup,
+            root_report,
+            root,
+            notifications,
+            families: (),
+        } = retirement.into_parts();
         let notifications = notifications.expect("complete notification receipts");
         let closed = node.close().await;
         let root_report = root_report.expect("the actual Node retains its joined root report");

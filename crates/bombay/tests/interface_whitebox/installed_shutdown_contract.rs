@@ -15,7 +15,7 @@ use std::task::Wake;
 use crate::ActorSpace;
 
 use crate::address::MailAddr;
-use crate::application::{Application, WorkOutcome};
+use crate::application::{Application, ApplicationParts, WorkOutcome};
 
 use crate::terminal::{
     ActorCustody, ActorFailureAssessment, ActorRetirement, RetirementAssessment,
@@ -156,7 +156,13 @@ async fn root_retirement_report_is_available_before_application_work_finishes() 
         let released = release_work.send(());
         released.expect("the report did not finish or cancel application work");
         execution.await;
-        let (work, _root_report, native, notifications, ()) = receiving.await.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report: _root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = receiving.await.into_parts();
         let WorkOutcome::Completed {
             output,
             cleanup: Ok(()),
@@ -298,12 +304,20 @@ async fn root_report_notification_fault_retains_native_result_and_committed_repo
         report
     })
     .unwrap_or_else(|_| panic!("the public application uses the entered executor"));
-    let ((), (work, _root_report, native, notifications, ())) =
-        timeout(Duration::from_secs(10), async {
-            tokio::join!(execution, async { receiving.await.into_parts() })
-        })
-        .await
-        .expect("a report observer panic cannot lose the actor result or stall cleanup");
+    let (
+        (),
+        ApplicationParts {
+            disposition: work,
+            root_report: _root_report,
+            root: native,
+            notifications,
+            families: (),
+        },
+    ) = timeout(Duration::from_secs(10), async {
+        tokio::join!(execution, async { receiving.await.into_parts() })
+    })
+    .await
+    .expect("a report observer panic cannot lose the actor result or stall cleanup");
     let WorkOutcome::Completed {
         output: report,
         cleanup: Ok(()),

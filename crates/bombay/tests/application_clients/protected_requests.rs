@@ -9,7 +9,7 @@ use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, EstablishedRecipient};
 use bombay::remote::verify;
-use bombay::{ActorNotificationReceipts, Application, Completion};
+use bombay::{ActorNotificationReceipts, Application, ApplicationParts, CompletedWork, Completion};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
 
@@ -401,7 +401,13 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
     };
     let (counter_result, spare) = match case {
         RequestCase::Retargeted => {
-            let (work, _root_report, native, notices, ()) = Box::pin(
+            let ApplicationParts {
+                disposition: work,
+                root_report: _root_report,
+                root: native,
+                notifications: notices,
+                families: (),
+            } = Box::pin(
                 Application::new(Counter::new().stop_on_shutdown()).run_with(
                     |application| async move {
                         let binding = request_authority(
@@ -422,7 +428,10 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
             .await
             .unwrap_or_else(|_| panic!("entered spare host"))
             .into_parts();
-            let ((counter, shutdown), cleanup) = work
+            let CompletedWork {
+                output: (counter, shutdown),
+                cleanup,
+            } = work
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("original spare work"));
             (counter, Some((shutdown, cleanup, native, notices)))
@@ -473,38 +482,52 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
     })
     .await;
     // Every actual Application receiving product is acquired before semantic oracles.
-    let (counter_work, _root_report, counter_native, counter_notifications, ()) = counter_result
+    let ApplicationParts {
+        disposition: counter_work,
+        root_report: _root_report,
+        root: counter_native,
+        notifications: counter_notifications,
+        families: (),
+    } = counter_result
         .unwrap_or_else(|_| panic!("entered Counter host"))
         .into_parts();
-    let (ledger_work, _root_report, ledger_native, ledger_notifications, ()) = ledger
+    let ApplicationParts {
+        disposition: ledger_work,
+        root_report: _root_report,
+        root: ledger_native,
+        notifications: ledger_notifications,
+        families: (),
+    } = ledger
         .unwrap_or_else(|_| panic!("entered Ledger host"))
         .into_parts();
-    let (
-        (
-            counter_checked,
-            counter_admitted,
-            counter_read,
-            counter_exhausted,
-            counter_shutdown,
-            counter_caller,
-            counter_replies,
-        ),
-        counter_cleanup,
-    ) = counter_work
+    let CompletedWork {
+        output:
+            (
+                counter_checked,
+                counter_admitted,
+                counter_read,
+                counter_exhausted,
+                counter_shutdown,
+                counter_caller,
+                counter_replies,
+            ),
+        cleanup: counter_cleanup,
+    } = counter_work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("original Counter work"));
-    let (
-        (
-            ledger_checked,
-            ledger_admitted,
-            ledger_read,
-            ledger_exhausted,
-            ledger_shutdown,
-            ledger_caller,
-            ledger_replies,
-        ),
-        ledger_cleanup,
-    ) = ledger_work
+    let CompletedWork {
+        output:
+            (
+                ledger_checked,
+                ledger_admitted,
+                ledger_read,
+                ledger_exhausted,
+                ledger_shutdown,
+                ledger_caller,
+                ledger_replies,
+            ),
+        cleanup: ledger_cleanup,
+    } = ledger_work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("original Ledger work"));
     assert!(matches!(counter_cleanup, Ok(())));

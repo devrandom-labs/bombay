@@ -17,7 +17,7 @@ use crate::local::timers::LocalTimers;
 use crate::testing::capability_host;
 use crate::{ActorExecutionOutcome, MailboxCapacity};
 #[cfg(not(bombay_layer_check))]
-use crate::{ActorRetirement, Application, RetirementOutcome};
+use crate::{ActorRetirement, Application, ApplicationParts, CompletedWork, RetirementOutcome};
 #[cfg(not(bombay_layer_check))]
 use behavior::SettledItem;
 use behavior::{
@@ -993,8 +993,17 @@ async fn external_admission_retains_full_requests_and_reuses_reaped_slots() {
                 })
                 .await
                 .unwrap_or_else(|_| panic!("the pinned Tokio runtime is entered"));
-        let (work, _, root, notifications, ()) = run.into_parts();
-        let ((), cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root,
+            notifications,
+            families: (),
+            ..
+        } = run.into_parts();
+        let CompletedWork {
+            output: (),
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the caller completed its gated schedule"));
         cleanup.expect("ordinary application cleanup completed");

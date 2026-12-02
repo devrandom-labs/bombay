@@ -15,7 +15,10 @@ use super::{
     query_replies, reply,
 };
 use crate::actors::ActorExt;
-use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
+use crate::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use behavior::{EstablishedRecipient, Never, User};
 use futures_util::future::Either;
 use std::error::Error;
@@ -439,27 +442,34 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
             })
             .await
             .unwrap_or_else(|_| panic!("the real Counter Application enters its host"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (
-            (
-                declared,
-                advertised,
-                complete,
-                control_owners,
-                observations,
-                recovered,
-                replies,
-                incremented,
-                read,
-                before,
-                incremented_again,
-                read_again,
-                after,
-                origin,
-                shutdown,
-            ),
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output:
+                (
+                    declared,
+                    advertised,
+                    complete,
+                    control_owners,
+                    observations,
+                    recovered,
+                    replies,
+                    incremented,
+                    read,
+                    before,
+                    incremented_again,
+                    read_again,
+                    after,
+                    origin,
+                    shutdown,
+                ),
             cleanup,
-        ) = work
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("real Work and cleanup complete"));
         let mut inspections = Vec::new();

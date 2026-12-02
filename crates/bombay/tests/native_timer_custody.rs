@@ -9,7 +9,7 @@ use bombay::behavior::{
     InterpretationProgress, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
     SettledItem, Step, User, UserEvent,
 };
-use bombay::{ActorRetirement, Application, MailAddr};
+use bombay::{ActorRetirement, Application, ApplicationParts, CompletedWork, MailAddr};
 use core::time::Duration;
 use std::time::Instant;
 
@@ -129,7 +129,13 @@ async fn conversion_panic_returns_timer_custody(clock: ReminderClock) {
     };
     let notes = Box::<[u8]>::from([31, 37]);
     let allocation = notes.as_ptr();
-    let (work, _root_report, native, notifications, ()) = Application::new(Reminders { notes })
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(Reminders { notes })
         .run_with(|application| async move {
             let sender = application.sender().expect("ordinary application sender");
             sender
@@ -145,7 +151,10 @@ async fn conversion_panic_returns_timer_custody(clock: ReminderClock) {
         .await
         .unwrap_or_else(|_| panic!("native application starts"))
         .into_parts();
-    let ((), cleanup) = work
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("business work independently observes termination"));
     cleanup.expect("cleanup joins the panicked actor");

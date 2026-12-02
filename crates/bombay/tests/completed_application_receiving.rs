@@ -32,9 +32,9 @@ use bombay::entity::{
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ActorRetirementReport, ApplicationBehavior,
-    ApplicationCleanupError, ApplicationDefinitionError, ApplicationStagingError, ChildFailure,
-    ChildOrigin, InterpreterFactory, NativeHost, ProjectTerminal, RetirementAssessment, RootOrigin,
-    Runtime, WorkOutcome,
+    ApplicationCleanupError, ApplicationDefinitionError, ApplicationParts, ApplicationStagingError,
+    ChildFailure, ChildOrigin, CompletedApplicationWork, InterpreterFactory, NativeHost,
+    ProjectTerminal, RetainedActor, RetirementAssessment, RootOrigin, Runtime, WorkOutcome,
 };
 use bombay::{
     ActorSpace, Application, ApplicationTopology, EstablishNativeChild, Hosts, MailAddr,
@@ -259,19 +259,21 @@ async fn completed_output_survives_actual_root_terminal_conversion_failure() {
         .await
         .unwrap_or_else(|_| panic!("the caller's actual runtime is entered"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, joined)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, joined)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome
     else {
         panic!("completed original output and both actual cleanup boundaries are acquired");
     };
@@ -385,16 +387,17 @@ fn actual_family_shutdown_survives_pure_root_startup_refusal() {
         .enable_all()
         .build()
         .expect("the synchronous refusal controller owns one enabled application host");
-    let (
-        outcome,
-        _root_report,
-        root_receiving,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        shutdowns,
-    ) = application_host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: root_receiving,
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: shutdowns,
+    } = application_host
         .block_on(application.run_with(|_| async {
             panic!("startup refusal leaves original work uninvoked");
         }))
@@ -487,20 +490,22 @@ async fn application_startup_refusal_returns_whole_unprojected_root() {
     .unwrap_or_else(|_| panic!("the caller's actual runtime is entered"))
     .into_parts();
     let outcome = match outcome {
-        (
-            WorkOutcome::NotInvoked {
-                work,
-                startup_error: Some(startup_error),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) => {
+        ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error: Some(startup_error),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } => {
             drop((work, startup_error));
             AccountConclusion::project(origin, retirement)
         }
@@ -551,20 +556,22 @@ async fn declared_application_refusal_retains_unstarted_original_child() {
         .unwrap_or_else(|_| panic!("the caller's actual runtime is entered"))
         .into_parts();
     let (origin, retirement) = match outcome {
-        (
-            WorkOutcome::NotInvoked {
-                work,
-                startup_error: Some(startup_error),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) => {
+        ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error: Some(startup_error),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } => {
             drop((work, startup_error));
             (origin, retirement)
         }
@@ -835,19 +842,21 @@ fn borrowed_local_work_returns_non_send_output_after_root_join() {
         let (execution, result) =
             pair.unwrap_or_else(|_| panic!("the original entered executor is available"));
         let ((), result) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = result
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = result
         else {
             panic!("the original caller-local work completes");
         };
@@ -888,8 +897,13 @@ fn unpolled_execution_returns_original_application_and_callable_for_real_retry()
             })
             .unwrap_or_else(|_| panic!("the original entered executor is available"));
         drop(execution);
-        let (WorkOutcome::Unstarted { application, work }, _root_report, Err(_), Err(_), ()) =
-            result.await.into_parts()
+        let ApplicationParts {
+            disposition: WorkOutcome::Unstarted { application, work },
+            root_report: _root_report,
+            root: Err(_),
+            notifications: Err(_),
+            families: (),
+        } = result.await.into_parts()
         else {
             panic!("before-first-poll drop returns the whole original inputs");
         };
@@ -898,19 +912,21 @@ fn unpolled_execution_returns_original_application_and_callable_for_real_retry()
             .execute_with(work)
             .unwrap_or_else(|_| panic!("the exact original inputs retry in the live executor"));
         let ((), result) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = result
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = result
         else {
             panic!("the recovered original callable runs on the recovered original application");
         };
@@ -964,20 +980,22 @@ fn startup_pending_drop_preserves_uninvoked_callable_and_exact_old_root() {
         let mut execution = Box::pin(execution);
         let first_poll = poll_fn(|context| Poll::Ready(execution.as_mut().poll(context))).await;
         drop(execution);
-        let (
-            WorkOutcome::NotInvoked {
-                work,
-                startup_error,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = result.await.into_parts()
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = result.await.into_parts()
         else {
             panic!("the current-thread first poll starts the task but cannot yet acquire startup");
         };
@@ -988,19 +1006,21 @@ fn startup_pending_drop_preserves_uninvoked_callable_and_exact_old_root() {
             .execute_with(work)
             .unwrap_or_else(|_| panic!("the original callable runs against a genuine new handle"));
         let ((), result) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = result
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = result
         else {
             panic!("the recovered original callable completes on the new actor");
         };
@@ -1052,16 +1072,17 @@ fn owning_execution_drop_releases_pending_local_work_before_join() {
             Ok(()) | Err(()) => {}
         }
         let outcome = result.await;
-        let (
-            WorkOutcome::Interrupted { cleanup: Ok(()) },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome.into_parts()
+        let ApplicationParts {
+            disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome.into_parts()
         else {
             panic!("invoked unfinished work is surrendered, not reconstructed");
         };
@@ -1143,19 +1164,21 @@ fn completed_root_does_not_surrender_pending_application_work() {
         let held_after_root_stop = retained.strong_count();
         let released = continuation.send(());
         let ((), outcome) = tokio::join!(&mut execution, result);
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome.into_parts()
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome.into_parts()
         else {
             panic!("the original work survives root completion and then completes");
         };
@@ -1206,19 +1229,21 @@ fn missing_executor_returns_original_application_and_callable() {
             panic!("the exact original input product retries in the entered executor")
         });
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the recovered original callable completes");
         };
@@ -1271,20 +1296,22 @@ fn startup_refusal_returns_exact_uninvoked_callable_and_full_rejected_root() {
             })
             .unwrap_or_else(|_| panic!("the entered executor is available"));
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::NotInvoked {
-                work,
-                startup_error,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("actual initialization refusal preserves the uninvoked callable");
         };
@@ -1348,19 +1375,21 @@ fn startup_refusal_returns_exact_uninvoked_callable_and_full_rejected_root() {
                 panic!("the exact recovered callable retries on an actual new root")
             });
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the original callable completes on its real retry");
         };
@@ -1412,19 +1441,21 @@ fn cancelled_borrowed_result_wait_preserves_same_receiver_and_completed_output()
         let output_owned = retained.strong_count();
         let requested = lifecycle.shutdown();
         let ((), outcome) = tokio::join!(&mut execution, result.as_mut());
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome.into_parts()
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome.into_parts()
         else {
             panic!("the same original receiver retains completed caller-local output");
         };
@@ -1498,19 +1529,21 @@ fn ready_output_survives_work_destructor_panic_and_actual_root_join() {
         .await;
         drop(execution);
         let result = result.await;
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = result.into_parts()
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = result.into_parts()
         else {
             panic!(
                 "the already acquired Ready output survives W disposal and real actor root_receipt"
@@ -1687,50 +1720,54 @@ fn family_report_disposal_preserves_acquired_products(panic_payload: Option<Arc<
         original_tail.strong_count(),
     );
     let acquired_products = match returned.as_ref() {
-        Some((
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((
-                origin,
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            unread_owner_cancellation,
-                            additional_failures,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            retirement_failures,
-                            terminal_report,
-                        },
-                    outcome:
-                        RetirementOutcome::Completed {
-                            settlements,
-                            completion,
-                            interpretation,
-                            source,
-                        },
+        Some(ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
                 },
-            )),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (
-                Ok((head, head_retirement)),
-                (Ok((middle, middle_retirement)), (Ok((tail, tail_retirement)), ())),
-            ),
-        )) => {
+            root_report: _root_report,
+            root:
+                Ok((
+                    origin,
+                    ActorRetirement::Retained {
+                        custody:
+                            ActorCustody {
+                                behavior,
+                                control,
+                                user,
+                                descendants,
+                                child_failures,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                additional_failures,
+                                received_interpretation,
+                                received_source,
+                                source_index,
+                                acquired_ingress,
+                                retirement_failures,
+                                terminal_report,
+                            },
+                        outcome:
+                            RetirementOutcome::Completed {
+                                settlements,
+                                completion,
+                                interpretation,
+                                source,
+                            },
+                    },
+                )),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families:
+                (
+                    Ok((head, head_retirement)),
+                    (Ok((middle, middle_retirement)), (Ok((tail, tail_retirement)), ())),
+                ),
+        }) => {
             let EntityShutdown::Settled {
                 represented: head_represented,
                 entities: head_entities,
@@ -1847,25 +1884,33 @@ fn family_report_disposal_preserves_acquired_products(panic_payload: Option<Arc<
         }
         _ => None,
     };
-    let returned = returned.map(|(work, report, root, notifications, families)| {
-        let root = root.map(|(origin, retirement)| {
-            let (custody, outcome) = retirement
-                .try_into_custody()
-                .unwrap_or_else(|_| panic!("the acquired root transfers complete custody"));
-            (origin, custody, outcome)
-        });
-        let (head, (middle, (tail, ()))) = families;
-        let head = head.map(|(role, family)| (role, family.into_parts()));
-        let middle = middle.map(|(role, family)| (role, family.into_parts()));
-        let tail = tail.map(|(role, family)| (role, family.into_parts()));
-        (
-            work,
-            report,
-            root,
-            notifications,
-            (head, (middle, (tail, ()))),
-        )
-    });
+    let returned = returned.map(
+        |ApplicationParts {
+             disposition: work,
+             root_report: report,
+             root,
+             notifications,
+             families,
+         }| {
+            let root = root.map(|(origin, retirement)| {
+                let RetainedActor { custody, outcome } = retirement
+                    .try_into_custody()
+                    .unwrap_or_else(|_| panic!("the acquired root transfers complete custody"));
+                (origin, custody, outcome)
+            });
+            let (head, (middle, (tail, ()))) = families;
+            let head = head.map(|(role, family)| (role, family.into_parts()));
+            let middle = middle.map(|(role, family)| (role, family.into_parts()));
+            let tail = tail.map(|(role, family)| (role, family.into_parts()));
+            (
+                work,
+                report,
+                root,
+                notifications,
+                (head, (middle, (tail, ()))),
+            )
+        },
+    );
     let public_call_returned = caught.is_ok();
     let fault_retained = original_fault.as_ref().map(Weak::strong_count);
     drop(returned);
@@ -2108,7 +2153,7 @@ fn root_and_family_disposal_preserve_original_results(
                 panic!("the actual application host is entered: {error}");
             })
     };
-    let (output, retirement) = outcome
+    let CompletedApplicationWork { output, retirement } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("both cleanup causes preserve the completed original Work"));
     let report = retirement
@@ -2116,7 +2161,13 @@ fn root_and_family_disposal_preserve_original_results(
         .expect("the joined root publishes its report");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), expected_root_failures);
-    let (cleanup, retained_report, root, notifications, (family, ())) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: retained_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = retirement.into_parts();
     cleanup.expect("the actual cleanup producer joins both guarded disposal paths");
     assert_eq!(retained_report, Some(report));
     let notifications = notifications.expect("both original notification results are received");
@@ -2128,7 +2179,7 @@ fn root_and_family_disposal_preserve_original_results(
         .expect("root retirement publication succeeds");
     let (origin, root) = root.expect("the joined root result is independently received");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let (custody, outcome) = root
+    let RetainedActor { custody, outcome } = root
         .try_into_custody()
         .unwrap_or_else(|_| panic!("root disposal does not erase its complete original custody"));
     let RetirementOutcome::Completed {
@@ -2359,27 +2410,28 @@ fn declaration_role_disposal_preserves_original_actors(original_fault: Option<Ar
     let mut uninvoked_work_retained = None;
     let mut returned = returned.map(|result| result.map(bombay::ApplicationOutcome::into_parts));
     match returned.take() {
-        Some(Ok((
-            WorkOutcome::StagingRejected {
-                inputs:
-                    (
-                        root,
-                        spaces,
-                        work,
-                        ApplicationStagingError::RoleDisposalPanicked {
-                            id,
-                            actor,
-                            children,
-                            cause,
-                        },
-                        scope,
-                    ),
-            },
-            _root_report,
-            Err(_),
-            Err(_),
-            (),
-        ))) => {
+        Some(Ok(ApplicationParts {
+            disposition:
+                WorkOutcome::StagingRejected {
+                    inputs:
+                        (
+                            root,
+                            spaces,
+                            work,
+                            ApplicationStagingError::RoleDisposalPanicked {
+                                id,
+                                actor,
+                                children,
+                                cause,
+                            },
+                            scope,
+                        ),
+                },
+            root_report: _root_report,
+            root: Err(_),
+            notifications: Err(_),
+            families: (),
+        })) => {
             let mut creations = children.into_creates().into_iter();
             let creation = creations
                 .next()
@@ -2406,20 +2458,22 @@ fn declaration_role_disposal_preserves_original_actors(original_fault: Option<Ar
             // remain concrete owners outside the disposed user Role.
             cold_inputs = Some((root, spaces, work, actor, earlier, cause, scope));
         }
-        Some(Ok((
-            WorkOutcome::NotInvoked {
-                work,
-                startup_error: Some(startup_error),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ))) => {
+        Some(Ok(ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error: Some(startup_error),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        })) => {
             uninvoked_work_retained = Some(original_work.strong_count());
             // This concrete consumer intentionally releases its returned uninvoked work.
             drop((work, startup_error));
@@ -2707,20 +2761,22 @@ fn declared_startup_refusal_returns_borrowed_non_send_callable() {
             .execute_with(move |_| async move { (work, borrowed) })
             .unwrap_or_else(|_| panic!("the original executor is entered"));
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::NotInvoked {
-                work,
-                startup_error,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the actual refused root never invokes the original callable");
         };
@@ -2873,27 +2929,28 @@ fn declared_execution_returns_cold_partial_and_non_send_callable() {
             .execute_with(move |_| async move { (work, borrowed) })
             .unwrap_or_else(|_| panic!("the original executor is entered"));
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (
-            WorkOutcome::StagingRejected {
-                inputs:
-                    (
-                        root,
-                        spaces,
-                        work,
-                        ApplicationStagingError::RoleDisposalPanicked {
-                            id,
-                            actor,
-                            children,
-                            cause,
-                        },
-                        scope,
-                    ),
-            },
-            _root_report,
-            Err(_),
-            Err(_),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::StagingRejected {
+                    inputs:
+                        (
+                            root,
+                            spaces,
+                            work,
+                            ApplicationStagingError::RoleDisposalPanicked {
+                                id,
+                                actor,
+                                children,
+                                cause,
+                            },
+                            scope,
+                        ),
+                },
+            root_report: _root_report,
+            root: Err(_),
+            notifications: Err(_),
+            families: (),
+        } = outcome
         else {
             panic!(
                 "the actual role fault returns cold partials without startup or cleanup fiction"
@@ -3379,48 +3436,58 @@ fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<A
     drop(retirement);
     let discharged_account = original_account.strong_count();
     let acquired = match returned.as_ref() {
-        Some((
-            WorkOutcome::Completed {
-                output:
-                    (output, admitted, ready, shutdown, termination, retirements_before_work_completion),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((
-                origin,
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            unread_owner_cancellation,
-                            additional_failures,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            retirement_failures,
-                            terminal_report,
-                        },
-                    outcome:
-                        RetirementOutcome::Completed {
-                            settlements,
-                            completion,
-                            interpretation,
-                            source,
-                        },
+        Some(ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output:
+                        (
+                            output,
+                            admitted,
+                            ready,
+                            shutdown,
+                            termination,
+                            retirements_before_work_completion,
+                        ),
+                    cleanup: Ok(()),
                 },
-            )),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (Ok((role, retirement)), ()),
-        )) => {
+            root_report: _root_report,
+            root:
+                Ok((
+                    origin,
+                    ActorRetirement::Retained {
+                        custody:
+                            ActorCustody {
+                                behavior,
+                                control,
+                                user,
+                                descendants,
+                                child_failures,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                additional_failures,
+                                received_interpretation,
+                                received_source,
+                                source_index,
+                                acquired_ingress,
+                                retirement_failures,
+                                terminal_report,
+                            },
+                        outcome:
+                            RetirementOutcome::Completed {
+                                settlements,
+                                completion,
+                                interpretation,
+                                source,
+                            },
+                    },
+                )),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (Ok((role, retirement)), ()),
+        }) => {
             let EntityShutdown::Settled {
                 represented,
                 entities,
@@ -3508,32 +3575,40 @@ fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<A
         }
         _ => None,
     };
-    let returned = returned.map(|(work, report, root, notifications, families)| {
-        let root = root.map(|(origin, retirement)| {
-            let (custody, outcome) = retirement
-                .try_into_custody()
-                .unwrap_or_else(|_| panic!("the admitted root transfers complete custody"));
-            (origin, custody, outcome)
-        });
-        let (family, ()) = families;
-        let family = family.map(|(role, family)| {
-            let (shutdown, metrics, disposal_failure) = family.into_parts();
-            let expected = acquired.as_ref().expect("the borrowed family was acquired");
-            let EntityShutdown::Settled {
-                represented,
-                entities,
-            } = &shutdown
-            else {
-                panic!("consuming the family preserves its settled shutdown");
-            };
-            assert_eq!(*represented, expected.0);
-            assert_eq!(entities, &expected.1);
-            assert_eq!(metrics, expected.2);
-            assert_eq!(disposal_failure.is_some(), original_cause.is_some());
-            (role, (shutdown, metrics, disposal_failure))
-        });
-        (work, report, root, notifications, (family, ()))
-    });
+    let returned = returned.map(
+        |ApplicationParts {
+             disposition: work,
+             root_report: report,
+             root,
+             notifications,
+             families,
+         }| {
+            let root = root.map(|(origin, retirement)| {
+                let RetainedActor { custody, outcome } = retirement
+                    .try_into_custody()
+                    .unwrap_or_else(|_| panic!("the admitted root transfers complete custody"));
+                (origin, custody, outcome)
+            });
+            let (family, ()) = families;
+            let family = family.map(|(role, family)| {
+                let (shutdown, metrics, disposal_failure) = family.into_parts();
+                let expected = acquired.as_ref().expect("the borrowed family was acquired");
+                let EntityShutdown::Settled {
+                    represented,
+                    entities,
+                } = &shutdown
+                else {
+                    panic!("consuming the family preserves its settled shutdown");
+                };
+                assert_eq!(*represented, expected.0);
+                assert_eq!(entities, &expected.1);
+                assert_eq!(metrics, expected.2);
+                assert_eq!(disposal_failure.is_some(), original_cause.is_some());
+                (role, (shutdown, metrics, disposal_failure))
+            });
+            (work, report, root, notifications, (family, ()))
+        },
+    );
     let retained = (
         original_root.strong_count(),
         original_role.strong_count(),
@@ -3795,19 +3870,21 @@ fn selected_actor_host_survives_distinct_caller_polling_host() {
     let (work_id, projected_id, child_id, root_address, child_address) =
         caller_host.block_on(async {
             let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-            let (
-                WorkOutcome::Completed {
-                    output: (output, borrowed, work_id),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                root_receipt,
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = outcome
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (output, borrowed, work_id),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: root_receipt,
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = outcome
             else {
                 panic!("the distinct caller receives its original complete work output");
             };
@@ -4101,11 +4178,18 @@ fn destroyed_selected_host_preserves_uninvoked_work_and_untouched_control() {
     );
     let (work_id, control_work_id) = caller_host.block_on(async {
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (WorkOutcome::NotInvoked {
-            work,
-            startup_error,
-            cleanup: Err(ApplicationCleanupError::TaskFailed(cleanup_failure)),
-        }, _root_report, Err(root_closed), Err(notification_closed), ()) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work,
+                    startup_error,
+                    cleanup: Err(ApplicationCleanupError::TaskFailed(cleanup_failure)),
+                },
+            root_report: _root_report,
+            root: Err(root_closed),
+            notifications: Err(notification_closed),
+            families: (),
+        } = outcome
         else {
             panic!(
                 "destroyed selected host returns the uninvoked callable and actual root_receipt failure"
@@ -4123,10 +4207,21 @@ fn destroyed_selected_host_preserves_uninvoked_work_and_untouched_control() {
             .execute_with(work)
             .unwrap_or_else(|_| panic!("the surviving caller host receives original work"));
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (WorkOutcome::Completed {
-            output: (output, borrowed, work_id),
-            cleanup: Ok(()),
-        }, _root_report, root_receipt, Ok(ActorNotificationReceipts { termination: Ok(()), retirement: Ok(()) }), ()) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (output, borrowed, work_id),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the original callable completes on the explicit new application");
         };
@@ -4138,7 +4233,14 @@ fn destroyed_selected_host_preserves_uninvoked_work_and_untouched_control() {
         drop((output, root_receipt));
         // The second execution has never been polled or staged, even though its selected host is gone.
         drop(control_execution);
-        let (WorkOutcome::Unstarted { application, work }, _root_report, Err(_), Err(_), ()) = control_result.await.into_parts() else {
+        let ApplicationParts {
+            disposition: WorkOutcome::Unstarted { application, work },
+            root_report: _root_report,
+            root: Err(_),
+            notifications: Err(_),
+            families: (),
+        } = control_result.await.into_parts()
+        else {
             panic!("destroyed host cannot turn untouched input into a begun application");
         };
         assert_eq!(control_invocations.get(), 0);
@@ -4153,10 +4255,21 @@ fn destroyed_selected_host_preserves_uninvoked_work_and_untouched_control() {
             panic!("the exact original application and work select the actual surviving host")
         });
         let ((), outcome) = tokio::join!(execution, async { result.await.into_parts() });
-        let (WorkOutcome::Completed {
-            output: (output, borrowed, control_work_id),
-            cleanup: Ok(()),
-        }, _root_report, root_receipt, Ok(ActorNotificationReceipts { termination: Ok(()), retirement: Ok(()) }), ()) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (output, borrowed, control_work_id),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the original untouched control runs after explicit retry");
         };
@@ -4213,19 +4326,21 @@ fn owned_blocking_retains_ready_output_native_fault_and_joined_root() {
     let output_owned_before_join = original_output.strong_count();
     assert_eq!(output_owned_before_join, 1);
     let outcome = runtime.block_on(result.take().expect("the original receiver is retained"));
-    let (
-        WorkOutcome::Completed {
-            output,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        root_receipt,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome.into_parts()
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: root_receipt,
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome.into_parts()
     else {
         panic!("Ready was acquired before disposal of the work future");
     };
@@ -4306,16 +4421,17 @@ fn owned_blocking_retains_unfinished_work_native_fault_and_joined_root() {
     let same_panic = original_panic == received_panic;
     let work_released_before_join = original_work.strong_count();
     let outcome = runtime.block_on(result);
-    let (
-        WorkOutcome::Interrupted { cleanup: Ok(()) },
-        _root_report,
-        root_receipt,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome.into_parts()
+    let ApplicationParts {
+        disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
+        root_report: _root_report,
+        root: root_receipt,
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome.into_parts()
     else {
         panic!("no output or recoverable uninvoked callable was acquired");
     };
@@ -4537,17 +4653,18 @@ fn host_setup_unwind_returns_original_uninvoked_work_for_real_retry() {
             panic!("the supplied host accessor raises its original native cause");
         };
         let received_cause_object = ptr::from_ref(&*cause).cast::<()>();
-        let (
-            WorkOutcome::Prepared {
-                inputs: (prepared_root, prepared_spaces, allocation_scope),
-                work,
-                cleanup: setup_cleanup,
-            },
-            _root_report,
-            Err(_),
-            Err(_),
-            (),
-        ) = receiver.await.into_parts()
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Prepared {
+                    inputs: (prepared_root, prepared_spaces, allocation_scope),
+                    work,
+                    cleanup: setup_cleanup,
+                },
+            root_report: _root_report,
+            root: Err(_),
+            notifications: Err(_),
+            families: (),
+        } = receiver.await.into_parts()
         else {
             panic!("setup failure returns the original prepared inputs and uninvoked callable");
         };
@@ -4569,19 +4686,21 @@ fn host_setup_unwind_returns_original_uninvoked_work_for_real_retry() {
             .execute_with(work)
             .unwrap_or_else(|_| panic!("the same original host permits a genuine new Application"));
         let ((), outcome) = tokio::join!(execution, async { receiver.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the exact recovered callable completes once on the new App");
         };
@@ -4692,17 +4811,18 @@ fn host_setup_unwind_preserves_prepared_inputs_for_same_actor_retry() {
             panic!("the supplied host accessor raises its original native cause");
         };
         let received_cause_object = ptr::from_ref(&*cause).cast::<()>();
-        let (
-            WorkOutcome::Prepared {
-                inputs: (prepared_root, prepared_spaces, allocation_scope),
-                work,
-                cleanup: setup_cleanup,
-            },
-            _root_report,
-            Err(_),
-            Err(_),
-            (),
-        ) = receiver.await.into_parts()
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Prepared {
+                    inputs: (prepared_root, prepared_spaces, allocation_scope),
+                    work,
+                    cleanup: setup_cleanup,
+                },
+            root_report: _root_report,
+            root: Err(_),
+            notifications: Err(_),
+            families: (),
+        } = receiver.await.into_parts()
         else {
             panic!("the receiver retains actual prepared inputs and original uninvoked Work");
         };
@@ -4731,19 +4851,21 @@ fn host_setup_unwind_preserves_prepared_inputs_for_same_actor_retry() {
             .execute_with(work)
             .unwrap_or_else(|_| panic!("the same original host permits acquired-input retry"));
         let ((), outcome) = tokio::join!(execution, async { receiver.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("the exact acquired actor and original Work complete on retry");
         };
@@ -4827,7 +4949,7 @@ mod family_cleanup {
     };
     use bombay::{
         ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, Application,
-        ApplicationCleanupError, Completion, MailAddr, WorkOutcome,
+        ApplicationCleanupError, ApplicationParts, Completion, MailAddr, WorkOutcome,
     };
     use tokio::runtime::{Builder, Handle};
     use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -5284,16 +5406,17 @@ mod family_cleanup {
         };
         let (executed, (acquired, requested, joined)) = tokio::join!(execute, close_host);
         // Host and cleanup cancellation finish before any oracle can unwind.
-        let (
-            returned,
-            _root_report,
-            root_receiving,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            family_receiving,
-        ) = receiving.await.into_parts()
+        let ApplicationParts {
+            disposition: returned,
+            root_report: _root_report,
+            root: root_receiving,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: family_receiving,
+        } = receiving.await.into_parts()
         else {
             panic!("both original root notifications survive later cleanup cancellation");
         };
@@ -5649,19 +5772,21 @@ fn supplied_ready_unit_has_its_bare_original_output() {
                 panic!("the actual host is entered");
             });
         let ((), outcome) = tokio::join!(execution, async { receiving.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("actual supplied work retains its original acquired output");
         };
@@ -5691,19 +5816,21 @@ fn supplied_ready_work_error_has_its_bare_original_output() {
                 panic!("the actual host is entered");
             });
         let ((), outcome) = tokio::join!(execution, async { receiving.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("actual supplied work retains its original acquired output");
         };
@@ -5735,19 +5862,21 @@ fn supplied_ready_local_rc_has_its_bare_original_output() {
                 panic!("the actual host is entered");
             });
         let ((), outcome) = tokio::join!(execution, async { receiving.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("actual supplied work retains its original acquired output");
         };
@@ -5781,19 +5910,21 @@ fn supplied_ready_borrowed_has_its_bare_original_output() {
                 panic!("the actual host is entered");
             });
         let ((), outcome) = tokio::join!(execution, async { receiving.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("actual supplied work retains its original acquired output");
         };
@@ -5823,19 +5954,21 @@ fn supplied_ready_user_none_has_its_bare_original_output() {
                 panic!("the actual host is entered");
             });
         let ((), outcome) = tokio::join!(execution, async { receiving.await.into_parts() });
-        let (
-            WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            root_receipt,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: root_receipt,
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("actual supplied work retains its original acquired output");
         };

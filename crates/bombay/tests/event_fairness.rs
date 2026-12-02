@@ -6,7 +6,7 @@ use bombay::behavior::{
     InjectEvent, InterpreterRequests, MessageProtocol, Never, NoBirths, SettlementStatus, User,
     UserEvent,
 };
-use bombay::{ActorRetirement, Application, Completion, MailAddr};
+use bombay::{ActorRetirement, Application, ApplicationParts, CompletedWork, Completion, MailAddr};
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -130,7 +130,13 @@ async fn actual_actor_bounds_both_sources_and_returns_every_original_payload() {
             messages: Vec::new(),
             timers: Vec::new(),
         };
-        let (work, _root_report, native, notifications, ()) = Application::new(flood)
+        let ApplicationParts {
+            disposition: work,
+            root_report: _root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = Application::new(flood)
             .run_with(move |application| async move {
                 let sender = application.sender().expect("the actual root sender");
                 // These synchronous admissions cannot yield to the actor on this
@@ -144,7 +150,10 @@ async fn actual_actor_bounds_both_sources_and_returns_every_original_payload() {
             .await
             .unwrap_or_else(|_| panic!("the entered application host is available"))
             .into_parts();
-        let (termination, cleanup) = work
+        let CompletedWork {
+            output: termination,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the finite workload completes"));
         cleanup.unwrap();

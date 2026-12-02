@@ -2,7 +2,7 @@ use super::{Archive, ArchiveReply, DocumentCommand, Library, Receipt};
 use bombay::RetirementOutcome;
 use bombay::behavior::BehaviorBase;
 use bombay::prelude::*;
-use bombay::{ApplicationScope, MailboxCapacity};
+use bombay::{ApplicationScope, CompletedApplicationWork, MailboxCapacity};
 use communication::TrySendError;
 use std::ptr;
 
@@ -76,7 +76,10 @@ async fn cold_member_passes_actor_capacity_to_its_fresh_child_and_returns_comple
         assert_eq!(shutdown, Ok(()));
         (identities, document)
     }).await.unwrap_or_else(|_| panic!("the cold-member application starts"));
-    let ((identities, document), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (identities, document),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the root joins the whole cold-member subtree"));
     assert_eq!(&*document, &[2]);

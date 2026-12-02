@@ -7,7 +7,9 @@ use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Actions, BehaviorActed, CreateChild, CreationSequence, Creations, Never};
 use bombay::lifecycle::StopOnShutdown;
-use bombay::{ActorNotificationReceipts, ActorRetirement, Application};
+use bombay::{
+    ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts, CompletedWork,
+};
 use counter::{Counter, CounterMessage};
 
 enum NodeStartup {
@@ -63,37 +65,49 @@ bombay::topology! {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep cold recursive descendant creation and complete tree retirement assertions together"
+)]
 async fn cold_recursive_creation_retains_every_original_descendant() {
-    let (outcome, _root_report, native, notifications, ()) =
-        Application::with_topology(Counter::new().stop_on_shutdown(), forest::Topology::new())
-            .child(
-                Canopy,
-                Node {
-                    startup: NodeStartup::Grow { remaining: 3 },
-                }
-                .stop_on_shutdown(),
-            )
-            .run_with(|application| async move {
-                let mut caller = application.client().expect("fresh customer");
-                caller
-                    .send(CounterMessage::Increment)
-                    .await
-                    .expect("increment admitted");
-                caller
-                    .send(CounterMessage::Read(caller.recipient()))
-                    .await
-                    .expect("read admitted");
-                let reply = caller.receive().await.expect("original reply");
-                assert_eq!(reply.message, 1);
-                application.shutdown().expect("shutdown admitted");
-            })
-            .await
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("entered host");
-            })
-            .into_parts();
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(Counter::new().stop_on_shutdown(), forest::Topology::new())
+        .child(
+            Canopy,
+            Node {
+                startup: NodeStartup::Grow { remaining: 3 },
+            }
+            .stop_on_shutdown(),
+        )
+        .run_with(|application| async move {
+            let mut caller = application.client().expect("fresh customer");
+            caller
+                .send(CounterMessage::Increment)
+                .await
+                .expect("increment admitted");
+            caller
+                .send(CounterMessage::Read(caller.recipient()))
+                .await
+                .expect("read admitted");
+            let reply = caller.receive().await.expect("original reply");
+            assert_eq!(reply.message, 1);
+            application.shutdown().expect("shutdown admitted");
+        })
+        .await
+        .unwrap_or_else(|original| {
+            drop(original);
+            panic!("entered host");
+        })
+        .into_parts();
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("work returned");
     });
@@ -167,45 +181,57 @@ async fn cold_recursive_creation_retains_every_original_descendant() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep cold initialization refusal, original definition recovery, and independent work assertions together"
+)]
 async fn cold_initialization_refusal_returns_the_original_definition_and_independent_work() {
     let payload: Box<[u8]> = Box::from([7, 13]);
     let allocation = payload.as_ptr();
     let work = Box::new(String::from("counter work survived"));
     let work_allocation = work.as_ptr();
-    let (outcome, _root_report, native, notifications, ()) =
-        Application::with_topology(Counter::new().stop_on_shutdown(), forest::Topology::new())
-            .child(
-                Canopy,
-                Node {
-                    startup: NodeStartup::Refuse { payload },
-                }
-                .stop_on_shutdown(),
-            )
-            .run_with(move |application| async move {
-                let mut caller = application.client().expect("fresh customer");
-                caller
-                    .send(CounterMessage::Increment)
-                    .await
-                    .expect("increment admitted");
-                caller
-                    .send(CounterMessage::Read(caller.recipient()))
-                    .await
-                    .expect("read admitted");
-                let reply = caller
-                    .receive()
-                    .await
-                    .expect("counter reply survives independent child refusal");
-                assert_eq!(reply.message, 1);
-                application.shutdown().expect("shutdown admitted");
-                work
-            })
-            .await
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("entered host");
-            })
-            .into_parts();
-    let (work, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(Counter::new().stop_on_shutdown(), forest::Topology::new())
+        .child(
+            Canopy,
+            Node {
+                startup: NodeStartup::Refuse { payload },
+            }
+            .stop_on_shutdown(),
+        )
+        .run_with(move |application| async move {
+            let mut caller = application.client().expect("fresh customer");
+            caller
+                .send(CounterMessage::Increment)
+                .await
+                .expect("increment admitted");
+            caller
+                .send(CounterMessage::Read(caller.recipient()))
+                .await
+                .expect("read admitted");
+            let reply = caller
+                .receive()
+                .await
+                .expect("counter reply survives independent child refusal");
+            assert_eq!(reply.message, 1);
+            application.shutdown().expect("shutdown admitted");
+            work
+        })
+        .await
+        .unwrap_or_else(|original| {
+            drop(original);
+            panic!("entered host");
+        })
+        .into_parts();
+    let CompletedWork {
+        output: work,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("work returned independently");
     });

@@ -18,9 +18,10 @@ use bombay::behavior::{
 use bombay::lifecycle::StopOnShutdown;
 use bombay::prelude::Exit;
 use bombay::{
-    ActorCustody, ActorRetirement, ActorSpace, Application, ApplicationTopology, ChildFailure,
-    ChildOrigin, Completion, EstablishNativeChild, MailAddr, NativeChild, NativeHost, PendingChild,
-    ProjectTerminal, RetirementSchema, RootRegistration, Runtime, WorkOutcome,
+    ActorCustody, ActorRetirement, ActorSpace, Application, ApplicationParts, ApplicationTopology,
+    ChildFailure, ChildOrigin, CompletedWork, Completion, EstablishNativeChild, MailAddr,
+    NativeChild, NativeHost, PendingChild, ProjectTerminal, RetirementSchema, RootRegistration,
+    Runtime, WorkOutcome,
 };
 use core::future::Future;
 use core::ops::ControlFlow;
@@ -472,29 +473,46 @@ async fn generated_recursive_garden_matches_manual_native_custody() {
     )
     .run_with(|application| async move { application.termination().await })
     .await;
-    let (generated_work, _root_report, generated_native, generated_notifications, ()) = generated
+    let ApplicationParts {
+        disposition: generated_work,
+        root_report: _root_report,
+        root: generated_native,
+        notifications: generated_notifications,
+        families: (),
+    } = generated
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the existing generated garden starts");
         })
         .into_parts();
-    let (manual_work, _root_report, manual_native, manual_notifications, ()) = manual
+    let ApplicationParts {
+        disposition: manual_work,
+        root_report: _root_report,
+        root: manual_native,
+        notifications: manual_notifications,
+        families: (),
+    } = manual
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the handwritten public garden starts");
         })
         .into_parts();
-    let (generated_termination, generated_cleanup) = generated_work
+    let CompletedWork {
+        output: generated_termination,
+        cleanup: generated_cleanup,
+    } = generated_work
         .try_into_completed()
         .unwrap_or_else(|original| {
             drop(original);
             panic!("generated garden Work remains acquired");
         });
-    let (manual_termination, manual_cleanup) =
-        manual_work.try_into_completed().unwrap_or_else(|original| {
-            drop(original);
-            panic!("handwritten garden Work remains acquired");
-        });
+    let CompletedWork {
+        output: manual_termination,
+        cleanup: manual_cleanup,
+    } = manual_work.try_into_completed().unwrap_or_else(|original| {
+        drop(original);
+        panic!("handwritten garden Work remains acquired");
+    });
     for cleanup in [generated_cleanup, manual_cleanup] {
         assert!(cleanup.is_ok());
     }
@@ -579,29 +597,46 @@ async fn generated_outer_timer_matches_manual_native_custody() {
     )
     .run_with(|application| async move { application.termination().await })
     .await;
-    let (generated_work, _root_report, generated_native, generated_notifications, ()) = generated
+    let ApplicationParts {
+        disposition: generated_work,
+        root_report: _root_report,
+        root: generated_native,
+        notifications: generated_notifications,
+        families: (),
+    } = generated
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the generated outer timer starts");
         })
         .into_parts();
-    let (manual_work, _root_report, manual_native, manual_notifications, ()) = manual
+    let ApplicationParts {
+        disposition: manual_work,
+        root_report: _root_report,
+        root: manual_native,
+        notifications: manual_notifications,
+        families: (),
+    } = manual
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the handwritten outer timer starts");
         })
         .into_parts();
-    let (generated_termination, generated_cleanup) = generated_work
+    let CompletedWork {
+        output: generated_termination,
+        cleanup: generated_cleanup,
+    } = generated_work
         .try_into_completed()
         .unwrap_or_else(|original| {
             drop(original);
             panic!("generated outer-timer Work remains acquired");
         });
-    let (manual_termination, manual_cleanup) =
-        manual_work.try_into_completed().unwrap_or_else(|original| {
-            drop(original);
-            panic!("handwritten outer-timer Work remains acquired");
-        });
+    let CompletedWork {
+        output: manual_termination,
+        cleanup: manual_cleanup,
+    } = manual_work.try_into_completed().unwrap_or_else(|original| {
+        drop(original);
+        panic!("handwritten outer-timer Work remains acquired");
+    });
     for cleanup in [generated_cleanup, manual_cleanup] {
         assert!(cleanup.is_ok());
     }
@@ -719,13 +754,25 @@ async fn generated_singleton_matches_manual_original_initialization_refusal() {
     )
     .run()
     .await;
-    let (generated_work, _root_report, generated_native, generated_notifications, ()) = generated
+    let ApplicationParts {
+        disposition: generated_work,
+        root_report: _root_report,
+        root: generated_native,
+        notifications: generated_notifications,
+        families: (),
+    } = generated
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the generated singleton owns startup refusal");
         })
         .into_parts();
-    let (manual_work, _root_report, manual_native, manual_notifications, ()) = manual
+    let ApplicationParts {
+        disposition: manual_work,
+        root_report: _root_report,
+        root: manual_native,
+        notifications: manual_notifications,
+        families: (),
+    } = manual
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the manual singleton owns startup refusal");

@@ -1,9 +1,9 @@
 //! One-way senders own identities and targets without allocating reply storage.
 
-use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{ClassifySettlement, MessageProtocol, SettlementStatus};
 use bombay::prelude::{ActorRetirement, Application, Completion, MailAddr};
+use bombay::{CompletedApplicationWork, RetirementOutcome};
 use communication::TrySendError;
 use dhat::{HeapStats, Profiler};
 
@@ -122,7 +122,10 @@ async fn one_way_senders_need_no_reply_storage_and_keep_complete_delivery() {
         })
         .await
         .unwrap_or_else(|_| panic!("application starts"));
-    let ((allocations, sizes, documents, count), retirement) = report
+    let CompletedApplicationWork {
+        output: (allocations, sizes, documents, count),
+        retirement,
+    } = report
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original work and joined retirement return"));
     assert_eq!(count, 1);

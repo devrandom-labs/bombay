@@ -3,7 +3,8 @@ use crate::actors::ActorExt;
 use crate::address::ApplicationAddresses;
 use crate::http::Router;
 use crate::{
-    ActorNotificationReceipts, ActorRetirement, Completion, RetirementOutcome, SettlementFailure,
+    ActorNotificationReceipts, ActorRetirement, ApplicationParts, CompletedWork, Completion,
+    RetirementOutcome, SettlementFailure,
 };
 use behavior::{
     Actions, AllocationRejection, BehaviorActed, BehaviorBase, ChildChoice, ChildCreationOutcome,
@@ -144,26 +145,29 @@ async fn root_init_refusal_returns_the_bound_listener_and_native_error() {
     .expect("root refusal and cleanup finish")
     .unwrap_or_else(|_| panic!("Axum has an entered Tokio host"));
     assert_eq!(calls.get(), 0, "fatal startup leaves the router uninvoked");
-    let (
-        WorkOutcome::NotInvoked {
-            work: (_router, listener),
-            startup_error: Some(_),
-            cleanup: Ok(()),
-        },
-        _report,
-        Ok((
-            origin,
-            ActorRetirement::Retained {
-                custody,
-                outcome: RetirementOutcome::InitializationRejected { error },
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: (_router, listener),
+                startup_error: Some(_),
+                cleanup: Ok(()),
             },
-        )),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = result.into_parts()
+        root_report: _report,
+        root:
+            Ok((
+                origin,
+                ActorRetirement::Retained {
+                    custody,
+                    outcome: RetirementOutcome::InitializationRejected { error },
+                },
+            )),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = result.into_parts()
     else {
         panic!("the bound listener and typed root refusal return after cleanup");
     };
@@ -209,31 +213,34 @@ async fn exhausted_cold_child_allocation_returns_the_bound_listener_and_creation
     .expect("allocation refusal and cleanup finish")
     .unwrap_or_else(|_| panic!("Axum has an entered Tokio host"));
     assert_eq!(calls.get(), 0, "fatal startup leaves the router uninvoked");
-    let (
-        WorkOutcome::NotInvoked {
-            work: (_router, listener),
-            startup_error: Some(_),
-            cleanup: Ok(()),
-        },
-        _report,
-        Ok((
-            origin,
-            ActorRetirement::Retained {
-                custody,
-                outcome:
-                    RetirementOutcome::EffectsFailed {
-                        settlements,
-                        error: SettlementFailure::Rejected,
-                        ..
-                    },
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: (_router, listener),
+                startup_error: Some(_),
+                cleanup: Ok(()),
             },
-        )),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = result.into_parts()
+        root_report: _report,
+        root:
+            Ok((
+                origin,
+                ActorRetirement::Retained {
+                    custody,
+                    outcome:
+                        RetirementOutcome::EffectsFailed {
+                            settlements,
+                            error: SettlementFailure::Rejected,
+                            ..
+                        },
+                },
+            )),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = result.into_parts()
     else {
         panic!("the bound listener and typed allocation failure return after cleanup");
     };
@@ -265,6 +272,10 @@ async fn exhausted_cold_child_allocation_returns_the_bound_listener_and_creation
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end child initialization refusal and Axum serving custody check"
+)]
 async fn cold_child_init_refusal_stays_at_its_position_and_axum_serves() {
     let calls = Cell::new(0);
     let worker = StartupActor {
@@ -298,8 +309,17 @@ async fn cold_child_init_refusal_stays_at_its_position_and_axum_serves() {
     .expect("serving and root retirement finish")
     .unwrap_or_else(|_| panic!("Axum has an entered Tokio host"));
     assert_eq!(calls.get(), 1);
-    let (work, _, native, notifications, ()) = result.into_parts();
-    let (serving, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: _,
+        root: native,
+        notifications,
+        families: (),
+    } = result.into_parts();
+    let CompletedWork {
+        output: serving,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the router served with a published root"));
     serving.expect("Axum serving completes normally");

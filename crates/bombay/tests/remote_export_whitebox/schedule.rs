@@ -15,8 +15,8 @@ use crate::remote::{
     ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts, json,
 };
 use crate::{
-    ActorFailureAssessment, ActorRetirement, Application, Completion, MailAddr,
-    RetirementAssessment, TrySendError,
+    ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
+    Completion, MailAddr, RetirementAssessment, TrySendError,
 };
 use behavior::{ClassifySettlement, SettlementStatus, User};
 use core::future::poll_fn;
@@ -847,11 +847,18 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
         .await
         .unwrap_or_else(|_| panic!("the ordinary Application host is entered"));
     println!("incoming Application joined; deliveries: {deliveries:?}");
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (export, originals, revocations, publications, addresses, admitted, value, tail, shutdown),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (export, originals, revocations, publications, addresses, admitted, value, tail, shutdown),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete fixed schedule and local Read remain owned"));
     let (origin, native) = native.expect("the actual native Counter result remains");

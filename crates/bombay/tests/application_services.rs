@@ -4,7 +4,10 @@ use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase, Interpretation, InterpretationProgress,
     InterpreterRequests, ItemSettlement, NoSends, SettledItem, Step,
 };
-use bombay::{ActorNotificationReceipts, ActorRetirement, Application, MailAddr};
+use bombay::{
+    ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts, CompletedWork,
+    MailAddr, RetainedActor,
+};
 use core::future::pending;
 use core::pin::pin;
 use core::ptr;
@@ -115,13 +118,22 @@ async fn file_and_environment_services_compose_beside_native_timers() {
             actions
         })
         .stop_on_shutdown();
-    let (work, _root_report, native, notifications, ()) = Application::new(root)
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(root)
         .with_interpreter(|| Services)
         .run_with(|application| async move { application.termination().await })
         .await
         .unwrap_or_else(|_| panic!("the native host is entered"))
         .into_parts();
-    let (termination, cleanup) = work
+    let CompletedWork {
+        output: termination,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("both initialization lanes finish before the real timer"));
     assert_eq!(termination, Ok(bombay::prelude::Exit::Normal));
@@ -259,7 +271,13 @@ async fn native_interpreter_panic_retains_acquired_file_pending_request_and_both
         ],
         settings: vec![ReadEnvironment { name: setting }],
     };
-    let (work, _root_report, native, notifications, ()) = Application::new(Documents {
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(Documents {
         files: vec![],
         settings: vec![],
     })
@@ -285,7 +303,10 @@ async fn native_interpreter_panic_retains_acquired_file_pending_request_and_both
     .await
     .unwrap_or_else(|_| panic!("the native host is entered"))
     .into_parts();
-    let ((), cleanup) = work
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("application work observes the actual host panic"));
     cleanup.expect("native host panic joins complete retirement");
@@ -297,7 +318,7 @@ async fn native_interpreter_panic_retains_acquired_file_pending_request_and_both
         .retirement
         .expect("retirement publication succeeds");
     let (_, retirement) = native.expect("the failed actor is independently acquired");
-    let (custody, outcome) = retirement
+    let RetainedActor { custody, outcome } = retirement
         .try_into_custody()
         .unwrap_or_else(|_| panic!("the failed interpreter retains complete original custody"));
     let RetirementOutcome::HostExecutionPanicked {
@@ -456,11 +477,16 @@ async fn owner_cancellation_waits_for_the_inflight_effect_and_keeps_its_complete
     );
     let released = release.send(());
     released.expect("the accepted effect receives its original permission");
-    let (work, _root_report, native, notifications, ()) =
-        tokio::time::timeout(Duration::from_secs(5), result)
-            .await
-            .expect("cancellation joins after the in-flight batch settles")
-            .into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = tokio::time::timeout(Duration::from_secs(5), result)
+        .await
+        .expect("cancellation joins after the in-flight batch settles")
+        .into_parts();
     let bombay::WorkOutcome::Interrupted { cleanup } = work else {
         panic!("the original application work is interrupted");
     };
@@ -561,13 +587,22 @@ async fn timer_outside_shutdown_keeps_io_receipts_and_unemitted_requests() {
     let root = documents
         .stop_on_shutdown()
         .with_one_shot(Duration::ZERO, |_| Actions::stop());
-    let (work, _root_report, native, notifications, ()) = Application::new(root)
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(root)
         .with_interpreter(|| Services)
         .run_with(|application| async move { application.termination().await })
         .await
         .unwrap_or_else(|_| panic!("the native host is entered"))
         .into_parts();
-    let (termination, cleanup) = work
+    let CompletedWork {
+        output: termination,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("both initialization lanes finish before the real timer"));
     assert_eq!(termination, Ok(bombay::prelude::Exit::Normal));

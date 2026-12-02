@@ -3,8 +3,8 @@ use bombay::actors::ActorExt as _;
 use bombay::behavior::{BehaviorBase as _, MessageProtocol, NoSends, SendLayer, Step, Stopped};
 use bombay::composition::{MessageAdapter, StashRoute, UnlimitedStash};
 use bombay::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, ApplicationScope, Completion,
-    MailAddr, MailboxCapacity,
+    ActorCustody, ActorNotificationReceipts, ActorRetirement, ApplicationParts, ApplicationScope,
+    CompletedApplicationWork, Completion, MailAddr, MailboxCapacity,
 };
 use core::time::Duration;
 
@@ -100,13 +100,22 @@ async fn retirement_recovers_original_stashed_invoices_and_the_unread_mailbox_su
     .await
     .expect("paused payments must reach joined retirement")
     .unwrap_or_else(|_| panic!("the paused payment application starts"));
-    let ((admissions, shutdown, origins, mut customer), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (admissions, shutdown, origins, mut customer),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work and retirement stay independently owned"));
     assert!(admissions.iter().all(Result::is_ok));
     assert!(shutdown.is_ok());
     assert_ne!(origins[0], origins[1]);
-    let (cleanup, _root_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),

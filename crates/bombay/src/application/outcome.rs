@@ -1,7 +1,25 @@
-use super::WorkOutcome;
+use super::{CompletedWork, WorkOutcome};
 use crate::entity::{FamilyAt, FamilyRetirement};
 use crate::{ActorNotificationReceipts, ActorRetirementReport, ApplicationCleanupError};
 use tokio::sync::oneshot::error::RecvError;
+
+/// Completed application work output paired with its independent retirement custody.
+#[must_use]
+pub struct CompletedApplicationWork<Output, Root, Families> {
+    pub output: Output,
+    pub retirement: ApplicationRetirement<Root, Families>,
+}
+
+/// Owned decomposition of an application execution or retirement report.
+#[derive(Debug)]
+#[must_use]
+pub struct ApplicationParts<Disposition, Root, Families> {
+    pub disposition: Disposition,
+    pub root_report: Option<ActorRetirementReport>,
+    pub root: Result<Root, RecvError>,
+    pub notifications: Result<ActorNotificationReceipts, RecvError>,
+    pub families: Families,
+}
 
 /// All acquired results from one application execution.
 /// Work, root report, root retirement, notification receipts and family results coexist independently.
@@ -73,27 +91,15 @@ impl<Work, Root, Families> ApplicationOutcome<Work, Root, Families> {
         self.families.family(role)
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "owned decomposition returns every work, report, root, notification and family value without another wrapper"
-    )]
     /// Consume this report into all of its independent owned results.
-    pub fn into_parts(
-        self,
-    ) -> (
-        Work,
-        Option<ActorRetirementReport>,
-        Result<Root, RecvError>,
-        Result<ActorNotificationReceipts, RecvError>,
-        Families,
-    ) {
-        (
-            self.work,
-            self.root_report,
-            self.root,
-            self.notifications,
-            self.families,
-        )
+    pub fn into_parts(self) -> ApplicationParts<Work, Root, Families> {
+        ApplicationParts {
+            disposition: self.work,
+            root_report: self.root_report,
+            root: self.root,
+            notifications: self.notifications,
+            families: self.families,
+        }
     }
 }
 
@@ -120,7 +126,7 @@ impl<Inputs, Work, Output, Staging, Prepared, Cold, Root, Families>
     /// Cleanup or retirement failure does not change whether work completed.
     pub fn try_into_completed(
         self,
-    ) -> Result<(Output, ApplicationRetirement<Root, Families>), Self> {
+    ) -> Result<CompletedApplicationWork<Output, Root, Families>, Self> {
         let Self {
             work,
             root_report,
@@ -129,16 +135,16 @@ impl<Inputs, Work, Output, Staging, Prepared, Cold, Root, Families>
             families,
         } = self;
         match work.try_into_completed() {
-            Ok((output, cleanup)) => Ok((
+            Ok(CompletedWork { output, cleanup }) => Ok(CompletedApplicationWork {
                 output,
-                ApplicationRetirement {
+                retirement: ApplicationRetirement {
                     cleanup,
                     root_report,
                     root,
                     notifications,
                     families,
                 },
-            )),
+            }),
             Err(work) => Err(Self {
                 work,
                 root_report,
@@ -202,33 +208,23 @@ impl<Root, Families> ApplicationRetirement<Root, Families> {
         self.families.family(role)
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "owned peeling returns every independent cleanup, report, root, notification and family value without another alias"
-    )]
     /// Consume this report into all of its independent owned results.
     pub fn into_parts(
         self,
-    ) -> (
-        Result<(), ApplicationCleanupError>,
-        Option<ActorRetirementReport>,
-        Result<Root, RecvError>,
-        Result<ActorNotificationReceipts, RecvError>,
-        Families,
-    ) {
-        (
-            self.cleanup,
-            self.root_report,
-            self.root,
-            self.notifications,
-            self.families,
-        )
+    ) -> ApplicationParts<Result<(), ApplicationCleanupError>, Root, Families> {
+        ApplicationParts {
+            disposition: self.cleanup,
+            root_report: self.root_report,
+            root: self.root,
+            notifications: self.notifications,
+            families: self.families,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ApplicationOutcome;
+    use super::{ApplicationOutcome, ApplicationParts, CompletedApplicationWork};
     use crate::behavior::Never;
     use crate::{
         ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport,
@@ -262,12 +258,21 @@ mod tests {
         let outcome =
             ApplicationOutcome::new(work, Some(report), root, Err(notification_error), families);
         assert_eq!(outcome.root_report(), Some(report));
-        let (value, retirement) = outcome
+        let CompletedApplicationWork {
+            output: value,
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("independent failures cannot erase the completed value"));
         assert_eq!(value.as_ptr(), value_allocation);
         assert_eq!(retirement.root_report(), Some(report));
-        let (cleanup, retained_report, root, notifications, families) = retirement.into_parts();
+        let ApplicationParts {
+            disposition: cleanup,
+            root_report: retained_report,
+            root,
+            notifications,
+            families,
+        } = retirement.into_parts();
         assert!(matches!(
             cleanup,
             Err(ApplicationCleanupError::PublicationClosed(_))
@@ -306,7 +311,13 @@ mod tests {
             .err()
             .expect("interruption returns every acquired axis");
         assert_eq!(returned.root_report(), Some(report));
-        let (work, retained_report, root, notifications, families) = returned.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report: retained_report,
+            root,
+            notifications,
+            families,
+        } = returned.into_parts();
         assert!(matches!(work, WorkOutcome::Interrupted { cleanup: Ok(()) }));
         assert_eq!(retained_report, Some(report));
         let root = root.expect("the independently acquired native result remains owned");

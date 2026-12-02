@@ -3,7 +3,10 @@
 use super::composition::ComposeApplication;
 use super::execution::{ApplicationWorkPresence, RootInterpreter};
 use super::work::invoke;
-use super::{Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, WorkOutcome};
+use super::{
+    Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, EntityStagingRejection,
+    WorkOutcome,
+};
 use crate::NativeHost;
 use crate::address::MailAddr;
 use crate::capabilities::children::{
@@ -329,14 +332,7 @@ where
                 Work,
                 WorkFuture::Output,
                 (),
-                (
-                    Root,
-                    Spaces,
-                    Families,
-                    Work,
-                    StagingFailure,
-                    ApplicationScope,
-                ),
+                EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (
@@ -428,31 +424,24 @@ where
     pub fn execute_with<Work, WorkFuture>(
         &mut self,
         work: Work,
-    ) -> Result<
+    ) -> ::core::result::Result<
         (
-            impl Future<Output = ()>,
-            impl Future<
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<
                 Output = ApplicationOutcome<
                     WorkOutcome<
                         Application<Root, Spaces, Members, Families>,
                         Work,
-                        <WorkFuture as Future>::Output,
+                        WorkFuture::Output,
                         (),
-                        (
-                            Root,
-                            Spaces,
-                            Families,
-                            Work,
-                            StagingFailure,
-                            ApplicationScope,
-                        ),
+                        EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                         (Actor, Arc<Spaces>, ApplicationScope),
                     >,
                     (
                         RootOrigin<Root>,
                         ActorRetirement<
                             Actor,
-                            <Spaces as ApplicationTopology<Root, Members>>::Descendants,
+                            Spaces::Descendants,
                             Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                         >,
                     ),
@@ -698,14 +687,7 @@ where
                 Work,
                 WorkFuture::Output,
                 (),
-                (
-                    Root,
-                    Spaces,
-                    Families,
-                    Work,
-                    StagingFailure,
-                    ApplicationScope,
-                ),
+                EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (
@@ -849,14 +831,7 @@ where
                 Option<Never>,
                 Option<Never>,
                 (),
-                (
-                    Root,
-                    Spaces,
-                    Families,
-                    Option<Never>,
-                    StagingFailure,
-                    ApplicationScope,
-                ),
+                EntityStagingRejection<Root, Spaces, Families, Option<Never>, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (

@@ -2,8 +2,8 @@
 
 mod documents;
 
-use bombay::Application;
 use bombay::lifecycle::shutdown_after_children;
+use bombay::{Application, CompletedApplicationWork};
 use documents::{DocumentSystem, DocumentSystemChild, document_application};
 
 #[tokio::main(flavor = "current_thread")]
@@ -18,7 +18,10 @@ async fn main() {
         })
         .await
         .unwrap_or_else(|_| panic!("the document application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the document work completes"));
     let report = retirement

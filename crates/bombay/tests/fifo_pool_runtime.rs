@@ -1,7 +1,7 @@
 use bombay::RetirementOutcome;
 use bombay::WorkOutcome;
 use bombay::composition::replies::ExactReplies;
-use bombay::{ActorCustody, ActorNotificationReceipts};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
 use core::time::Duration;
 use tokio::runtime::Builder;
@@ -172,19 +172,21 @@ fn fifo_pool_admits_queued_job_before_activation_and_drains_worker() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -301,19 +303,21 @@ fn fifo_pool_returns_the_exact_payload_when_backlog_is_full() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -465,19 +469,21 @@ fn fifo_search_completes_and_drains_its_worker() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };

@@ -6,7 +6,7 @@ use bombay::behavior::{
     SettledItem, SettlementStatus, Stopped, User, UserEvent,
 };
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, WorkOutcome};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts, WorkOutcome};
 
 struct ReportChild {
     report: Option<Box<[u8]>>,
@@ -124,7 +124,13 @@ async fn early_parent_stop_retains_the_original_refused_child_report() {
         .execute_with(|application| async move { application.lifecycle().termination().await })
         .unwrap_or_else(|original| panic!("the entered host owns startup: {}", original.2));
     execution.await;
-    let (work, _root_report, native, notifications, ()) = receiving.await.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = receiving.await.into_parts();
     let Ok((root_origin, root_retirement)) = &native else {
         panic!("the parent retains its original native result")
     };

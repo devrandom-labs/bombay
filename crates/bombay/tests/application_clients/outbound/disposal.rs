@@ -11,7 +11,10 @@ use bombay::remote::{
     Attempt, Client, ClientLimits, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
     ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use bombay::{ActorFailureAssessment, ApplicationScope, MailAddr, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use futures_util::future::Either;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -476,8 +479,17 @@ async fn read(fault: ProviderFault) {
         receiver
             .into_parts()
             .unwrap_or_else(|_| panic!("all receiver originals and native close acquired"));
-    let (work, report, native, notifications, ()) = counter_outcome.into_parts();
-    let (_absence, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = counter_outcome.into_parts();
+    let CompletedWork {
+        output: _absence,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the receiver has genuine Work absence"));
     let (origin, native) = native.expect("actual original receiving Counter");
@@ -519,8 +531,17 @@ async fn read(fault: ProviderFault) {
             withdrawal_polling,
             withdrawal_disposal,
         ) = terminal;
-        let (work, report, native, notifications, ()) = caller_outcome.into_parts();
-        let (_absence, cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = caller_outcome.into_parts();
+        let CompletedWork {
+            output: _absence,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the Reader runs with genuine Work absence"));
         let report = report.expect("actual Reader retirement report");

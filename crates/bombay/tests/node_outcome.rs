@@ -12,7 +12,6 @@ mod counter {
     }
 }
 
-use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     BehaviorBase, ClassifySettlement, Never, NoSends, SettlementStatus, Stopped,
@@ -22,6 +21,7 @@ use bombay::remote::{
     ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeCloseError,
     NodeExecutionRefusal,
 };
+use bombay::{CompletedApplicationWork, RetirementOutcome};
 use counter::{Counter, CounterMessage, CounterValue};
 use futures_util::FutureExt;
 use std::cell::Cell;
@@ -187,10 +187,12 @@ fn node_work_uses_only_actor_capabilities_and_returns_original_work_for_retry() 
                 .run_with(work)
                 .await
                 .unwrap_or_else(|_| panic!("the restored declaration retries its original work"));
-            let ((original, mut original_file, reply, root_address, shutdown), retirement) =
-                outcome
-                    .try_into_completed()
-                    .unwrap_or_else(|_| panic!("the same original work completes"));
+            let CompletedApplicationWork {
+                output: (original, mut original_file, reply, root_address, shutdown),
+                retirement,
+            } = outcome
+                .try_into_completed()
+                .unwrap_or_else(|_| panic!("the same original work completes"));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(ptr::eq(original.as_ptr(), allocation));
             assert_eq!(&*original, &[41, 43]);
@@ -322,7 +324,10 @@ fn native_join_resumes_after_a_borrowed_wait_and_retains_caller_local_work() {
             )
         };
         let (observed, outcome) = outcome;
-        let ((original, published, permitted, current, shutdown), retirement) = outcome
+        let CompletedApplicationWork {
+            output: (original, published, permitted, current, shutdown),
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("caller-local work completes"));
         assert_eq!(calls.get(), 1);
@@ -406,10 +411,12 @@ fn node_execution_uses_actor_capabilities_and_returns_original_work_for_retry() 
                 .execute_with(work)
                 .unwrap_or_else(|_| panic!("the restored declaration retries its original work"));
             let ((), outcome) = tokio::join!(execution, receiving);
-            let ((original, mut original_file, reply, root_address, shutdown), retirement) =
-                outcome
-                    .try_into_completed()
-                    .unwrap_or_else(|_| panic!("the same original work completes"));
+            let CompletedApplicationWork {
+                output: (original, mut original_file, reply, root_address, shutdown),
+                retirement,
+            } = outcome
+                .try_into_completed()
+                .unwrap_or_else(|_| panic!("the same original work completes"));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(ptr::eq(original.as_ptr(), allocation));
             assert_eq!(&*original, &[41, 43]);
@@ -496,7 +503,10 @@ fn node_execution_resumes_original_futures_with_borrowed_caller_local_work() {
             .expect("both original paired owners finish after permission");
             (observed, outcome)
         };
-        let ((original, borrowed, published, permitted, current, shutdown), retirement) = outcome
+        let CompletedApplicationWork {
+            output: (original, borrowed, published, permitted, current, shutdown),
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the original caller-local work completes"));
         assert!(ptr::eq(Rc::as_ptr(&original), allocation));
@@ -526,6 +536,10 @@ fn node_execution_resumes_original_futures_with_borrowed_caller_local_work() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep closed-session and already-issued Node refusal recovery and native retirement assertions together"
+)]
 fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
     let host = Builder::new_multi_thread()
         .worker_threads(1)
@@ -561,7 +575,10 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
             .run_with(work)
             .await
             .unwrap_or_else(|_| panic!("the uncalled work issues on a live node"));
-        let ((original, shutdown), retirement) = outcome
+        let CompletedApplicationWork {
+            output: (original, shutdown),
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the original work completes"));
         assert!(ptr::eq(original.as_ptr(), allocation));
@@ -604,7 +621,10 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
             .run_with(work)
             .await
             .unwrap_or_else(|_| panic!("the refused work issues on another declaration"));
-        let ((original, shutdown), retirement) = outcome
+        let CompletedApplicationWork {
+            output: (original, shutdown),
+            retirement,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the original second work completes"));
         assert!(ptr::eq(original.as_ptr(), allocation));

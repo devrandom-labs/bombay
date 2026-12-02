@@ -5,7 +5,7 @@ use crate::behavior::{
     Never,
 };
 use crate::lifecycle::StopOnShutdown;
-use crate::{ActorCustody, ActorRetirement, Application};
+use crate::{ActorCustody, ActorRetirement, Application, ApplicationParts, CompletedWork};
 
 struct RefusedWorker {
     payload: Box<[u8]>,
@@ -68,22 +68,30 @@ async fn refused_initialization_preserves_original_child_work_identity_and_prove
         )),
     }
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) =
-        Application::with_topology(root, worker_application::Topology::new())
-            .run_with(move |application| async move {
-                application
-                    .lifecycle()
-                    .shutdown()
-                    .expect("shutdown admitted");
-                work
-            })
-            .await
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("entered host");
-            })
-            .into_parts();
-    let (work, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(root, worker_application::Topology::new())
+        .run_with(move |application| async move {
+            application
+                .lifecycle()
+                .shutdown()
+                .expect("shutdown admitted");
+            work
+        })
+        .await
+        .unwrap_or_else(|original| {
+            drop(original);
+            panic!("entered host");
+        })
+        .into_parts();
+    let CompletedWork {
+        output: work,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("work returned independently of cleanup");
     });

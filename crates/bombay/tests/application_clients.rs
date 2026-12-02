@@ -6,7 +6,10 @@ use bombay::behavior::{BehaviorBase, ClassifySettlement, SettlementStatus};
 use bombay::prelude::{Actions, ActorRetirement, Application, Completion, Exit, MailAddr};
 #[cfg(feature = "remote")]
 use bombay::{ActorFailureAssessment, RetirementAssessment};
-use bombay::{ActorNotificationReceipts, MailboxCapacity};
+use bombay::{
+    ActorNotificationReceipts, ApplicationParts, CompletedApplicationWork, CompletedWork,
+    MailboxCapacity,
+};
 use communication::TrySendError;
 
 #[path = "../../../examples/counter/src/counter.rs"]
@@ -27,6 +30,10 @@ use ledger::Receipts;
 use ledger::{LedgerCommand, MailLedger};
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep explicit target clients, shared caller origins, closed rejections, and root custody assertions together"
+)]
 async fn explicit_targets_and_one_shared_caller_preserve_protocols_origins_and_rejections() {
     let original = Box::<[u8]>::from([59, 61]);
     let original_allocation = original.as_ptr();
@@ -106,7 +113,13 @@ async fn explicit_targets_and_one_shared_caller_preserve_protocols_origins_and_r
         .await
         .unwrap_or_else(|_| panic!("the actual caller owns the entered host"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -114,7 +127,10 @@ async fn explicit_targets_and_one_shared_caller_preserve_protocols_origins_and_r
     else {
         panic!("both original actor notifications succeed");
     };
-    let (original, cleanup) = outcome
+    let CompletedWork {
+        output: original,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("exact accepted work remains independently owned"));
     assert_eq!(original.as_ptr(), original_allocation);
@@ -162,7 +178,13 @@ async fn exported_targets_use_the_same_client_and_sender_authority() {
         .await
         .unwrap_or_else(|_| panic!("the actual caller host is entered"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -170,7 +192,10 @@ async fn exported_targets_use_the_same_client_and_sender_authority() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let ((), cleanup) = outcome
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the independent caller completes"));
     cleanup.expect("actual application cleanup completes");
@@ -207,7 +232,13 @@ async fn inferred_root_client_reads_counter_without_an_interface_product() {
         .await
         .unwrap_or_else(|_| panic!("the caller owns the entered host"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -215,7 +246,10 @@ async fn inferred_root_client_reads_counter_without_an_interface_product() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (value, cleanup) = outcome
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("counter work completes independently of cleanup"));
     assert_eq!(value, 1);
@@ -230,6 +264,10 @@ async fn inferred_root_client_reads_counter_without_an_interface_product() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep distinct sender/client origins, closed-root command rejections, and ledger custody assertions together"
+)]
 async fn sender_and_client_keep_distinct_origins_and_exact_closed_root_rejections() {
     let first = Box::<[u8]>::from([13, 17]);
     let second = Box::<[u8]>::from([19, 23]);
@@ -298,7 +336,13 @@ async fn sender_and_client_keep_distinct_origins_and_exact_closed_root_rejection
     .await
     .unwrap_or_else(|_| panic!("the caller owns the entered host"))
     .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -306,7 +350,10 @@ async fn sender_and_client_keep_distinct_origins_and_exact_closed_root_rejection
     else {
         panic!("both original actor notifications succeed");
     };
-    let (origins, cleanup) = outcome
+    let CompletedWork {
+        output: origins,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("business work and original cleanup remain independent"));
     cleanup.expect("actual application cleanup completes");
@@ -356,7 +403,13 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
         .await
         .unwrap_or_else(|_| panic!("the actual caller owns the entered host"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -364,7 +417,10 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (value, cleanup) = outcome
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work completed"));
     assert_eq!(value, 1);
@@ -395,7 +451,13 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
         .await
         .unwrap_or_else(|_| panic!("the actual caller owns the entered host"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -403,7 +465,10 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (value, cleanup) = outcome
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work completed"));
     assert_eq!(value, 1);
@@ -467,7 +532,13 @@ async fn closing_root_client_preserves_accepted_reply_and_then_exhausts() {
     .await
     .unwrap_or_else(|_| panic!("the actual host is entered"))
     .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -475,7 +546,10 @@ async fn closing_root_client_preserves_accepted_reply_and_then_exhausts() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let ((), cleanup) = outcome
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work completed"));
     cleanup.expect("actual application cleanup completes");
@@ -558,7 +632,10 @@ async fn bound_sender_preserves_nonwaiting_full_retry_prefix_and_closed_commands
         })
         .await
         .unwrap_or_else(|_| panic!("the caller host is entered"));
-    let ((accepted, closed, shutdown), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (accepted, closed, shutdown),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("original accepted and refused commands return together"));
     assert_eq!(
@@ -708,8 +785,14 @@ async fn certified_client_try_send_preserves_full_retry_and_exact_root_closure()
         })
         .await
         .unwrap_or_else(|_| panic!("the real current-thread Application starts"));
-    let (outcome, _root_report, native, notifications, ()) = received.into_parts();
-    let (output, cleanup) = outcome
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = received.into_parts();
+    let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the independent Work results are retained"));
     let (origin, retirement) = native.expect("the exact root joins");
@@ -846,7 +929,10 @@ async fn certified_reply_client_uses_the_application_capacity() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual caller host is entered"));
-    let ((first, second, third, shutdown), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (first, second, third, shutdown),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("all original commands and independent retirement return"));
     assert_eq!([first.as_ptr(), second.as_ptr(), third.as_ptr()], pointers);

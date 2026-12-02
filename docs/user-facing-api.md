@@ -88,7 +88,10 @@ let outcome = bombay::Application::new(service)
         drop(original);
         panic!("the application must start");
     });
-let (termination, retirement) = outcome.try_into_completed()
+let bombay::CompletedApplicationWork {
+    output: termination,
+    retirement,
+} = outcome.try_into_completed()
     .unwrap_or_else(|original| {
         drop(original);
         panic!("the work must complete");
@@ -141,7 +144,10 @@ let outcome = scope.with_root(root).run_with(|application| async move {
     drop(original);
     panic!("original application must start");
 });
-let (announcement, retirement) = outcome.try_into_completed().unwrap_or_else(|original| {
+let bombay::CompletedApplicationWork {
+    output: announcement,
+    retirement,
+} = outcome.try_into_completed().unwrap_or_else(|original| {
     drop(original);
     panic!("complete original outcome");
 });
@@ -237,7 +243,7 @@ The work phase is `WorkOutcome`; its presence does not imply actor completion
 or erase initialization refusal. Its closed alternatives retain the actual
 phase and values:
 
-- `StagingRejected` returns the actual cold partial product.
+- `StagingRejected` returns the actual cold partial product (`EntityStagingRejection` for entity-capable local and `Node` execution).
 - `Unstarted` returns the untouched application and its actual cold Work. Supplied
   Work is bare; no-work remains `None`; cold HTTP uses unit while its original
   application, Router and address remain in the application-input product.
@@ -252,7 +258,7 @@ phase and values:
 
 Use `work_output()` to borrow completed work and `cleanup()` to borrow the
 independent cleanup Result. `try_into_completed()` consumes a completed outcome
-into `(output, retirement)` even when cleanup failed. The named
+into `CompletedApplicationWork { output, retirement }` even when cleanup failed. The named
 `ApplicationRetirement` retains cleanup, root report, root retirement, notifications and
 families independently. Another phase returns the entire original report in
 `Err`, including every receiving result. These operations require no `Clone`, `Debug`
@@ -284,14 +290,15 @@ with `(origin, retirement).into()`. `ProjectTerminal<Origin, Actor>`
 is the native interpreter port: its associated `Descendants` selects the child
 retirement tree before launch, independently of the projected report. Explicit
 native policies retain their original task context and failure causes.
-`ApplicationOutcome`, `ApplicationRetirement` and `WorkOutcome` are explicit
-`bombay` root imports, not prelude exports. Ordinary construction infers them.
-For owned inspection of every work phase, `into_parts()` peels the complete
-work/report/root/notification/family product; root-only applications own `()` for
-families. `WorkOutcome::try_into_completed()` then returns output and cleanup
-only, because the other results have already transferred to the caller.
-The additional report is the second part; existing four-part decompositions
-must include it when migrating. Ordinary inspection uses the named methods.
+`ApplicationOutcome`, `ApplicationParts`, `ApplicationRetirement`,
+`CompletedApplicationWork`, `CompletedWork`, `EntityStagingRejection` and `WorkOutcome`
+are explicit `bombay` root imports, not prelude exports. Ordinary construction infers them.
+For owned inspection of every work phase, `into_parts()` consumes an `ApplicationOutcome`
+or `ApplicationRetirement` into `ApplicationParts { disposition, root_report, root, notifications, families }`,
+specializing `disposition` to the work phase or cleanup result respectively; root-only
+applications own `()` for `families`. `WorkOutcome::try_into_completed()` then returns
+`CompletedWork { output, cleanup }` only, because the other results have already
+transferred to the caller. Ordinary inspection uses the named methods.
 
 Advanced custom hosting supplies `RootRegistration` for its physical root
 namespace and `ApplicationTopology` for complete custody. A custom accessor's
@@ -370,13 +377,14 @@ the same availability as `custody()`. Match its domain variant to inspect a
 behavior error, rejected effects, normal completion or another retained phase.
 Inspection leaves the original cause and every other value owned by the retirement.
 
-`try_into_custody()` consumes the complete `(ActorCustody, RetirementOutcome)`
-pair. Read or move `custody.behavior`, `custody.user` and `custody.descendants`
-directly; initialization progress, interpretation, source progress, settlements
-and the primary error belong to the typed outcome. When custody is unavailable,
-the method returns the complete original retirement for the application's decision.
+`try_into_custody()` consumes a retained retirement into
+`RetainedActor { custody, outcome }`. Read or move `custody.behavior`,
+`custody.user` and `custody.descendants` directly; initialization progress,
+interpretation, source progress, settlements and the primary error belong to the
+typed outcome. When custody is unavailable, the method returns the complete
+original retirement for the application's decision.
 
-Migration: match `RetirementOutcome::Completed` after consuming that pair, rather
+Migration: match `RetirementOutcome::Completed` after consuming `RetainedActor`, rather
 than the former `ActorRetirement::Completed` variant. The 20 retained primary
 phases and four alternatives without runtime custody preserve all 24 logical
 outcomes and their original values.

@@ -5,7 +5,7 @@ use bombay::behavior::{
     ActiveTurn, Behavior, BehaviorActed, BehaviorBase, MessageProtocol, Never, NoBirths, NoSends,
     User,
 };
-use bombay::{ActorRetirement, Application, MailAddr};
+use bombay::{ActorRetirement, Application, ApplicationParts, CompletedWork, MailAddr};
 
 #[path = "../../../../../examples/counter/src/counter.rs"]
 mod counter;
@@ -53,7 +53,13 @@ bombay::topology! {
 async fn main() {
     let entries: Box<[u8]> = Box::from([5, 11]);
     let allocation = entries.as_ptr();
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         counter::Counter::new().stop_on_shutdown(),
         journal_application::Topology::new(),
     )
@@ -95,7 +101,10 @@ async fn main() {
         drop(original);
         panic!("the component runs on the entered host");
     }) .into_parts();
-    let (value, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("the caller work completes independently of cleanup");
     });

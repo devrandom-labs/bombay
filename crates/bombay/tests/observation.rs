@@ -6,7 +6,7 @@ use bombay::behavior::{
     SendLayer, SettledItem, Stopped,
 };
 use bombay::prelude::*;
-use bombay::{ActorCustody, ApplicationScope};
+use bombay::{ActorCustody, ApplicationParts, ApplicationScope, CompletedWork};
 
 mod application_support;
 
@@ -49,7 +49,13 @@ async fn exact_observation_survives_outer_shutdown_and_transfers_the_original_te
         Actions::stop().with_send(EstablishedDelivery::new(watcher.recipient.clone(), report))
     })
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(watcher)
         .run_with(|_| async move {
             drop(target);
@@ -61,7 +67,10 @@ async fn exact_observation_survives_outer_shutdown_and_transfers_the_original_te
         .await
         .unwrap_or_else(|_| panic!("the caller hosts actual observation interpretation"))
         .into_parts();
-    let ((report, remaining, recipient), cleanup) = outcome
+    let CompletedWork {
+        output: (report, remaining, recipient),
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work and independent retirement remain owned"));
     cleanup.expect("the complete monitor retirement is joined");
@@ -119,7 +128,13 @@ async fn exact_observation_survives_inner_shutdown_and_transfers_the_original_te
             report,
         ))
     });
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(watcher)
         .run_with(|_| async move {
             drop(target);
@@ -131,7 +146,10 @@ async fn exact_observation_survives_inner_shutdown_and_transfers_the_original_te
         .await
         .unwrap_or_else(|_| panic!("the caller hosts the exact inner-shutdown observation"))
         .into_parts();
-    let ((report, remaining, recipient), cleanup) = outcome
+    let CompletedWork {
+        output: (report, remaining, recipient),
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("observation cannot erase the independent work result"));
     cleanup.expect("the actual observation and inner actor retire together");
@@ -186,7 +204,13 @@ async fn shutdown_while_observing_preserves_the_live_target_and_complete_retirem
         panic!("shutdown must not fabricate a peer's terminal report")
     })
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(watcher)
         .run_with(|application| async move {
             let sender = application
@@ -199,7 +223,10 @@ async fn shutdown_while_observing_preserves_the_live_target_and_complete_retirem
         .await
         .unwrap_or_else(|_| panic!("the caller owns typed shutdown and receiving"))
         .into_parts();
-    let ((shutdown, termination, mut target, sender), cleanup) = outcome
+    let CompletedWork {
+        output: (shutdown, termination, mut target, sender),
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("shutdown retains the complete original external owners"));
     assert_eq!(shutdown, Ok(()));
@@ -270,7 +297,13 @@ async fn rejected_report_delivery_retains_the_whole_original_report_and_normal_a
     .observe_termination(request, |watcher, report| {
         Actions::stop().with_send(EstablishedDelivery::new(watcher.recipient.clone(), report))
     });
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(watcher)
         .run_with(|application| async move {
             drop(target);
@@ -279,7 +312,10 @@ async fn rejected_report_delivery_retains_the_whole_original_report_and_normal_a
         .await
         .unwrap_or_else(|_| panic!("the exact observation interpreter runs on the current host"))
         .into_parts();
-    let (termination, cleanup) = outcome
+    let CompletedWork {
+        output: termination,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("failed report delivery preserves the independent work result"));
     assert_eq!(termination, Ok(Exit::Normal));

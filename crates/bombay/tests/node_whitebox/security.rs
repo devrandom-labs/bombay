@@ -6,7 +6,10 @@ use crate::remote::{
     Attempt, CredentialSource, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
     NetworkLayout, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
+use crate::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use futures_util::future::Either;
 use std::cell::RefCell;
 use std::fs;
@@ -328,8 +331,17 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         }))
         .await
         .unwrap_or_else(|_| panic!("the actual public Node runs supplied Work"));
-        let (work, report, native, notes, ()) = execution.into_parts();
-        let (observations, cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications: notes,
+            families: (),
+        } = execution.into_parts();
+        let CompletedWork {
+            output: observations,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the actual Work output is retained"));
         let (origin, native) = native.expect("the actual native root joined");

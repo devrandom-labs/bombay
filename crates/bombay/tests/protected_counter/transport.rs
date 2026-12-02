@@ -1157,19 +1157,21 @@ async fn counter_native_applications<R>(
             let ((), work) = tokio::join!(execution, work);
             let native = receiving.await.into_parts();
             let (service, exported, children, stopped, released, exports, child_retirements) = work;
-            let (
-                WorkOutcome::Completed {
-                    output: (publication, permission),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = native
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (publication, permission),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = native
             else {
                 panic!("all original parent Work/native/two-notification products");
             };
@@ -1317,19 +1319,21 @@ async fn counter_native_applications<R>(
             let (native, sibling_native) = tokio::join!(receiving, sibling_receiving);
             let (service, released, sibling_released) = work;
             for actual in [native, sibling_native] {
-                let (
-                    WorkOutcome::Completed {
-                        output: (publication, permission),
-                        cleanup: Ok(()),
-                    },
-                    _root_report,
-                    Ok((origin, retirement)),
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                    (),
-                ) = actual.into_parts()
+                let ApplicationParts {
+                    disposition:
+                        WorkOutcome::Completed {
+                            output: (publication, permission),
+                            cleanup: Ok(()),
+                        },
+                    root_report: _root_report,
+                    root: Ok((origin, retirement)),
+                    notifications:
+                        Ok(ActorNotificationReceipts {
+                            termination: Ok(()),
+                            retirement: Ok(()),
+                        }),
+                    families: (),
+                } = actual.into_parts()
                 else {
                     panic!("all original root Work/native/two-notification products");
                 };
@@ -1390,19 +1394,21 @@ async fn counter_native_applications<R>(
     counter_control("NATIVE_ACQUIRED");
     let mut retired_requesters = Vec::new();
     for (ordinal, sequence, native, original) in requester_receipts {
-        let (
-            WorkOutcome::Completed {
-                output: (publication, permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = native
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = native
         else {
             panic!("all original Requester Work/native/two-notification products");
         };
@@ -1662,19 +1668,21 @@ async fn counter_native_applications<R>(
         assert!(failure.protected.len() <= 8192 && failure.proof.len() <= 64);
     }
     if let Some(local) = local_requester_native {
-        let (
-            WorkOutcome::Completed {
-                output: (publication, permission),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = local
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (publication, permission),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = local
         else {
             panic!("independent local requester native and notifications")
         };
@@ -1996,19 +2004,21 @@ fn counter_child_stop<R>(
         exports,
         values,
     ) = observations;
-    let (
-        WorkOutcome::Completed {
-            output: (publication, continued),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, parent_terminal)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = native
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (publication, continued),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, parent_terminal)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = native
     else {
         panic!("all original parent Work/native/two-notification products");
     };
@@ -2518,19 +2528,21 @@ fn counter_query_count<R>(
         _requests,
         _values,
     ) = observations;
-    let (
-        WorkOutcome::Completed {
-            output: (publication, continued),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = native
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (publication, continued),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = native
     else {
         panic!("all original Counter Work/native/two-notification products");
     };

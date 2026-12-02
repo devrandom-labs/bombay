@@ -12,7 +12,10 @@ use super::{
 use crate::actors::ActorExt;
 use crate::observe;
 use crate::remote::{ExportPanics, ExportRefusals, ProducerPanics};
-use crate::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
+use crate::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use behavior::{EstablishedRecipient, Never, User};
 use core::future::{Future, IntoFuture, poll_fn};
 use core::pin::pin;
@@ -388,8 +391,15 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
             })
             .await
             .unwrap_or_else(|_| panic!("the real Application starts"));
-        let (work, _, _, _, ()) = outcome.into_parts();
-        let ((observed, extracted, shutdown), cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            families: (),
+            ..
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: (observed, extracted, shutdown),
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the real Application completes its cleanup"));
         session.close().await.unwrap();
@@ -568,8 +578,17 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                     )
                 }
             }).await.unwrap_or_else(|_| panic!("the real Counter Application starts"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (observations, cleanup) = work.try_into_completed()
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: observations,
+            cleanup,
+        } = work.try_into_completed()
             .unwrap_or_else(|_| panic!("Work and actual Application cleanup complete"));
         let closed = session.close().await;
         let (

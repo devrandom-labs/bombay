@@ -10,8 +10,8 @@ use bombay::remote::{
     try_retain, verify,
 };
 use bombay::{
-    ActorFailureAssessment, ActorNotificationReceipts, Application, Completion,
-    RetirementAssessment,
+    ActorFailureAssessment, ActorNotificationReceipts, Application, ApplicationParts,
+    CompletedWork, Completion, RetirementAssessment,
 };
 use serde::Deserialize;
 use std::future::ready;
@@ -231,11 +231,17 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
                 })
                 .unwrap_or_else(|_| panic!("exact Node execution"));
             execution.await;
-            let (outcome, _root_report, native, notifications, ()) = receiving.await.into_parts();
-            let (
-                (observations, publications, read, value, root, stopped, report, undeclared),
+            let ApplicationParts {
+                disposition: outcome,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            } = receiving.await.into_parts();
+            let CompletedWork {
+                output: (observations, publications, read, value, root, stopped, report, undeclared),
                 cleanup,
-            ) = outcome
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("original Work outcome"));
             (
@@ -501,23 +507,30 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
                 })
                 .unwrap_or_else(|_| panic!("exact Node execution"));
             execution.await;
-            let (outcome, _root_report, native, notifications, ()) = receiving.await.into_parts();
-            let (
-                (
-                    observations,
-                    publications,
-                    origins,
-                    appends,
-                    receipt,
-                    root,
-                    termination,
-                    report,
-                    rejection,
-                    original_rejection_allocation,
-                    undeclared,
-                ),
+            let ApplicationParts {
+                disposition: outcome,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            } = receiving.await.into_parts();
+            let CompletedWork {
+                output:
+                    (
+                        observations,
+                        publications,
+                        origins,
+                        appends,
+                        receipt,
+                        root,
+                        termination,
+                        report,
+                        rejection,
+                        original_rejection_allocation,
+                        undeclared,
+                    ),
                 cleanup,
-            ) = outcome
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("original Work outcome"));
             (

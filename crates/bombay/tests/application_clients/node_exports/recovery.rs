@@ -14,7 +14,7 @@ use bombay::remote::{
     Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
     RefusalRetention, RequestParts, json, reply,
 };
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, VerificationError, configuration, limits,
     listener_address, recorded,
@@ -309,8 +309,17 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node close and binding remain"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (observed, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: observed,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual Work observations remain"));
     let (target, admitted, value, tail, shutdown_publication, _local) = observed;
@@ -814,8 +823,17 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
         let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
             node.into_parts()
                 .unwrap_or_else(|_| panic!("actual binding and Node close remain"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (observed, cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: observed,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("actual Work completes after all four streams"));
         let (target, admitted, value, tail, shutdown_publication, _local) = observed;

@@ -10,7 +10,7 @@ use bombay::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, Recovery, RecoveryPolicy, Strategy,
 };
 use bombay::worker::{OrderedRoles, RestartLimit, RestartRelease, StartupLimit};
-use bombay::{Application, WorkerFactory};
+use bombay::{Application, CompletedApplicationWork, WorkerFactory};
 use core::time::Duration;
 use tokio::sync::mpsc;
 use worker::{WorkerCommand, WorkerRole, worker_submission};
@@ -82,7 +82,10 @@ async fn main() {
     })
     .await
     .unwrap_or_else(|_| panic!("the supervisor application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the supervision work completes"));
     let report = retirement

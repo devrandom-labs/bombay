@@ -4,7 +4,9 @@ use bombay::behavior::{
     SettlementStatus, Step,
 };
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, TrySendError, WorkOutcome};
+use bombay::{
+    ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
+};
 use core::{
     future::Future,
     pin::pin,
@@ -170,19 +172,21 @@ fn notification_unwind_preserves_the_admitted_original_and_independent_actor_pro
         })
         .into_parts();
     drop(host);
-    let (
-        WorkOutcome::Completed {
-            output: (original_cause, acquired, root_address, source_address),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = receiving
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (original_cause, acquired, root_address, source_address),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = receiving
     else {
         panic!("Work, native root and both notification receipts remain independently acquired")
     };

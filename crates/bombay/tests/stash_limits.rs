@@ -7,8 +7,8 @@ use bombay::behavior::{
 use bombay::composition::{MessageAdapter, StashRoute, StashSends, UnlimitedStash};
 use bombay::prelude::Crash;
 use bombay::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, ApplicationScope, Completion,
-    MailAddr, MailboxCapacity,
+    ActorCustody, ActorNotificationReceipts, ActorRetirement, ApplicationParts, ApplicationScope,
+    CompletedApplicationWork, Completion, MailAddr, MailboxCapacity,
 };
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -161,15 +161,23 @@ async fn invoices(mode: Customer) {
     .await
     .expect("refusal and joined retirement must finish")
     .unwrap_or_else(|_| panic!("the finite-stash application starts"));
-    let ((admissions, shutdown, origins, mut customer, received, mut payments), retirement) =
-        outcome
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("work and all retirement lanes remain independently owned"));
+    let CompletedApplicationWork {
+        output: (admissions, shutdown, origins, mut customer, received, mut payments),
+        retirement,
+    } = outcome
+        .try_into_completed()
+        .unwrap_or_else(|_| panic!("work and all retirement lanes remain independently owned"));
     assert_eq!(admissions.len(), 4);
     assert!(admissions.iter().all(Result::is_ok));
     assert!(shutdown.is_ok());
     assert_ne!(origins[0], origins[1]);
-    let (cleanup, _root_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
@@ -416,14 +424,22 @@ async fn a_replay_selector_panic_preserves_every_previously_held_invoice() {
     .await
     .expect("panic capture and retirement must finish")
     .unwrap_or_else(|_| panic!("the ledger application starts"));
-    let ((admissions, origins, termination), retirement) =
-        outcome.try_into_completed().unwrap_or_else(|_| {
-            panic!("work and abnormal actor retirement remain independently owned")
-        });
+    let CompletedApplicationWork {
+        output: (admissions, origins, termination),
+        retirement,
+    } = outcome.try_into_completed().unwrap_or_else(|_| {
+        panic!("work and abnormal actor retirement remain independently owned")
+    });
     assert!(admissions.iter().all(Result::is_ok));
     assert_ne!(origins[0], origins[1]);
     assert_eq!(termination, Err(Crash::Panicked));
-    let (cleanup, _root_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),

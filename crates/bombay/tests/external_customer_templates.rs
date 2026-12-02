@@ -2,10 +2,9 @@ use behavior_actors::{
     Barrier, BarrierGeneration, BarrierMembership, BarrierMessage, BarrierReleased, Cache,
     CacheConfiguration, CacheMessage, CacheResult, Latch, LatchMessage, LatchReleased,
 };
-use bombay::ActorNotificationReceipts;
-use bombay::WorkOutcome;
 use bombay::behavior::MessageProtocol;
 use bombay::prelude::*;
+use bombay::{ActorNotificationReceipts, ApplicationParts, WorkOutcome};
 use tokio::runtime::Builder;
 
 mod application_support;
@@ -77,19 +76,21 @@ fn cache_preserves_an_exact_external_customer() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -178,19 +179,21 @@ fn barrier_releases_two_exact_external_participants() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -254,19 +257,21 @@ fn latch_releases_exact_external_participants() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };

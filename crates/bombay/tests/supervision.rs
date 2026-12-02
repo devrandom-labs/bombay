@@ -3,7 +3,7 @@
 
 use bombay::RetirementOutcome;
 use bombay::WorkOutcome;
-use bombay::{ActorCustody, ActorNotificationReceipts};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::time::Duration;
 use tokio::runtime::Builder;
 
@@ -130,19 +130,21 @@ fn supervisor_replaces_worker_and_preserves_complete_retirement() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };

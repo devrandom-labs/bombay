@@ -16,7 +16,8 @@ use bombay::supervisor::directory::{
 };
 use bombay::worker::{ImmediateStartup, StartupLimit, WorkerSubmission};
 use bombay::{
-    ActorFailureAssessment, ActorNotificationReceipts, ApplicationScope, RetirementAssessment,
+    ActorFailureAssessment, ActorNotificationReceipts, ApplicationParts, ApplicationScope,
+    CompletedWork, RetirementAssessment,
 };
 use std::collections::BTreeMap;
 use std::ptr;
@@ -97,7 +98,13 @@ fn dynamic_service_retains_early_lifecycle_and_exact_rejection_and_retirement() 
         .enable_all()
         .build()
         .expect("caller host");
-    let (outcome, root_report, native, notifications, ()) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = host
         .block_on(
             scope
                 .with_topology(root, service_application::Topology::new())
@@ -312,7 +319,10 @@ fn dynamic_service_retains_early_lifecycle_and_exact_rejection_and_retirement() 
     let report = root_report.expect("the joined dynamic root published its report");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    let (_work, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: _work,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("work and independent cleanup retained");
     });

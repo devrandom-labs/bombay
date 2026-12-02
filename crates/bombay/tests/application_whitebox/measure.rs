@@ -2,8 +2,9 @@ use crate::actor_execution::tests::{allocations_during, begin_allocations, finis
 use crate::actors::ActorExt;
 use crate::launch::independent_actor_execution::{TaskMeasurements, WorkCommand};
 use crate::{
-    ActorCustody, ActorRetirement, ActorSpace, Application, ChildOrigin, Hosts, MailAddr,
-    NativeHost, ProjectTerminal, RetirementOutcome, RootRegistration, Runtime, WorkOutcome, actor,
+    ActorCustody, ActorRetirement, ActorSpace, Application, ApplicationParts, ChildOrigin, Hosts,
+    MailAddr, NativeHost, ProjectTerminal, RetirementOutcome, RootRegistration, Runtime,
+    WorkOutcome, actor,
 };
 use behavior::{
     Actions, BehaviorActed, BehaviorBase, ChildCreationOutcome, ChildDelivery, ChildHead,
@@ -330,8 +331,13 @@ fn measure_declared_parent_child_throughput_and_scoped_allocations() {
     drop(runtime);
     let stale = CHILD_EXECUTION_COMPLETION.lock().unwrap().take();
     assert!(stale.is_none());
-    let (application_outcome, _root_report, root_retirement, notifications, ()) =
-        joined.expect("whole original application result remains");
+    let ApplicationParts {
+        disposition: application_outcome,
+        root_report: _root_report,
+        root: root_retirement,
+        notifications,
+        families: (),
+    } = joined.expect("whole original application result remains");
     if matches!(
         &root_retirement,
         Ok((_, ActorRetirement::ActorTaskFailed(_)))

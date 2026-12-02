@@ -3,7 +3,7 @@
 
 use bombay::RetirementOutcome;
 use bombay::WorkOutcome;
-use bombay::{ActorCustody, ActorNotificationReceipts};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use tokio::runtime::Builder;
 #[path = "../../../examples/actor-templates/src/processor.rs"]
 mod processor;
@@ -55,19 +55,21 @@ fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -108,19 +110,21 @@ fn shutdown_preserves_the_complete_processor_retirement() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };

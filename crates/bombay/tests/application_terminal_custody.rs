@@ -15,7 +15,7 @@ use bombay::behavior::{
     SettlementStatus, Step, Stopped, User, UserEvent,
 };
 use bombay::prelude::*;
-use bombay::{Application, Hosts, WorkOutcome};
+use bombay::{Application, ApplicationParts, Hosts, RetainedActor, WorkOutcome};
 
 struct Worker;
 
@@ -105,38 +105,42 @@ async fn root_returns_only_after_owning_ordered_direct_child_terminals() {
                 panic!("the caller owns the application's live entered host: {error}");
             })
             .into_parts();
-    if let (
-        WorkOutcome::NotInvoked {
-            work: _,
-            startup_error: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: _,
+                startup_error: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::NotInvoked {
-            work: None,
-            startup_error: Some(_startup_error),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: None,
+                startup_error: Some(_startup_error),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -263,38 +267,42 @@ async fn heterogeneous_application_children_are_owned_by_their_declared_roles() 
         panic!("the caller owns the application's live entered host: {error}");
     })
     .into_parts();
-    if let (
-        WorkOutcome::NotInvoked {
-            work: _,
-            startup_error: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: _,
+                startup_error: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::NotInvoked {
-            work: None,
-            startup_error: Some(_startup_error),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: None,
+                startup_error: Some(_startup_error),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -579,19 +587,21 @@ bombay::topology! {
     reason = "one complete nested birth/report and retirement trace preserves every owned lane"
 )]
 async fn privately_bound_child_reports_its_nested_creation_before_parent_retirement() {
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = Application::with_topology(
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = Application::with_topology(
         NestedRoot { birth_report: None }.stop_on_shutdown(),
         nested_children::Topology::new(),
     )
@@ -910,38 +920,42 @@ async fn panicking_child_returns_exact_uncommitted_creation() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::NotInvoked {
-            work: _,
-            startup_error: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: _,
+                startup_error: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::NotInvoked {
-            work: None,
-            startup_error: Some(_startup_error),
-            cleanup: Ok(()),
-        },
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: None,
+                startup_error: Some(_startup_error),
+                cleanup: Ok(()),
+            },
         root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -949,7 +963,7 @@ async fn panicking_child_returns_exact_uncommitted_creation() {
     let report = root_report.expect("the joined parent retains its original subtree report");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
-    let (custody, outcome) = retirement
+    let RetainedActor { custody, outcome } = retirement
         .try_into_custody()
         .unwrap_or_else(|_| panic!("the parent retains both original child results"));
     let ActorCustody {
@@ -1053,7 +1067,7 @@ async fn panicking_child_returns_exact_uncommitted_creation() {
     // address getter or inferring an incarnation generation from this address.
     let survivor_recipient = actor.into_recipient();
     assert!(survivors.resolve(&survivor_origin.address()).is_none());
-    let (custody, outcome) = (*survivor_retirement)
+    let RetainedActor { custody, outcome } = (*survivor_retirement)
         .try_into_custody()
         .unwrap_or_else(|_| panic!("the joined sibling retains its complete original custody"));
     let ActorCustody {

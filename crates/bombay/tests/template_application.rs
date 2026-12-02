@@ -12,7 +12,7 @@ use bombay::behavior::{
     Step, Stopped, User,
 };
 use bombay::timing::{Deadline, OneShot, Periodic, ReceiveTimeout};
-use bombay::{ActorRetirement, Application, MailAddr, WorkOutcome};
+use bombay::{ActorRetirement, Application, ApplicationParts, MailAddr, WorkOutcome};
 
 mod application_support;
 
@@ -80,36 +80,40 @@ async fn one_shot_template_runs_as_an_ordinary_application_root() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::Completed {
-            output: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::Completed {
-            output: None,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: None,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -130,36 +134,40 @@ async fn receive_timeout_template_runs_as_an_ordinary_application_root() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::Completed {
-            output: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::Completed {
-            output: None,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: None,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -180,36 +188,40 @@ async fn periodic_template_runs_as_an_ordinary_application_root() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::Completed {
-            output: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::Completed {
-            output: None,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: None,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -234,36 +246,40 @@ async fn deadline_template_runs_as_an_ordinary_application_root() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::Completed {
-            output: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::Completed {
-            output: None,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: None,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
@@ -309,19 +325,21 @@ fn machine_transition(
 async fn machine_template_runs_as_an_ordinary_application_root() {
     let root = Machine::<MailAddr, _, _, _, _>::new(0, MachinePhase::Closed, machine_transition);
 
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = Application::new(root.stop_on_shutdown())
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = Application::new(root.stop_on_shutdown())
         .run_with(|application| async move {
             application
                 .root()
@@ -454,36 +472,40 @@ async fn fluent_template_composition_is_the_exact_existing_wrapper_stack() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::Completed {
-            output: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::Completed {
-            output: None,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: None,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");

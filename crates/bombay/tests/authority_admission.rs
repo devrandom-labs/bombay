@@ -2,7 +2,9 @@
 use bombay::RetirementOutcome;
 use bombay::behavior::{BehaviorBase, EstablishedDelivery, MessageProtocol, Protocol};
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, TrySendError, WorkOutcome};
+use bombay::{
+    ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
+};
 use core::ops::AsyncFn;
 use std::collections::{TryReserveError, VecDeque};
 use std::future::Future;
@@ -982,19 +984,21 @@ fn record_provider_consumer_uses_exclusive_admission() {
             })
             .into_parts();
         drop(host);
-        let (
-            WorkOutcome::Completed {
-                output: (observations, sender),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, terminal)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = received
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (observations, sender),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, terminal)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = received
         else {
             panic!("all actual native and notification receipts")
         };
@@ -1111,19 +1115,21 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
             })
             .into_parts();
         drop(host);
-        let (
-            WorkOutcome::Completed {
-                output: (observations, sender),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, terminal)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = received
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (observations, sender),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, terminal)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = received
         else {
             panic!("all actual native and notification receipts")
         };
@@ -1284,7 +1290,9 @@ mod replay {
     use bombay::RetirementOutcome;
     use bombay::behavior::{BehaviorBase, Protocol};
     use bombay::prelude::*;
-    use bombay::{ActorCustody, ActorNotificationReceipts, TrySendError, WorkOutcome};
+    use bombay::{
+        ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
+    };
     use core::ops::AsyncFn;
     use std::collections::TryReserveError;
     use std::env::{self, VarError};
@@ -2988,19 +2996,21 @@ mod replay {
                 })
                 .into_parts();
             drop(host);
-            let (
-                WorkOutcome::Completed {
-                    output: (observations, target),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, terminal)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = received
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (observations, target),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, terminal)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = received
             else {
                 panic!("complete native and notification originals");
             };
@@ -3130,19 +3140,21 @@ mod replay {
                 })
                 .into_parts();
             drop(host);
-            let (
-                WorkOutcome::Completed {
-                    output: (observations, target),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, terminal)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = received
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: (observations, target),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, terminal)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = received
             else {
                 panic!("complete native and notification originals");
             };

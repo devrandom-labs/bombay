@@ -30,7 +30,10 @@ use bombay::entity::{
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement, EntityShutdown, Passivation,
 };
 use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootOrigin, StopOnShutdown};
-use bombay::{Application, ApplicationScope, WorkOutcome};
+use bombay::{
+    Application, ApplicationParts, ApplicationScope, CompletedWork, EntityStagingRejection,
+    WorkOutcome,
+};
 use tokio::runtime::Builder;
 use tokio::sync::Semaphore;
 
@@ -242,7 +245,13 @@ fn run_cold_account_family<Spaces, Descendants>(
         .enable_all()
         .build()
         .expect("the synchronous example owns one enabled application host");
-    let (outcome, _root_report, root_receiving, notifications, shutdowns) = application_host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: root_receiving,
+        notifications,
+        families: shutdowns,
+    } = application_host
         .block_on(application.run_with(move |application| async move {
             let accounts = application.entities(AccountsRole);
             let account = accounts.entity(ACCOUNT_ID);
@@ -619,7 +628,13 @@ fn combined_staging_rejection_returns_original_family_and_work() {
         .enable_all()
         .build()
         .expect("actual caller host");
-    let (outcome, _root_report, root, notifications, (family, ())) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = host
         .block_on(application.run_with(move |application| async move {
             calls.fetch_add(1, Ordering::SeqCst);
             let requested = application.shutdown();
@@ -652,7 +667,15 @@ fn combined_staging_rejection_returns_original_family_and_work() {
     assert!(notifications.is_err());
     assert!(family.is_err());
     let WorkOutcome::StagingRejected {
-        inputs: (root, spaces, (role, definition, directory, capacity, ()), work, failure, scope),
+        inputs:
+            EntityStagingRejection {
+                root,
+                spaces,
+                families: (role, definition, directory, capacity, ()),
+                work,
+                failure,
+                scope,
+            },
     } = outcome
     else {
         panic!("exact staging rejection survives")
@@ -674,14 +697,23 @@ fn combined_staging_rejection_returns_original_family_and_work() {
         .with_topology(root, spaces)
         .child(ColdAccount::Declared, actor)
         .entity_family(role, definition, directory, capacity);
-    let (outcome, _root_report, root, notifications, (family, ())) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|rejected| {
             drop(rejected);
             panic!("same original work runs after deliberate role replacement")
         })
         .into_parts();
-    let (returned_payload, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: returned_payload,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("original recovered work completes")
     });
@@ -774,8 +806,13 @@ fn unstarted_combined_execution_returns_original_application_and_work() {
         });
     drop(entered);
     drop(execution);
-    let (outcome, _root_report, root, notifications, (family, ())) =
-        host.block_on(receiving).into_parts();
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = host.block_on(receiving).into_parts();
     assert!(root.is_err());
     assert!(notifications.is_err());
     assert!(family.is_err());
@@ -788,14 +825,23 @@ fn unstarted_combined_execution_returns_original_application_and_work() {
     let WorkOutcome::Unstarted { application, work } = outcome else {
         panic!("complete original cold declaration survives cancellation")
     };
-    let (outcome, _root_report, root, notifications, (family, ())) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|rejected| {
             drop(rejected);
             panic!("same complete original application reruns")
         })
         .into_parts();
-    let (payload, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: payload,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("original work completes")
     });
@@ -906,7 +952,13 @@ fn root_refusal_keeps_original_cold_actor_and_family_shutdown() {
         .enable_all()
         .build()
         .expect("actual caller-owned host");
-    let (outcome, _root_report, root, notifications, (family, ())) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = host
         .block_on(application.run_with(move |_| async move {
             drop((original_work, work_token));
             panic!("the original refused root never invokes work")

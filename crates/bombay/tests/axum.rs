@@ -27,7 +27,7 @@ use std::sync::{
 
 use bombay::prelude::*;
 
-use bombay::{ApplicationScope, WorkOutcome};
+use bombay::{ApplicationParts, ApplicationScope, CompletedWork, WorkOutcome};
 
 type StallReceipts = MessageProtocol<MailAddr, u8>;
 const STALL_RECEIPTS: [u8; 4] = [2, 3, 5, 7];
@@ -156,29 +156,32 @@ async fn axum_shutdown_refuses_new_work_while_the_admitted_prefix_drains() {
     })
     .await
     .expect("root, serving and cleanup finish after the stall is released");
-    let (
-        WorkOutcome::Completed {
-            output: Ok(()),
-            cleanup: Ok(()),
-        },
-        _report,
-        Ok((
-            _,
-            ActorRetirement::Retained {
-                custody,
-                outcome:
-                    RetirementOutcome::Completed {
-                        completion: Completion::Stopped,
-                        ..
-                    },
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: Ok(()),
+                cleanup: Ok(()),
             },
-        )),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = result
+        root_report: _report,
+        root:
+            Ok((
+                _,
+                ActorRetirement::Retained {
+                    custody,
+                    outcome:
+                        RetirementOutcome::Completed {
+                            completion: Completion::Stopped,
+                            ..
+                        },
+                },
+            )),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = result
         .unwrap_or_else(|_| panic!("Axum has an entered Tokio host"))
         .into_parts()
     else {
@@ -240,19 +243,21 @@ fn axum_router_receives_the_live_root_reference_exactly_once() {
             panic!("the actual caller HTTP host is entered");
         })
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: serving,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = returned
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: serving,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = returned
     else {
         panic!("HTTP serving and the complete joined root must both return");
     };
@@ -315,15 +320,16 @@ fn bind_failure_does_not_activate_or_build_the_router() {
             panic!("the actual caller HTTP host is entered");
         })
         .into_parts();
-    let (
-        WorkOutcome::StagingRejected {
-            inputs: Ok((application, router, rejected, bind_error)),
-        },
-        _root_report,
-        Err(_),
-        Err(_),
-        (),
-    ) = refused
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::StagingRejected {
+                inputs: Ok((application, router, rejected, bind_error)),
+            },
+        root_report: _root_report,
+        root: Err(_),
+        notifications: Err(_),
+        families: (),
+    } = refused
     else {
         panic!("the occupied address must reject a second listener");
     };
@@ -450,10 +456,17 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
                 .execute_axum(address, router)
                 .unwrap_or_else(|_| panic!("the actual caller host is entered"));
             drop(execution);
-            let (WorkOutcome::Unstarted {
-                application: (application, router, returned_address),
-                work: (),
-            }, _root_report, Err(_), Err(_), ()) = receiving.await.into_parts()
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Unstarted {
+                        application: (application, router, returned_address),
+                        work: (),
+                    },
+                root_report: _root_report,
+                root: Err(_),
+                notifications: Err(_),
+                families: (),
+            } = receiving.await.into_parts()
             else {
                 panic!("unpolled HTTP execution must return all untouched cold inputs");
             };
@@ -463,9 +476,16 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
                 .run_axum(returned_address, router)
                 .await
                 .unwrap_or_else(|_| panic!("binding still uses the actual entered host")).into_parts();
-            let (WorkOutcome::StagingRejected {
-                inputs: Ok((application, router, returned_address, bind_error)),
-            }, _root_report, Err(_), Err(_), ()) = refused
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::StagingRejected {
+                        inputs: Ok((application, router, returned_address, bind_error)),
+                    },
+                root_report: _root_report,
+                root: Err(_),
+                notifications: Err(_),
+                families: (),
+            } = refused
             else {
                 panic!(
                     "the real occupied address refuses before actor staging or router invocation"
@@ -487,9 +507,16 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
                 });
                 tokio::select! {
                     returned = &mut completion => {
-                        let (WorkOutcome::StagingRejected {
-                            inputs: Ok((returned_application, returned_router, retry_address, error)),
-                        }, _root_report, Err(_), Err(_), ()) = returned.into_parts() else {
+                        let ApplicationParts {
+                            disposition:
+                                WorkOutcome::StagingRejected {
+                                    inputs: Ok((returned_application, returned_router, retry_address, error)),
+                                },
+                            root_report: _root_report,
+                            root: Err(_),
+                            notifications: Err(_),
+                            families: (),
+                        } = returned.into_parts() else {
                             panic!("an early HTTP result must retain the actual bind refusal and original inputs");
                         };
                         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
@@ -581,19 +608,21 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
     );
     assert!(headers.starts_with(b"HTTP/1.1 200 OK\r\n"));
     assert_eq!(body, b"stopped");
-    let (
-        WorkOutcome::Completed {
-            output: Ok(()),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome.into_parts()
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: Ok(()),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome.into_parts()
     else {
         panic!("actual graceful serving and all native cleanup facts must coexist");
     };
@@ -798,15 +827,16 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
                 panic!("the host is entered");
             })
             .into_parts();
-        let (
-            WorkOutcome::StagingRejected {
-                inputs: Err((root, spaces, router, failure, listener, scope)),
-            },
-            _root_report,
-            native,
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::StagingRejected {
+                    inputs: Err((root, spaces, router, failure, listener, scope)),
+                },
+            root_report: _root_report,
+            root: native,
             notifications,
-            (),
-        ) = rejected
+            families: (),
+        } = rejected
         else {
             panic!("successful binding retains all inputs when child staging rejects");
         };
@@ -828,7 +858,13 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
         assert_eq!(actor.base().entries.as_ptr(), entries_pointer);
         assert_eq!(actor.base().entries, [307, 311]);
         drop((blocked, id, children, cause));
-        let (outcome, _root_report, native, notifications, ()) = scope
+        let ApplicationParts {
+            disposition: outcome,
+            root_report: _root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = scope
             .with_topology(root, spaces)
             .child(HttpWorkerRole::Declared, actor)
             .run_axum(requested_address, router)
@@ -839,7 +875,10 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
             })
             .into_parts();
         drop(listener);
-        let (serving, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+        let CompletedWork {
+            output: serving,
+            cleanup,
+        } = outcome.try_into_completed().unwrap_or_else(|original| {
             drop(original);
             panic!("HTTP work and original cleanup return together");
         });
@@ -887,6 +926,10 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep completed HTTP serving result and independent failed work-owned retirement custody assertions together"
+)]
 fn failed_work_owned_retirement_preserves_completed_serving_result() {
     let caller = TokioBuilder::new_current_thread()
         .enable_all()
@@ -947,19 +990,21 @@ fn failed_work_owned_retirement_preserves_completed_serving_result() {
     // Every supplied task and every actual root/cleanup is joined before oracles.
     for (original_serve, original_payload, original_carrier, original_task_id, outcome) in returned
     {
-        let (
-            WorkOutcome::Completed {
-                output: (retained_serve, supplied_retirement),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, root_retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: (retained_serve, supplied_retirement),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, root_retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("completed Work input and the separately joined root must both survive");
         };
@@ -1021,19 +1066,21 @@ fn joined_work_owned_retirement_preserves_original_outcome() {
         receiving.await
     });
     drop(caller);
-    let (
-        WorkOutcome::Completed {
-            output: (serve, Ok(values)),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, root_retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome.into_parts()
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (serve, Ok(values)),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, root_retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome.into_parts()
     else {
         panic!("the joined task returns its whole original outcome beside the real root");
     };

@@ -30,7 +30,8 @@ pub mod actors;
 pub use crate::application::{
     ActorInterface, ApplicationBehavior, ApplicationCleanupError, ApplicationClient,
     ApplicationDefinitionError, ApplicationHandle, ApplicationLifecycle, ApplicationOutcome,
-    ApplicationRetirement, ApplicationSender, ApplicationStagingError, ExternalActor,
+    ApplicationParts, ApplicationRetirement, ApplicationSender, ApplicationStagingError,
+    CompletedApplicationWork, CompletedWork, EntityStagingRejection, ExternalActor,
     ExternalActorError, ExternalTarget, RunError, WorkOutcome,
 };
 pub use crate::application::{
@@ -76,7 +77,8 @@ pub use crate::local::environment::LocalActivationRejection;
 pub(crate) use crate::retirement::Retirement;
 pub use crate::terminal::{
     ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
-    ProjectTerminal, RetirementNotificationError, RetirementOutcome, RetirementSchema, RootOrigin,
+    ProjectTerminal, RetainedActor, RetirementNotificationError, RetirementOutcome,
+    RetirementSchema, RootOrigin,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use crate::topology::{ApplicationTopology, Hosts, RootRegistration};

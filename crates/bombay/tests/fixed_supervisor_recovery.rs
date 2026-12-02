@@ -1,10 +1,12 @@
+#[cfg(feature = "remote")]
+use bombay::CompletedWork;
 use bombay::RetirementOutcome;
 #[cfg(feature = "remote")]
 use bombay::SendError;
 use bombay::WorkOutcome;
 #[cfg(feature = "remote")]
 use bombay::remote::ExportError;
-use bombay::{ActorCustody, ActorNotificationReceipts};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
 use core::future::Future;
 use core::task::{Context, Poll, Waker};
@@ -321,19 +323,21 @@ fn coordinated_recovery_prepares_replacement_roles_in_declaration_order() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, joined)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, joined)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -505,19 +509,21 @@ fn coordinated_recovery_rejects_the_second_role_after_preparing_the_first() {
             panic!("the second-role rejection is interpreted");
         }).into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, joined)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, joined)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -823,35 +829,39 @@ fn joined_root_retirement_waits_for_owned_preparation_while_another_application_
         )
         .unwrap_or_else(|_| panic!("the target Application enters its caller-owned host"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: sibling_outcome,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((target_origin, target_native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: sibling_outcome,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((target_origin, target_native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome
     else {
         panic!("the original target native and both notification stages remain independently owned")
     };
-    let (
-        WorkOutcome::Completed {
-            output: (target_report, sibling_report),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((sibling_origin, sibling_native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = sibling_outcome.into_parts()
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (target_report, sibling_report),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((sibling_origin, sibling_native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = sibling_outcome.into_parts()
     else {
         panic!(
             "the original sibling native and both notification stages remain independently owned"
@@ -1287,19 +1297,21 @@ fn joined_child_retirement_waits_for_owned_preparation_while_parent_and_sibling_
         )
         .unwrap_or_else(|_| panic!("the actual public Application starts"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = originals
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = originals
     else {
         panic!("all original native and notification products remain independently owned")
     };
@@ -1489,7 +1501,13 @@ fn export_clients_preserve_root_sibling_nested_and_closed_actor_ownership() {
         established: Vec::new(),
     };
     let host = Builder::new_current_thread().enable_all().build().unwrap();
-    let (outcome, _root_report, native, notifications, ()) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = host
         .block_on(
             Application::with_topology(
                 owner.stop_on_shutdown(),
@@ -1616,7 +1634,7 @@ fn export_clients_preserve_root_sibling_nested_and_closed_actor_ownership() {
         )
         .unwrap_or_else(|_| panic!("the actual public Application starts"))
         .into_parts();
-    let (output, cleanup) = outcome
+    let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual Work output acquired"));
     let (origin, native) = native.expect("original root and complete descendants acquired");

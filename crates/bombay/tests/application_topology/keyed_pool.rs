@@ -1,7 +1,5 @@
 //! Key affinity, complete admission rejection, and joined worker custody.
 
-use bombay::Application;
-use bombay::RetirementOutcome;
 use bombay::behavior::{ClassifySettlement, MessageProtocol, SettlementStatus};
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
@@ -14,6 +12,7 @@ use bombay::pool::{
 };
 use bombay::prelude::{ActorRetirement, Completion, Exit, MailAddr};
 use bombay::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
+use bombay::{Application, ApplicationParts, CompletedWork, RetirementOutcome};
 use tokio::runtime::Builder;
 
 use super::search_worker::{SearchJob, SearchResult, SearchWorker};
@@ -69,7 +68,13 @@ fn keyed_search_preserves_affinity_rejected_payload_and_joined_worker() {
         .enable_all()
         .build()
         .expect("the caller owns its current-thread host");
-    let (outcome, _root_report, native, notifications, ()) = application_host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = application_host
         .block_on(
             Application::with_topology(pool, search_application::Topology::new()).run_with(
                 |application| async move {
@@ -199,7 +204,10 @@ fn keyed_search_preserves_affinity_rejected_payload_and_joined_worker() {
         })
         .into_parts();
     drop(application_host);
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("business completion retains its independent cleanup");
     });

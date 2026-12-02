@@ -10,7 +10,7 @@ use bombay::proxy::StableProxy;
 use bombay::supervisor::roster::{self, FailureReaction, FixedSupervisor, Recovery};
 use bombay::worker::{OrderedRoles, StartupLimit, StartupPlan, WorkerStartup, WorkerSubmission};
 use bombay::{
-    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, Application,
+    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, Application, ApplicationParts,
     RetirementAssessment, RetirementSchema, WorkOutcome,
 };
 use futures_util::FutureExt;
@@ -278,19 +278,21 @@ fn supervisor_retirement_keeps_held_counter_activation_and_independent_progress(
         .unwrap_or_else(|_| panic!("the target enters the actual caller-owned host"))
         .into_parts();
     drop(host);
-    let (
-        WorkOutcome::Completed {
-            output: observations,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = target_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: observations,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = target_outcome
     else {
         panic!("target Work, native result and both notifications remain owned");
     };
@@ -303,19 +305,21 @@ fn supervisor_retirement_keeps_held_counter_activation_and_independent_progress(
         permits_before,
         sibling_outcome,
     ) = observations;
-    let (
-        WorkOutcome::Completed {
-            output: progress,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((sibling_origin, sibling_native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = sibling_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: progress,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((sibling_origin, sibling_native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = sibling_outcome
         .unwrap_or_else(|_| panic!("the sibling enters the same caller-owned host"))
         .into_parts()
     else {
