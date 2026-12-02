@@ -5,7 +5,7 @@ use super::{
 use crate::actors::ActorExt;
 use crate::address::ApplicationAddresses;
 use crate::interface::ExternalActor;
-use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
+use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::local::mailbox::MailboxCapacity;
 use crate::ports::identity::{
     ActorHost, AuthoritySnapshot, AuthorityTime, AuthorizationDenial, AuthorizationPolicy,
@@ -19,7 +19,9 @@ use crate::ports::identity::{
     VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 use crate::remote::client::tests::routes::configuration;
-use crate::remote::client::{Client, ClientLimits, OutboundRequest};
+use crate::remote::client::{
+    Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
+};
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, NodeIdentity};
 use crate::remote::{
     Attempt, Export, ExportLimits, ExportProtocol, Exports, IdentityExportConfig, RefusalRetention,
@@ -422,9 +424,8 @@ type Row = OutboundRequest<
 struct Trace {
     session: Session,
     client: BoundClient,
-    target: MailAddr,
+    target: ClientRoute<Replies>,
     node: NodeIdentity,
-    endpoint: ActorRef<Replies>,
 }
 
 impl Trace {
@@ -459,9 +460,11 @@ impl Trace {
             Self {
                 session,
                 client,
-                target: target.address(),
+                target: ClientRoute {
+                    endpoint,
+                    address: target.address(),
+                },
                 node,
-                endpoint,
             },
             target,
         )
@@ -472,23 +475,27 @@ impl Trace {
         Client::request(
             &self.client.inputs,
             row,
-            self.client
-                .querier
-                .as_ref()
-                .expect("the fixture declared its querier"),
-            &self.endpoint,
-            self.client.source.address(),
-            self.target,
-            &self.session.zid().to_string(),
-            Arc::new(Semaphore::new(1)),
-            ready(&self.client.visibility),
+            &OutboundRoute {
+                target: &self.target,
+                source: self.client.source.address(),
+                runtime: &self.session.zid().to_string(),
+            },
+            RequestTransport {
+                querier: self
+                    .client
+                    .querier
+                    .as_ref()
+                    .expect("the fixture declared its querier"),
+                capacity: Arc::new(Semaphore::new(1)),
+                visible: ready(&self.client.visibility),
+            },
             joined.shared(),
         )
         .await;
     }
 
     fn selected(&self, selection: Selection) -> Row {
-        let address = self.target;
+        let address = self.target.address;
         let request = OutboundRequest::new(User::new(address, selection));
         Client::select(
             &self.client.inputs,
@@ -516,7 +523,7 @@ async fn identity_sequence_shares_one_counter_and_preserves_exhaustion() {
     assert!(matches!(*row.encoded.borrow(), Some(Ok(None))));
 
     let first = trace.selected(Selection::Send);
-    let address = trace.target;
+    let address = trace.target.address;
     let runtime = trace.session.zid().to_string();
     let shared = &trace.client.inputs.session.as_ref().unwrap().sequence;
     let allocations = ApplicationAddresses::new();
@@ -646,8 +653,8 @@ async fn identity_reply_capacity_retry_checks_revoked_intermediate_grant() {
             .await
             .unwrap();
         let source = trace.client.source.address();
-        trace.endpoint.try_send_from(source, 81).unwrap();
-        trace.endpoint.try_send_from(source, 82).unwrap();
+        trace.target.endpoint.try_send_from(source, 81).unwrap();
+        trace.target.endpoint.try_send_from(source, 82).unwrap();
         let row = trace.selected(Selection::Send);
         let publish = async {
             let query = queryable.recv_async().await.unwrap();

@@ -5,7 +5,9 @@
 
 use super::declaration::{Commands, Delivery, Reception, reply, submission};
 use super::query::Exports;
-use super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, RequestKey};
+use super::{
+    Attempt, Export, ExportError, ExportLimits, QueryIngress, RefusalRetention, RequestKey,
+};
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
 use crate::remote::identity::IdentityPreflight;
@@ -1769,7 +1771,7 @@ queued_queries: maximum, retained_queries: maximum,
                     .unwrap_or_else(|()| panic!("the real Counter owns the export"));
                 <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(&mut export, session).await
                     .unwrap_or_else(|()| panic!("the real native declaration opens"));
-                let (mut callback_queries, issuer) = export.active.take()
+                let QueryIngress { incoming: mut callback_queries, issuer } = export.active.take()
                     .expect("the production callback owns its counted receiver");
                 let capacity = issuer.upgrade().expect("the live callback retains its count owner");
                 let receiving = session.get(path).allowed_destination(Locality::SessionLocal)
@@ -1778,13 +1780,13 @@ queued_queries: maximum, retained_queries: maximum,
                     .expect("the actual fragmented Query starts");
                 let original = callback_queries.recv().await
                     .expect("the production callback transfers the exact original and permit");
-                let native_payload = original.0.payload().expect("the actual payload remains present");
-                let native_proof = original.0.attachment().expect("the actual proof remains present");
+                let native_payload = original.original.payload().expect("the actual payload remains present");
+                let native_proof = original.original.attachment().expect("the actual proof remains present");
                 let fragments = (native_payload.slices().count(), native_proof.slices().count());
                 let lengths = (native_payload.len(), native_proof.len());
                 let charged = capacity.available_permits();
                 let (queries, incoming) = query_ingress::channel(maximum.get());
-                export.active = Some((incoming, issuer));
+                export.active = Some(QueryIngress { incoming, issuer });
                 export.ingress.lock().unwrap().reserve_exact(maximum.get());
                 let (joined, joining) = oneshot::channel::<()>();
                 let (waiting, transfer, queued, dequeued, observed, allocations, replies, eof, disconnected, joined) = {
@@ -2146,7 +2148,7 @@ async fn retained_tls_queries() {
         matching.recv_async().await.unwrap();
     }
 
-    let (incoming, issuer) = export
+    let QueryIngress { incoming, issuer } = export
         .active
         .as_mut()
         .expect("the actual Export owns its queue");
@@ -2192,7 +2194,7 @@ async fn retained_tls_queries() {
     }
     let mut markers = originals
         .iter()
-        .map(|(query, _)| query.payload().unwrap().to_bytes().into_owned())
+        .map(|query| query.original.payload().unwrap().to_bytes().into_owned())
         .collect::<Vec<_>>();
     markers.sort_unstable();
     drop(originals);

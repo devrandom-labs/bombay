@@ -702,6 +702,16 @@ where
         }
     }
 }
+type NodeParts<Exports, Targets, BindError> = (
+    Exports,
+    Option<Result<Targets, BindError>>,
+    Result<(), NodeCloseError>,
+    Option<Panic>,
+    Option<Panic>,
+    Option<Panic>,
+    Option<Panic>,
+);
+
 impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
     Node<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>
 {
@@ -721,24 +731,10 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
     /// # Errors
     /// Returns the same Node if either its binding result or close result is absent.
     #[expect(
-        clippy::type_complexity,
         clippy::result_large_err,
-        reason = "consuming extraction preserves each original binding, close and panic value without an aggregate wrapper"
+        reason = "refusal returns the same Node with its original native ownership"
     )]
-    pub fn into_parts(
-        self,
-    ) -> Result<
-        (
-            Exports,
-            Option<Result<Targets, BindError>>,
-            Result<(), NodeCloseError>,
-            Option<Panic>,
-            Option<Panic>,
-            Option<Panic>,
-            Option<Panic>,
-        ),
-        Self,
-    > {
+    pub fn into_parts(self) -> Result<NodeParts<Exports, Targets, BindError>, Self> {
         match self {
             Self {
                 exports,

@@ -8,7 +8,7 @@ use std::future::IntoFuture;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Weak, mpsc};
+use std::sync::{Arc, Barrier, OnceLock, Weak, mpsc};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
 use std::thread::{current, spawn, yield_now};
 use std::time::{Duration, Instant};
@@ -372,6 +372,42 @@ fn register_waker_after_completion_is_ready() {
     assert_eq!(readiness, Poll::Ready(()));
 }
 
+#[test]
+fn direct_registration_clones_waker_outside_waiter_lock() {
+    struct CloneLockProbe<'a> {
+        slot: &'a Slot<u64>,
+        unlocked: OnceLock<bool>,
+    }
+
+    unsafe fn clone_waker(pointer: *const ()) -> RawWaker {
+        // SAFETY: the test keeps the stack probe alive for the original waker.
+        let probe = unsafe { &*pointer.cast::<CloneLockProbe<'_>>() };
+        let unlocked = probe.slot.waiters().try_lock().is_some();
+        probe.unlocked.set(unlocked).expect("one clone is needed");
+        let noop = Waker::noop();
+        RawWaker::new(noop.data(), noop.vtable())
+    }
+
+    unsafe fn ignore(_pointer: *const ()) {}
+
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_waker, ignore, ignore, ignore);
+
+    let (publisher, observation) = pair();
+    let probe = CloneLockProbe {
+        slot: &observation.slot,
+        unlocked: OnceLock::new(),
+    };
+    // SAFETY: the original no-op waker borrows a thread-safe stack probe
+    // and drops before it. Its clones are independent static no-op wakers.
+    let waker = unsafe { Waker::new(std::ptr::from_ref(&probe).cast(), &VTABLE) };
+
+    let readiness = observation.register_waker(&waker);
+    assert_eq!(readiness, Poll::Pending);
+    assert_eq!(probe.unlocked.get(), Some(&true));
+    publisher.complete(9);
+    assert_eq!(observation.try_get(), Some(9));
+}
+
 /// Registration racing completion never loses the outcome: either the waker
 /// fires (the drain saw the registration) or the registration reported the
 /// outcome as already published; the outcome is readable either way.
@@ -467,17 +503,18 @@ fn register_waker_is_idempotent_per_task() {
     let second = observation.register_waker(&waker);
     assert_eq!(first, Poll::Pending);
     assert_eq!(second, Poll::Pending);
-    let waiters = lock(observation.slot.waiters());
+    let registry = lock(observation.slot.waiters());
+    let waiters = &registry.entries;
     assert_eq!(waiters.len(), 1);
     assert!(
-        matches!(&*waiters, Waiters::One(_)),
+        matches!(waiters, Waiters::One(_)),
         "one registration must stay inline in the slot"
     );
     assert!(matches!(
         &waiters[0],
         Waiter::Waker { waker: registered, .. } if registered.will_wake(&waker)
     ));
-    drop(waiters);
+    drop(registry);
     subject.complete(9_u64);
     assert!(flag.0.load(Ordering::Relaxed));
     assert_eq!(observation.try_get(), Some(9_u64));
@@ -514,6 +551,48 @@ fn dropping_observation_future_deregisters_waker() {
     subject.complete(9_u64);
     assert!(!flag.0.load(Ordering::Relaxed));
     assert_eq!(space.observe(&7_u64).unwrap().try_get(), Some(9_u64));
+}
+
+struct WaiterLockOnDrop {
+    sibling: Weak<Observation<u64>>,
+    unlocked: Arc<OnceLock<bool>>,
+}
+
+impl Wake for WaiterLockOnDrop {
+    fn wake(self: Arc<Self>) {
+        panic!("the retired waker must never fire");
+    }
+}
+
+impl Drop for WaiterLockOnDrop {
+    fn drop(&mut self) {
+        let sibling = self.sibling.upgrade().expect("the test owns the sibling");
+        let unlocked = sibling.slot.waiters().try_lock().is_some();
+        self.unlocked.set(unlocked).expect("the waker drops once");
+    }
+}
+
+#[test]
+fn migration_drops_retired_waker_after_unlocking_waiters() {
+    let (_publisher, observation) = pair();
+    let sibling = Arc::new(observation.clone());
+    let unlocked = Arc::new(OnceLock::new());
+    let mut future = observation.into_future();
+    let waker = Waker::from(Arc::new(WaiterLockOnDrop {
+        sibling: Arc::downgrade(&sibling),
+        unlocked: Arc::clone(&unlocked),
+    }));
+    let pending = Pin::new(&mut future).poll(&mut Context::from_waker(&waker));
+    assert!(pending.is_pending());
+    drop(waker);
+
+    let migrated = Pin::new(&mut future).poll(&mut Context::from_waker(Waker::noop()));
+    assert!(migrated.is_pending());
+    let unlocked = unlocked.get().expect("the retired waker was dropped");
+    assert!(
+        *unlocked,
+        "the retired waker must be dropped after unlocking"
+    );
 }
 
 /// Migration replaces waker A with B, and cancellation then deregisters B.
@@ -555,7 +634,8 @@ fn future_drop_deregisters_migrated_waker() {
     // No waiter remains retained: the slot's registry is empty.
     let entries = write_lock(&space.inner.entries);
     let entry = entries.map.get(&7_u64).expect("subject retained");
-    let waiters = lock(entry.slot.waiters());
+    let registry = lock(entry.slot.waiters());
+    let waiters = &registry.entries;
     assert!(
         waiters.is_empty(),
         "waiter remains retained after cancellation"
@@ -589,7 +669,8 @@ fn wait_timeout_at_completion_boundary() {
     // Whichever side won, the waiter registry is empty (the timeout path
     // deregisters; the completion path drains). The observation outlives the
     // subject's retirement, so its slot is still reachable here.
-    let waiters = lock(registration.slot.waiters());
+    let registry = lock(registration.slot.waiters());
+    let waiters = &registry.entries;
     assert!(
         waiters.is_empty(),
         "boundary wait left a registration behind"
@@ -645,7 +726,8 @@ fn wait_timeout_zero_times_out_immediately() {
     // The immediate-timeout path deregisters: no waiter remains. The guard
     // must drop before `complete` (its drain takes the same mutex).
     {
-        let waiters = lock(observation.slot.waiters());
+        let registry = lock(observation.slot.waiters());
+        let waiters = &registry.entries;
         assert!(
             waiters.is_empty(),
             "zero-timeout wait left a registration behind"
@@ -739,7 +821,7 @@ fn check_clone_when_completion_races_registration(
     let outcome = waiter.join().expect("the waiter completed");
     assert_eq!(outcome.value, 9);
     assert!(lock(&sibling).is_none());
-    assert!(lock(slot.waiters()).is_empty());
+    assert!(lock(slot.waiters()).entries.is_empty());
 }
 
 #[test]

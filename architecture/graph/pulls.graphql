@@ -1,0 +1,12 @@
+query($owner: String!, $repo: String!, $size: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: MERGED, orderBy: {field: CREATED_AT, direction: DESC}, first: $size, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title mergedAt headRefName
+        mergeCommit { oid }
+        files(first: 100) { nodes { path additions deletions changeType } }
+      }
+    }
+  }
+}

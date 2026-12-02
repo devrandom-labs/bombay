@@ -10,6 +10,116 @@ use crate::observe::ObservationSpace;
 use crate::observe::test_support::{CountWake, poll_once};
 
 #[test]
+fn distinct_waker_clone_wakes_the_same_task() {
+    let (waker, probe) = CountWake::distinct_clones();
+    let clone = waker.clone();
+    let other = waker.clone();
+    assert!(!waker.will_wake(&clone));
+    assert!(!clone.will_wake(&other));
+
+    waker.wake_by_ref();
+    clone.wake();
+    assert_eq!(probe.count(), 2);
+}
+
+#[test]
+fn shared_future_cancels_with_distinct_waker_clones() {
+    let space = ObservationSpace::<u32, u64>::new();
+    let mut subject = space.subject(1).expect("fresh subject");
+    let mut future = space.observe(&1).expect("subject retained").into_future();
+    let (waker, probe) = CountWake::distinct_clones();
+
+    let pending = poll_once(Pin::new(&mut future), &waker);
+    assert!(pending.is_pending());
+    drop(future);
+    subject.complete(9);
+
+    assert_eq!(probe.count(), 0, "cancelled waker fired");
+}
+
+#[test]
+fn shared_future_migrates_with_distinct_waker_clones() {
+    let space = ObservationSpace::<u32, u64>::new();
+    let mut subject = space.subject(1).expect("fresh subject");
+    let mut future = space.observe(&1).expect("subject retained").into_future();
+    let (old_waker, old_probe) = CountWake::distinct_clones();
+    let (current_waker, current_probe) = CountWake::distinct_clones();
+
+    let pending = poll_once(Pin::new(&mut future), &old_waker);
+    assert!(pending.is_pending());
+    let pending = poll_once(Pin::new(&mut future), &current_waker);
+    assert!(pending.is_pending());
+    let pending = poll_once(Pin::new(&mut future), &current_waker);
+    assert!(pending.is_pending());
+    subject.complete(9);
+
+    assert_eq!(old_probe.count(), 0, "migrated-away waker fired");
+    assert_eq!(current_probe.count(), 1, "current waker must fire once");
+    let outcome = poll_once(Pin::new(&mut future), &current_waker);
+    assert_eq!(outcome, Poll::Ready(9));
+}
+
+#[test]
+fn sibling_futures_share_matching_waker_clones() {
+    let space = ObservationSpace::<u32, u64>::new();
+    let mut subject = space.subject(1).expect("fresh subject");
+    let mut first = space.observe(&1).expect("subject retained").into_future();
+    let mut second = space.observe(&1).expect("subject retained").into_future();
+    let (waker, probe) = CountWake::shared_clones();
+    let cloned = waker.clone();
+    let other = waker.clone();
+    assert!(!waker.will_wake(&cloned));
+    assert!(cloned.will_wake(&other));
+
+    let pending = poll_once(Pin::new(&mut first), &waker);
+    assert!(pending.is_pending());
+    let pending = poll_once(Pin::new(&mut second), &waker);
+    assert!(pending.is_pending());
+    subject.complete(9);
+
+    assert_eq!(probe.count(), 1, "siblings must share one wake");
+    let outcome = poll_once(Pin::new(&mut first), &waker);
+    assert_eq!(outcome, Poll::Ready(9));
+    let outcome = poll_once(Pin::new(&mut second), &waker);
+    assert_eq!(outcome, Poll::Ready(9));
+}
+
+#[test]
+fn direct_registration_survives_future_migration_and_cancellation() {
+    let space = ObservationSpace::<u32, u64>::new();
+    let mut subject = space.subject(1).expect("fresh subject");
+    let observation = space.observe(&1).expect("subject retained");
+    let mut migrating = observation.clone().into_future();
+    let mut sibling = observation.clone().into_future();
+    let (original_waker, original_probe) = CountWake::waker();
+    let (current_waker, current_probe) = CountWake::waker();
+
+    let pending = poll_once(Pin::new(&mut migrating), &original_waker);
+    assert!(pending.is_pending());
+    let pending = poll_once(Pin::new(&mut sibling), &original_waker);
+    assert!(pending.is_pending());
+    let direct = observation.register_waker(&original_waker);
+    assert_eq!(direct, Poll::Pending);
+    let pending = poll_once(Pin::new(&mut migrating), &current_waker);
+    assert!(pending.is_pending());
+    drop(sibling);
+    subject.complete(9);
+
+    assert_eq!(
+        original_probe.count(),
+        1,
+        "direct registration must fire once"
+    );
+    assert_eq!(
+        current_probe.count(),
+        1,
+        "migrated registration must fire once"
+    );
+    let outcome = poll_once(Pin::new(&mut migrating), &current_waker);
+    assert_eq!(outcome, Poll::Ready(9));
+}
+
+#[test]
 fn pending_shared_observation_future_can_move_between_polls() {
     let space = ObservationSpace::<u32, u64>::new();
     let mut subject = space.subject(5).expect("first registration succeeds");

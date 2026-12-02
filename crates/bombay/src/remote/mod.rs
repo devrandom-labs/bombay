@@ -22,8 +22,8 @@ pub(crate) use export::Exports;
 pub use export::{
     Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportProtocol, ExportRefusals,
     ExportRequest as Request, IdentityExport, IdentityExportConfig, IdentityExportInputs,
-    OperationDeclaration, ProducerPanics, ReceivedPair, RefusalRetention, Reply, RequestKey,
-    RequestParts, Stop, Submission, reply, stop, submission,
+    OperationDeclaration, ReceivedPair, RefusalRetention, Reply, RequestKey, RequestParts, Stop,
+    Submission, reply, stop, submission,
 };
 
 /// Select Send or Administer for a Submission declaration.
@@ -34,7 +34,7 @@ pub use ingress::{IngressError, try_retain};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 pub(crate) use session::TransportSession;
 pub use startup::{NodeCloseError, NodeStartupRefusal};
-pub use verification::verify;
+pub use verification::{ProducerPanics, verify};
 
 #[cfg(not(bombay_layer_check))]
 pub use crate::application::node::{IdentityNodeOpenError, Node, NodeExecutionRefusal};

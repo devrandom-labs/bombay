@@ -619,7 +619,7 @@ mod atomic_interpretation_contract {
     use crate::interface::ActorInterface;
     use crate::local::endpoint::ActorRef;
     use crate::local::endpoint::ExtractLocalEndpoint;
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::ActivationTasks;
     use crate::local::ingress::{Admission, AdmissionClosure, StandardIngress};
     use crate::local::observation::TerminationObservations;
@@ -2743,14 +2743,18 @@ mod atomic_interpretation_contract {
                 received_source: retirement_received_source,
                 source_index: retirement_source_index,
                 acquired_ingress: retirement_acquired_ingress,
-                terminal_report: retirement_terminal_report,
-                retirement_failures: retirement_native_failures,
                 settlements,
-                ingress,
-                activation_tasks,
-                descendants,
-                capability_failures,
-                unread_owner_cancellation,
+                resources:
+                    RetirementResources {
+                        terminal_report: retirement_terminal_report,
+                        retirement_failures: retirement_native_failures,
+                        ingress,
+                        activation_tasks,
+                        descendants,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        ..
+                    },
                 ..
             } = residual
             else {
@@ -3074,14 +3078,18 @@ mod atomic_interpretation_contract {
                 received_source: retirement_received_source,
                 source_index: retirement_source_index,
                 acquired_ingress: retirement_acquired_ingress,
-                terminal_report: retirement_terminal_report,
-                retirement_failures: retirement_native_failures,
                 settlements,
-                ingress,
-                activation_tasks,
-                descendants,
-                capability_failures,
-                unread_owner_cancellation,
+                resources:
+                    RetirementResources {
+                        terminal_report: retirement_terminal_report,
+                        retirement_failures: retirement_native_failures,
+                        ingress,
+                        activation_tasks,
+                        descendants,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        ..
+                    },
                 ..
             } = residual
             else {
@@ -3170,7 +3178,7 @@ mod live_capability_retirement {
     use crate::interface::ActorInterface;
     use crate::local::endpoint::ActorSpace;
     use crate::local::endpoint::ExtractLocalEndpoint;
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::LocalRetirementRequest;
     use crate::local::ingress::StandardIngress;
     use crate::local::reports::LocalTerminalReports;
@@ -3318,14 +3326,18 @@ mod live_capability_retirement {
             received_source: retirement_received_source,
             source_index: retirement_source_index,
             acquired_ingress: retirement_acquired_ingress,
-            terminal_report: retirement_terminal_report,
-            retirement_failures: retirement_native_failures,
             settlements,
-            ingress,
-            activation_tasks,
-            descendants,
-            capability_failures,
-            unread_owner_cancellation,
+            resources:
+                RetirementResources {
+                    terminal_report: retirement_terminal_report,
+                    retirement_failures: retirement_native_failures,
+                    ingress,
+                    activation_tasks,
+                    descendants,
+                    capability_failures,
+                    unread_owner_cancellation,
+                    ..
+                },
             ..
         } = residual
         else {

@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
 
+#[path = "application_services/background.rs"]
+mod background;
 #[path = "application_services/requests.rs"]
 mod requests;
 

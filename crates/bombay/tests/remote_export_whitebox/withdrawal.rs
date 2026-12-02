@@ -514,7 +514,7 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                     let controls = export.preflight(&application, &target, &mut Vec::new(), &mut IdentityPreflight::new(None)).unwrap();
                     <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::declare(&mut export, session)
                         .await.expect("the production declaration opens");
-                    let allocation = export.active.as_ref().unwrap().1.clone();
+                    let allocation = export.active.as_ref().unwrap().issuer.clone();
                     let declared_owners = allocation.strong_count();
                     let querier = session.declare_querier("bombay/withdrawal/allocation")
                         .allowed_destination(Locality::SessionLocal).await.unwrap();

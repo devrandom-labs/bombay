@@ -379,3 +379,482 @@ rule:
             kind: ERROR
             regex: '^->'
             has: {matches: turbofish}
+---
+# A field marks its whole struct or enum, so any edit of that type must name the
+# tuple. An unnamed field reports its struct or variant. () parses as unit_type;
+# a tuple in a fn(..) or Fn(..) argument list sits in parameters.
+id: tuple-struct-field
+language: Rust
+severity: hint
+message: Group cohesive values in a named struct instead of a positional tuple field.
+utils:
+  phantom-data:
+    kind: generic_type
+    has:
+      field: type
+      any:
+        - {kind: type_identifier, regex: '^(r#)?PhantomData$'}
+        - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?PhantomData$'}}
+  tuple:
+    kind: tuple_type
+    has:
+      nthChild:
+        position: 2
+        ofRule: {not: {kind: 'line_comment, block_comment'}}
+    not:
+      any:
+        - inside:
+            kind: parameters
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside:
+            kind: array_type
+            field: length
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside:
+            kind: block
+            stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}
+        - inside: {matches: phantom-data, stopBy: {kind: 'field_declaration, ordered_field_declaration_list'}}
+  type-boundary:
+    any:
+      - {kind: 'parameters, block, struct_item, enum_item, union_item, function_item, function_signature_item'}
+      - {matches: phantom-data}
+      - {inside: {kind: array_type, field: length}}
+  holds-tuple:
+    any:
+      - {matches: tuple}
+      - {has: {matches: tuple, stopBy: {matches: type-boundary}}}
+rule:
+  all:
+    - any:
+        - kind: field_declaration
+          all:
+            - has: {field: name, pattern: $NAME}
+            - has: {field: type, matches: holds-tuple}
+        - kind: 'tuple_type, generic_type, reference_type, pointer_type, array_type, abstract_type, dynamic_type, bounded_type, function_type, scoped_type_identifier'
+          matches: holds-tuple
+          inside:
+            kind: ordered_field_declaration_list
+            inside: {kind: 'struct_item, enum_variant', field: body, has: {field: name, pattern: $NAME}}
+    - inside: {kind: 'struct_item, enum_item, union_item', stopBy: end, pattern: $ITEM}
+---
+# The whole attribute counts, so an edit of a cfg_attr predicate touches it. An
+# outer attribute spans through the item that it decorates. An inner attribute
+# spans the module, function, impl or trait whose body holds it, or its file.
+# Paired-future execute* methods (#519) spelling rooted ::core/::std Result and
+# Future<Output = ...> in standard generic syntax (without ::< turbofish) keep
+# concrete signatures whose depth exceeds Clippy's 250-point type_complexity
+# limit even without hidden DTOs; fitness.sh still counts every suppression.
+id: suppressed-dto-lint
+language: Rust
+severity: hint
+message: Extract a named domain struct or type instead of suppressing clippy::type_complexity or clippy::too_many_arguments.
+utils:
+  non-comment: {not: {kind: 'line_comment, block_comment'}}
+  attribute-prefix: {kind: 'attribute_item, visibility_modifier, line_comment, block_comment'}
+  parentheses:
+    kind: tuple_type
+    not: {has: {regex: '^,$'}}
+  rooted-std:
+    kind: scoped_identifier
+    all:
+      - has: {field: name, regex: &dto-future-root '^(r#)?(core|std)$'}
+      - not: {has: {field: path, regex: '.'}}
+  std-future-module:
+    kind: scoped_identifier
+    all:
+      - has: {field: name, regex: '^(r#)?future$'}
+      - has: {field: path, matches: rooted-std}
+  std-result-module:
+    kind: scoped_identifier
+    all:
+      - has: {field: name, regex: '^(r#)?result$'}
+      - has: {field: path, matches: rooted-std}
+  rust-type:
+    kind: 'unit_type, never_type, primitive_type, type_identifier, scoped_type_identifier, generic_type, reference_type, pointer_type, tuple_type, array_type, function_type, abstract_type, dynamic_type, bounded_type, qualified_type, macro_invocation, higher_ranked_trait_bound'
+    not: {kind: type_identifier, regex: '^_$'}
+  plain-output-binding:
+    kind: type_binding
+    all:
+      - has: {field: name, regex: &dto-output-name '^(r#)?Output$'}
+      - has: {field: type, matches: rust-type}
+      - not: {has: {kind: 'type_arguments, trait_bounds'}}
+  valid-future-arg:
+    any:
+      - {kind: 'line_comment, block_comment'}
+      - {regex: '^(<|>|,)$'}
+      - {matches: plain-output-binding}
+  unit-output-binding:
+    all:
+      - matches: plain-output-binding
+      - has:
+          field: type
+          kind: unit_type
+          not:
+            has:
+              not:
+                any:
+                  - {kind: 'line_comment, block_comment'}
+                  - {regex: '^[()]$'}
+  future-type-path:
+    kind: scoped_type_identifier
+    all:
+      - has: {field: name, regex: '^(r#)?Future$'}
+      - has: {field: path, matches: std-future-module}
+  receiving-future-bound:
+    kind: generic_type
+    all:
+      - has: {field: type, matches: future-type-path}
+      - has:
+          field: type_arguments
+          all:
+            - has: {matches: plain-output-binding}
+            - not:
+                has:
+                  nthChild:
+                    position: 2
+                    ofRule: {kind: type_binding}
+            - not:
+                has:
+                  not: {matches: valid-future-arg}
+  unit-future-bound:
+    kind: generic_type
+    all:
+      - has: {field: type, matches: future-type-path}
+      - has:
+          field: type_arguments
+          all:
+            - has: {matches: unit-output-binding}
+            - not:
+                has:
+                  nthChild:
+                    position: 2
+                    ofRule: {kind: type_binding}
+            - not:
+                has:
+                  not: {matches: valid-future-arg}
+  opaque-receiving-future:
+    all:
+      - any:
+          - kind: abstract_type
+          - kind: bounded_type
+            has:
+              kind: abstract_type
+              stopBy: {not: {kind: bounded_type}}
+      - has:
+          matches: receiving-future-bound
+          stopBy:
+            not:
+              any:
+                - {kind: 'abstract_type, bounded_type, trait_bounds'}
+                - {matches: parentheses}
+  opaque-unit-future:
+    all:
+      - any:
+          - kind: abstract_type
+          - kind: bounded_type
+            has:
+              kind: abstract_type
+              stopBy: {not: {kind: bounded_type}}
+      - has:
+          matches: unit-future-bound
+          stopBy:
+            not:
+              any:
+                - {kind: 'abstract_type, bounded_type, trait_bounds'}
+                - {matches: parentheses}
+  unit-future-slot:
+    any:
+      - matches: opaque-unit-future
+      - matches: parentheses
+        has:
+          matches: opaque-unit-future
+          stopBy: {not: {matches: parentheses}}
+  receiving-future-slot:
+    any:
+      - matches: opaque-receiving-future
+      - matches: parentheses
+        has:
+          matches: opaque-receiving-future
+          stopBy: {not: {matches: parentheses}}
+  receiving-pair:
+    kind: tuple_type
+    all:
+      - has:
+          nthChild:
+            position: 1
+            ofRule: {matches: non-comment}
+          matches: receiving-future-slot
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {matches: non-comment}
+          matches: receiving-future-slot
+      - not:
+          has:
+            nthChild:
+              position: 3
+              ofRule: {matches: non-comment}
+  paired-execution-tuple:
+    kind: tuple_type
+    all:
+      - has:
+          nthChild:
+            position: 1
+            ofRule: {matches: non-comment}
+          matches: unit-future-slot
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {matches: non-comment}
+          matches: receiving-future-slot
+      - not:
+          has:
+            nthChild:
+              position: 3
+              ofRule: {matches: non-comment}
+  entity-invocation-tuple:
+    kind: tuple_type
+    all:
+      - has:
+          nthChild:
+            position: 1
+            ofRule: {matches: non-comment}
+          matches: unit-future-slot
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {matches: non-comment}
+          any:
+            - matches: receiving-pair
+            - matches: parentheses
+              has:
+                matches: receiving-pair
+                stopBy: {not: {matches: parentheses}}
+      - not:
+          has:
+            nthChild:
+              position: 3
+              ofRule: {matches: non-comment}
+  result-name:
+    kind: scoped_type_identifier
+    all:
+      - has: {field: name, regex: '^(r#)?Result$'}
+      - has: {field: path, matches: std-result-module}
+  paired-result-arguments:
+    kind: type_arguments
+    all:
+      - has:
+          nthChild:
+            position: 1
+            ofRule: {matches: non-comment}
+          any:
+            - matches: paired-execution-tuple
+            - matches: parentheses
+              has:
+                matches: paired-execution-tuple
+                stopBy: {not: {matches: parentheses}}
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {matches: non-comment}
+          matches: rust-type
+      - not:
+          has:
+            nthChild:
+              position: 3
+              ofRule: {matches: non-comment}
+  entity-result-arguments:
+    kind: type_arguments
+    all:
+      - has:
+          nthChild:
+            position: 1
+            ofRule: {matches: non-comment}
+          any:
+            - matches: entity-invocation-tuple
+            - matches: parentheses
+              has:
+                matches: entity-invocation-tuple
+                stopBy: {not: {matches: parentheses}}
+      - has:
+          nthChild:
+            position: 2
+            ofRule: {matches: non-comment}
+          matches: rust-type
+      - not:
+          has:
+            nthChild:
+              position: 3
+              ofRule: {matches: non-comment}
+  paired-execution-result:
+    kind: generic_type
+    all:
+      - has: {field: type, matches: result-name}
+      - has: {field: type_arguments, matches: paired-result-arguments}
+  entity-invocation-result:
+    kind: generic_type
+    all:
+      - has: {field: type, matches: result-name}
+      - has: {field: type_arguments, matches: entity-result-arguments}
+  missing-syntax:
+    regex: '^$'
+    not: {kind: 'source_file, string_content'}
+  non-macro-error:
+    kind: ERROR
+    not:
+      inside:
+        kind: token_tree
+        stopBy: {kind: 'function_item, impl_item'}
+  turbofish-syntax:
+    any:
+      - {kind: 'generic_type_with_turbofish, generic_function'}
+      - {matches: non-macro-error}
+      - {matches: missing-syntax}
+      - kind: type_arguments
+        follows: {regex: '^::$', stopBy: {matches: non-comment}}
+      - regex: '^<<?$'
+        follows: {regex: '^::$', stopBy: {matches: non-comment}}
+  no-turbofish-return:
+    has:
+      field: return_type
+      all:
+        - not: {matches: turbofish-syntax}
+        - not: {has: {matches: turbofish-syntax, stopBy: end}}
+  inherent-impl:
+    kind: impl_item
+    all:
+      - not: {has: {field: trait, regex: '.'}}
+      - not:
+          has:
+            any:
+              - {matches: non-macro-error}
+              - {matches: missing-syntax}
+            stopBy: {kind: declaration_list}
+  paired-execution-method:
+    kind: function_item
+    all:
+      - has: {field: parameters, has: {kind: self_parameter}}
+      - not: {has: {kind: function_modifiers, has: {regex: '^async$'}}}
+      - matches: no-turbofish-return
+      - any:
+          - all:
+              - has: {field: name, regex: '^execute(_with|_axum)?$'}
+              - inside: {kind: declaration_list, inside: {kind: impl_item}}
+              - has:
+                  field: return_type
+                  any:
+                    - matches: paired-execution-result
+                    - matches: parentheses
+                      has:
+                        matches: paired-execution-result
+                        stopBy: {not: {matches: parentheses}}
+          - all:
+              - has: {field: name, regex: '^execute_with_entities_invocation$'}
+              - inside: {kind: declaration_list, inside: {matches: inherent-impl}}
+              - not: {has: {kind: visibility_modifier, regex: '^pub$'}}
+              - has:
+                  field: return_type
+                  any:
+                    - matches: paired-execution-result
+                    - matches: entity-invocation-result
+                    - matches: parentheses
+                      has:
+                        any:
+                          - matches: paired-execution-result
+                          - matches: entity-invocation-result
+                        stopBy: {not: {matches: parentheses}}
+  cfg-attr-tree:
+    kind: token_tree
+    any:
+      - inside: {kind: attribute, field: arguments}
+      - follows:
+          kind: identifier
+          regex: '^(r#)?cfg_attr$'
+          stopBy: {matches: non-comment}
+          follows: {regex: '^,$', stopBy: {matches: non-comment}}
+  allow-tree:
+    kind: token_tree
+    follows:
+      kind: identifier
+      regex: '^(r#)?(allow|expect)$'
+      stopBy: {matches: non-comment}
+      follows: {regex: '^,$', stopBy: {matches: non-comment}}
+  lint:
+    kind: identifier
+    regex: '^(r#)?(type_complexity|too_many_arguments)$'
+    pattern: $NAME
+    all:
+      - not:
+          all:
+            - regex: '^(r#)?type_complexity$'
+            - inside:
+                kind: attribute_item
+                stopBy: end
+                precedes:
+                  matches: paired-execution-method
+                  not: {matches: attribute-prefix}
+                  stopBy: {not: {matches: attribute-prefix}}
+      - follows:
+          regex: '^::$'
+          stopBy: {matches: non-comment}
+          follows:
+            kind: identifier
+            regex: '^(r#)?clippy$'
+            stopBy: {matches: non-comment}
+            follows: {regex: '^(\(|,)$', stopBy: {matches: non-comment}}
+      - any:
+          - inside:
+              kind: token_tree
+              inside:
+                kind: attribute
+                field: arguments
+                all:
+                  - has: {kind: identifier, regex: '^(r#)?(allow|expect)$'}
+                  - not: {has: {kind: scoped_identifier}}
+          - all:
+              - inside:
+                  matches: allow-tree
+                  inside: {matches: cfg-attr-tree}
+              - inside:
+                  kind: attribute
+                  stopBy: end
+                  all:
+                    - has: {kind: identifier, regex: '^(r#)?cfg_attr$'}
+                    - not: {has: {kind: scoped_identifier}}
+              - not:
+                  inside:
+                    kind: token_tree
+                    stopBy: {kind: attribute}
+                    not: {any: [{matches: cfg-attr-tree}, {matches: allow-tree}]}
+rule:
+  matches: lint
+  any:
+    - inside:
+        kind: attribute_item
+        pattern: $ATTR
+        stopBy: end
+        precedes:
+          pattern: $ITEM
+          not: {matches: attribute-prefix}
+          stopBy: {not: {matches: attribute-prefix}}
+    - inside:
+        kind: inner_attribute_item
+        pattern: $ATTR
+        stopBy: end
+        inside:
+          kind: 'declaration_list, block'
+          inside: {kind: 'mod_item, function_item, impl_item, trait_item', field: body, pattern: $ITEM}
+    - inside:
+        kind: inner_attribute_item
+        pattern: $ATTR
+        stopBy: end
+        inside: {kind: source_file, pattern: $FILE}
+    - inside:
+        kind: inner_attribute_item
+        pattern: $ATTR
+        stopBy: end
+        inside: {kind: 'declaration_list, block', pattern: $ITEM}
+    - inside:
+        kind: attribute_item
+        pattern: $ATTR
+        stopBy: end

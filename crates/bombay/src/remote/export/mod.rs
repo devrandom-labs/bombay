@@ -9,6 +9,7 @@ mod request;
 use crate::address::MailAddr;
 use crate::interface::{ApplicationClient, ApplicationHandle, ExternalActorError};
 use crate::observe::{self, Observation, Publisher};
+use crate::remote::ingress::Charged;
 use crate::remote::json;
 use behavior::{EstablishedRecipient, Protocol};
 use core::fmt;
@@ -17,15 +18,13 @@ pub use declaration::{
     OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
 };
 pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
-pub use request::{
-    ExportPanics, ExportRefusals, ExportRequest, ProducerPanics, ReceivedPair, RequestParts,
-};
+pub use request::{ExportPanics, ExportRefusals, ExportRequest, ReceivedPair, RequestParts};
 use std::cell::{Cell, RefCell};
 use std::collections::TryReserveError;
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc};
 use zenoh::query::{Query, Queryable};
 
 /// An export operation was refused without reconstructing its owned inputs.
@@ -296,6 +295,11 @@ impl<Outcome> fmt::Debug for Attempt<Outcome> {
 
 type Withdrawal = Result<(), Arc<ExportError>>;
 
+struct QueryIngress {
+    incoming: mpsc::Receiver<Charged<Query>>,
+    issuer: Weak<Semaphore>,
+}
+
 /// Cold configuration, pure operation declarations and retained request facts.
 /// Native transport ownership stays private. Consuming extraction surrenders any
 /// unfinished declaration; only Node's joined result establishes cleanup.
@@ -311,14 +315,7 @@ pub struct Export<Inputs, Declarations, Entry> {
     ingress: Arc<Mutex<Vec<ExportError>>>,
     entries: RefCell<Vec<Option<Entry>>>,
     declaration: Cell<Option<Queryable<()>>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "active query ingress owns the actual counted query receiver and its issuing namespace"
-    )]
-    active: Option<(
-        mpsc::Receiver<(Query, OwnedSemaphorePermit)>,
-        Weak<Semaphore>,
-    )>,
+    active: Option<QueryIngress>,
 }
 impl<Inputs, Declarations, Entry> Export<Inputs, Declarations, Entry> {
     fn cold(inputs: Inputs, declarations: Declarations) -> Self {

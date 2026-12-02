@@ -5,6 +5,7 @@
 set -euo pipefail
 export LC_ALL=C CDPATH=
 
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 rev=${1:?usage: fitness.sh <rev> [scope...]}
 shift
 scopes=("$@")
@@ -29,38 +30,63 @@ git --literal-pathspecs ls-files --stage -z -- "${scopes[@]}" |
 if [ ! -s "$work/files" ]; then exit 0; fi
 git -c core.autocrlf=false checkout-index --prefix="$work/tree/" --stdin -z < "$work/files"
 
-# Strip #[cfg(test)] mod bodies so test-only helpers inside src/ do not skew production counts.
-if command -v ast-grep >/dev/null 2>&1; then
-  cat > "$work/strip.yml" <<'YAML'
-id: test-module
-language: Rust
-rule:
-  kind: declaration_list
-  pattern: $BODY
-  inside:
-    kind: mod_item
-    field: body
-    follows:
-      kind: attribute_item
-      pattern: {context: '#[cfg(test)] mod m {}', selector: attribute_item}
-      stopBy:
-        not: {any: [{kind: attribute_item}, {kind: line_comment}, {kind: block_comment}]}
-fix: '{}'
-YAML
-  ast-grep scan --rule "$work/strip.yml" --update-all "$work/tree" >/dev/null 2>&1 || true
-fi
-
 files=()
 while IFS= read -r -d '' f; do files+=("$work/tree/$f"); done < "$work/files"
 
+# Inline ast-grep suppressions and comment NULs must not hide fitness counts.
+status=0
+(
+  cd "$work/tree"
+  {
+    git --literal-pathspecs grep --no-index --no-color -alzF \
+      -e ast-grep-ignore -- . || {
+      s=$?
+      if (( s > 1 )); then exit "$s"; fi
+    }
+    while IFS= read -r -d '' f; do
+      if awk 'BEGIN { RS = "\0"; found = 0 } RT != "" { found = 1; exit } END { exit !found }' "$f"; then
+        printf '%s\0' "$f"
+      fi
+    done < "$work/files"
+  } | sed -z 's#^[.]/##' | sort -zu
+) > "$work/ignored" || status=$?
+if (( status != 0 )); then exit "$status"; fi
+while IFS= read -r -d '' f; do
+  bash "$here/deignore.sh" --normalize-comment-nul "$work/tree/$f" > "$work/clean"
+  mv "$work/clean" "$work/tree/$f"
+done < "$work/ignored"
+
+# Blank #[cfg(test)] mod bodies with the test-module rule that facts.sh uses, so
+# test-only helpers inside src/ do not skew production counts.
+jq -n --arg dir "$here" '{ruleDirs: [$dir]}' > "$work/sgconfig.yml"
+if ! ast-grep scan --config "$work/sgconfig.yml" --filter '^test-module$' --update-all -- \
+  "${files[@]}" > /dev/null 2>"$work/mask.log"; then
+  cat "$work/mask.log" >&2
+  exit 1
+fi
+
+# Count matching lines per file, so a file without a final newline cannot join
+# its last line to the next file. grep exits 1 when nothing matches.
 count_re() {
-  local pat=$1 n=0
-  n=$(grep -Eh -- "$pat" "${files[@]}" 2>/dev/null | wc -l | tr -d ' ') || true
-  printf '%s\n' "${n:-0}"
+  { grep -aEh -- "$1" "${files[@]}" || (( $? == 1 )); } | awk 'END { print NR + 0 }'
 }
 
-printf 'seqcst-ordering\t%s\n' "$(count_re 'Ordering::SeqCst')"
-printf 'deref-polymorphism\t%s\n' "$(count_re 'impl(<[^>]*>)?[[:space:]]+(std::ops::|core::ops::)?Deref[[:space:]]+for\b')"
+# Hidden DTOs, counted with the design-review rules in rust.yml so that the
+# discovery facts and this ratchet read the same syntax.
+hidden_dto() {
+  ast-grep scan --config "$work/sgconfig.yml" --filter '^dto-(tuple-field|tuple-index|suppressed-lint)$' \
+    --json=stream -- "${files[@]}" |
+    jq -rs '
+      def rule($id): map(select(.ruleId == $id));
+      def lint($name): rule("dto-suppressed-lint") | map(select((.metaVariables.single.LINT.text | ltrimstr("r#")) == $name));
+      "deep-tuple-index\t\(rule("dto-tuple-index") | length)",
+      "too-many-arguments-suppression\t\(lint("too_many_arguments") | length)",
+      "tuple-struct-field\t\(rule("dto-tuple-field") | length)",
+      "type-complexity-suppression\t\(lint("type_complexity") | length)"'
+}
+
+seqcst=$(count_re 'Ordering::SeqCst')
+deref=$(count_re 'impl(<[^>]*>)?[[:space:]]+(std::ops::|core::ops::)?Deref[[:space:]]+for\b')
 
 # Ball-of-mud error enums (>= 6 #[from] attributes inside a single file).
 bom=$(awk '
@@ -68,4 +94,11 @@ bom=$(awk '
   /#\[from\]/ { c++ }
   END { if (c >= 6) total++; print total + 0 }
 ' "${files[@]}")
+dto=$(hidden_dto)
+
+{
+printf 'seqcst-ordering\t%s\n' "$seqcst"
+printf 'deref-polymorphism\t%s\n' "$deref"
 printf 'ball-of-mud-error\t%s\n' "$bom"
+printf '%s\n' "$dto"
+} | sort

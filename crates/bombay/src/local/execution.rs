@@ -13,7 +13,25 @@ impl<E> ActivationTasks<E> {
     where
         E: Send + 'static,
     {
-        self.tasks.spawn(task);
+        self.tasks.spawn(async move {
+            match task.await {
+                Ok(()) => TaskCompletion::Settled,
+                Err(event) => TaskCompletion::Control(event),
+            }
+        });
+    }
+
+    pub(crate) fn spawn_event(&mut self, task: impl Future<Output = E> + Send + 'static)
+    where
+        E: Send + 'static,
+    {
+        // Keep the event here until the original actor or its retirement joins it.
+        self.tasks
+            .spawn(async move { TaskCompletion::Control(task.await) });
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.tasks.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -26,8 +44,8 @@ impl<E> ActivationTasks<E> {
     {
         loop {
             match self.tasks.join_next().await {
-                Some(Ok(Ok(()))) => {}
-                Some(Ok(Err(event))) => return Ok(event),
+                Some(Ok(TaskCompletion::Settled)) => {}
+                Some(Ok(TaskCompletion::Control(event))) => return Ok(event),
                 Some(Err(failure)) => return Err(failure),
                 None => pending().await,
             }
@@ -46,8 +64,8 @@ impl<E> ActivationTasks<E> {
     {
         while let Some(completed) = self.tasks.join_next().await {
             match completed {
-                Ok(Ok(())) => {}
-                Ok(Err(event)) => control.push(event),
+                Ok(TaskCompletion::Settled) => {}
+                Ok(TaskCompletion::Control(event)) => control.push(event),
                 Err(failure) => failures.push(failure),
             }
         }
@@ -65,9 +83,14 @@ impl<E> ActivationTasks<E> {
     }
 }
 
-/// Actor-owned external activation work with exact closed-lane recovery.
+enum TaskCompletion<Event> {
+    Settled,
+    Control(Event),
+}
+
+/// Actor-owned startup and external work with exact control-event custody.
 pub(crate) struct ActivationTasks<E> {
-    tasks: JoinSet<Result<(), E>>,
+    tasks: JoinSet<TaskCompletion<E>>,
 }
 
 /// Affine fact that the actor's task owner requested forced retirement.

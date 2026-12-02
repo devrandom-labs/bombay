@@ -5,6 +5,8 @@
 set -euo pipefail
 # shellcheck source=architecture/cards/common.sh
 . "$(dirname -- "$0")/common.sh"
+# shellcheck source=architecture/read-retry.sh
+. "$architecture/read-retry.sh"
 set -- "${args[@]+"${args[@]}"}"
 
 case "$#:${1:-}" in
@@ -12,9 +14,11 @@ case "$#:${1:-}" in
   *) usage '[close]' ;;
 esac
 
-# Read state with each issue to avoid a capped list of closed issues.
-# shellcheck disable=SC2016 # GraphQL variables are passed with gh flags.
-pages=$(gh api graphql --paginate -f login="$HARNESS_PROJECT_OWNER" -F number="$HARNESS_PROJECT_NUMBER" -f query='
+read_candidates() {
+  local pages
+  # Read state with each issue to avoid a capped list of closed issues.
+  # shellcheck disable=SC2016 # GraphQL variables are passed with gh flags.
+  pages=$(gh api graphql --paginate -f login="$HARNESS_PROJECT_OWNER" -F number="$HARNESS_PROJECT_NUMBER" -f query='
   query($login: String!, $number: Int!, $endCursor: String) {
     organization(login: $login) {
       projectV2(number: $number) {
@@ -33,7 +37,7 @@ pages=$(gh api graphql --paginate -f login="$HARNESS_PROJECT_OWNER" -F number="$
     }
   }') || refuse 'the board could not be read'
 
-candidates=$(jq -rs --arg repo "$HARNESS_REPO" '
+  jq -rs --arg repo "$HARNESS_REPO" '
   if any(.[]; has("errors")) then error("close-merged: GraphQL errors") else . end
   | map(.data.organization.projectV2.items) as $pages
   | ($pages[0].totalCount // 0) as $total
@@ -47,7 +51,9 @@ candidates=$(jq -rs --arg repo "$HARNESS_REPO" '
   | select(.status.name == "Merged" and .content.state == "OPEN" and .content.repository.nameWithOwner == $repo)
   | ((.content.body // "") | [scan("(?m)^[ \t]*(?:>[ \t]*)*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+\\[[ \t]\\]")] | length) as $open
   | "\(.content.number)\t\($open)\t\(.content.title)"
-' <<< "$pages") || exit 1
+  ' <<< "$pages"
+}
+candidates=$(read_retry read_candidates) || exit 1
 
 while IFS=$'\t' read -r number open title && [ -n "$number" ]; do
   if [ "$open" != 0 ]; then

@@ -15,11 +15,12 @@ use crate::{
 };
 use behavior::{EstablishedRecipient, Never};
 use core::future::{Future, poll_fn};
-use core::pin::pin;
-use core::task::Poll;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
 use futures_util::FutureExt;
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
+use std::panic::resume_unwind;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::unconstrained;
@@ -39,6 +40,44 @@ enum Protection {
     Released,
 }
 
+struct Protector<'scope> {
+    gate: oneshot::Receiver<()>,
+    phase: &'scope Cell<Protection>,
+    proof: Option<Box<[u8]>>,
+    disposal: Option<Box<[u8; 2]>>,
+}
+
+impl Future for Protector<'_> {
+    type Output = Result<Box<[u8]>, Never>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let protector = self.get_mut();
+        let observed = Pin::new(&mut protector.gate).poll(cx);
+        match observed {
+            Poll::Pending => {
+                protector.phase.set(Protection::Pending);
+                Poll::Pending
+            }
+            Poll::Ready(released) => {
+                released.expect("unconditional fixture release");
+                protector.phase.set(Protection::Released);
+                Poll::Ready(Ok(protector
+                    .proof
+                    .take()
+                    .expect("one original ready proof")))
+            }
+        }
+    }
+}
+
+impl Drop for Protector<'_> {
+    fn drop(&mut self) {
+        if let Some(original) = self.disposal.take() {
+            resume_unwind(original);
+        }
+    }
+}
+
 type Comparisons = RefCell<Vec<(u64, u64, Protection)>>;
 type Receipt<'a> = (
     recorded::Receipt<Command>,
@@ -55,7 +94,15 @@ fn same_request(left: &Receipt<'_>, right: &Receipt<'_>) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_protection_keeps_canonical_receipt_readable() {
-    tokio::time::timeout(Duration::from_secs(10), compare())
+    tokio::time::timeout(Duration::from_secs(10), compare(None))
+        .await
+        .expect("setup and real cleanup finish before native query deadlines");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_protection_disposal_keeps_proof_without_publishing_to_either_query() {
+    let disposal = Box::new([59_u8, 61]);
+    tokio::time::timeout(Duration::from_secs(10), compare(Some(disposal)))
         .await
         .expect("setup and real cleanup finish before native query deadlines");
 }
@@ -72,7 +119,7 @@ async fn pending_protection_keeps_canonical_receipt_readable() {
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-async fn compare() {
+async fn compare(disposal: Option<Box<[u8; 2]>>) {
     let address = "tls/localhost:0".to_owned();
     let mut network = configuration(&address, &EndpointRole::Receiver);
     network.max_retained_queries = NonZeroUsize::new(4).unwrap();
@@ -114,6 +161,11 @@ async fn compare() {
     let protected = Cell::new(0);
     let (release, gate) = oneshot::channel();
     let gate = RefCell::new(Some(gate));
+    let proof = Box::<[u8]>::from([47_u8]);
+    let proof_allocation = proof.as_ptr();
+    let disposal_allocation = disposal.as_ref().map(|cause| cause.as_ptr());
+    let proof = RefCell::new(Some(proof));
+    let disposal = RefCell::new(disposal);
     // This fixture input never publishes cancellation or claims Application completion.
     let (cancellation, uncancelled) = oneshot::channel::<()>();
     let uncancelled = uncancelled.shared();
@@ -131,6 +183,8 @@ async fn compare() {
             let encoded = &encoded;
             let protected = &protected;
             let gate = &gate;
+            let proof = &proof;
+            let disposal = &disposal;
             let values = &mut values;
             async move {
                 let maximum = NonZeroUsize::new(4).unwrap();
@@ -177,24 +231,14 @@ queued_queries: maximum,
                                     .await
                                     .map(|receipt| (receipt, comparisons, protection))
                             },
-                            async move |_: &[u8], _: &Receipt<'_>| {
+                            move |_: &[u8], _: &Receipt<'_>| {
                                 protected.set(protected.get() + 1);
-                                let original = gate
-                                    .borrow_mut()
-                                    .take()
-                                    .expect("one original protection producer");
-                                let mut original = pin!(original);
-                                poll_fn(|cx| {
-                                    let observed = original.as_mut().poll(cx);
-                                    protection.set(match &observed {
-                                        Poll::Pending => Protection::Pending,
-                                        Poll::Ready(_) => Protection::Released,
-                                    });
-                                    observed
-                                })
-                                .await
-                                .expect("unconditional fixture release");
-                                Ok::<_, Never>(Box::<[u8]>::from([47_u8]))
+                                Protector {
+                                    gate: gate.borrow_mut().take().expect("one original protection producer"),
+                                    phase: protection,
+                                    proof: proof.borrow_mut().take(),
+                                    disposal: disposal.borrow_mut().take(),
+                                }
                             },
                             same_request,
                             |_: &Receipt<'_>, _: &str, _: MailAddr| Ok::<_, Never>(()),
@@ -211,7 +255,7 @@ queued_queries: maximum,
                 .await
                 .expect("actual native declaration");
                 // Observe the original production allocation without retaining a counted owner.
-                let allocation = export.active.as_ref().unwrap().1.clone();
+                let allocation = export.active.as_ref().unwrap().issuer.clone();
                 let declared_owners = allocation.strong_count();
                 let mut replies = Vec::new();
                 for (index, original) in [&records[0], &records[0], &records[1]]
@@ -229,7 +273,7 @@ queued_queries: maximum,
                         .expect("actual native query");
                     replies.push(receiving);
                     // Setup only: leave the exact native Query/permit originals in their queue.
-                    while export.active.as_ref().unwrap().0.len() != index + 1 {
+                    while export.active.as_ref().unwrap().incoming.len() != index + 1 {
                         tokio::task::yield_now().await;
                     }
                 }
@@ -318,12 +362,14 @@ queued_queries: maximum,
     let value = value.expect("independent actual Counter reply");
     assert_eq!(value.message, 1);
     assert_eq!((decoded.get(), encoded.get(), protected.get()), (1, 1, 1));
-    assert_eq!(replies.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 0]);
-    for reply in replies.iter().flatten() {
-        let received = reply.result();
-        let original = received.as_ref().expect("actual successful native reply");
-        assert_eq!(original.payload().to_bytes().as_ref(), [43]);
-        assert_eq!(original.attachment().unwrap().to_bytes().as_ref(), [47]);
+    if disposal_allocation.is_none() {
+        assert_eq!(replies.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 0]);
+        for reply in replies.iter().flatten() {
+            let received = reply.result();
+            let original = received.as_ref().expect("actual successful native reply");
+            assert_eq!(original.payload().to_bytes().as_ref(), [43]);
+            assert_eq!(original.attachment().unwrap().to_bytes().as_ref(), [47]);
+        }
     }
     assert!(matches!(
         *entries[0].custody.identity.borrow(),
@@ -346,4 +392,34 @@ queued_queries: maximum,
         retained_allocation.is_none(),
         "the original query-count allocation is released"
     );
+    if let Some(allocation) = disposal_allocation {
+        assert_eq!(
+            replies.iter().map(Vec::len).collect::<Vec<_>>(),
+            [0, 0, 0],
+            "a disposal panic prevents publication to the canonical and duplicate queries"
+        );
+        let mut entries = entries.into_iter();
+        let canonical = entries
+            .next()
+            .unwrap()
+            .try_into_parts()
+            .unwrap_or_else(|_| panic!("the canonical query has no surviving producer"));
+        let duplicate = entries
+            .next()
+            .unwrap()
+            .try_into_parts()
+            .unwrap_or_else(|_| panic!("the duplicate query has no surviving producer"));
+        assert!(canonical.publications.is_empty() && duplicate.publications.is_empty());
+        assert!(canonical.key.is_some() && canonical.key == duplicate.key);
+        assert!(duplicate.native.is_none());
+        assert!(duplicate.protection.is_none() && duplicate.panics.protection.disposal.is_none());
+        let proof = canonical.protection.unwrap().unwrap();
+        assert_eq!(proof.as_ptr(), proof_allocation);
+        assert_eq!(proof.as_ref(), [47]);
+        let panics = canonical.panics.protection;
+        assert!(panics.factory.is_none() && panics.poll.is_none());
+        let disposal = panics.disposal.unwrap().downcast::<[u8; 2]>().unwrap();
+        assert_eq!(disposal.as_ptr(), allocation);
+        assert_eq!(*disposal, [59, 61]);
+    }
 }

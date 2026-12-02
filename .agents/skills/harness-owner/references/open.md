@@ -76,8 +76,6 @@ and step, in the OpenTelemetry form.
 - A discovery review of the Studio and contracts code by the procedure of the
   design-review skill. The first review ran before the procedure existed, and
   its findings have no card.
-- The first weekly quality review of merged steps: read its record and put its
-  two numbers into the report.
 - On the first machine of the harness, the folder `.cache/harness` of the main
   checkout still holds the record of the time before this file. Move the
   record to the state folder, then remove that folder.
