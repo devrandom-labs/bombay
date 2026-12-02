@@ -26,6 +26,7 @@ if [ -f "$here/project.env" ]; then . "$here/project.env"; fi
 # shellcheck source=architecture/read-retry.sh
 . "$here/read-retry.sh"
 repo=${HARNESS_REPO:-devrandom-labs/bombay}
+main=${HARNESS_MAIN:-main}
 format_time() { # epoch, format, optional -u
   local epoch=$1 format=$2
   shift 2
@@ -100,15 +101,52 @@ if ! { reviews=$(read_retry read_github_array issue list -R "$repo" --state clos
   echo 'quality reviews: unavailable'
   result=1
 fi
+read_checks() {
+  read_retry read_github_array run list -R "$repo" --workflow checks.yml --branch "$main" \
+    --event "$1" --status completed --limit 100 --json databaseId,event,status,conclusion,createdAt,headSha
+}
+
+# shellcheck disable=SC2329 # Called through read_retry.
+read_commits_since() {
+  gh api "repos/$repo/compare/$1...$main?per_page=1" | jq -er '
+    select(.status == "ahead" or .status == "identical") | .ahead_by | numbers'
+}
+
+report_checks() {
+  local scheduled dispatched latest id event status conclusion time head age ahead
+  # Use the same triggers and conclusions as checks_run in run.sh. Separate queries
+  # keep historical push runs from crowding out the full runs.
+  if ! scheduled=$(read_checks schedule) || ! dispatched=$(read_checks workflow_dispatch) ||
+    ! latest=$(jq -sr --argjson now "$now_epoch" '
+      add | map(select(.conclusion != "cancelled" and .conclusion != "skipped"))
+      | max_by(.createdAt) // empty
+      | [.databaseId, .event, .status, .conclusion, .createdAt, .headSha,
+         ([0, ($now - (.createdAt | fromdateiso8601))] | max)] | @tsv
+    ' <<< "$scheduled"$'\n'"$dispatched"); then
+    echo 'Checks runs: unavailable'
+    return 1
+  fi
+  if [ -z "$latest" ]; then
+    printf '  WARNING: no completed Checks run of %s with a result\n' "$main"
+    return 0
+  fi
+  IFS=$'\t' read -r id event status conclusion time head age <<< "$latest"
+  printf '  %s %s %s %s %s %.8s\n' "$id" "$event" "$status" "$conclusion" "$time" "$head"
+  printf '  age: %dh %dm\n' "$((age / 3600))" "$((age / 60 % 60))"
+  if [ "$age" -gt "$((26 * 3600))" ]; then
+    printf '  WARNING: last completed Checks run of %s is older than 26 hours\n' "$main"
+  fi
+  if ahead=$(read_retry read_commits_since "$head"); then
+    printf '  %s commits since run: %s\n' "$main" "$ahead"
+  else
+    printf '  %s commits since run: unavailable\n' "$main"
+    return 1
+  fi
+}
+
 echo
-echo '== Checks runs of main (latest 3) =='
-if ! { runs=$(read_retry read_github_array run list -R "$repo" --workflow checks.yml --branch main --limit 3 \
-    --json databaseId,event,status,conclusion,createdAt,headSha) &&
-    jq -er 'arrays | if length == 0 then "  none" else
-      .[] | "  \(.databaseId) \(.event) \(.status) \(.conclusion) \(.createdAt) \(.headSha[0:8])" end' <<< "$runs"; }; then
-  echo 'Checks runs: unavailable'
-  result=1
-fi
+printf '== Latest completed Checks run of %s ==\n' "$main"
+report_checks || result=1
 
 history() {
   local lane=$1 cache=$worktrees/$1/.cache summary status
