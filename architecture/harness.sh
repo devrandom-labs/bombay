@@ -109,18 +109,17 @@ doctor() {
   [ "$harness_role" = owner ] || return 0
   for name in git gh jq ast-grep nix just oxigraph codex; do check_tool "$name"; done
   case "$HARNESS_OWNER_CLI" in
-    agy) check_tool agy ;;
-    claude) check_tool claude ;;
-    *) missing_part owner "HARNESS_OWNER_CLI must be agy or claude (got $HARNESS_OWNER_CLI)" \
-         'export HARNESS_OWNER_CLI=agy' ;;
+    agy) check_tool claude; check_tool agy ;;
+    auto|claude) check_tool claude ;;
+    *) missing_part owner "HARNESS_OWNER_CLI must be auto, agy or claude (got $HARNESS_OWNER_CLI)" \
+         'export HARNESS_OWNER_CLI=auto' ;;
   esac
   check_github
   check_lead
   if [ "$HARNESS_OWNER_CLI" = agy ]; then
     check_owner_files .agents/agents/harness-owner.md .agents/hooks.json architecture/owner/agy-settings.json
-  else
-    check_owner_files .claude/agents/harness-owner.md architecture/owner/settings.json
   fi
+  check_owner_files .claude/agents/harness-owner.md architecture/owner/settings.json
   IFS=' ' read -r -a lanes <<< "$HARNESS_LANES"
   for name in "${lanes[@]}"; do
     if stopped=$(stopped_on "$name"); then

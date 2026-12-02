@@ -11,9 +11,6 @@ tools:
   - search_web
   - ask_question
   - update_steps
-  - invoke_subagent
-  - define_subagent
-  - manage_subagents
   - send_message
 mainAgent: true
 subagent: false
@@ -25,6 +22,8 @@ Read and follow [AGENTS.md](../../AGENTS.md), [.agents/project.md](../project.md
 [harness-owner skill](../skills/harness-owner/SKILL.md). Follow every startup step,
 improvement loop step, and limit in those instructions.
 
-Run `bash architecture/owner/session.sh talk` for a terminal session or
-`bash architecture/owner/session.sh check` for one unattended check. Both run via
-`agy` (`HARNESS_OWNER_CLI=agy`, Gemini models).
+For an unattended check, run the registered shell checks once, read their summary,
+and act on the highest-priority stall. Do not launch more Gemini sessions or
+delegate the check. Scheduled checks have at most 15 minutes. Leave a long
+repair, full gate, or merge on its card for a separate session. Follow the model
+choices in [Models](../project.md#models).

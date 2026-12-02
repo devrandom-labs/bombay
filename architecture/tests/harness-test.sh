@@ -120,7 +120,7 @@ fixture_stub df <<'STUB'
 [ "${DF_UNAVAILABLE:-0}" = 0 ] || exit 98
 printf 'Filesystem 1024-blocks Used Available\nfixture 99999999 100 %s\n' "$((${DF_GIB:-15} * 1048576))"
 STUB
-for name in gh jq ast-grep nix just oxigraph codex agy df ps; do
+for name in gh jq ast-grep nix just oxigraph codex claude agy df ps; do
   ln -s "$fixture/bin/$name" "$fixture/probe/$name"
 done
 
@@ -155,10 +155,12 @@ ok       tools nix: $fixture/probe/nix
 ok       tools just: $fixture/probe/just
 ok       tools oxigraph: $fixture/probe/oxigraph
 ok       tools codex: $fixture/probe/codex
+ok       tools claude: $fixture/probe/claude
 ok       tools agy: $fixture/probe/agy
 ok       github: example/harness
 ok       board: fixture-org/12 (Fixture Board)
 ok       lead: bash fixture lead (from STEP_LEAD)
+ok       agent: harness-owner and owner settings exist
 ok       agent: harness-owner and owner settings exist
 ok       lane studio: running
 note     lane server: stopped by a person on 2026-11-20 10:00
@@ -241,27 +243,23 @@ for file in .agents/agents/harness-owner.md .agents/hooks.json architecture/owne
   missing 1 "$expected" probe doctor
   mv "$fixture/removed" "$checkout/$file"
 done
-# The default runner agy is ready without claude on PATH and without the
-# Claude owner files.
-[ ! -e "$fixture/probe/claude" ]
-HARNESS_OWNER_CLI='' invoke 0 probe doctor
-expect "$ready" "$actual"
-for file in .claude/agents/harness-owner.md architecture/owner/settings.json; do
-  mv "$checkout/$file" "$fixture/removed"
-  invoke 0 probe doctor
-  expect "$ready" "$actual"
-  mv "$fixture/removed" "$checkout/$file"
-done
+# Loops started with explicit agy still need Claude as their fallback.
+claude_ok="ok       tools claude: $fixture/probe/claude"
+claude_missing='MISSING  tools claude: not on PATH -> install the program and sign in'
+mv "$fixture/probe/claude" "$fixture/removed-claude"
+expected=${ready/$claude_ok/"$claude_missing"}
+HARNESS_OWNER_CLI=agy missing 1 "$expected" probe doctor
 
 # HARNESS_OWNER_CLI=claude needs claude and its own files, and not agy.
-claude_ok="ok       tools claude: $fixture/probe/claude"
-claude_ready=${ready/$agy_ok/"$claude_ok"}
+claude_ready=${ready/"$agy_ok"$'\n'/}
+claude_ready=${claude_ready/"$agent_ok"$'\n'/}
 mv "$fixture/probe/agy" "$fixture/removed-agy"
-claude_missing='MISSING  tools claude: not on PATH -> install the program and sign in'
 expected=${claude_ready/$claude_ok/"$claude_missing"}
 HARNESS_OWNER_CLI=claude missing 1 "$expected" probe doctor
-ln -s "$fixture/bin/claude" "$fixture/probe/claude"
+mv "$fixture/removed-claude" "$fixture/probe/claude"
 HARNESS_OWNER_CLI=claude invoke 0 probe doctor
+expect "$claude_ready" "$actual"
+HARNESS_OWNER_CLI='' invoke 0 probe doctor
 expect "$claude_ready" "$actual"
 claude_agent_missing='MISSING  agent: harness-owner or owner settings missing -> git restore -- .claude/agents/harness-owner.md architecture/owner/settings.json'
 for file in .claude/agents/harness-owner.md architecture/owner/settings.json; do
@@ -276,11 +274,10 @@ for file in .agents/agents/harness-owner.md .agents/hooks.json architecture/owne
   expect "$claude_ready" "$actual"
   mv "$fixture/removed" "$checkout/$file"
 done
-rm "$fixture/probe/claude"
 mv "$fixture/removed-agy" "$fixture/probe/agy"
 
-bad_owner='MISSING  owner: HARNESS_OWNER_CLI must be agy or claude (got unknown) -> export HARNESS_OWNER_CLI=agy'
-expected=${ready/$agy_ok/"$bad_owner"}
+bad_owner='MISSING  owner: HARNESS_OWNER_CLI must be auto, agy or claude (got unknown) -> export HARNESS_OWNER_CLI=auto'
+expected=${claude_ready/$claude_ok/"$bad_owner"}
 HARNESS_OWNER_CLI=unknown missing 1 "$expected" probe doctor
 
 state_ok="ok       state: $HARNESS_STATE (15 GiB free)"

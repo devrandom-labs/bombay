@@ -783,10 +783,13 @@ agy_case 'send_command_input is denied' "$interactive_deny" "$(agy_payload '.' s
 agy_case 'an unknown tool is denied' 'owner guard: unknown Antigravity tool new_tool; add it to guard.sh' \
   "$(agy_payload '.' new_tool)"
 for tool in read_file view_file list_dir find_by_name grep_search search_web read_url_content \
-  schedule ask_question update_steps list_permissions ask_permission invoke_subagent define_subagent \
-  manage_subagents send_message generate_image list_resources read_resource; do
+  schedule ask_question update_steps list_permissions ask_permission send_message generate_image list_resources read_resource; do
   agy_case "$tool passes without fields" '' \
     "$(agy_payload 'del(.cwd, .workspacePaths, .toolCall.args)' "$tool")"
+done
+for tool in invoke_subagent define_subagent manage_subagents; do
+  agy_case "$tool is denied" 'owner guard: run the harness check in one Gemini session' \
+    "$(agy_payload '.' "$tool")"
 done
 invalid=$(agy_unreadable 'invalid JSON or tool input')
 agy_expect 'jq is missing' "$(agy_unreadable 'jq is missing')" "$agy_no_jq"

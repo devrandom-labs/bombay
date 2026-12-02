@@ -107,6 +107,7 @@ case "${CLAUDE_TEST_MODE:-agy}" in
   agy) echo 'Antigravity check output' ;;
   ok) printf 'first output\nlast output\n\n' ;;
   fail) printf 'fixture failure\n' >&2; exit 7 ;;
+  quota) printf 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n' >&2; exit 3 ;;
   code124) echo 'ordinary exit 124'; exit 124 ;;
   expired) echo 'The sign-in window ends soon.' ;;
   signin) echo 'Not logged in. Please run /login.' >&2; exit 1 ;;
@@ -151,12 +152,21 @@ if IFS= read -r value; then input=$value; fi
 } > "$FIXTURE/claude-cli-args"
 printf '%s\n' "${HARNESS_OWNER_SESSION:-unset}" "${CLAUDE_PROJECT_DIR:-unset}" > "$FIXTURE/claude-cli-env"
 cat "$FIXTURE_STATE/owner.lock/kind" >> "$FIXTURE/claude-lock-kinds"
-if [ "${CLAUDE_TEST_MODE:-}" = marked ]; then
-  printf '%s\n' 'owner check starting' 'owner check ok: 8 tools passed' \
-    '`★ Insight ───`' '- Explanation' '`────────────`'
-else
-  echo 'Claude check output'
-fi
+case "${CLAUDE_TEST_MODE:-}" in
+  fail) printf 'fixture failure\n' >&2; exit 7 ;;
+  marked)
+    printf '%s\n' 'owner check starting' 'owner check ok: 8 tools passed' \
+      '`★ Insight ───`' '- Explanation' '`────────────`'
+    ;;
+  hold)
+    echo "$$" > "$FIXTURE/claude-pid"
+    exec 6<> "$FIXTURE/hold"
+    echo 'waiting'
+    echo ready > "$FIXTURE/claude-ready"
+    read -r unused <&6
+    ;;
+  *) echo 'Claude check output' ;;
+esac
 STUB
 fixture_commit
 git -C "$checkout" worktree add -q --detach "$worktrees/another" HEAD
@@ -420,10 +430,10 @@ await history_count "$((start_count + 1))"
 await test ! -e "$state/owner.lock"
 expect_history 'failed 7' 'fixture failure'
 expect 1795168802 "$(cat "$state/owner-loop.next")"
-first_poll() {
-  tail -n "+$((sleep_mark + 1))" "$fixture/sleeps" | grep -Fxq 1
+saw_sleep() {
+  tail -n "+$((sleep_mark + 1))" "$fixture/sleeps" | grep -Fxq "$1"
 }
-await first_poll
+await saw_sleep 1
 echo 1795168811 > "$fixture/clock"
 await history_count "$((start_count + 2))"
 expect 1795168812 "$(cat "$state/owner-loop.next")"
@@ -477,22 +487,23 @@ agy_args() {
 expected_env=$(printf '%s\n' 1 "$checkout")
 default_agy=(--model gemini-4-carbon-high --settings "$agy_settings")
 check_prompt=(-p 'Run one harness check and stop.')
+budget_prompt=(-p 'Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.')
 unset CLAUDE_TEST_MODE HARNESS_OWNER_SESSION CLAUDE_PROJECT_DIR
-# An empty runner falls back to the project default, agy.
+# Automatic mode uses Claude for interactive sessions.
 HARNESS_OWNER_CLI='' invoke 0 "$BASH" "$session" talk <<< 'terminal input'
-expect 'Antigravity check output' "$actual"
-expect "$(agy_args 'terminal input' "${default_agy[@]}" --dangerously-skip-permissions)" "$(cat "$fixture/agy-args")"
-expect "$expected_env" "$(cat "$fixture/agy-env")"
-[ ! -e "$fixture/claude-cli-args" ]
+expect 'Claude check output' "$actual"
+expect "$expected_env" "$(cat "$fixture/claude-cli-env")"
+expect 'arg=<--agent>' "$(sed -n '2p' "$fixture/claude-cli-args")"
+expect 'cwd=<'"$checkout"'> stdin=<terminal input>' "$(head -n 1 "$fixture/claude-cli-args")"
 
 # Without a project runner, the session supplies the same default.
 sed '/^HARNESS_OWNER_CLI=/d' "$checkout/architecture/project.env" > "$fixture/project.env"
 mv "$fixture/project.env" "$checkout/architecture/project.env"
 rm "$fixture/agy-args"
 (unset HARNESS_OWNER_CLI; invoke 0 "$BASH" "$session" talk </dev/null
- expect 'Antigravity check output' "$actual")
-expect "$(agy_args EOF "${default_agy[@]}" --dangerously-skip-permissions)" "$(cat "$fixture/agy-args")"
-[ ! -e "$fixture/claude-cli-args" ]
+ expect 'Claude check output' "$actual")
+[ ! -e "$fixture/agy-args" ]
+expect 'cwd=<'"$checkout"'> stdin=<EOF>' "$(head -n 1 "$fixture/claude-cli-args")"
 fixture_copy architecture/project.env
 
 # Without a project model, the session supplies the same default.
@@ -562,7 +573,7 @@ claude_talk_args() {
 }
 claude_check_args() {
   printf 'cwd=<%s> stdin=<EOF>\n' "$checkout"
-  printf 'arg=<%s>\n' -p --agent harness-owner --settings "$settings" \
+  printf 'arg=<%s>\n' -p --model sonnet --agent harness-owner --settings "$settings" \
     --permission-mode "$1" 'Run one harness check and stop.'
 }
 saved_agy=$(cat "$fixture/agy-args")
@@ -586,9 +597,68 @@ expect "$saved_agy" "$(cat "$fixture/agy-args")"
 HARNESS_OWNER_CLI=claude CLAUDE_TEST_MODE=marked invoke 0 "$BASH" "$session" check
 expect_history ok 'owner check ok: 8 tools passed'
 
+cutover=1796515200 # 2026-12-06 00:00 UTC
+printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
+HARNESS_OWNER_CLI=auto invoke 0 "$BASH" "$session" check
+expect_history ok 'Claude check output'
+expect "$saved_agy" "$(cat "$fixture/agy-args")"
+[ ! -e "$state/owner-agy.last" ]
+
+printf '%s\n' "$cutover" > "$fixture/clock"
+HARNESS_OWNER_CLI=auto FIXTURE_NO_AGY=1 invoke 0 "$BASH" "$session" check
+expect 'owner: agy is not on PATH; using Claude' "$actual"
+expect_history ok 'Claude check output'
+[ ! -e "$state/owner-agy.last" ]
+HARNESS_OWNER_CLI=auto OWNER_PERMISSION_MODE=acceptEdits invoke 0 "$BASH" "$session" check
+expect 'owner: using Claude for the configured permission mode' "$actual"
+expect_history ok 'Claude check output'
+[ ! -e "$state/owner-agy.last" ]
+mv "$agy_settings" "$fixture/removed"
+HARNESS_OWNER_CLI=auto invoke 0 "$BASH" "$session" check
+expect 'owner: Gemini settings unavailable; using Claude' "$actual"
+expect_history ok 'Claude check output'
+[ ! -e "$state/owner-agy.last" ]
+mv "$fixture/removed" "$agy_settings"
+
+HARNESS_OWNER_CLI=auto CLAUDE_TEST_MODE=quota invoke 3 "$BASH" "$session" check
+expect_history 'failed 3' 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}'
+expect "$cutover" "$(cat "$state/owner-agy.last")"
+expect "$(agy_args EOF --model gemini-4-carbon-medium --settings "$agy_settings" --dangerously-skip-permissions "${budget_prompt[@]}")" \
+  "$(cat "$fixture/agy-args")"
+grep -Fxq 'owner: runner agy' "$state"/owner-checks/*.log
+
+# A restarted check still spends the same slot, even with a failed attempt on
+# record. Use Claude until the entire rolling interval has elapsed.
+printf '%s\n' "$((cutover + 86399))" > "$fixture/clock"
+HARNESS_OWNER_CLI=auto CLAUDE_TEST_MODE=quota invoke 0 "$BASH" "$other_session" check
+expect_history ok 'Claude check output'
+expect "$cutover" "$(cat "$state/owner-agy.last")"
+printf '%s\n' "$((cutover + 86400))" > "$fixture/clock"
+rm -f "$fixture/claude-ready"
+sleep_mark=$(awk 'END { print NR }' "$fixture/sleeps")
+HARNESS_OWNER_CLI=auto CLAUDE_TEST_MODE=hold OWNER_CHECK_MINUTES=15.01 \
+  "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+checking=$!
+echo "$checking" > "$fixture/check.parent"
+await test -s "$fixture/claude-ready"
+await saw_sleep 900
+expect "$((cutover + 86400))" "$(cat "$state/owner-agy.last")"
+printf 'close\n' > "$fixture/hold"
+wait "$checking"
+expect_history ok waiting
+expect "$((cutover + 86400))" "$(cat "$state/owner-agy.last")"
+rm "$fixture/check.parent" "$fixture/claude-ready"
+
+printf '%s\n' broken > "$state/owner-agy.last"
+HARNESS_OWNER_CLI=auto invoke 0 "$BASH" "$session" check
+expect 'owner: invalid Gemini reservation; using Claude' "$actual"
+expect_history ok 'Claude check output'
+expect "$((cutover + 86400))" "$(cat "$state/owner-agy.last")"
+rm "$fixture/clock" "$state/owner-agy.last"
+
 for action in talk check; do
   HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" "$action" </dev/null
-  expect 'owner: HARNESS_OWNER_CLI must be agy or claude' "$actual"
+  expect 'owner: HARNESS_OWNER_CLI must be auto, agy or claude' "$actual"
   HARNESS_OWNER_CLI=agy FIXTURE_NO_AGY=1 invoke 127 "$BASH" "$session" "$action" </dev/null
   expect 'owner: agy is not on PATH' "$actual"
   [ ! -e "$state/owner.lock" ]
@@ -597,7 +667,7 @@ for action in talk check; do
   [ ! -e "$state/owner.lock" ]
 done
 HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" loop start
-expect 'owner: HARNESS_OWNER_CLI must be agy or claude' "$actual"
+expect 'owner: HARNESS_OWNER_CLI must be auto, agy or claude' "$actual"
 [ ! -e "$state/owner-loop.pid" ]
 HARNESS_OWNER_CLI=agy HARNESS_OWNER_MODEL=$' \t' invoke 2 "$BASH" "$session" check
 expect 'owner: HARNESS_OWNER_MODEL must be non-empty' "$actual"
@@ -700,15 +770,28 @@ for runner in agy claude; do
 done
 
 start_count=$(awk 'END { print NR }' "$state/owner.history")
+printf '%s\n' "$cutover" > "$fixture/clock"
 HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" loop start
 loop=$(cat "$state/owner-loop.pid")
 await history_count "$((start_count + 1))"
 await test ! -e "$state/owner.lock"
 expect_history ok 'Antigravity check output'
-expect "$(agy_args EOF "${default_agy[@]}" --dangerously-skip-permissions "${check_prompt[@]}")" \
+expect "$cutover" "$(cat "$state/owner-agy.last")"
+expect "$(agy_args EOF --model gemini-4-carbon-medium --settings "$agy_settings" --dangerously-skip-permissions "${budget_prompt[@]}")" \
   "$(cat "$fixture/agy-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"
+
+start_count=$(awk 'END { print NR }' "$state/owner.history")
+HARNESS_OWNER_CLI=agy invoke 0 "$BASH" "$session" loop start
+loop=$(cat "$state/owner-loop.pid")
+await history_count "$((start_count + 1))"
+await test ! -e "$state/owner.lock"
+expect_history ok 'Claude check output'
+expect "$cutover" "$(cat "$state/owner-agy.last")"
+expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
+await fixture_dead "$loop"
+rm "$fixture/clock"
 
 start_count=$(awk 'END { print NR }' "$state/owner.history")
 HARNESS_OWNER_CLI=claude invoke 0 "$BASH" "$session" loop start
@@ -719,4 +802,4 @@ expect_history ok 'Claude check output'
 expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"
-echo 'owner-session-test: Antigravity (default) and Claude talk, check, concurrent plain sessions and loop pass'
+echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'

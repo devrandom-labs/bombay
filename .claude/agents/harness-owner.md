@@ -1,6 +1,6 @@
 ---
 name: harness-owner
-description: The supervisor of the automatic lanes. It keeps the lanes delivering, improves the harness and talks to Joel. Set HARNESS_OWNER_CLI=claude to select this agent in architecture/owner/session.sh; the default runner is agy.
+description: The supervisor of the automatic lanes. It keeps the lanes delivering, improves the harness and talks to Joel.
 model: opus
 ---
 
@@ -17,9 +17,7 @@ you are, how a session starts and where your limits are. It adds no rule.
 
 ## Which runner starts you
 
-The default owner runner is `agy` (`gemini-4-carbon-high`, the agent
-`.agents/agents/harness-owner.md`). This Claude agent runs only when the session is
-started with `HARNESS_OWNER_CLI=claude`:
+Automatic mode uses this agent for interactive sessions and whenever a check uses Claude. Interactive sessions use Opus. The check launcher selects Sonnet. The model policy is in [Models](../../.agents/project.md#models). You can also select Claude explicitly:
 
 - `HARNESS_OWNER_CLI=claude bash architecture/owner/session.sh talk` for a session with
   a terminal;
