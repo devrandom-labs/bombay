@@ -150,6 +150,7 @@ printf '%s\n' $'oracle-edit\t111111111111 Top\t13\tremoved=12 added=1' \
   $'oracle-edit\t555555555555 Unlinked\t20\tremoved=18 added=2' \
   $'oracle-edit\t444444444444 Other\t5\tremoved=1 added=4' |
   jq -Rr --arg project graph-fixture --arg source quality-facts --arg commit head -f "$tree/graph/facts.jq" > "$data/quality-facts.nq"
+printf '%s\n' $'time\tkalloc1024_elements' $'2025-11-10 08:00:00\t42' > "$data/host-series.tsv"
 
 if ! bash "$build" "$data" 2> "$work/first-error" |
     diff -u <(printf 'pulls: read 5 (limit 400)\ngraph: 174 quads from the board, 57 from the pull requests, store %s/store\n' "$data") -; then
@@ -212,6 +213,17 @@ SELECT ?card ?status WHERE { ?card h:status ?status }
 QUERY
 bash "$q" "$data" sparql "$work/custom query" |
   diff -u <(printf '?card\t?status\n<urn:harness:graph-fixture:card:6>\t"Merged"\n') -
+
+cat > "$work/host query" <<'QUERY'
+PREFIX h: <urn:harness:v0:>
+SELECT ?time ?zone ?free ?device WHERE {
+  ?sample h:time ?time ; h:kalloc1024_elements ?zone .
+  OPTIONAL { ?sample h:free_disk_G ?free }
+  OPTIONAL { ?sample h:disk_device ?device }
+} ORDER BY ?time
+QUERY
+bash "$q" "$data" sparql "$work/host query" |
+  diff -u <(printf '?time\t?zone\t?free\t?device\n"2025-11-10 08:00:00"\t42\t\t\n') -
 
 expect_error() {
   local expected=$1 message=$2 status=0
@@ -585,8 +597,28 @@ unset HARNESS_PROJECT_OWNER HARNESS_PROJECT_NUMBER HARNESS_REPO GH_TOKEN
 export TOKEN=''
 cp "$work/new-board" "$BOARD"
 printf '[]\n' > "$PULLS"
+{
+  printf '%s\n' $'time\tkalloc1024_elements\tfree_disk_G\tdisk_device' $'2025-11-09 08:00:00\t41'
+  awk 'BEGIN { for (i = 0; i < 1438; i++) print "" }'
+  printf '%s\n' $'2025-11-10 08:00:00\t42' $'2025-11-10T08:01:00Z\t43\t7.125\t/dev/disk1'
+} > "$data/host-series.tsv"
+{
+  printf '%s\n' $'time\tpath\tused_K\tfree_K\tprobe_status' $'2025-11-09T08:01:00Z\t/nix/store\t1\t2\tok'
+  awk 'BEGIN { for (i = 0; i < 14399; i++) print "" }'
+  printf '%s\n' $'2025-11-10T08:01:00Z\t/nix/store\t786432\t262144\tok'
+} > "$data/host-disk.tsv"
 (cd -- "$work" && bash "$build" 'graph data') |
   diff -u <(printf 'pulls: read 0 (limit 400)\ngraph: 4 quads from the board, 0 from the pull requests, store %s/store\n' "$data") -
+bash "$q" "$data" sparql "$work/host query" |
+  diff -u <(printf '?time\t?zone\t?free\t?device\n"2025-11-10 08:00:00"\t42\t\t\n"2025-11-10T08:01:00Z"\t43\t7.125\t"/dev/disk1"\n') -
+cat > "$work/disk query" <<'QUERY'
+PREFIX h: <urn:harness:v0:>
+SELECT ?time ?path ?used ?free ?probe WHERE {
+  ?sample h:time ?time ; h:path ?path ; h:used_K ?used ; h:free_K ?free ; h:probe_status ?probe .
+}
+QUERY
+bash "$q" "$data" sparql "$work/disk query" |
+  diff -u <(printf '?time\t?path\t?used\t?free\t?probe\n"2025-11-10T08:01:00Z"\t"/nix/store"\t786432\t262144\t"ok"\n') -
 bash "$q" "$data" loops | diff -u <(printf '?card\n') -
 bash "$q" "$data" touched '' 2026-11-20T10:00:00Z | diff -u <(printf '?change\t?mergedAt\t?title\t?files\n') -
 diff -u <(jq -S . "$PULLS") <(jq -S . "$data/pulls.json")

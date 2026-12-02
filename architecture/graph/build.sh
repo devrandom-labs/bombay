@@ -2,7 +2,8 @@
 # Usage: build.sh <data folder>
 # Read the project board, merged pull requests and local facts. GH_TOKEN and the
 # overrides in project.env are optional. Write board.nq, pulls.json, changes.nq
-# and a new store in the data folder. Remove those four outputs to undo the build.
+# and a new store in the data folder, including recent host samples if present.
+# Remove those four outputs to undo the build.
 set -euo pipefail
 export CDPATH=
 umask 077
@@ -178,6 +179,21 @@ jq -r --arg project "$project" -f "$here/board.jq" "$work/board.json" > "$work/b
 jq -r -L "$here" --arg project "$project" -f "$here/changes.jq" "$work/pulls.json" > "$work/changes.nq"
 
 files=("$work/board.nq" "$work/changes.nq")
+load_samples() {
+  local source_name=$1 rows=$2 header samples=$data/$1.tsv
+  [ -s "$samples" ] || return 0
+  # Read both the header and tail through one descriptor across a recorder upgrade.
+  {
+    IFS= read -r header
+    printf '%s\n' "$header"
+    tail -n "$rows"
+  } < "$samples" | jq -nRr --arg project "$project" --arg source "$source_name" \
+    -f "$here/hosts.jq" > "$work/$source_name.nq"
+  files+=("$work/$source_name.nq")
+}
+# One day of minute samples for the default four lanes fits in each graph.
+load_samples host-series 1440
+load_samples host-disk 14400
 for facts in "$data/design-facts.nq" "$data/quality-facts.nq"; do
   if [ -s "$facts" ]; then
     files+=("$facts")

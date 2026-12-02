@@ -57,7 +57,28 @@ case "$*" in
 esac
 STUB
 printf '#!/bin/sh\nexit 0\n' > "$work/bin/sleep"
-chmod +x "$work/bin/"{gh,date,sleep}
+printf '#!/bin/sh\necho Linux\n' > "$work/bin/uname"
+cat > "$work/bin/df" <<'STUB'
+#!/bin/sh
+[ "$1" = -Pk ] && [ "$2" = "$HARNESS_WORKTREES" ] || exit 98
+[ "${DF_FAIL:-0}" = 0 ] || exit 1
+printf 'Filesystem 1024-blocks Used Available\nfixture 20971520 5242880 15728640\n'
+STUB
+chmod +x "$work/bin/"{gh,date,df,sleep,uname}
+export HARNESS_STATE="$work/state" HARNESS_WORKTREES="$work/lane copies"
+mkdir "$HARNESS_STATE"
+{
+  printf 'time\tkalloc1024_elements\tfree_disk_G\tdisk_device\n'
+  printf '%s\t%s\n' \
+    '2025-11-10T09:59:59Z' $'42\t1.0\tfixture' \
+    '2025-11-10T10:00:00Z' $'42\t7.2\tfixture' \
+    '2025-11-10 11:01:00' '42' \
+    '2025-11-10T11:00:00Z' $'42\t?\tfixture' \
+    '2025-11-10T12:00:00Z' $'42\t8.0\tfixture' \
+    '2025-11-10T13:00:00Z' $'42\t2.5\tother-disk' \
+    '2025-11-10T14:00:00Z' $'42\t14.9\tfixture' \
+    '2025-11-10T14:00:01Z' $'42\t100.0\tfixture'
+} > "$HARNESS_STATE/host-series.tsv"
 
 export REVIEWS="$work/reviews.json" RUN_CALLS="$work/run-calls" REVIEW_CALLS="$work/review-calls"
 cat > "$REVIEWS" <<'FIXTURE'
@@ -118,6 +139,7 @@ echo 'full gate for #8' > "$work/lane copies/runtime/.cache/run.status"
 mkdir -p "$work/elsewhere/lane copies"
 (cd "$work" && CDPATH="$work/elsewhere" bash "$measure" 'lane copies' fixture-owner 04) > "$work/out" || fail 'report failed'
 expect 'window: 2025-11-10 11:00 to 2025-11-10 15:00 (4 hours)'
+expect '  free disk: 15.0 GiB (window low 7.2 GiB, high 14.9 GiB)'
 diff -u - <(sed -n '/^Phase 1 task cards Merged:/,/^open cards of fixture-owner with missing board fields:$/p' "$work/out") <<'EXPECTED' || fail 'wrong Phase 1 progress'
 Phase 1 task cards Merged: 2 of 5
   DevOps: 1 of 1 Merged, Active 0
@@ -188,6 +210,12 @@ reject 'Steps reviewed:'
 HARNESS_LANES='nix fixture runtime' bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'lane override failed'
 diff -u <(printf '%s\n' nix fixture runtime) <(lanes) || fail 'wrong lane override'
 expect 'fixture: no history'
+
+printf 'time\tkalloc1024_elements\n2025-11-10 12:00:00\t42\n' > "$HARNESS_STATE/host-series.tsv"
+bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'legacy host samples failed'
+expect '  free disk: 15.0 GiB (no disk samples in window)'
+DF_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'failed disk probe broke report'
+expect '  free disk: unavailable (disk window unavailable)'
 
 measure_dir=$(dirname -- "$measure")
 mkdir "$work/architecture"

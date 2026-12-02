@@ -173,10 +173,44 @@ for lane in "${lanes[@]}"; do history "$lane"; done
 
 echo
 echo '== host =='
-if ! df -Pk "$worktrees" | awk 'NR == 2 { printf "  free disk: %.1f GiB\n", $4 / 1048576 }'; then
-  echo '  free disk: unavailable'
+disk_range() {
+  local state=${HARNESS_STATE:-} architecture=$here
+  if [ -z "$state" ]; then
+    # shellcheck source=architecture/owner/where.sh
+    state=$( . "$here/owner/where.sh" && printf '%s' "$harness_state" ) || return
+  fi
+  [ -r "$state/host-series.tsv" ] || return 0
+  awk -F '\t' -v lower="$since_utc" -v upper="$now_utc" -v device="$disk_device" '
+    NR == 1 {
+      for (i = 1; i <= NF; i++) {
+        if ($i == "free_disk_G") disk = i
+        if ($i == "disk_device") filesystem = i
+      }
+      next
+    }
+    disk && filesystem && $filesystem == device && $1 >= lower && $1 <= upper &&
+      $disk ~ /^[0-9]+(\.[0-9]+)?$/ {
+      free = $disk + 0
+      if (!count || free < low) low = free
+      if (!count || free > high) high = free
+      count++
+    }
+    END { if (count) printf "window low %.1f GiB, high %.1f GiB", low, high }
+  ' "$state/host-series.tsv"
+}
+platform=$(uname -s)
+disk_command='df'
+if [ "$platform" = Darwin ]; then disk_command=/bin/df; fi
+current=$("$disk_command" -Pk "$worktrees" |
+  awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%s %.1f GiB", $1, $4 / 1048576 }') || current=
+read -r disk_device live_disk <<< "$current"
+if [ -n "$disk_device" ]; then
+  range=$(disk_range 2>/dev/null) || range=
+  printf '  free disk: %s (%s)\n' "$live_disk" "${range:-no disk samples in window}"
+else
+  echo '  free disk: unavailable (disk window unavailable)'
 fi
-case "$(uname -s)" in
+case "$platform" in
   Darwin)
     vm_stat | awk -F ': *' '
       NR == 1 { split($0, header, " "); page = header[8] }

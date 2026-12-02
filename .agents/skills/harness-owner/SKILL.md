@@ -213,10 +213,12 @@ streams), `just gate` (the full gate).
 From the Nix shell on macOS, run
 `bash architecture/host-series.sh start <directory> <disk path>`
 to take the first sample and record up to 24 hours of host state. Use a private
-local directory for the logs. The disk path selects the filesystem to measure.
+local directory for the logs. Pass the worktree parent as the disk path to
+compare the recorded range with the current value from `measure.sh`.
 Use `bash architecture/host-series.sh status <directory>` to check the recorder
 and `bash architecture/host-series.sh stop <directory>` to stop it. The recorder
-appends to `host-series.tsv` and `host-top.tsv`. The kernel stream writes events
+appends to `host-series.tsv`, `host-top.tsv` and `host-disk.tsv`. New series and
+disk rows use UTC. The kernel stream writes events
 and any stream errors to `host-kernel.log`.
 
 From the Nix shell on macOS, run

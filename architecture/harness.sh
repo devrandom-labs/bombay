@@ -173,7 +173,7 @@ case "${1:-}:$#" in
     for lane in "${lanes[@]}"; do
       up_part "$lane" lane.sh start "$lane" --unless-stopped
     done
-    up_part host-series host-series.sh start "$harness_state" "$harness_main"
+    up_part host-series host-series.sh start "$harness_state" "$harness_worktrees"
     up_part gate-times gate-times.sh start "$harness_state" "$harness_worktrees"
     up_part owner-loop owner/session.sh loop start
     ;;
