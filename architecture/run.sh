@@ -130,6 +130,7 @@ fi
 
 parked="" parked_lines="" done_steps=0
 saved_counts=() aside_ends=() aside_runs=() parked_behind=() parked_text=()
+blocker_pattern='blocked[[:space:]]+#([1-9][0-9]*)([[:space:][:punct:]]|$)'
 summary() {
   say "steps merged or planned in this run: $done_steps"
   [ -z "$parked_lines" ] || { say "parked in this run:"; printf '%b' "$parked_lines"; }
@@ -181,7 +182,7 @@ return_card() { # number, message
 # A ready open-change owner comes first. Also sets owner and first for its notice.
 # Returns 1 when GitHub cannot be read.
 select_card() {
-  local number selection state message skip returned=() labelled=""
+  local number selection state parked_state message skip returned=() labelled=""
   if [ -n "${RUN_ITEMS:-}" ]; then items=$(cat "$RUN_ITEMS" 2> /dev/null) || return 1
   else items=$(bash "$root/architecture/board.sh" 2> /dev/null) || return 1; fi
   # The label is removed before any later read, so a failure after it keeps the return.
@@ -199,8 +200,12 @@ select_card() {
   done
   skip=,$parked,
   for number in "${!parked_behind[@]}"; do
+    [ -n "${parked_behind[number]}" ] || continue
     state=$(card_state "${parked_behind[number]}") || return 1
     if [ -n "$state" ] && [ "$state" != pending ]; then
+      # The parked card may have merged while its blocker was outstanding.
+      parked_state=$(card_state "$number") || return 1
+      [ "$parked_state" != merged ] || continue
       returned[number]=$state
       skip=${skip/,$number,/,}
     fi
@@ -608,10 +613,15 @@ park() { # card line, reason
     line="  ${1//$'\t'/ }: $2\n"
     parked_lines="$parked_lines$line"
     parked_text[number]=$line
-    if [ "$once" != --once ] && [[ $2 =~ ^blocked[[:space:]]+#([0-9]+)([[:space:][:punct:]]|$) ]]; then
+    # An empty entry records a park that needs no blocker recovery on restart.
+    parked_behind[number]=""
+    if [ "$once" != --once ] && [[ $2 =~ ^$blocker_pattern ]]; then
       dependency=${BASH_REMATCH[1]}
-      if [ "$dependency" != "$number" ] && [ "$(card_state "$dependency")" = pending ]; then
-        parked_behind[number]=$dependency
+      if [ "$dependency" != "$number" ]; then
+        case "$(card_state "$dependency")" in
+          merged | linux-owed) ;;
+          *) parked_behind[number]=$dependency ;;
+        esac
       fi
     fi
   fi
@@ -958,6 +968,14 @@ if [ -n "${RUN_STATE:-}" ]; then
   fi
   if bash -n "$RUN_STATE" 2> /dev/null; then
     . "$RUN_STATE"
+    # Legacy text cannot distinguish an unboarded blocker from one already done,
+    # or a blocked marker in the reason from one quoted in the title.
+    for number in ${parked//,/ }; do
+      [ "${parked_behind[number]+set}" != set ] || continue
+      if [[ ${parked_text[number]:-} =~ :[[:space:]]$blocker_pattern ]] && [ "${BASH_REMATCH[1]}" != "$number" ]; then
+        parked_behind[number]=${BASH_REMATCH[1]}
+      fi
+    done
   else
     leave_turn_queue
     say "saved run state could not be read; starting with empty state"
