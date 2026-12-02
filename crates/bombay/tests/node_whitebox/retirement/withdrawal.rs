@@ -8,7 +8,7 @@ use super::super::protocol::{
 use super::Command;
 use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
 use crate::actors::ActorExt;
-use crate::application::ApplicationScope;
+use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{EstablishedRecipient, Never, User};
 use crate::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
@@ -285,8 +285,17 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         }).await.unwrap_or_else(|_| panic!("the public Node execution starts"));
         let ((first, second), binding_result, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node.into_parts()
             .unwrap_or_else(|_| panic!("the Node retains its actual joined finalization"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (observations, cleanup) = work.try_into_completed()
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: observations,
+            cleanup,
+        } = work.try_into_completed()
             .unwrap_or_else(|_| panic!("real Work completes before joined cleanup extraction"));
         let (
             observation, creation_admission, actors, requests, addresses, withdrawal_result, first_replies, first_ending,

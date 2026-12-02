@@ -8,7 +8,7 @@ use actor_runtime::behavior::{
     EstablishedDelivery, EstablishedRecipient, Never, NoBirths, NoSends, Step, Stopped,
 };
 use actor_runtime::prelude::{ActorRetirement, Protocol, RootOrigin};
-use actor_runtime::{ActorNotificationReceipts, Hosts};
+use actor_runtime::{ActorNotificationReceipts, ApplicationParts, CompletedWork, Hosts};
 
 // These caller-owned names must not capture paths emitted by the macros.
 mod bombay {
@@ -180,20 +180,22 @@ mod tests {
                     panic!("the renamed application must retain complete retirement");
                 })
                 .into_parts();
-        let (
-            actor_runtime::WorkOutcome::NotInvoked {
-                work: None,
-                cleanup: Ok(()),
-                ..
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                actor_runtime::WorkOutcome::NotInvoked {
+                    work: None,
+                    cleanup: Ok(()),
+                    ..
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             panic!("initialization stops before startup grant and returns complete child custody");
         };
@@ -261,8 +263,17 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("the actual caller owns the entered host"))
             .into_parts();
-        let (outcome, _root_report, native, notifications, ()) = outcome;
-        let ((), cleanup) = outcome
+        let ApplicationParts {
+            disposition: outcome,
+            root_report: _root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome;
+        let CompletedWork {
+            output: (),
+            cleanup,
+        } = outcome
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the caller completes independently of cleanup"));
         cleanup.expect("the application's cleanup completes");

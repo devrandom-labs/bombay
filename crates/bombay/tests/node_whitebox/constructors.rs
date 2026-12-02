@@ -13,8 +13,8 @@ use crate::remote::{
     ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
-    ActorFailureAssessment, ActorRetirement, Application, Completion, RetirementAssessment,
-    TrySendError, WorkOutcome,
+    ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
+    Completion, RetirementAssessment, TrySendError, WorkOutcome,
 };
 use behavior::{AllocationRejection, BehaviorBase, ClassifySettlement, SettlementStatus};
 use futures_util::future::Either;
@@ -289,8 +289,17 @@ async fn constructor_refusal() {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("issued cleanup acquired"));
-    let (work, root_report, native, notifications, ()) = outcome.into_parts();
-    let (absence, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: absence,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual work absence"));
     match absence {
@@ -637,7 +646,13 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 .unwrap_or_else(|_| panic!("startup always acquires withdrawal and native close"));
             let (inputs, declarations, startup, withdrawal, diagnostics, requests) =
                 export.into_parts();
-            let (work, report, native, notifications, ()) = outcome.into_parts();
+            let ApplicationParts {
+                disposition: work,
+                root_report: report,
+                root: native,
+                notifications,
+                families: (),
+            } = outcome.into_parts();
             observations.push((
                 connection,
                 initially_closed,

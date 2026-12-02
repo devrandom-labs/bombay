@@ -17,8 +17,8 @@ use bombay::remote::{
     RefusalRetention, RequestParts, reply, stop, submission,
 };
 use bombay::{
-    ActorFailureAssessment, ActorRetirement, ApplicationScope, MailAddr, RetirementAssessment,
-    TrySendError,
+    ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork,
+    MailAddr, RetirementAssessment, TrySendError,
 };
 use futures_util::future::Either;
 use std::cell::RefCell;
@@ -350,22 +350,29 @@ async fn stop_permissions() {
     ) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node binding and cleanup originals return"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            observations,
-            target_read,
-            target_value,
-            first_increment,
-            first_read,
-            first_value,
-            second_increment,
-            second_read,
-            second_value,
-            shutdown,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                observations,
+                target_read,
+                target_value,
+                first_increment,
+                first_read,
+                first_value,
+                second_increment,
+                second_read,
+                second_value,
+                shutdown,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("all four real Queries and conditional probes complete"));
     let peer = peer.close().await;
@@ -1110,8 +1117,17 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                     })
                     .await
                     .unwrap_or_else(|_| panic!("supplied Node execution is issued"));
-                let (work, root_report, native, notes, families) = outcome.into_parts();
-                let ((configuration, shutdown), cleanup) = work
+                let ApplicationParts {
+                    disposition: work,
+                    root_report,
+                    root: native,
+                    notifications: notes,
+                    families,
+                } = outcome.into_parts();
+                let CompletedWork {
+                    output: (configuration, shutdown),
+                    cleanup,
+                } = work
                     .try_into_completed()
                     .unwrap_or_else(|_| panic!("original borrowed Work result remains complete"));
                 (
@@ -1129,8 +1145,17 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                     .run()
                     .await
                     .unwrap_or_else(|_| panic!("genuine absent Node execution is issued"));
-                let (work, root_report, native, notes, families) = outcome.into_parts();
-                let (absence, cleanup) = work
+                let ApplicationParts {
+                    disposition: work,
+                    root_report,
+                    root: native,
+                    notifications: notes,
+                    families,
+                } = outcome.into_parts();
+                let CompletedWork {
+                    output: absence,
+                    cleanup,
+                } = work
                     .try_into_completed()
                     .unwrap_or_else(|_| panic!("actual startup grant retains work absence"));
                 match absence {

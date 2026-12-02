@@ -13,7 +13,10 @@ use bombay::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, ProducerPanics,
     RefusalRetention, reply,
 };
-use bombay::{ActorFailureAssessment, Application, MailAddr, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -291,29 +294,36 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
         let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
             node.into_parts()
                 .unwrap_or_else(|_| panic!("the original Node finalization is acquired"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (
-            (
-                requests,
-                primed,
-                first_query,
-                first_replies,
-                first_end,
-                first_recipient,
-                late,
-                fenced,
-                first_fence,
-                incremented,
-                second_query,
-                second_replies,
-                second_end,
-                fenced_again,
-                second_fence,
-                stopped,
-                mut fence,
-            ),
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output:
+                (
+                    requests,
+                    primed,
+                    first_query,
+                    first_replies,
+                    first_end,
+                    first_recipient,
+                    late,
+                    fenced,
+                    first_fence,
+                    incremented,
+                    second_query,
+                    second_replies,
+                    second_end,
+                    fenced_again,
+                    second_fence,
+                    stopped,
+                    mut fence,
+                ),
             cleanup,
-        ) = work
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("original Work completes"));
         fence.close_admission();

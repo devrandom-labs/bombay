@@ -5,7 +5,7 @@ use bombay::entity::{
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement,
 };
 use bombay::prelude::*;
-use bombay::{ActorRetirementReport, ApplicationScope, MailboxCapacity};
+use bombay::{ActorRetirementReport, ApplicationScope, CompletedApplicationWork, MailboxCapacity};
 use communication::TrySendError;
 use core::num::NonZeroUsize;
 use std::ptr;
@@ -192,7 +192,10 @@ async fn installed_entity_family_carries_actor_limit_into_fresh_descendants_and_
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Entity application starts"));
-    let ((identities, document, visitor_identity), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (identities, document, visitor_identity),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original work and complete family cleanup survive"));
     assert_eq!(&*document, &[2]);

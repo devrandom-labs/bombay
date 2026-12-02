@@ -3,6 +3,7 @@
 use core::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use bombay::CompletedApplicationWork;
 use bombay::entity::{DirectoryConfig, EntityCapacity};
 use bombay::prelude::*;
 
@@ -69,7 +70,10 @@ async fn main() {
     })
     .await
     .unwrap_or_else(|_| panic!("the application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the work completes"));
     println!(

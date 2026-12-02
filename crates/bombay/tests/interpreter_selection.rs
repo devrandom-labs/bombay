@@ -4,7 +4,7 @@ use bombay::behavior::{
     ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement, Never,
     SettledItem, Step,
 };
-use bombay::{Application, SettlementFailure, WorkOutcome};
+use bombay::{Application, ApplicationParts, RetainedActor, SettlementFailure, WorkOutcome};
 use core::future::Future;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -72,7 +72,13 @@ async fn explicit_unit_interpreter_performs_real_io_and_retains_complete_rejecti
     let expected_rejected = rejected.clone();
     let original = Box::new([97, 101]);
     let actor_pointer = original.as_ptr();
-    let (work, _root_report, native, notifications, ()) = Application::new(Document {
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(Document {
         files: vec![
             OpenFile {
                 path,
@@ -131,7 +137,7 @@ async fn explicit_unit_interpreter_performs_real_io_and_retains_complete_rejecti
             .as_ptr(),
         rejected_pointer
     );
-    let (custody, outcome) = retirement
+    let RetainedActor { custody, outcome } = retirement
         .try_into_custody()
         .unwrap_or_else(|_| panic!("failed effects retain the complete original custody"));
     let RetirementOutcome::EffectsFailed {

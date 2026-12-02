@@ -20,8 +20,8 @@ use bombay::remote::{
     RefusalRetention, RequestParts, reply, stop, submission,
 };
 use bombay::{
-    ActorFailureAssessment, ActorRetirement, ApplicationScope, Completion, MailAddr,
-    RetirementAssessment, WorkOutcome,
+    ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, Completion,
+    MailAddr, RetirementAssessment, WorkOutcome,
 };
 use futures_util::future::Either;
 use protocol::{
@@ -753,7 +753,13 @@ async fn refused(stage: RefusalStage) {
     ) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual issued refusal cleanup and close were acquired"));
-    let (work, root_report, native, notifications, (family, ())) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native,
+        notifications,
+        families: (family, ()),
+    } = outcome.into_parts();
     let root_report = root_report.expect("the joined root retains its runtime report");
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(

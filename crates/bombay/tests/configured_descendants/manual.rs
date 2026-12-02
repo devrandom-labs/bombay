@@ -12,9 +12,9 @@ use bombay::behavior::{
 };
 use bombay::prelude::{Completion, Exit};
 use bombay::{
-    ActorRetirement, ActorSpace, ApplicationScope, ApplicationTopology, EstablishNativeChild,
-    ExternalActor, MailAddr, NativeChild, NativeHost, PendingChild, ProjectTerminal,
-    RootRegistration, Runtime, WorkOutcome,
+    ActorRetirement, ActorSpace, ApplicationParts, ApplicationScope, ApplicationTopology,
+    CompletedWork, EstablishNativeChild, ExternalActor, MailAddr, NativeChild, NativeHost,
+    PendingChild, ProjectTerminal, RootRegistration, Runtime, WorkOutcome,
 };
 use core::future::Future;
 use core::pin::pin;
@@ -229,7 +229,13 @@ async fn manual_namespace_keeps_configured_services_through_generic_root_and_rec
             visits: Arc::clone(&visits),
         }),
     };
-    let (work, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_topology(root.stop_on_shutdown(), hosts)
         .run_with(|application| async move {
             let reports = receive_documents(&mut replies).await;
@@ -242,7 +248,10 @@ async fn manual_namespace_keeps_configured_services_through_generic_root_and_rec
         .await
         .unwrap_or_else(|_| panic!("the actual native host is entered"))
         .into_parts();
-    let (reports, cleanup) = work
+    let CompletedWork {
+        output: reports,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual application work completes"));
     cleanup.expect("the complete manual native graph joins");
@@ -383,11 +392,16 @@ async fn manual_namespace_preserves_bare_creator_services_and_owner_cancellation
         }
         reports
     };
-    let (work, _root_report, native, notifications, ()) =
-        tokio::time::timeout(Duration::from_secs(5), result)
-            .await
-            .expect("the dropped execution owner joins the complete graph")
-            .into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = tokio::time::timeout(Duration::from_secs(5), result)
+        .await
+        .expect("the dropped execution owner joins the complete graph")
+        .into_parts();
     let WorkOutcome::Interrupted { cleanup } = work else {
         panic!("dropping execution preserves its actual interrupted work phase");
     };

@@ -20,7 +20,7 @@ use bombay::remote::{
     Attempt, Export, ExportError, ExportLimits, ExportPanics, Metadata, ProducerPanics,
     RefusalRetention, RequestParts, json, reply, try_retain, verify,
 };
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use core::ops::AsyncFn;
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
@@ -272,8 +272,19 @@ async fn live_read<Receipt>(
                 reply_publications, stopped, report, command, requester_address, caller_id, receiver_id)
         }).unwrap_or_else(|_| panic!("caller Work host entry"));
         let ((), outcome) = tokio::join!(caller_execution, caller_receiving);
-        let (outcome, _root_report, caller_native, caller_notifications, ()) = outcome.into_parts();
-        let (read, caller_cleanup) = outcome.try_into_completed().unwrap_or_else(|_| panic!("original caller Work"));
+        let ApplicationParts {
+            disposition: outcome,
+            root_report: _root_report,
+            root: caller_native,
+            notifications: caller_notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: read,
+            cleanup: caller_cleanup,
+        } = outcome
+            .try_into_completed()
+            .unwrap_or_else(|_| panic!("original caller Work"));
         let caller_closed = caller.close().await;
         let undeclared = queryable.undeclare().await;
         let mut remaining_queries = Vec::new();
@@ -284,8 +295,17 @@ async fn live_read<Receipt>(
             remaining_queries, requests, legacy_values, publications, primed, stopped, report, target_address, scope, caller_connection)
     }).unwrap_or_else(|_| panic!("receiver Work host entry"));
     let ((), outcome) = tokio::join!(execution, receiving);
-    let (outcome, _root_report, receiver_native, receiver_notifications, ()) = outcome.into_parts();
-    let (output, receiver_cleanup) = outcome
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: receiver_native,
+        notifications: receiver_notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output,
+        cleanup: receiver_cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("original receiver Work"));
     let receiver_closed = receiver.close().await;
@@ -970,8 +990,17 @@ async fn cold_pending_protection<Receipt>(
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual binding and Session close are retained"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let (observations, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: observations,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("all original Work observations survive"));
     let (_inputs, _declarations, startup, withdrawal, diagnostics, requests) = export.into_parts();

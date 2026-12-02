@@ -10,7 +10,7 @@ use crate::behavior::{Behavior, Never, User};
 use crate::remote::verify;
 use crate::{
     ActorFailureAssessment, ActorNotificationReceipts, Application, ApplicationHandle,
-    RetirementAssessment, WorkOutcome,
+    ApplicationParts, RetirementAssessment, WorkOutcome,
 };
 use behavior_actors::StopOnShutdown;
 use core::future::{Future, Ready, poll_fn, ready};
@@ -244,7 +244,13 @@ fn missing_host_returns_original_work_before_handoff() {
                 execution.await;
                 let outcome = receiving.await;
                 move || {
-                    let (work, root_report, native, notifications, ()) = outcome.into_parts();
+                    let ApplicationParts {
+                        disposition: work,
+                        root_report,
+                        root: native,
+                        notifications,
+                        families: (),
+                    } = outcome.into_parts();
                     assert!(cause.is_missing_context());
                     assert_eq!(before, (0, 0));
                     assert!(matches!(&received, Err(TryRecvError::Closed)));

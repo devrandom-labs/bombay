@@ -4,7 +4,7 @@ use bombay::behavior::{
     ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement, Never,
     SettledItem, Step,
 };
-use bombay::{ActorRetirement, Application, InterpreterFactory};
+use bombay::{ActorRetirement, Application, ApplicationParts, InterpreterFactory};
 use core::future::Future;
 use core::ptr;
 use std::env;
@@ -141,7 +141,13 @@ async fn service_and_constructor_retirement_child() {
     let service_pointer = ptr::from_ref(service_cause.as_ref()).cast::<()>();
     let original = Box::new([83, 89]);
     let actor_pointer = original.as_ptr();
-    let (work, _root_report, native, notifications, ()) = Application::new(Document {
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(Document {
         file: Some(OpenFile {
             path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             access: FileAccess::Ready,

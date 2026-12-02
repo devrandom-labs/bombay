@@ -727,6 +727,16 @@ where
     },
 }
 
+/// Retained actor custody paired with its primary retirement outcome.
+#[must_use]
+pub struct RetainedActor<BehaviorState, Root, ChildFailures>
+where
+    BehaviorState: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
+{
+    pub custody: ActorCustody<BehaviorState, Root, ChildFailures>,
+    pub outcome: RetirementOutcome<BehaviorState>,
+}
+
 /// Project the exact private request into a passive existing standard sum.
 /// This consumes no event or failure and reconstructs no cancellation authority.
 pub(crate) fn retirement_ingress<E>(
@@ -834,24 +844,14 @@ where
     /// Returns `Err(self)` if allocation was refused or the executor returned
     /// no custody. The original actor or task failure remains owned by `self`.
     #[expect(
-        clippy::type_complexity,
-        reason = "the complete owned custody and its independent primary outcome coexist; another wrapper would only rename this product"
-    )]
-    #[expect(
         clippy::result_large_err,
         reason = "unavailable custody returns the complete original retirement without allocating or changing its ownership contract"
     )]
     pub fn try_into_custody(
         self,
-    ) -> Result<
-        (
-            ActorCustody<BehaviorState, Root, ChildFailures>,
-            RetirementOutcome<BehaviorState>,
-        ),
-        Self,
-    > {
+    ) -> Result<RetainedActor<BehaviorState, Root, ChildFailures>, Self> {
         match self {
-            Self::Retained { custody, outcome } => Ok((custody, outcome)),
+            Self::Retained { custody, outcome } => Ok(RetainedActor { custody, outcome }),
             unavailable @ (Self::AllocationRejected { .. }
             | Self::ActorTaskFailed(_)
             | Self::Panicked

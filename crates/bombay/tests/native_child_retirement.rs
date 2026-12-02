@@ -6,8 +6,8 @@ use bombay::behavior::{
 };
 use bombay::lifecycle::StopOnShutdown;
 use bombay::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, Application, Completion, MailAddr,
-    WorkOutcome,
+    ActorCustody, ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts,
+    Completion, MailAddr, WorkOutcome,
 };
 
 struct Worker {
@@ -71,7 +71,13 @@ async fn leaf_retirement_keeps_its_empty_descendants_inside_a_nonempty_report_fa
         second_id,
         Worker { payload: second }.stop_on_shutdown(),
     ));
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         Creator {
             children: Some(children),
         }

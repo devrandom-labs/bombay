@@ -6,7 +6,8 @@ use bombay::behavior::{
 };
 use bombay::{
     ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement, Application,
-    ApplicationCleanupError, RetirementAssessment, WorkOutcome,
+    ApplicationCleanupError, ApplicationParts, CompletedApplicationWork, CompletedWork,
+    RetirementAssessment, WorkOutcome,
 };
 use core::future::Future;
 use core::ptr;
@@ -88,7 +89,7 @@ fn completed_work_borrows_then_returns_both_owned_values() {
         .expect("cleanup succeeded");
     assert_eq!((output.value, output.audit.as_ptr()), (1, output_audit));
     assert_eq!((cleanup.value, cleanup.audit.as_ptr()), (4, cleanup_audit));
-    let (output, cleanup) = outcome
+    let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("completed work remains selectable"));
     let cleanup = cleanup.expect("cleanup succeeded independently");
@@ -116,7 +117,7 @@ async fn completed_work_preserves_cleanup_failure() {
         outcome.cleanup(),
         Some(Err(ApplicationCleanupError::PublicationClosed(_)))
     ));
-    let (output, cleanup) = outcome
+    let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("cleanup failure cannot erase completed work"));
     assert_eq!((output.value, &*output.audit), (7, &[8][..]));
@@ -248,7 +249,13 @@ async fn counter_work_and_joined_retirement_remain_independently_owned() {
         .await
         .unwrap_or_else(|_| panic!("the caller entered a host"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -257,7 +264,10 @@ async fn counter_work_and_joined_retirement_remain_independently_owned() {
         panic!("both original actor notifications succeed");
     };
     assert_eq!(outcome.work_output().expect("counter completed").value, 1);
-    let (snapshot, cleanup) = outcome
+    let CompletedWork {
+        output: snapshot,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("counter work completed"));
     cleanup.expect("actual application cleanup completes");
@@ -324,7 +334,13 @@ async fn startup_rejection_returns_uninvoked_local_work_and_original_actor() {
         .await
         .unwrap_or_else(|_| panic!("a host is entered"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -473,7 +489,13 @@ async fn independent_counter_execution_infers_custody_and_keeps_local_work() {
         .unwrap_or_else(|_| panic!("the caller owns the entered host"));
     execution.await;
     let outcome = receiving.await.into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -481,7 +503,10 @@ async fn independent_counter_execution_infers_custody_and_keeps_local_work() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (returned, cleanup) = outcome
+    let CompletedWork {
+        output: returned,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the real local work completed"));
     assert!(Rc::ptr_eq(&original, &returned));
@@ -505,30 +530,33 @@ async fn independent_absent_work_infers_original_initialization_rejection() {
         .execute()
         .unwrap_or_else(|_| panic!("the caller owns the entered host"));
     execution.await;
-    let (
-        WorkOutcome::NotInvoked {
-            work: None,
-            startup_error: Some(_),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((
-            _,
-            ActorRetirement::Retained {
-                custody,
-                outcome:
-                    RetirementOutcome::InitializationRejected {
-                        error: CounterRefusal::Initialization,
-                        ..
-                    },
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: None,
+                startup_error: Some(_),
+                cleanup: Ok(()),
             },
-        )),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = receiving.await.into_parts()
+        root_report: _root_report,
+        root:
+            Ok((
+                _,
+                ActorRetirement::Retained {
+                    custody,
+                    outcome:
+                        RetirementOutcome::InitializationRejected {
+                            error: CounterRefusal::Initialization,
+                            ..
+                        },
+                },
+            )),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = receiving.await.into_parts()
     else {
         panic!("absence and the original actor rejection remain independent");
     };
@@ -551,8 +579,13 @@ async fn independent_execution_cancellation_returns_original_cold_callable() {
         })
         .unwrap_or_else(|_| panic!("the caller owns the entered host"));
     drop(execution);
-    let (cold_outcome, _root_report, cold_native, cold_notifications, ()) =
-        receiving.await.into_parts();
+    let ApplicationParts {
+        disposition: cold_outcome,
+        root_report: _root_report,
+        root: cold_native,
+        notifications: cold_notifications,
+        families: (),
+    } = receiving.await.into_parts();
     let WorkOutcome::Unstarted { application, work } = cold_outcome else {
         panic!("the original callable remains cold after execution surrender");
     };
@@ -564,7 +597,13 @@ async fn independent_execution_cancellation_returns_original_cold_callable() {
         .await
         .unwrap_or_else(|_| panic!("the same callable can be retried on this host"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -572,7 +611,10 @@ async fn independent_execution_cancellation_returns_original_cold_callable() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (returned, cleanup) = outcome
+    let CompletedWork {
+        output: returned,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("retried work completed"));
     assert!(Rc::ptr_eq(&original, &returned));
@@ -594,7 +636,13 @@ async fn independent_entity_execution_infers_root_custody_without_families() {
         })
         .unwrap_or_else(|_| panic!("the caller owns the entered host"));
     execution.await;
-    let (outcome, _root_report, root, notifications, ()) = receiving.await.into_parts();
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (),
+    } = receiving.await.into_parts();
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -602,7 +650,10 @@ async fn independent_entity_execution_infers_root_custody_without_families() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (returned, cleanup) = outcome
+    let CompletedWork {
+        output: returned,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("local work completed independently of receiving"));
     cleanup.expect("producer cleanup completes independently");
@@ -621,14 +672,19 @@ async fn entity_runner_infers_rejected_root_and_preserves_uninvoked_work() {
     let allocation = original.audit.as_ptr();
     let invoked = Rc::new(Cell::new(0));
     let calls = Rc::clone(&invoked);
-    let (outcome, _root_report, root, notifications, ()) =
-        Application::new(RejectedCounter { original }.stop_on_shutdown())
-            .run_with(|_| async move {
-                calls.set(calls.get() + 1);
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the caller owns the entered host"))
-            .into_parts();
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (),
+    } = Application::new(RejectedCounter { original }.stop_on_shutdown())
+        .run_with(|_| async move {
+            calls.set(calls.get() + 1);
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the caller owns the entered host"))
+        .into_parts();
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -687,8 +743,13 @@ async fn http_pair_infers_custody_and_returns_router_on_bind_refusal() {
         })
         .unwrap_or_else(|_| panic!("the caller owns the entered HTTP host"));
     execution.await;
-    let (cold_outcome, _root_report, cold_native, cold_notifications, ()) =
-        receiving.await.into_parts();
+    let ApplicationParts {
+        disposition: cold_outcome,
+        root_report: _root_report,
+        root: cold_native,
+        notifications: cold_notifications,
+        families: (),
+    } = receiving.await.into_parts();
     let WorkOutcome::StagingRejected {
         inputs: Ok((application, router, returned_address, cause)),
     } = cold_outcome
@@ -706,7 +767,13 @@ async fn http_pair_infers_custody_and_returns_router_on_bind_refusal() {
         .await
         .unwrap_or_else(|_| panic!("the same returned router is retryable"))
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -714,7 +781,10 @@ async fn http_pair_infers_custody_and_returns_router_on_bind_refusal() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (serving, cleanup) = outcome
+    let CompletedWork {
+        output: serving,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual router ran and HTTP serving completed"));
     serving.expect("root termination gracefully stops serving");
@@ -748,12 +818,21 @@ async fn completed_root_report_survives_owned_selection() {
         .expect("business work completed")
         .audit
         .as_ptr();
-    let (value, retirement) = outcome
+    let CompletedApplicationWork {
+        output: value,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("completed selection preserves the independent root report"));
     assert_eq!((value.value, value.audit.as_ptr()), (23, allocation));
     assert_eq!(retirement.root_report(), Some(report));
-    let (cleanup, retained_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: retained_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     cleanup.expect("actual cleanup joins");
     assert_eq!(retained_report, Some(report));
     let (origin, native) = native.expect("the original actor result remains owned");
@@ -795,7 +874,13 @@ async fn rejected_startup_retains_root_report_and_original_inputs() {
         .expect("uninvoked work returns the whole outcome");
     assert_eq!(returned.root_report(), Some(report));
     assert_eq!(invoked.get(), 0);
-    let (work, retained_report, native, notifications, ()) = returned.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: retained_report,
+        root: native,
+        notifications,
+        families: (),
+    } = returned.into_parts();
     assert_eq!(retained_report, Some(report));
     let WorkOutcome::NotInvoked {
         work,
@@ -855,7 +940,13 @@ async fn unpolled_execution_has_no_root_report_and_keeps_work() {
         .try_into_completed()
         .err()
         .expect("cold work retains its whole outcome");
-    let (work, report, native, notifications, ()) = returned.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = returned.into_parts();
     assert_eq!(report, None);
     let WorkOutcome::Unstarted { application, work } = work else {
         panic!("dropping unpolled execution retains the original application and callable");
@@ -883,7 +974,10 @@ async fn root_report_survives_both_timer_shutdown_orders() {
     let first = timer_outside
         .root_report()
         .expect("timer-outside root is joined");
-    let (admitted, retirement) = timer_outside
+    let CompletedApplicationWork {
+        output: admitted,
+        retirement,
+    } = timer_outside
         .try_into_completed()
         .unwrap_or_else(|_| panic!("timer-outside work completes"));
     admitted.expect("timer-outside shutdown is admitted");
@@ -905,7 +999,10 @@ async fn root_report_survives_both_timer_shutdown_orders() {
     let second = shutdown_outside
         .root_report()
         .expect("shutdown-outside root is joined");
-    let (admitted, retirement) = shutdown_outside
+    let CompletedApplicationWork {
+        output: admitted,
+        retirement,
+    } = shutdown_outside
         .try_into_completed()
         .unwrap_or_else(|_| panic!("shutdown-outside work completes"));
     admitted.expect("shutdown-outside shutdown is admitted");
@@ -958,7 +1055,13 @@ async fn dropped_running_execution_keeps_root_report() {
         .err()
         .expect("interrupted work keeps the whole report");
     assert_eq!(returned.root_report(), Some(report));
-    let (_, retained_report, native, notifications, ()) = returned.into_parts();
+    let ApplicationParts {
+        disposition: _,
+        root_report: retained_report,
+        root: native,
+        notifications,
+        families: (),
+    } = returned.into_parts();
     assert_eq!(retained_report, Some(report));
     let (_, native) = native.expect("the original cancelled actor remains owned");
     assert!(native.behavior().is_some());
@@ -1029,11 +1132,20 @@ async fn final_root_report_survives_notification_panic_without_reclassifying_act
         .expect("the committed report survives outside Work");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("notification failure does not erase completed work"));
     assert_eq!(retirement.root_report(), Some(report));
-    let (cleanup, retained_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: retained_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     cleanup.expect("the original cleanup task joins");
     assert_eq!(retained_report, Some(report));
     let (_, native) = native.expect("the complete actor remains independently owned");

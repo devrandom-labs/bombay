@@ -2,7 +2,10 @@ use super::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::remote::ExportError;
-use crate::{ActorFailureAssessment, Completion, RetirementAssessment, ShutdownLedger};
+use crate::{
+    ActorFailureAssessment, ApplicationParts, CompletedWork, Completion, RetirementAssessment,
+    ShutdownLedger,
+};
 use behavior::{AllocationRejection, BehaviorBase, MessageProtocol};
 use std::error::Error as StdError;
 use std::ptr;
@@ -17,7 +20,13 @@ async fn export_client_refusals_keep_originals_and_native_allocation_cause() {
     let external = scope.external::<MessageProtocol<MailAddr, u64>>().unwrap();
     let external_recipient = external.recipient();
     let expected_external = external_recipient.clone();
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(
             ShutdownLedger {
                 entries: vec![13, 17],
@@ -48,7 +57,10 @@ async fn export_client_refusals_keep_originals_and_native_allocation_cause() {
         .await
         .unwrap_or_else(|_| panic!("the actual Application starts"))
         .into_parts();
-    let (originals, cleanup) = outcome
+    let CompletedWork {
+        output: originals,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Work results are retained"));
     let (_, retirement) = native.expect("the original root joins");

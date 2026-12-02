@@ -1,4 +1,3 @@
-use bombay::ActorNotificationReceipts;
 use bombay::MailAddr;
 use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
@@ -7,6 +6,7 @@ use bombay::behavior::{
     CreationSequence, Creations, EventIngress, InterpreterRequests, MessageProtocol, Never,
     NoSends, ReportToParent, RetirementBirths, User, UserEvent,
 };
+use bombay::{ActorNotificationReceipts, ApplicationParts, CompletedWork};
 struct Trace {
     visits: usize,
 }
@@ -115,7 +115,13 @@ async fn named_birth_delivers_both_reports_and_preserves_retirement() {
         drop(original);
         panic!("the original application is retained on rejection");
     });
-    let (outcome, _root_report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -123,7 +129,10 @@ async fn named_birth_delivers_both_reports_and_preserves_retirement() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("the complete original outcome is retained");
     });

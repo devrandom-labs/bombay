@@ -9,7 +9,7 @@ use bombay::behavior::{
     ReportToParent, Step, User, UserEvent,
 };
 use bombay::prelude::{Exit, };
-use bombay::{ActorRetirement, Application, MailAddr};
+use bombay::{ActorRetirement, Application, ApplicationParts, CompletedWork, MailAddr};
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -165,7 +165,13 @@ async fn actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_
         Actions::cont().with_send(ReportToParent::new(worker.order))
     })
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         TimedParent::new().stop_on_shutdown(),
         timed_application::Topology::new(),
     )
@@ -184,7 +190,10 @@ async fn actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_
         drop(original);
         panic!("entered the actual application host");
     }) .into_parts();
-    let (termination, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: termination,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("work returns only after both real elapsed reports");
     });

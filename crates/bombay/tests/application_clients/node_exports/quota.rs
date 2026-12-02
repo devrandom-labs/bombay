@@ -13,7 +13,7 @@ use bombay::remote::{
     Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
     RefusalRetention, RequestParts, reply,
 };
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, configuration, limits, listener_address,
     recorded,
@@ -261,9 +261,18 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual quota cleanup and network close complete"));
-    let (work, root_report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let root_report = root_report.expect("the joined root retains its runtime report");
-    let (absence, cleanup) = work
+    let CompletedWork {
+        output: absence,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the quota execution retains genuine Work absence"));
     let (_, native) = native.expect("actual quota root retirement");

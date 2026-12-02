@@ -18,7 +18,8 @@ use bombay::remote::{
     ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
-    ActorFailureAssessment, Application, ApplicationScope, MailAddr, RetirementAssessment,
+    ActorFailureAssessment, Application, ApplicationParts, ApplicationScope, CompletedWork,
+    MailAddr, RetirementAssessment,
 };
 use futures_util::future::Either;
 use proptest::arbitrary::any;
@@ -971,14 +972,30 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     ) = caller
         .into_parts()
         .unwrap_or_else(|_| panic!("caller Node owns actual withdrawal and close"));
-    let (incoming_work, incoming_report, incoming_native, incoming_notes, ()) =
-        incoming.into_parts();
-    let (outgoing_work, outgoing_report, outgoing_native, outgoing_notes, ()) =
-        outgoing.into_parts();
-    let (receiver_finished, incoming_cleanup) = incoming_work
+    let ApplicationParts {
+        disposition: incoming_work,
+        root_report: incoming_report,
+        root: incoming_native,
+        notifications: incoming_notes,
+        families: (),
+    } = incoming.into_parts();
+    let ApplicationParts {
+        disposition: outgoing_work,
+        root_report: outgoing_report,
+        root: outgoing_native,
+        notifications: outgoing_notes,
+        families: (),
+    } = outgoing.into_parts();
+    let CompletedWork {
+        output: receiver_finished,
+        cleanup: incoming_cleanup,
+    } = incoming_work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("receiving Work original survives its joined cleanup"));
-    let (observations, outgoing_cleanup) = outgoing_work
+    let CompletedWork {
+        output: observations,
+        cleanup: outgoing_cleanup,
+    } = outgoing_work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("all original caller observations survive joined cleanup"));
     let (

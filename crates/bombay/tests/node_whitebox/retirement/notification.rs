@@ -8,7 +8,7 @@ use super::super::protocol::{
 use super::super::{Counter, CounterMessage};
 use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
 use crate::actors::ActorExt;
-use crate::application::{Application, ApplicationScope};
+use crate::application::{Application, ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{BehaviorBase, Never, User};
 use crate::remote::{Attempt, Export, ExportLimits, RefusalRetention, reply, submission};
 use crate::{
@@ -228,8 +228,17 @@ async fn joined_node_extraction_transfers_each_original_panic() {
             ),
             (withdrawal_disposal_allocation, [11, 13])
         );
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let ((expected, stopped, retired), cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: (expected, stopped, retired),
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("healthy Work and cleanup remain original"));
         let target = binding
@@ -446,7 +455,13 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         let Some(Ok((bound_first, bound_sibling))) = binding else {
             panic!("the exact two successful binding proofs remain owned");
         };
-        let (work, report, native, notifications, ()) = outcome.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
         assert!(matches!(work, WorkOutcome::Interrupted { cleanup: Ok(()) }));
         assert_eq!(report, Some(retired));
         assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);

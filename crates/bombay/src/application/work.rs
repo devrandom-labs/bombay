@@ -7,6 +7,45 @@ use tokio::sync::oneshot::error::RecvError;
 use super::ApplicationScope;
 use super::execution::{ApplicationCleanupError, ApplicationWorkPresence};
 
+/// Completed caller-local work alongside its independent cleanup result.
+#[derive(Debug)]
+#[must_use]
+pub struct CompletedWork<Output, Cleanup> {
+    pub output: Output,
+    pub cleanup: Result<Cleanup, ApplicationCleanupError>,
+}
+
+/// Cold entity-capable application inputs preserved when staging stops before startup.
+#[derive(Debug)]
+#[must_use]
+pub struct EntityStagingRejection<Root, Spaces, Families, Work, Failure> {
+    pub root: Root,
+    pub spaces: Spaces,
+    pub families: Families,
+    pub work: Work,
+    pub failure: Failure,
+    pub scope: ApplicationScope,
+}
+
+pub(in crate::application) type EntityWorkOutcome<
+    Inputs,
+    Work,
+    Output,
+    Cleanup,
+    Root,
+    Spaces,
+    Families,
+    Failure,
+    PreparedInputs,
+> = WorkOutcome<
+    Inputs,
+    Work,
+    Output,
+    Cleanup,
+    EntityStagingRejection<Root, Spaces, Families, Work, Failure>,
+    PreparedInputs,
+>;
+
 /// Caller-local work disposition alongside the actual unit application cleanup.
 ///
 /// Work values never move into the executor-owned cleanup task. `Unstarted`
@@ -102,11 +141,9 @@ impl<Inputs, Work, Output, Cleanup, StagingInputs, PreparedInputs, ColdWork>
     /// # Errors
     /// Returns the entire original outcome when work has not returned. No
     /// original declaration, callable, prepared input or cleanup is discarded.
-    pub fn try_into_completed(
-        self,
-    ) -> Result<(Output, Result<Cleanup, ApplicationCleanupError>), Self> {
+    pub fn try_into_completed(self) -> Result<CompletedWork<Output, Cleanup>, Self> {
         match self {
-            Self::Completed { output, cleanup } => Ok((output, cleanup)),
+            Self::Completed { output, cleanup } => Ok(CompletedWork { output, cleanup }),
             outcome @ (Self::StagingRejected { .. }
             | Self::Unstarted { .. }
             | Self::Prepared { .. }
@@ -180,37 +217,50 @@ impl<Inputs, Work, Invoke, Output, Cleanup, Root, Spaces, Families, Failure, Pre
         ApplicationWorkPresence<(Work, Invoke), Never>,
         ApplicationWorkPresence<Output, Never>,
         Cleanup,
-        (
+        EntityStagingRejection<
             Root,
             Spaces,
             Families,
             ApplicationWorkPresence<Work, Never>,
             Failure,
-            ApplicationScope,
-        ),
+        >,
         PreparedInputs,
         ApplicationWorkPresence<(Work, Invoke), Never>,
     >
 {
-    #[expect(
-        clippy::type_complexity,
-        reason = "preserve original family staging inputs without a new product"
-    )]
     pub(in crate::application) fn into_supplied_with_entities(
         self,
-    ) -> WorkOutcome<
+    ) -> EntityWorkOutcome<
         Inputs,
         Work,
         Output,
         Cleanup,
-        (Root, Spaces, Families, Work, Failure, ApplicationScope),
+        Root,
+        Spaces,
+        Families,
+        Failure,
         PreparedInputs,
     > {
         let outcome = match self {
             Self::StagingRejected {
-                inputs: (root, spaces, families, work, failure, scope),
+                inputs:
+                    EntityStagingRejection {
+                        root,
+                        spaces,
+                        families,
+                        work,
+                        failure,
+                        scope,
+                    },
             } => WorkOutcome::StagingRejected {
-                inputs: (root, spaces, families, work.into_supplied(), failure, scope),
+                inputs: EntityStagingRejection {
+                    root,
+                    spaces,
+                    families,
+                    work: work.into_supplied(),
+                    failure,
+                    scope,
+                },
             },
             Self::Unstarted { application, work } => WorkOutcome::Unstarted {
                 application,
@@ -368,49 +418,49 @@ impl<Inputs, Invoke, Cleanup, Root, Spaces, Families, Failure, PreparedInputs>
         ApplicationWorkPresence<(Never, Invoke), ()>,
         ApplicationWorkPresence<Never, ()>,
         Cleanup,
-        (
-            Root,
-            Spaces,
-            Families,
-            ApplicationWorkPresence<Never, ()>,
-            Failure,
-            ApplicationScope,
-        ),
+        EntityStagingRejection<Root, Spaces, Families, ApplicationWorkPresence<Never, ()>, Failure>,
         PreparedInputs,
         ApplicationWorkPresence<(Never, Invoke), ()>,
     >
 {
-    #[expect(
-        clippy::type_complexity,
-        reason = "preserve the existing entity inputs and original staging failure while proving callable absence"
-    )]
     pub(in crate::application) fn into_absent_with_entities(
         self,
-    ) -> WorkOutcome<
+    ) -> EntityWorkOutcome<
         Inputs,
         Option<Never>,
         Option<Never>,
         Cleanup,
-        (
-            Root,
-            Spaces,
-            Families,
-            Option<Never>,
-            Failure,
-            ApplicationScope,
-        ),
+        Root,
+        Spaces,
+        Families,
+        Failure,
         PreparedInputs,
     > {
         match self {
             Self::StagingRejected {
-                inputs: (root, spaces, families, work, failure, scope),
+                inputs:
+                    EntityStagingRejection {
+                        root,
+                        spaces,
+                        families,
+                        work,
+                        failure,
+                        scope,
+                    },
             } => {
                 let work = match work {
                     ApplicationWorkPresence::Absent(()) => None,
                     ApplicationWorkPresence::Supplied(never) => match never {},
                 };
                 WorkOutcome::StagingRejected {
-                    inputs: (root, spaces, families, work, failure, scope),
+                    inputs: EntityStagingRejection {
+                        root,
+                        spaces,
+                        families,
+                        work,
+                        failure,
+                        scope,
+                    },
                 }
             }
             Self::Unstarted { application, work } => match work {

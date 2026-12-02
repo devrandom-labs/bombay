@@ -19,7 +19,7 @@ use crate::remote::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
 };
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity};
-use crate::{ApplicationHandle, ApplicationScope, MailboxCapacity};
+use crate::{ApplicationHandle, ApplicationScope, CompletedWork, MailboxCapacity};
 use behavior::{Behavior, EstablishedActor, EstablishedRecipient};
 use behavior_actors::StopOnShutdown;
 use core::future::Future;
@@ -1088,8 +1088,11 @@ async fn typed_attempts() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let (work, ..) = outcome.into_parts();
-    let ((), joined) = work
+    let work = outcome.into_parts().disposition;
+    let CompletedWork {
+        output: (),
+        cleanup: joined,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work returns"));
     joined.expect("the actual Counter Application cleanup joins");
@@ -1153,9 +1156,12 @@ async fn discharge_keeps_successful_claims_after_issuance_panic() {
             .run_with(|application| verify_issuance_custody(application, &session))
             .await
             .unwrap_or_else(|_| panic!("the actual Counter starts"));
-        let ((), cleanup) = outcome
+        let CompletedWork {
+            output: (),
+            cleanup,
+        } = outcome
             .into_parts()
-            .0
+            .disposition
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the custody check completes"));
         cleanup.expect("the Counter cleanup joins");
@@ -1506,8 +1512,11 @@ async fn shared_replay() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Creator Application starts"));
-    let (work, ..) = outcome.into_parts();
-    let ((), joined) = work
+    let work = outcome.into_parts().disposition;
+    let CompletedWork {
+        output: (),
+        cleanup: joined,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the actual Work returns"));
     joined.expect("the actual Creator Application cleanup joins");

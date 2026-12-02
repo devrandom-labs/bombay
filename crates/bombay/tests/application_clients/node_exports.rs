@@ -10,7 +10,9 @@ use bombay::behavior::{
 };
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::{ActorRetirement, Completion, MailAddr};
-use bombay::{ActorFailureAssessment, ApplicationScope, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, RetirementAssessment,
+};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -138,14 +140,20 @@ async fn combined_actor_exports_use_the_exact_family_hosts() {
         .await
         .unwrap_or_else(|_| panic!("the concrete fixture's host is entered"));
     // Acquire every independent outcome before inspecting this fixture's observations.
-    let (work, root_report, native, notifications, families) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native,
+        notifications,
+        families,
+    } = outcome.into_parts();
     let root_report = root_report.expect("the joined root retains its runtime report");
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    let (output, cleanup) = work
+    let CompletedWork { output, cleanup } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the fixture retains the complete supplied Work result"));
     let (origin, native) = native.expect("the concrete root retirement remains independent");

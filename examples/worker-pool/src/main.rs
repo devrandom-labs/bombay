@@ -3,7 +3,6 @@
 
 mod worker;
 
-use bombay::Application;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
 use bombay::pool::queue::{self, FifoCommand};
@@ -11,6 +10,7 @@ use bombay::pool::{
     BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, SubmissionId,
 };
 use bombay::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
+use bombay::{Application, CompletedApplicationWork};
 use worker::{SearchJob, SearchWorker};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,7 +76,10 @@ async fn main() {
         })
         .await
         .unwrap_or_else(|_| panic!("the search application starts"));
-    let (result, retirement) = outcome
+    let CompletedApplicationWork {
+        output: result,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the search work completes"));
     let report = retirement

@@ -7,8 +7,8 @@ use bombay::composition::{StashRoute, UnlimitedStash};
 use bombay::prelude::{Completion, Exit, MailAddr, StopOnShutdown};
 use bombay::routing::{WorkQueue, WorkQueueMessage, WorkQueueOutcome, WorkQueueRejection};
 use bombay::{
-    ActorNotificationReceipts, ActorSpace, ApplicationCleanupError, ApplicationTopology,
-    NativeHost, RootRegistration, Runtime, WorkOutcome,
+    ActorNotificationReceipts, ActorSpace, ApplicationCleanupError, ApplicationParts,
+    ApplicationTopology, CompletedWork, NativeHost, RootRegistration, Runtime, WorkOutcome,
 };
 use core::future::{Future, poll_fn};
 use core::task::Poll;
@@ -197,14 +197,23 @@ fn work_queue_preserves_exact_dispatch_and_full_rejection_through_shutdown() {
     let Err((application, work, _missing_host)) = unstarted else {
         panic!("missing host returns the entire scope, root and uninvoked work");
     };
-    let (outcome, _root_report, native, notifications, ()) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the original queue application retries");
         })
         .into_parts();
-    let (work, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: work,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("complete queue custody");
     });
@@ -250,7 +259,13 @@ fn prepared_setup_rejection_keeps_early_endpoints_and_namespace_for_retry() {
         .enable_all()
         .build()
         .expect("caller host");
-    let (outcome, _root_report, native, notifications, ()) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = host
         .block_on(async {
             let (execution, receiver) = scope
                 .with_topology(root, spaces)
@@ -301,7 +316,13 @@ fn prepared_setup_rejection_keeps_early_endpoints_and_namespace_for_retry() {
             .await;
             drop(execution);
             assert!(failed_setup.is_err());
-            let (outcome, _root_report, native, notifications, ()) = receiver.await.into_parts();
+            let ApplicationParts {
+                disposition: outcome,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            } = receiver.await.into_parts();
             assert!(native.is_err());
             assert!(notifications.is_err());
             let WorkOutcome::Prepared {
@@ -327,7 +348,10 @@ fn prepared_setup_rejection_keeps_early_endpoints_and_namespace_for_retry() {
                 })
         })
         .into_parts();
-    let (value, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("retry completes");
     });
@@ -368,7 +392,13 @@ async fn shutdown_outside_stash_preserves_early_dispatch_and_retirement() {
         WorkQueueMessage::Submit { .. } | WorkQueueMessage::Withdraw { .. } => StashRoute::Deliver,
     })
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(root)
         .run_with(|application| async move {
             let caller = application.sender().expect("live root sender");
@@ -410,7 +440,10 @@ async fn shutdown_outside_stash_preserves_early_dispatch_and_retirement() {
             panic!("wrapped application starts");
         })
         .into_parts();
-    let (value, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("complete wrapped custody");
     });
@@ -454,7 +487,13 @@ async fn stash_outside_shutdown_preserves_early_dispatch_and_retirement() {
                 }
             },
         );
-    let (outcome, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(root)
         .run_with(|application| async move {
             let caller = application.sender().expect("live root sender");
@@ -496,7 +535,10 @@ async fn stash_outside_shutdown_preserves_early_dispatch_and_retirement() {
             panic!("wrapped application starts");
         })
         .into_parts();
-    let (value, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: value,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("complete wrapped custody");
     });

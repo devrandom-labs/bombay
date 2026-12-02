@@ -8,7 +8,7 @@ use bombay::behavior::{
     MessageProtocol, Never, NoSends, SettledItem, SettlementStatus,
 };
 use bombay::prelude::{ActorRetirement, Completion, Exit, StopOnShutdown};
-use bombay::{ApplicationScope, MailAddr, RetirementSchema};
+use bombay::{ApplicationParts, ApplicationScope, CompletedWork, MailAddr, RetirementSchema};
 use core::future::Future;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -396,7 +396,13 @@ async fn configured_services_reach_fresh_grandchildren_and_cold_members() {
                 }
                 .stop_on_shutdown(),
             );
-        let (work, _root_report, native, notifications, ()) = application
+        let ApplicationParts {
+            disposition: work,
+            root_report: _root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = application
             .run_with(|application| async move {
                 let mut ready = BTreeMap::new();
                 for _ in 0..4 {
@@ -421,7 +427,10 @@ async fn configured_services_reach_fresh_grandchildren_and_cold_members() {
             .await
             .unwrap_or_else(|_| panic!("the configured native application enters its host"))
             .into_parts();
-        let (reports, cleanup) = work
+        let CompletedWork {
+            output: reports,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the complete work phase remains available"));
         cleanup.expect("the original native owner joins all four actors");

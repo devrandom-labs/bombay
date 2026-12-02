@@ -8,7 +8,9 @@ use super::protocol::{
 };
 use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
-use crate::application::{Application, ApplicationScope, MailboxCapacity, WorkOutcome};
+use crate::application::{
+    Application, ApplicationParts, ApplicationScope, CompletedWork, MailboxCapacity, WorkOutcome,
+};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use crate::remote::{
@@ -294,8 +296,17 @@ async fn saturated_counter_shutdown() {
         .await
         .unwrap_or_else(|_| panic!("the actual Node and Application run"));
     let closed = node.close().await;
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((startups, issued, worker, admissions, lifecycle, replies), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (startups, issued, worker, admissions, lifecycle, replies),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete Work observations survive cleanup"));
     let (origin, native) = native.expect("the original joined root returns");
@@ -625,7 +636,13 @@ async fn startup_exports(initializations: u64) {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Node execution is issued"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let closed = node
         .closed
         .take()
@@ -726,7 +743,10 @@ async fn startup_exports(initializations: u64) {
             assert_eq!(native.completion(), Some(&Completion::Stopped));
             assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
             assert!(matches!(withdrawal, Some(Ok(()))));
-            let ((replies, ending, shutdown), cleanup) = work
+            let CompletedWork {
+                output: (replies, ending, shutdown),
+                cleanup,
+            } = work
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("actual initialized Work and Query EOF return"));
             assert!(ending.is_err() && shutdown.is_ok() && cleanup.is_ok());
@@ -1279,11 +1299,19 @@ async fn reconnect_counter() {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the one Node retains all native result fields"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((original, connections, matching, replies, observations, closure, replacement), cleanup) =
-        work.try_into_completed().unwrap_or_else(|_| {
-            panic!("all reconnect observations survive actual Application cleanup")
-        });
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (original, connections, matching, replies, observations, closure, replacement),
+        cleanup,
+    } = work.try_into_completed().unwrap_or_else(|_| {
+        panic!("all reconnect observations survive actual Application cleanup")
+    });
     let replacement_closed = replacement.close().await;
     let mut notices = vec![first_startup.into_inner().unwrap()];
     startups.close_admission();
@@ -2242,34 +2270,41 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("all original Node results remain acquired"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            started,
-            reached,
-            original,
-            held_before,
-            termination,
-            before,
-            held_after_termination,
-            refused,
-            repeated,
-            pending,
-            sibling,
-            after,
-            held_after_progress,
-            released,
-            published,
-            ending,
-            retired,
-            replayed,
-            permits,
-            target_address,
-            sibling_address,
-            shutdown,
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                started,
+                reached,
+                original,
+                held_before,
+                termination,
+                before,
+                held_after_termination,
+                refused,
+                repeated,
+                pending,
+                sibling,
+                after,
+                held_after_progress,
+                released,
+                published,
+                ending,
+                retired,
+                replayed,
+                permits,
+                target_address,
+                sibling_address,
+                shutdown,
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete Work observations survive cleanup"));
     cleanup.expect("the actual target Application cleanup joins");
@@ -2707,8 +2742,17 @@ async fn replay_after_retirement() {
     let (export, binding, close, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalization remains acquired"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((replies, endings, shutdown, retirement), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (replies, endings, shutdown, retirement),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("Work completes after both real query streams"));
     cleanup.expect("actual Application cleanup joins");
@@ -2846,7 +2890,7 @@ mod campaign {
         limits, metadata, reconnect_router, recorded, router_client,
     };
     use crate::actors::ActorExt;
-    use crate::application::ApplicationScope;
+    use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
     use crate::diagnostic::DiagnosticDisposition;
     use crate::lifecycle::ActorDrainPolicy;
     use crate::remote::{
@@ -3509,11 +3553,18 @@ mod campaign {
             node.into_parts().unwrap_or_else(|_| {
                 panic!("the Node returns every original close and driver field")
             });
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (
-            (originals, target, replies, reads, connections, matching, local, closure, replacement),
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output:
+                (originals, target, replies, reads, connections, matching, local, closure, replacement),
             cleanup,
-        ) = work
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("all combined observations survive the actual cleanup"));
         let replacement_closed = replacement.close().await;

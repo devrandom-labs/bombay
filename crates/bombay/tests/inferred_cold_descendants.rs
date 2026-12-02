@@ -1,9 +1,8 @@
-use bombay::ApplicationScope;
-use bombay::RetirementOutcome;
 use bombay::behavior::{
     BehaviorBase, ChildDelivery, CreateChild, CreationSequence, Creations, MessageProtocol,
 };
 use bombay::prelude::*;
+use bombay::{ApplicationScope, CompletedApplicationWork, RetirementOutcome};
 use std::ptr;
 
 type Count = MessageProtocol<MailAddr, u64>;
@@ -106,7 +105,10 @@ async fn inferred_cold_branch_creates_worker_and_keeps_native_reply_and_complete
         })
         .await
         .unwrap_or_else(|_| panic!("the ordinary cold-member application starts"));
-    let (worker_address, retirement) = outcome
+    let CompletedApplicationWork {
+        output: worker_address,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the full cold-member subtree joins"));
     assert!(retirement.cleanup().is_ok());

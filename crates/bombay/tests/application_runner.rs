@@ -5,8 +5,8 @@ use bombay::behavior::{
 };
 use bombay::prelude::*;
 use bombay::{
-    ActorNotificationReceipts, ApplicationScope, Hosts, MailboxCapacity, RetirementOutcome,
-    WorkOutcome,
+    ActorNotificationReceipts, ApplicationParts, ApplicationScope, Hosts, MailboxCapacity,
+    RetirementOutcome, WorkOutcome,
 };
 use std::future::ready;
 use std::ptr;
@@ -220,15 +220,16 @@ async fn runner_waits_for_client_capacity_and_closes_admission_before_draining_t
     }))
     .await.expect("runner and joined cleanup are live")
     .unwrap_or_else(|_| panic!("the current-thread runner starts"));
-    let (work, _, native, notifications, ()) = outcome.into_parts();
+    let parts = outcome.into_parts();
+    let () = parts.families;
     assert!(matches!(
-        work,
+        parts.disposition,
         WorkOutcome::Completed {
             output: (),
             cleanup: Ok(())
         }
     ));
-    let (_, retirement) = native.expect("root retirement is joined");
+    let (_, retirement) = parts.root.expect("root retirement is joined");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement.custody().expect("the exact root remains");
     assert!(custody.behavior.base().shutdown.is_some());
@@ -239,7 +240,7 @@ async fn runner_waits_for_client_capacity_and_closes_admission_before_draining_t
     assert_eq!([first.as_ptr(), second.as_ptr()], identities);
     assert_eq!([first.as_ref(), second.as_ref()], [&[7][..], &[8][..]]);
     assert!(matches!(
-        notifications,
+        parts.notifications,
         Ok(ActorNotificationReceipts {
             termination: Ok(()),
             retirement: Ok(())
@@ -283,7 +284,13 @@ async fn runner_returns_the_exact_pending_delivery_when_the_client_is_dropped() 
     .await
     .expect("dropping the client must release and retire the stalled root")
     .unwrap_or_else(|_| panic!("the current-thread runner starts"));
-    let (work, _, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root: native,
+        notifications,
+        families: (),
+        ..
+    } = outcome.into_parts();
     let WorkOutcome::Completed {
         output: (recipient, identity),
         cleanup: Ok(()),

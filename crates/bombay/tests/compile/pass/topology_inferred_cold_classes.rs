@@ -24,12 +24,12 @@ bombay::topology! {
 async fn main() {
     let original: Box<[u8]> = Box::from([7, 11]);
     let allocation = original.as_ptr();
-    let (outcome, _root_report, native, notifications, ()) = bombay::Application::with_topology(Root.stop_on_shutdown(), application::Topology::new())
+    let bombay::ApplicationParts { disposition: outcome, root_report: _root_report, root: native, notifications, families: () } = bombay::Application::with_topology(Root.stop_on_shutdown(), application::Topology::new())
         .child(Background, Worker { original }.stop_on_shutdown())
         .run_with(|application| async move {
             application.shutdown().expect("shutdown admitted");
         }).await.unwrap_or_else(|original| { drop(original); panic!("host entered"); }) .into_parts();
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| { drop(original); panic!("work returned"); });
+    let bombay::CompletedWork { output: (), cleanup } = outcome.try_into_completed().unwrap_or_else(|original| { drop(original); panic!("work returned"); });
     cleanup.expect("the actual cleanup producer completed independently");
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");

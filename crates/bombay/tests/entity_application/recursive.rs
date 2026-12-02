@@ -10,7 +10,8 @@ use bombay::entity::{
 };
 use bombay::prelude::{ActorRetirement, Completion, StopOnShutdown};
 use bombay::{
-    ActorFailureAssessment, ActorRetirementReport, Application, MailAddr, RetirementAssessment,
+    ActorFailureAssessment, ActorRetirementReport, Application, ApplicationParts, CompletedWork,
+    MailAddr, RetirementAssessment,
 };
 use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,7 +224,13 @@ fn recursive_hydration_preserves_each_actor_and_original_launch_refusal() {
         .enable_all()
         .build()
         .unwrap();
-    let (outcome, _root_report, root, notifications, (family, ())) = host
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = host
         .block_on(application.run_with(|application| async move {
             let trees = application.entities(TreesRole);
             let caller = application
@@ -261,7 +268,10 @@ fn recursive_hydration_preserves_each_actor_and_original_launch_refusal() {
             panic!("entered host");
         })
         .into_parts();
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("complete work");
     });

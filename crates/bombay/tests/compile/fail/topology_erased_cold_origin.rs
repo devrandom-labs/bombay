@@ -74,8 +74,8 @@ fn main() {
         assert_eq!(termination, Ok(Exit::Normal));
     })).unwrap_or_else(|original| { drop(original); panic!("original declaration retained on missing host"); });
     drop(host);
-    let (outcome, _root_report, native, notifications, ()) = outcome.into_parts();
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| { drop(original); panic!("complete original outcome"); });
+    let bombay::ApplicationParts { disposition: outcome, root_report: _root_report, root: native, notifications, families: () } = outcome.into_parts();
+    let bombay::CompletedWork { output: (), cleanup } = outcome.try_into_completed().unwrap_or_else(|original| { drop(original); panic!("complete original outcome"); });
     cleanup.expect("the cleanup producer completes");
     let bombay::ActorNotificationReceipts { termination: Ok(()), retirement: Ok(()) } = notifications.expect("both notification receipts are acquired") else { panic!("both notifications succeed"); };
     let (root_origin, retirement) = native.expect("independent root custody");

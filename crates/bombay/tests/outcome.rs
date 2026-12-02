@@ -1,14 +1,15 @@
 #![cfg(test)]
 
-use bombay::RetirementOutcome;
-use bombay::WorkOutcome;
 use bombay::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement,
 };
 #[cfg(feature = "axum")]
 use bombay::http::{Router, routing::get};
-use bombay::{ActorRetirement, ActorRetirementReport};
+use bombay::{
+    ActorRetirement, ActorRetirementReport, ApplicationParts, CompletedApplicationWork,
+    RetirementOutcome, WorkOutcome,
+};
 use core::future::{Future, ready};
 use core::num::NonZeroUsize;
 use core::task::{Context, Poll, Waker};
@@ -133,7 +134,10 @@ async fn completed_counter_inspects_work_retirement_and_notifications_without_po
     );
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let ((value, returned), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (value, returned),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("completed selection retains all independent facts"));
     assert_eq!(value, 1);
@@ -147,7 +151,13 @@ async fn completed_counter_inspects_work_retirement_and_notifications_without_po
             .retirement
             .is_ok()
     );
-    let (cleanup, _root_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     cleanup.expect("the original cleanup result remains available");
     let (_, native) = native.expect("the entire native result remains available");
     assert_eq!(
@@ -198,7 +208,13 @@ async fn rejected_work_selection_returns_the_whole_application_result() {
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
     assert_eq!(Rc::strong_count(&original), 2);
-    let (work, _root_report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let WorkOutcome::NotInvoked {
         work,
         startup_error: Some(_),
@@ -260,7 +276,13 @@ async fn cancelled_cold_execution_returns_all_originals_for_real_retry() {
     assert!(outcome.work_output().is_none());
     assert!(outcome.retirement().is_err());
     assert!(outcome.notifications().is_err());
-    let (work, _root_report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let WorkOutcome::Unstarted { application, work } = work else {
         panic!("the cold phase owns the actual untouched declaration and callable");
     };
@@ -270,7 +292,10 @@ async fn cancelled_cold_execution_returns_all_originals_for_real_retry() {
         .run_with(work)
         .await
         .unwrap_or_else(|_| panic!("the real retry enters its native host"));
-    let ((count, returned), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (count, returned),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the same work completes on real retry"));
     assert_eq!(count, 0);
@@ -448,7 +473,10 @@ async fn entity_work_selection_keeps_original_family_shutdowns_and_actor_retirem
     assert_eq!(metrics.activations, 1);
     assert_eq!(metrics.residents, 0);
     assert!(disposal.is_none());
-    let (count, retirement) = outcome
+    let CompletedApplicationWork {
+        output: count,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete Entity work is selected"));
     assert_eq!(count, 60);
@@ -528,7 +556,10 @@ async fn failed_counter_keeps_business_observation_and_original_native_error() {
             .expect("the caller observed the original failure")
             .is_err()
     );
-    let (observed, retirement) = outcome
+    let CompletedApplicationWork {
+        output: observed,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("failed actor execution does not erase completed work"));
     assert!(observed.is_err());
@@ -621,14 +652,23 @@ fn destroyed_host_keeps_ready_work_and_every_receiving_failure() {
     );
     assert!(outcome.retirement().is_err());
     assert!(outcome.notifications().is_err());
-    let (returned, retirement) = outcome
+    let CompletedApplicationWork {
+        output: returned,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("cleanup and publication failures do not erase ready work"));
     assert!(Rc::ptr_eq(&returned, &original));
     assert!(retirement.cleanup().is_err());
     assert!(retirement.retirement().is_err());
     assert!(retirement.notifications().is_err());
-    let (cleanup, _root_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     assert!(cleanup.is_err());
     assert!(native.is_err());
     assert!(notifications.is_err());
@@ -718,7 +758,10 @@ async fn same_protocol_families_select_both_real_positions_and_preserve_separate
     assert_eq!(visits.metrics().residents, 0);
     assert!(counters.disposal_failure().is_none());
     assert!(visits.disposal_failure().is_none());
-    let ((count, visit), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (count, visit),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("owned work selection preserves both families"));
     assert_eq!(count.message, 60);
@@ -737,8 +780,13 @@ async fn same_protocol_families_select_both_real_positions_and_preserve_separate
         visits.shutdown(),
         bombay::entity::EntityShutdown::Settled { represented: 1, .. }
     ));
-    let (cleanup, _root_report, native, notifications, (visits, (counters, ()))) =
-        retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (visits, (counters, ())),
+    } = retirement.into_parts();
     cleanup.expect("the original cleanup result survives");
     let (_, native) = native.expect("the original native root survives");
     assert_eq!(native.completion(), Some(&Completion::Stopped));
@@ -834,7 +882,13 @@ async fn http_binding_refusal_returns_whole_inputs_for_real_retry_and_joined_ret
     assert!(outcome.retirement().is_err());
     assert!(outcome.notifications().is_err());
     assert_eq!(calls.get(), 0);
-    let (work, _root_report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let WorkOutcome::StagingRejected {
         inputs: Ok((application, router, returned_address, error)),
     } = work
@@ -856,7 +910,10 @@ async fn http_binding_refusal_returns_whole_inputs_for_real_retry_and_joined_ret
             .expect("actual serving completed")
             .is_ok()
     );
-    let (serving, retirement) = outcome
+    let CompletedApplicationWork {
+        output: serving,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("real HTTP serving and retirement remain independent"));
     serving.expect("the actual root gracefully stopped HTTP serving");
@@ -894,7 +951,10 @@ async fn natural_root_expiry_returns_http_serving_beside_complete_timer_retireme
             })
             .await
             .unwrap_or_else(|_| panic!("the caller hosts actual local HTTP serving"));
-    let (serving, retirement) = outcome.try_into_completed().unwrap_or_else(|_| {
+    let CompletedApplicationWork {
+        output: serving,
+        retirement,
+    } = outcome.try_into_completed().unwrap_or_else(|_| {
         panic!("natural root completion retains serving and independent cleanup")
     });
     serving.expect("natural root termination gracefully finishes actual HTTP serving");

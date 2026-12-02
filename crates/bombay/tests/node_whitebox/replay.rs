@@ -11,7 +11,7 @@ use bombay::remote::{
 };
 use bombay::{
     ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, ApplicationCleanupError,
-    RootOrigin, SendError,
+    ApplicationParts, CompletedWork, RootOrigin, SendError,
 };
 use core::ops::AsyncFn;
 use serde::{Serialize, de::DeserializeOwned};
@@ -282,8 +282,17 @@ where
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Task Node enters its host"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((batch, allocations, begun, replies, first_retirement, client), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (batch, allocations, begun, replies, first_retirement, client),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Task Work completes"));
     drop(client);
@@ -559,8 +568,17 @@ async fn read_counter<Receipt>(
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Counter Node finalizes"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((exchange, primed, shutdown, retirement), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (exchange, primed, shutdown, retirement),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Counter Work completes"));
     cleanup.expect("actual Counter cleanup joins");
@@ -883,8 +901,17 @@ async fn read_ledger<Receipt>(
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Ledger Node finalizes"));
-    let (work, report, native, notifications, ()) = outcome.into_parts();
-    let ((exchange, primed, caller, allocation), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (exchange, primed, caller, allocation),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Ledger Work completes"));
     cleanup.expect("actual Ledger cleanup joins");

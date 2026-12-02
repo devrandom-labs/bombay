@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use bombay::CompletedApplicationWork;
 use bombay::prelude::*;
 
 mod domain;
@@ -20,7 +21,10 @@ async fn main() {
         })
         .await
         .unwrap_or_else(|_| panic!("the HTTP application starts"));
-    let (serving, retirement) = outcome
+    let CompletedApplicationWork {
+        output: serving,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the HTTP application reaches serving"));
     match serving {

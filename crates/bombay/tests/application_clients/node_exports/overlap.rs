@@ -15,7 +15,10 @@ use bombay::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
     RequestParts, reply,
 };
-use bombay::{ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use futures_util::future::Either;
 use protocol::{
     Binding, EndpointRole, ProtectedMessage, ProviderProfile, configuration, limits,
@@ -235,8 +238,17 @@ async fn isolated_deployments() {
         let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
             node.into_parts()
                 .unwrap_or_else(|_| panic!("every native Node result remains retained"));
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (exchange, cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let CompletedWork {
+            output: exchange,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the completed ordinary Work remains owned"));
         // Drop captured verifier/policy inputs here; no local catalog loan escapes.
@@ -918,15 +930,31 @@ async fn overlapping_counters() {
     ) = other
         .into_parts()
         .unwrap_or_else(|_| panic!("the other Node finalizes independently"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let (other_work, other_report, other_native, other_notes, ()) = other_outcome.into_parts();
-    let ((finished, admitted, value, tail, shutdown, _local), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let ApplicationParts {
+        disposition: other_work,
+        root_report: other_report,
+        root: other_native,
+        notifications: other_notes,
+        families: (),
+    } = other_outcome.into_parts();
+    let CompletedWork {
+        output: (finished, admitted, value, tail, shutdown, _local),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("assigned Work retained its independent FIFO Read"));
-    let (
-        (other_finished, other_admitted, other_value, other_tail, other_shutdown, _other_local),
-        other_cleanup,
-    ) = other_work
+    let CompletedWork {
+        output:
+            (other_finished, other_admitted, other_value, other_tail, other_shutdown, _other_local),
+        cleanup: other_cleanup,
+    } = other_work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("other Work retained its independent FIFO Read"));
     let (origin, native) = native.expect("the actual assigned native root remains");

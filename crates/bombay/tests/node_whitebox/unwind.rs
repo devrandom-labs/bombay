@@ -7,7 +7,9 @@ use super::protocol::{
 use super::{Counter, CounterMessage, CounterValue, LedgerCommand, MailLedger, completed_actor};
 use crate::RetirementOutcome;
 use crate::actors::ActorExt;
-use crate::application::{Application, ApplicationClient, MailboxCapacity};
+use crate::application::{
+    Application, ApplicationClient, ApplicationParts, CompletedWork, MailboxCapacity,
+};
 use crate::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeCloseError,
     ProducerPanics, RefusalRetention, RequestParts, reply, submission,
@@ -624,8 +626,14 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
                 outcome.is_some(),
                 "Node must return its acquired Application outcome after native close panics"
             );
-            let (work, report, native, notifications, ()) = outcome.unwrap().into_parts();
-            let (output, cleanup) = work
+            let ApplicationParts {
+                disposition: work,
+                root_report: report,
+                root: native,
+                notifications,
+                families: (),
+            } = outcome.unwrap().into_parts();
+            let CompletedWork { output, cleanup } = work
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("actual completed Counter Work remains owned"));
             let (output, increment, read, original, shutdown, joined) = output;
@@ -850,9 +858,15 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                     // Consume that carrier before reclaiming controller-owned gates.
                     let completed = match acquired {
                         Ok(Ok(outcome)) => {
-                            let (work, report, native, notifications, ()) = outcome.into_parts();
+                            let ApplicationParts {
+                                disposition: work,
+                                root_report: report,
+                                root: native,
+                                notifications,
+                                families: (),
+                            } = outcome.into_parts();
                             match work.try_into_completed() {
-                                Ok((output, cleanup)) => {
+                                Ok(CompletedWork { output, cleanup }) => {
                                     Some((output, cleanup, report, native, notifications))
                                 }
                                 Err(original) => {
@@ -1178,7 +1192,13 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
         let Ok(Poll::Ready(Ok(outcome))) = caught else {
             panic!("the actual Node operation must return its acquired outcome");
         };
-        let (work, root_report, native, notifications, ()) = outcome.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
         let (origin, native) =
             native.expect("actual root cancellation remains independently owned");
         let notifications = notifications.expect("both actual root notifications remain owned");
@@ -1627,7 +1647,13 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                 let Ok(Poll::Ready(Ok(outcome))) = caught else {
                     panic!("the actual Node retains the guard panic and returns its outcome");
                 };
-                let (work, root_report, native, notifications, ()) = outcome.into_parts();
+                let ApplicationParts {
+                    disposition: work,
+                    root_report,
+                    root: native,
+                    notifications,
+                    families: (),
+                } = outcome.into_parts();
                 let (origin, native) = native.expect("actual original actor retirement survives");
                 let notifications = notifications.expect("both actual notifications survive");
                 let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
@@ -2033,7 +2059,13 @@ async fn discharged_refusal_panic_preserves_joined_node_finalization() {
                 "the Node must return its actual acquired outcome after retaining the Drop cause"
             );
         };
-        let (work, report, native, notifications, ()) = outcome.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
         let (origin, native) = native.expect("original root joined");
         let notifications = notifications.expect("both original notifications");
         let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();

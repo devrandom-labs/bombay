@@ -8,8 +8,8 @@ use bombay::behavior::{
 use bombay::prelude::{Crash, Exit, StopOnShutdown};
 use bombay::testing::{CapabilityHost, CapabilitySender, PendingCapability, capability_host};
 use bombay::{
-    ActorRetirement, ApplicationScope, Completion, ExternalActor, InterpreterFactory, MailAddr,
-    MailboxCapacity, RetirementOutcome,
+    ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork, Completion, ExternalActor,
+    InterpreterFactory, MailAddr, MailboxCapacity, RetirementOutcome,
 };
 use core::time::Duration;
 use std::fs;
@@ -242,8 +242,16 @@ async fn the_reader_uses_a_real_async_service() {
             })
             .await
             .unwrap_or_else(|_| panic!("the real provider starts"));
-        let (work, _, native, _, ()) = application.into_parts();
-        let (replies, cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root: native,
+            families: (),
+            ..
+        } = application.into_parts();
+        let CompletedWork {
+            output: replies,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the real test work finishes"));
         cleanup.expect("the real reader retires");
@@ -336,8 +344,16 @@ async fn the_test_host_settles_reads_in_the_tests_chosen_order() {
             })
             .await
             .unwrap_or_else(|_| panic!("the named test topology starts"));
-        let (work, _, native, _, ()) = application.into_parts();
-        let ((allocations, replies), cleanup) = work
+        let ApplicationParts {
+            disposition: work,
+            root: native,
+            families: (),
+            ..
+        } = application.into_parts();
+        let CompletedWork {
+            output: (allocations, replies),
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the test work finishes"));
         cleanup.expect("the original reader retires");
@@ -497,7 +513,11 @@ async fn abandoning_the_host_or_a_pending_read_fails_the_provider_task() {
             })
             .await
             .unwrap_or_else(|_| panic!("the test provider starts"));
-        let (_, _, native, _, ()) = application.into_parts();
+        let ApplicationParts {
+            root: native,
+            families: (),
+            ..
+        } = application.into_parts();
         let (
             _,
             ActorRetirement::Retained {

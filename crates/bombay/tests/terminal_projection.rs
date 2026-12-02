@@ -1,12 +1,11 @@
-use bombay::ActorCustody;
-use bombay::ActorNotificationReceipts;
-use bombay::RetirementOutcome;
-use bombay::WorkOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Actions, BehaviorActed, ChildRole, Never};
 use bombay::prelude::{
     ActorRetirement, Application, ChildOrigin, Completion, MailAddr, RootOrigin, StopOnShutdown,
     TerminalProjection,
+};
+use bombay::{
+    ActorCustody, ActorNotificationReceipts, ApplicationParts, RetirementOutcome, WorkOutcome,
 };
 
 struct Root;
@@ -102,38 +101,42 @@ async fn derive_preserves_the_exact_runtime_origin_and_retirement() {
             panic!("the caller owns the application's live entered host: {error}");
         })
         .into_parts();
-    if let (
-        WorkOutcome::NotInvoked {
-            work: _,
-            startup_error: _,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((_, ActorRetirement::ActorTaskFailed(_))),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = &application_outcome
+    if let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: _,
+                startup_error: _,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = &application_outcome
     {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     }
-    let (
-        WorkOutcome::NotInvoked {
-            work: None,
-            startup_error: Some(_startup_error),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::NotInvoked {
+                work: None,
+                startup_error: Some(_startup_error),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");

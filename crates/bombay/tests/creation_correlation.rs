@@ -8,7 +8,8 @@ use bombay::behavior::{
 };
 use bombay::prelude::StopOnShutdown;
 use bombay::{
-    ActorCustody, ActorRetirement, Application, MailAddr, SettlementFailure, WorkOutcome,
+    ActorCustody, ActorRetirement, Application, ApplicationParts, MailAddr, SettlementFailure,
+    WorkOutcome,
 };
 
 struct Worker {
@@ -105,20 +106,22 @@ async fn recorded_creation_correlation_rejects_the_original_child_and_keeps_late
             panic!("the native host is entered");
         })
         .into_parts();
-        let (
-            WorkOutcome::NotInvoked {
-                work: None,
-                startup_error: Some(_),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((root_origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::NotInvoked {
+                    work: None,
+                    startup_error: Some(_),
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((root_origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = outcome
         else {
             drop(outcome);
             panic!("the creator stops after its complete initialization effects");

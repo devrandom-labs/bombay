@@ -6,8 +6,8 @@
 use crate::application_support::RootTerminal;
 use bombay::behavior::{BehaviorSettlements, MessageProtocol, Never, Protocol};
 use bombay::{
-    ActorNotificationReceipts, ApplicationOutcome, ExternalActor, ExternalTarget, MailAddr,
-    WorkOutcome,
+    ActorNotificationReceipts, ApplicationOutcome, ApplicationParts, ExternalActor, ExternalTarget,
+    MailAddr, WorkOutcome,
 };
 use core::fmt::Display;
 use core::future::Future;
@@ -87,7 +87,13 @@ where
         .await
         .expect("application work and root retirement must finish")
         .unwrap_or_else(|_| panic!("the application enters the Tokio host"));
-    let (work, _report, root, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _report,
+        root,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let WorkOutcome::Completed {
         output,
         cleanup: Ok(()),

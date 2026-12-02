@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::{Application, ExternalActorError};
+use crate::application::{Application, ApplicationParts, CompletedWork, ExternalActorError};
 use crate::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement, EntityShutdown,
@@ -129,7 +129,13 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
     );
     let original = Box::<[u64]>::from([79, 83]);
     let allocation = original.as_ptr();
-    let (outcome, _root_report, root, notifications, families) = Application::new(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families,
+    } = Application::new(
         ShutdownLedger {
             entries: vec![73],
             received: Vec::new(),
@@ -180,7 +186,10 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
     .await
     .unwrap_or_else(|_| panic!("the actual caller host is entered"))
     .into_parts();
-    let (sender, cleanup) = outcome
+    let CompletedWork {
+        output: sender,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original caller completes"));
     assert!(matches!(&cleanup, Ok(())));
@@ -254,7 +263,13 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
 
 #[tokio::test]
 async fn failed_root_client_allocation_preserves_live_application_authority() {
-    let (outcome, _root_report, root, notifications, ()) = Application::new(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root,
+        notifications,
+        families: (),
+    } = Application::new(
         ShutdownLedger {
             entries: vec![13, 17],
             received: Vec::new(),
@@ -285,7 +300,10 @@ async fn failed_root_client_allocation_preserves_live_application_authority() {
     .await
     .unwrap_or_else(|_| panic!("the actual caller host is entered"))
     .into_parts();
-    let ((), cleanup) = outcome
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work completed"));
     cleanup.expect("the actual cleanup producer completed independently");

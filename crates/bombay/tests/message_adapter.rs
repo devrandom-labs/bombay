@@ -6,8 +6,8 @@ use bombay::behavior::{
 };
 use bombay::composition::MessageAdapter;
 use bombay::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, ApplicationScope, Completion,
-    MailAddr, MailboxCapacity,
+    ActorCustody, ActorNotificationReceipts, ActorRetirement, ApplicationParts, ApplicationScope,
+    CompletedApplicationWork, Completion, MailAddr, MailboxCapacity,
 };
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -69,7 +69,10 @@ async fn one_adapter_name_maps_an_invoice_to_its_established_recipient() {
     .await
     .expect("the fixture must finish actual delivery and joined retirement")
     .unwrap_or_else(|_| panic!("the caller hosts the payment application"));
-    let ((admitted, received, stopped, mut customer), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (admitted, received, stopped, mut customer),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete payment work remains owned"));
     assert!(admitted.is_ok());
@@ -228,13 +231,22 @@ async fn closed_payment_recipient_preserves_mapped_rejections_and_unread_invoice
     .await
     .expect("the fixture must finish actual rejection and joined retirement")
     .unwrap_or_else(|_| panic!("the caller hosts the actual rejection journey"));
-    let ((admissions, stopped, sender, mut customer), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (admissions, stopped, sender, mut customer),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work and all retirement lanes remain owned"));
     assert_eq!(admissions.len(), 3);
     assert!(admissions.iter().all(Result::is_ok));
     assert!(stopped.is_ok());
-    let (cleanup, _root_report, native, notifications, ()) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),

@@ -1,6 +1,6 @@
-use bombay::ActorNotificationReceipts;
-use bombay::TrySendError;
-use bombay::WorkOutcome;
+use bombay::{
+    ActorNotificationReceipts, ApplicationParts, CompletedWork, TrySendError, WorkOutcome,
+};
 use core::any::type_name;
 use core::ptr;
 #[cfg(feature = "remote")]
@@ -138,19 +138,21 @@ fn external_actor_sends_with_its_allocated_origin_and_receives_exact_reply() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -229,19 +231,21 @@ fn external_actor_close_drains_the_prefix_and_stale_exact_recipient_never_retarg
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
@@ -430,19 +434,21 @@ fn external_actor_try_send_keeps_full_and_closed_originals_and_truthful_origin()
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: (),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the Work, native actor and two actual notifications remain independent");
     };
@@ -584,8 +590,14 @@ fn fixed_target_client_try_send_preserves_originals_and_origin() {
             ),
         )
         .unwrap_or_else(|_| panic!("the real Application starts"));
-    let (outcome, _root_report, native, notifications, ()) = receipts.into_parts();
-    let (output, cleanup) = outcome
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = receipts.into_parts();
+    let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("Work retains each actual result"));
     let (root_origin, retirement) = native.expect("the original root joins");

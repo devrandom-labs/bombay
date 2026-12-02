@@ -13,7 +13,10 @@ use bombay::remote::{
     Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
     RefusalRetention, json, submission,
 };
-use bombay::{ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment};
+use bombay::{
+    ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
+    RetirementAssessment,
+};
 use protocol::{
     Binding, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, configuration, limits,
     listener_address, scheduled,
@@ -249,8 +252,17 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
     let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalizes"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let ((finished, admitted, received, tail, local_eof, _local), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (finished, admitted, received, tail, local_eof, _local),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the real local terminal Read finishes"));
     let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();

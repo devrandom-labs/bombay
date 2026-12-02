@@ -4,7 +4,9 @@ use bombay::behavior::{
     SettlementStatus, Step,
 };
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, TrySendError, WorkOutcome};
+use bombay::{
+    ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
+};
 use core::ops::AsyncFn;
 use tokio::{runtime::Builder, sync::oneshot};
 
@@ -385,47 +387,51 @@ where
             })
             .into_parts();
         drop(host);
-        let (
-            WorkOutcome::Completed {
-                output: (actor_address, sender, allocation, initial, retried, verification, after),
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((
-                origin,
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            unread_owner_cancellation,
-                            additional_failures,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            retirement_failures,
-                            terminal_report,
-                        },
-                    outcome:
-                        RetirementOutcome::Completed {
-                            settlements,
-                            completion,
-                            interpretation,
-                            source,
-                        },
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output:
+                        (actor_address, sender, allocation, initial, retried, verification, after),
+                    cleanup: Ok(()),
                 },
-            )),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = received
+            root_report: _root_report,
+            root:
+                Ok((
+                    origin,
+                    ActorRetirement::Retained {
+                        custody:
+                            ActorCustody {
+                                behavior,
+                                control,
+                                user,
+                                descendants,
+                                child_failures,
+                                capability_failures,
+                                unread_owner_cancellation,
+                                additional_failures,
+                                received_interpretation,
+                                received_source,
+                                source_index,
+                                acquired_ingress,
+                                retirement_failures,
+                                terminal_report,
+                            },
+                        outcome:
+                            RetirementOutcome::Completed {
+                                settlements,
+                                completion,
+                                interpretation,
+                                source,
+                            },
+                    },
+                )),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = received
         else {
             panic!("Work, full native retirement and both notification receipts remain acquired")
         };

@@ -11,7 +11,10 @@ use bombay::actors::ActorExt;
 use bombay::behavior::EstablishedRecipient;
 use bombay::prelude::{Application, Completion};
 use bombay::remote::{Export, ExportError, ExportLimits, RefusalRetention, reply};
-use bombay::{ActorFailureAssessment, MailAddr, RetirementAssessment, WorkOutcome};
+use bombay::{
+    ActorFailureAssessment, ApplicationParts, CompletedWork, MailAddr, RetirementAssessment,
+    WorkOutcome,
+};
 use protocol::{EndpointRole, ProtectedMessage, configuration, limits, recorded};
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
@@ -163,7 +166,13 @@ async fn refused(selection: Selection) {
         ) = node.into_parts().unwrap_or_else(|_| {
             panic!("actual startup refusal cleanup and native close are acquired")
         });
-        let (work, root_report, native, notifications, ()) = outcome.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
         let (work, refusal) = match work {
             WorkOutcome::NotInvoked {
                 work,
@@ -233,8 +242,17 @@ async fn refused(selection: Selection) {
     ) = own;
     let other =
         other.unwrap_or_else(|_| panic!("the other real Application host accepts execution"));
-    let (work, other_report, other_native, other_notifications, ()) = other.into_parts();
-    let ((foreign_address, recovered), other_cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: other_report,
+        root: other_native,
+        notifications: other_notifications,
+        families: (),
+    } = other.into_parts();
+    let CompletedWork {
+        output: (foreign_address, recovered),
+        cleanup: other_cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the other Work completes after either original disposition"));
     let (origin, native) = native.expect("actual refused Node root retirement");

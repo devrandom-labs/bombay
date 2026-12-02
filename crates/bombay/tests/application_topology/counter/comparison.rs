@@ -2,7 +2,10 @@ use super::{Counter, CounterMessage, CounterValue, counter_application};
 use bombay::RetirementOutcome;
 use bombay::behavior::{ClassifySettlement, Never, SettlementStatus};
 use bombay::prelude::*;
-use bombay::{ActorSpace, ApplicationTopology, NativeHost, RootRegistration, Runtime};
+use bombay::{
+    ActorSpace, ApplicationParts, ApplicationTopology, CompletedWork, NativeHost, RootRegistration,
+    Runtime,
+};
 
 struct CounterSpaces {
     counter: ActorSpace<Counter>,
@@ -25,6 +28,10 @@ impl ApplicationTopology<StopOnShutdown<Counter>, ()> for CounterSpaces {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep generated leaf and manual counter custody comparison together"
+)]
 async fn generated_leaf_matches_manual_counter_custody() {
     let generated = Application::with_topology(
         Counter::new().stop_on_shutdown(),
@@ -57,29 +64,46 @@ async fn generated_leaf_matches_manual_counter_custody() {
     })
     .await;
     // Both complete receiving products are acquired before any comparison.
-    let (generated_work, _root_report, generated_native, generated_notifications, ()) = generated
+    let ApplicationParts {
+        disposition: generated_work,
+        root_report: _root_report,
+        root: generated_native,
+        notifications: generated_notifications,
+        families: (),
+    } = generated
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the generated explicit leaf starts");
         })
         .into_parts();
-    let (manual_work, _root_report, manual_native, manual_notifications, ()) = manual
+    let ApplicationParts {
+        disposition: manual_work,
+        root_report: _root_report,
+        root: manual_native,
+        notifications: manual_notifications,
+        families: (),
+    } = manual
         .unwrap_or_else(|original| {
             drop(original);
             panic!("the handwritten explicit leaf starts");
         })
         .into_parts();
-    let (generated_originals, generated_cleanup) = generated_work
+    let CompletedWork {
+        output: generated_originals,
+        cleanup: generated_cleanup,
+    } = generated_work
         .try_into_completed()
         .unwrap_or_else(|original| {
             drop(original);
             panic!("generated leaf work remains acquired");
         });
-    let (manual_originals, manual_cleanup) =
-        manual_work.try_into_completed().unwrap_or_else(|original| {
-            drop(original);
-            panic!("manual leaf work remains acquired");
-        });
+    let CompletedWork {
+        output: manual_originals,
+        cleanup: manual_cleanup,
+    } = manual_work.try_into_completed().unwrap_or_else(|original| {
+        drop(original);
+        panic!("manual leaf work remains acquired");
+    });
     let mut values = Vec::new();
     for (originals, cleanup, native, notifications) in [
         (

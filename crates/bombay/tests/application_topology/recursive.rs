@@ -6,12 +6,12 @@ use behavior::{
     MessageProtocol, Never, NoBirths, NoSends, ReportToParent, RetirementBirths, SettledItem,
     SettlementStatus, Step, Stopped, User, UserEvent,
 };
-use bombay::Application;
-use bombay::MailAddr;
-use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::lifecycle::StopOnShutdown;
-use bombay::{ActorCustody, ActorRetirement};
+use bombay::{
+    ActorCustody, ActorRetirement, Application, ApplicationParts, CompletedWork, MailAddr,
+    RetirementOutcome,
+};
 use core::time::Duration;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -388,7 +388,13 @@ fn inspect_node(
 #[tokio::test(flavor = "current_thread")]
 async fn recursive_reports_return_full_native_retirement() {
     pure_alias_definitions();
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         Root {
             startup: Some(RootStartup::Grow { remaining: 3 }),
             trace: None,
@@ -412,10 +418,11 @@ async fn recursive_reports_return_full_native_retirement() {
         panic!("native host entered")
     })
     .into_parts();
-    let (_, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("caller work completed")
-    });
+    let CompletedWork { output: _, cleanup } =
+        outcome.try_into_completed().unwrap_or_else(|original| {
+            drop(original);
+            panic!("caller work completed")
+        });
     cleanup.expect("the actual cleanup producer completed independently");
     let notifications = notifications.expect("both original notification receipts survive");
     notifications
@@ -470,7 +477,13 @@ async fn recursive_reports_return_full_native_retirement() {
 #[tokio::test(flavor = "current_thread")]
 async fn recursive_reports_keep_custody_with_outer_timer() {
     pure_alias_definitions();
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         Root {
             startup: Some(RootStartup::Grow { remaining: 3 }),
             trace: None,
@@ -494,10 +507,11 @@ async fn recursive_reports_keep_custody_with_outer_timer() {
         panic!("native host entered")
     })
     .into_parts();
-    let (_, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("caller work completed")
-    });
+    let CompletedWork { output: _, cleanup } =
+        outcome.try_into_completed().unwrap_or_else(|original| {
+            drop(original);
+            panic!("caller work completed")
+        });
     cleanup.expect("the actual cleanup producer completed independently");
     let notifications = notifications.expect("both original notification receipts survive");
     notifications
@@ -568,7 +582,13 @@ async fn recursive_scope_returns_original_initialization_refusal() {
         }
         .stop_on_shutdown(),
     );
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         Root {
             startup: Some(RootStartup::Refuse { creation }),
             trace: None,

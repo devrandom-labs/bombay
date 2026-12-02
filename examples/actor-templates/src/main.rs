@@ -2,6 +2,7 @@
 
 use core::time::Duration;
 
+use bombay::CompletedApplicationWork;
 use bombay::prelude::*;
 use processor::{ProcessorMessage, ProcessorPhase, ProcessorState, transition};
 
@@ -32,7 +33,10 @@ async fn main() {
         })
         .await
         .unwrap_or_else(|_| panic!("the processor application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the processor work completes"));
     let report = retirement
@@ -49,7 +53,10 @@ async fn main() {
     })
     .await
     .unwrap_or_else(|_| panic!("the processor application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the processor work completes"));
     let report = retirement

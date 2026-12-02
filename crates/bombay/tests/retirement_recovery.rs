@@ -3,8 +3,9 @@ use bombay::behavior::{
     Actions, AllocationRejection, BehaviorActed, ClassifySettlement as _, Never, SettlementStatus,
 };
 use bombay::{
-    ActorFailureAssessment, ActorRetirement, Application, Completion, MailboxCapacity,
-    RetirementAssessment, RetirementOutcome,
+    ActorFailureAssessment, ActorRetirement, Application, ApplicationParts,
+    CompletedApplicationWork, Completion, MailboxCapacity, RetainedActor, RetirementAssessment,
+    RetirementOutcome,
 };
 
 struct Counter {
@@ -59,7 +60,10 @@ async fn overflow_returns_the_original_counter_command_and_completed_work() {
     })
     .await
     .unwrap_or_else(|_| panic!("the caller's native host exists"));
-    let ((output, observed), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (output, observed),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actor failure preserves completed business work"));
     assert_eq!((output.as_ptr(), &*output), (output_pointer, &[13, 17][..]));
@@ -69,7 +73,13 @@ async fn overflow_returns_the_original_counter_command_and_completed_work() {
         .expect("the joined root publishes its report");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
-    let (cleanup, retained_report, root, notifications, families) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: retained_report,
+        root,
+        notifications,
+        families,
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     assert_eq!(retained_report, Some(report));
     assert_eq!(families, ());
@@ -88,7 +98,7 @@ async fn overflow_returns_the_original_counter_command_and_completed_work() {
         (borrowed_command.as_ptr(), borrowed_command.as_ref()),
         (command_pointer, &[7, 11][..])
     );
-    let (custody, outcome) = root
+    let RetainedActor { custody, outcome } = root
         .try_into_custody()
         .unwrap_or_else(|_| panic!("failure still returns the complete original actor custody"));
     let RetirementOutcome::BehaviorFailed {
@@ -128,6 +138,10 @@ async fn overflow_returns_the_original_counter_command_and_completed_work() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the overflowing command failure, unread queued command, and full actor custody assertions together"
+)]
 async fn overflow_returns_the_unread_command_with_its_original_sender() {
     let actor_audit = vec![53_u8, 59].into_boxed_slice();
     let actor_pointer = actor_audit.as_ptr();
@@ -162,7 +176,10 @@ async fn overflow_returns_the_unread_command_with_its_original_sender() {
     })
     .await
     .unwrap_or_else(|_| panic!("the caller's native host exists"));
-    let ((output, from, observed), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (output, from, observed),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actor failure preserves completed business work"));
     assert_eq!((output.as_ptr(), &*output), (output_pointer, &[79, 83][..]));
@@ -170,7 +187,13 @@ async fn overflow_returns_the_unread_command_with_its_original_sender() {
     let report = retirement.root_report().expect("the joined report remains");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
-    let (cleanup, retained_report, root, notifications, families) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: retained_report,
+        root,
+        notifications,
+        families,
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     assert_eq!(retained_report, Some(report));
     assert_eq!(families, ());
@@ -178,7 +201,10 @@ async fn overflow_returns_the_unread_command_with_its_original_sender() {
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
     let (_origin, root) = root.expect("the original native retirement remains");
-    let (mut custody, outcome) = root
+    let RetainedActor {
+        mut custody,
+        outcome,
+    } = root
         .try_into_custody()
         .unwrap_or_else(|_| panic!("failure returns complete original custody"));
     let RetirementOutcome::BehaviorFailed {
@@ -248,7 +274,7 @@ async fn actual_shutdown_returns_the_whole_nondefault_wrapped_counter() {
     })
     .await
     .unwrap_or_else(|_| panic!("the caller's native host exists"));
-    let (output, retirement) = outcome
+    let CompletedApplicationWork { output, retirement } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("completed work remains owned after shutdown"));
     assert_eq!((output.as_ptr(), &*output), (output_pointer, &[29, 31][..]));
@@ -257,7 +283,13 @@ async fn actual_shutdown_returns_the_whole_nondefault_wrapped_counter() {
         .expect("the joined root publishes its report");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    let (cleanup, retained_report, root, notifications, families) = retirement.into_parts();
+    let ApplicationParts {
+        disposition: cleanup,
+        root_report: retained_report,
+        root,
+        notifications,
+        families,
+    } = retirement.into_parts();
     assert!(cleanup.is_ok());
     assert_eq!(retained_report, Some(report));
     assert_eq!(families, ());
@@ -269,7 +301,7 @@ async fn actual_shutdown_returns_the_whole_nondefault_wrapped_counter() {
         panic!("the wrapped actor's normal outcome remains available to borrow");
     };
     assert_eq!(completion, &Completion::Stopped);
-    let (custody, outcome) = root
+    let RetainedActor { custody, outcome } = root
         .try_into_custody()
         .unwrap_or_else(|_| panic!("actual shutdown returns the whole wrapped actor"));
     let RetirementOutcome::Completed {

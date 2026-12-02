@@ -3043,7 +3043,7 @@ mod transitive_source_cancellation {
     use crate::local::settlement::ActionSettlementOf;
     use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::observe;
-    use crate::terminal::{ActorRetirement, LocalOutcome};
+    use crate::terminal::{ActorRetirement, LocalOutcome, RetainedActor};
     use crate::termination::TerminationPublication;
     use behavior::{
         ActionItemResult, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorSettlements,
@@ -3478,7 +3478,7 @@ mod transitive_source_cancellation {
             panic!("the original source-offer panic remains the primary outcome");
         };
         let original_cause = ptr::from_ref(payload.as_ref()).cast::<()>();
-        let (custody, outcome) = retirement
+        let RetainedActor { custody, outcome } = retirement
             .try_into_custody()
             .unwrap_or_else(|_| panic!("the interrupted source returns complete native custody"));
         let RetirementOutcome::HostExecutionPanicked {

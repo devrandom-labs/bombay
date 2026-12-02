@@ -12,19 +12,21 @@ use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::remote::{Export, ExportLimits, RefusalRetention, reply};
 use crate::{
-    ActorFailureAssessment, Application, ApplicationHandle, MailAddr, RetirementAssessment,
-    WorkOutcome,
+    ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
+    MailAddr, RetirementAssessment, WorkOutcome,
 };
 use behavior_actors::{Crash, StopOnShutdown};
 use core::future::{Future, poll_fn};
 use core::pin::pin;
+use core::task::Poll;
 use futures_util::FutureExt;
 use futures_util::future::Either;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::lookup_host;
@@ -152,9 +154,25 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
             let outcome = operation.await.unwrap_or_else(|_| panic!("the SAME retained Node operation resumes"));
             (outcome, application, origin, admission, original, cancelled_wait, before, held, sibling, released)
         };
-        let (work, report, native, notifications, ()) = outcome.into_parts();
-        let (sibling_work, sibling_report, sibling_native, sibling_notifications, ()) = sibling.into_parts();
-        let (sibling_values, sibling_cleanup) = sibling_work.try_into_completed()
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = outcome.into_parts();
+        let ApplicationParts {
+            disposition: sibling_work,
+            root_report: sibling_report,
+            root: sibling_native,
+            notifications: sibling_notifications,
+            families: (),
+        } = sibling.into_parts();
+        let CompletedWork {
+            output: sibling_values,
+            cleanup: sibling_cleanup,
+        } = sibling_work
+            .try_into_completed()
             .unwrap_or_else(|_| panic!("independent Work retains its actual completed disposition"));
         let extraction = node.into_parts();
         let (sibling_increment, sibling_read, sibling_value, sibling_shutdown) = sibling_values;
@@ -416,8 +434,18 @@ async fn surrender_binding(retention: NodeRetention) {
         // All automatic-drop and explicit-close observations precede this real rescue.
         let rescued = rescue_close.await;
         let publisher_retirement = publisher.undeclare().await;
-        let (work, report, native, notifications, ()) = sibling.into_parts();
-        let ((increment, read, value, shutdown), sibling_cleanup) = work.try_into_completed()
+        let ApplicationParts {
+            disposition: work,
+            root_report: report,
+            root: native,
+            notifications,
+            families: (),
+        } = sibling.into_parts();
+        let CompletedWork {
+            output: (increment, read, value, shutdown),
+            cleanup: sibling_cleanup,
+        } = work
+            .try_into_completed()
             .unwrap_or_else(|_| panic!("independent Work completes before cleanup"));
         let (sibling_origin, sibling_native) = native.expect("the independent original native root remains");
         let value = value.expect("the independent Application makes real progress after surrender");
@@ -497,4 +525,196 @@ async fn surrender_binding(retention: NodeRetention) {
         assert!(closed.is_some(), "post-cleanup refusal retains the actual SessionClosedError");
         // Original Work/native terminal products were surrendered, never reconstructed.
     })).await.expect("failure-only watchdog; actual disposal, actor replies and cleanup prove the law");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropOrderStep {
+    Binding,
+    Work,
+}
+
+struct DropOrderWitness {
+    step: DropOrderStep,
+    log: Rc<RefCell<Vec<DropOrderStep>>>,
+}
+
+impl Drop for DropOrderWitness {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.step);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pending-binding cancellation trace verifies single-poll drop order, actor cancellation and retained Node state"
+)]
+async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
+    Box::pin(timeout(Duration::from_secs(10), async {
+        let registered: [ProtectedMessage; 0] = [];
+        let binding = protocol::Binding {
+            deployment: "pending-binding-drop-order",
+            caller: "caller",
+            controller: "owner",
+            actor: "counter",
+            host: "receiver",
+            protocol: "counter",
+            target_assignment: "root",
+            logical_session: 491,
+        };
+        let verify = async |bytes: &[u8], proof: &[u8]| {
+            recorded::verify::<CounterOperation>(
+                &ProtectedMessage {
+                    protected: bytes.into(),
+                    proof: proof.into(),
+                },
+                &registered,
+                binding,
+            )
+            .await
+        };
+        let protect = async |_: &[u8], _: &recorded::Receipt<CounterOperation>| {
+            Err::<Box<[u8]>, _>(protocol::VerificationError::Invalid)
+        };
+        let current =
+            |receipt: &recorded::Receipt<CounterOperation>, runtime: &str, target: MailAddr| {
+                let scope = recorded::projection(receipt);
+                if scope.kind == Purpose::Request
+                    && scope.bombay.runtime_generation.as_ref() == runtime
+                    && scope.bombay.actor_generation == target.0
+                    && recorded::identity(receipt).0 == &binding
+                {
+                    Ok(())
+                } else {
+                    Err(protocol::VerificationError::Invalid)
+                }
+            };
+        let maximum = NonZeroUsize::new(2).unwrap();
+        let export = Export::new(
+            "bombay/binding/drop-order",
+            ExportLimits {
+                refusals: RefusalRetention::Retain,
+                queued_queries: maximum,
+                retained_queries: maximum,
+                retained_requests: maximum,
+                diagnostics: maximum,
+            },
+            limits(),
+            |bytes: &[u8]| {
+                serde_json::from_slice::<ReadRequest<CounterOperation>>(bytes)
+                    .map(|request| request.operation)
+            },
+            reply(
+                |CounterOperation::Read| Ok::<_, CounterOperation>(CounterMessage::Read),
+                |receipt: &recorded::Receipt<CounterOperation>, original: &User<MailAddr, u64>| {
+                    let scope = recorded::projection(receipt);
+                    serde_json::to_vec(&ReadReplyRef {
+                        bombay: &scope.bombay,
+                        kind: Purpose::ReadReply,
+                        operation: &scope.operation,
+                        value: &original.message,
+                    })
+                    .map(Vec::into_boxed_slice)
+                },
+            ),
+            &verify,
+            &protect,
+            |left, right| recorded::identity(left) == recorded::identity(right),
+            &current,
+            &current,
+        );
+        let node = Application::new(Counter::new().stop_on_shutdown())
+            .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+            .await
+            .unwrap_or_else(|_| panic!("the public Node opens before pending binding"));
+
+        let recorded_drops = Rc::new(RefCell::new(Vec::new()));
+        let binding_witness = DropOrderWitness {
+            step: DropOrderStep::Binding,
+            log: Rc::clone(&recorded_drops),
+        };
+        let work_witness = DropOrderWitness {
+            step: DropOrderStep::Work,
+            log: Rc::clone(&recorded_drops),
+        };
+        let (entered, binding_pending) = oneshot::channel();
+        let (_permission, permitted) = oneshot::channel::<()>();
+        let mut node = node.exports(export, async move |application: &CounterHandle| {
+            let witness = binding_witness;
+            let target = application.root().established_recipient();
+            let mut entered = Some((entered, application.clone()));
+            let mut permitted = pin!(permitted);
+            poll_fn(|context| {
+                let observed = permitted.as_mut().poll(context);
+                if observed.is_pending()
+                    && let Some((publication, handle)) = entered.take()
+                {
+                    let handoff = publication.send(handle);
+                    handoff.unwrap_or_else(|_| panic!("pending binder notifies observer once"));
+                }
+                observed
+            })
+            .await
+            .expect("cancelled mid-flight before binding completes");
+            drop(witness);
+            Ok::<_, Never>(target)
+        });
+
+        let calls = Cell::new(0);
+        let invoked = &calls;
+        let work = move |application: CounterHandle| {
+            let witness = work_witness;
+            invoked.set(invoked.get() + 1);
+            async move {
+                drop(witness);
+                application.shutdown()
+            }
+        };
+
+        let application = {
+            let mut operation = Box::pin(node.run_with(work));
+            let handle = tokio::select! {
+                biased;
+                observed = binding_pending => observed.expect("Node::run_with reaches pending binding"),
+                _ = operation.as_mut() => panic!("pending binding cannot complete"),
+            };
+            let single_poll = poll_fn(|context| Poll::Ready(operation.as_mut().poll(context))).await;
+            assert!(single_poll.is_pending());
+            assert!(recorded_drops.borrow().is_empty());
+            drop(operation);
+            handle
+        };
+
+        let drop_sequence = recorded_drops.borrow().clone();
+        assert_eq!(
+            drop_sequence.as_slice(),
+            &[DropOrderStep::Binding, DropOrderStep::Work]
+        );
+        assert_eq!(calls.get(), 0);
+
+        let joining = application
+            .cleanup()
+            .expect("pending Node binder carries cleanup observation");
+        let retired = application.retirement().await;
+        let terminated = application.termination().await;
+        let cleanup = joining.await;
+        assert!(cleanup.is_ok());
+        assert_eq!(terminated, Err(Crash::Cancelled));
+        assert_eq!(retired.retirement(), RetirementAssessment::Established);
+        assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);
+
+        let Err(mut incomplete) = node.into_parts() else {
+            panic!("cancelled pending run_with must not report completed binding or close");
+        };
+        assert!(matches!(incomplete.binding, Some(Binding::Invoked(None))));
+        assert!(incomplete.closed.is_none());
+        assert!(incomplete.poll_panic.is_none());
+        assert!(incomplete.disposal_panic.is_none());
+        assert!(incomplete.withdrawal_poll_panic.is_none());
+        assert!(incomplete.withdrawal_disposal_panic.is_none());
+        let explicit_close = incomplete.close().await;
+        assert!(explicit_close.is_ok());
+    }))
+    .await
+    .expect("pending-binding cancellation drop-order test finishes within watchdog");
 }

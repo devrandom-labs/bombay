@@ -827,7 +827,7 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
                 assert_eq!(work.get(), 1);
                 assert!(matches!(declaration, Some(Ok(()))));
                 assert!(matches!(
-                    outcome.into_parts().0,
+                    outcome.into_parts().disposition,
                     WorkOutcome::Completed { .. }
                 ));
                 for client in [&first, &second] {
@@ -843,7 +843,7 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
                 assert_eq!(work.get(), 0);
                 assert!(declaration.is_none());
                 assert!(matches!(
-                    outcome.into_parts().0,
+                    outcome.into_parts().disposition,
                     WorkOutcome::NotInvoked { .. }
                 ));
                 for client in [&first, &second] {

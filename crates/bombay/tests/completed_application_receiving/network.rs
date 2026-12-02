@@ -14,7 +14,7 @@ use bombay::behavior::{BehaviorBase, EventLayer, Never, NoSends, Step, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 use bombay::{
-    ActorCustody, ActorFailureAssessment, ActorRetirement, Application, MailAddr,
+    ActorCustody, ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, MailAddr,
     RetirementAssessment, WorkOutcome,
 };
 use bombay_engine::Completion;
@@ -149,8 +149,13 @@ async fn node_keeps_live_family_receiving_and_caller_local_work() {
             })
             .unwrap_or_else(|_| panic!("the entered host issues original Work"));
         execution.await;
-        let (work, retained_root_report, root, notifications, families) =
-            receiving.await.into_parts();
+        let ApplicationParts {
+            disposition: work,
+            root_report: retained_root_report,
+            root,
+            notifications,
+            families,
+        } = receiving.await.into_parts();
         let closed = node.close().await;
         let WorkOutcome::Completed {
             output:

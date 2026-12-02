@@ -7,7 +7,6 @@ use bombay::WorkOutcome;
 use tokio::runtime::Builder;
 
 use super::search_worker::{SearchJob, SearchResult, SearchWorker};
-use bombay::Application;
 use bombay::behavior::MessageProtocol;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
@@ -17,6 +16,7 @@ use bombay::pool::{
 };
 use bombay::prelude::{ActorRetirement, Completion, Exit, MailAddr};
 use bombay::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
+use bombay::{Application, ApplicationParts};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkerRole {
@@ -60,7 +60,13 @@ fn run_search_pool() {
         .enable_all()
         .build()
         .expect("the synchronous caller owns its explicit current-thread host");
-    let (application_outcome, _root_report, native, notifications, ()) = application_host
+    let ApplicationParts {
+        disposition: application_outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = application_host
         .block_on(
             Application::with_topology(pool, spaces).run_with(|application| async move {
                 let mut customer = application

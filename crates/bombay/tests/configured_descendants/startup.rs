@@ -11,8 +11,8 @@ use bombay::behavior::{
 };
 use bombay::prelude::Exit;
 use bombay::{
-    ActorFailureAssessment, ActorRetirement, ApplicationScope, ChildFailure, Completion,
-    InterpreterFactory, MailAddr, RetirementAssessment,
+    ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, ChildFailure,
+    CompletedWork, Completion, InterpreterFactory, MailAddr, RetirementAssessment,
 };
 use bombay_engine::DriverError;
 use std::collections::{BTreeMap, VecDeque};
@@ -113,7 +113,13 @@ async fn child_constructor_panic_keeps_original_creation_actions_and_independent
             constructors: Mutex::new(VecDeque::from([Ok(()), Err(cause)])),
         }),
     );
-    let (work, _root_report, native, notifications, ()) = application
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = application
         .run_with(|application| async move {
             let report = tokio::time::timeout(Duration::from_secs(5), replies.receive())
                 .await
@@ -128,7 +134,10 @@ async fn child_constructor_panic_keeps_original_creation_actions_and_independent
         .await
         .unwrap_or_else(|_| panic!("the native host enters the original application"))
         .into_parts();
-    let (report, cleanup) = work.try_into_completed().unwrap_or_else(|_| {
+    let CompletedWork {
+        output: report,
+        cleanup,
+    } = work.try_into_completed().unwrap_or_else(|_| {
         panic!("the creator receives the handled creation outcome and can stop normally")
     });
     cleanup.expect("the native owner completes all independent retirement");

@@ -14,7 +14,7 @@ use bombay::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair,
     RefusalRetention, RequestParts, json, reply, stop,
 };
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use counter::{Counter, CounterMessage, CounterValue};
 use deployment::{Binding, Deployment, Operation, Purpose, Receipt, Role};
 use futures_util::future::Either;
@@ -192,8 +192,17 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     let (export, binding, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined execution returns its owning Export"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
-    let ((acknowledged, admitted, value, shutdown), cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (acknowledged, admitted, value, shutdown),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the independent local processing fence completed"));
     let (_, _, declared, withdrawn, diagnostics, rows) = export.into_parts();
@@ -631,7 +640,13 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
     let (export, binding, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node returns its owning Export"));
-    let (work, report, native, notes, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: report,
+        root: native,
+        notifications: notes,
+        families: (),
+    } = outcome.into_parts();
     // Root retirement and caller Work completion are independent. Both actual
     // callers earn release; only a denied Stop requires the independent Read.
     let audit = work.try_into_completed();
@@ -786,8 +801,10 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
             }
         }
     }
-    let ((released, release, read), cleanup) =
-        audit.unwrap_or_else(|_| panic!("caller release completes the actual audit Work"));
+    let CompletedWork {
+        output: (released, release, read),
+        cleanup,
+    } = audit.unwrap_or_else(|_| panic!("caller release completes the actual audit Work"));
     assert!(released.is_ok() && cleanup.is_ok());
     assert_eq!(release, [b'R']);
     match expectation {

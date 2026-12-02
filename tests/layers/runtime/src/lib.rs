@@ -75,7 +75,8 @@ pub use local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub(crate) use retirement::Retirement;
 pub use terminal::{
     ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
-    ProjectTerminal, RetirementNotificationError, RetirementOutcome, RetirementSchema, RootOrigin,
+    ProjectTerminal, RetainedActor, RetirementNotificationError, RetirementOutcome,
+    RetirementSchema, RootOrigin,
 };
 pub use termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use topology::{ApplicationTopology, Hosts, RootRegistration};

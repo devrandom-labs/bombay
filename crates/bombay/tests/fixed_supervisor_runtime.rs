@@ -1,6 +1,6 @@
 use bombay::RetirementOutcome;
 use bombay::WorkOutcome;
-use bombay::{ActorCustody, ActorNotificationReceipts};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
 use core::time::Duration;
 use tokio::runtime::Builder;
@@ -182,19 +182,21 @@ fn fixed_supervisor_executes_activation_and_retires_its_proxy_tree() {
         })
         .into_parts();
     drop(application_host);
-    let (
-        WorkOutcome::Completed {
-            output: termination,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((root_origin, joined_actor)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = application_outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: termination,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((root_origin, joined_actor)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = application_outcome
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };

@@ -26,8 +26,10 @@ pub use crate::interface::{
 };
 pub use composition::{ApplicationBehavior, ApplicationDefinitionError, ApplicationStagingError};
 pub use execution::{ApplicationCleanupError, RunError};
-pub use outcome::{ApplicationOutcome, ApplicationRetirement};
-pub use work::WorkOutcome;
+pub use outcome::{
+    ApplicationOutcome, ApplicationParts, ApplicationRetirement, CompletedApplicationWork,
+};
+pub use work::{CompletedWork, EntityStagingRejection, WorkOutcome};
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::entity::EntityDefinition;

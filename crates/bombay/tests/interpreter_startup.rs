@@ -7,7 +7,9 @@ use bombay::behavior::{
     MessageProtocol, Never, NoSends, SettledItem, SettlementStatus, Step,
 };
 use bombay::prelude::{ActorRetirement, Completion, Exit};
-use bombay::{Application, ApplicationScope, MailAddr, WorkOutcome};
+use bombay::{
+    Application, ApplicationParts, ApplicationScope, CompletedWork, MailAddr, WorkOutcome,
+};
 use std::fs::File;
 use std::io::Read;
 use std::mem;
@@ -149,7 +151,13 @@ async fn constructor_unwind_preserves_actor_original_actions_cause_and_uninvoked
         })
         .unwrap_or_else(|_| panic!("the actual host is entered"));
     let ((), outcome) = tokio::join!(execution, receiving);
-    let (work, _root_report, native, notifications, ()) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
     let WorkOutcome::NotInvoked {
         work,
         startup_error,
@@ -227,18 +235,24 @@ async fn constructor_unwind_preserves_actor_original_actions_cause_and_uninvoked
     let mut actor = custody.behavior.into_inner();
     actor.file = Some(request);
     actor.ready = ready_delivery.to;
-    let (work, _root_report, native, notifications, ()) =
-        Application::new(actor.stop_on_shutdown())
-            .with_interpreter(|| Services)
-            .run_with(work)
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "the original actor and callable recover under a fresh runtime configuration"
-                )
-            })
-            .into_parts();
-    let (work, cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::new(actor.stop_on_shutdown())
+        .with_interpreter(|| Services)
+        .run_with(work)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the original actor and callable recover under a fresh runtime configuration")
+        })
+        .into_parts();
+    let CompletedWork {
+        output: work,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the retained original callable runs during recovery"));
     assert_eq!(work.as_ptr(), work_pointer);
@@ -323,7 +337,13 @@ async fn pure_initialization_refusal_never_constructs_services_even_during_retir
     let expected_ready = replies.recipient();
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed_attempts = Arc::clone(&attempts);
-    let (work, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(
             Notice {
                 original,
@@ -418,7 +438,13 @@ async fn pure_initialization_panic_retains_the_original_actor_request_and_cause_
     let cause_pointer = ptr::from_ref(cause.as_ref()).cast::<()>();
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed_attempts = Arc::clone(&attempts);
-    let (work, _root_report, native, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = scope
         .with_root(
             Notice {
                 original,
@@ -558,14 +584,23 @@ fn missing_host_returns_the_original_application_constructor_and_work_for_retry(
         .enable_all()
         .build()
         .expect("enter the actual native host only after recovering the owned inputs");
-    let (work, _root_report, native, notifications, ()) = host.block_on(async move {
+    let ApplicationParts {
+        disposition: work,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = host.block_on(async move {
         application
             .run_with(work)
             .await
             .unwrap_or_else(|_| panic!("the original application retries under the entered host"))
             .into_parts()
     });
-    let (work, cleanup) = work
+    let CompletedWork {
+        output: work,
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original callable runs after the real readiness grant"));
     assert_eq!(work.as_ptr(), work_pointer);

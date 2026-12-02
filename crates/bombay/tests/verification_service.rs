@@ -10,7 +10,7 @@ use bombay::behavior::{
     BehaviorSettlements, EstablishedDelivery, MessageProtocol, NoSends, Step, User,
 };
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, SendError, WorkOutcome};
+use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts, SendError, WorkOutcome};
 use core::ops::AsyncFn;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -779,19 +779,21 @@ async fn run_counter(
         .await
         .unwrap_or_else(|_| panic!("the explicit entered host owns the Application"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: (address, verifier, processor, observed),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = received
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (address, verifier, processor, observed),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = received
     else {
         panic!("original Work/native/both notifications are acquired independently")
     };
@@ -933,19 +935,21 @@ async fn run_arithmetic(
         .await
         .unwrap_or_else(|_| panic!("the explicit entered host owns the Application"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: (address, verifier, processor, observed),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, native)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = received
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (address, verifier, processor, observed),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, native)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = received
     else {
         panic!("original Work/native/both notifications are acquired independently")
     };

@@ -1,6 +1,6 @@
 use bombay::actors::ActorExt;
 use bombay::behavior::{MessageProtocol, Never};
-use bombay::{Application, ApplicationScope, MailAddr, MailboxCapacity};
+use bombay::{Application, ApplicationScope, CompletedApplicationWork, MailAddr, MailboxCapacity};
 use communication::TrySendError;
 use std::ptr;
 use tokio::runtime::Builder;
@@ -83,7 +83,10 @@ fn early_and_late_clients_share_the_configured_limit_and_keep_rejected_values() 
             },
         ))
         .unwrap_or_else(|_| panic!("the actual application starts"));
-    let (original, retirement) = outcome
+    let CompletedApplicationWork {
+        output: original,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the work and joined cleanup complete"));
     assert!(ptr::eq(identity, original.as_ptr()));
@@ -174,7 +177,10 @@ fn application_clients_and_exported_interfaces_use_the_same_small_reply_bound() 
                 }),
         )
         .unwrap_or_else(|_| panic!("the actual application starts"));
-    let ((), retirement) = outcome
+    let CompletedApplicationWork {
+        output: (),
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work and cleanup complete"));
     assert!(retirement.cleanup().is_ok());
@@ -224,7 +230,10 @@ fn missing_host_returns_the_configured_application_and_original_work_for_retry()
     let outcome = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|_| panic!("the returned application retries"));
-    let (original, retirement) = outcome
+    let CompletedApplicationWork {
+        output: original,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the recovered work completes"));
     assert!(ptr::eq(identity, original.as_ptr()));

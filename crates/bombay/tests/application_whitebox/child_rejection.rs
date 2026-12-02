@@ -7,8 +7,9 @@ use crate::behavior::{
 };
 use crate::lifecycle::StopOnShutdown;
 use crate::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, Application, ApplicationScope,
-    Completion, MailAddr, RetirementOutcome, SettlementFailure, WorkOutcome,
+    ActorCustody, ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts,
+    ApplicationScope, CompletedWork, Completion, MailAddr, RetirementOutcome, SettlementFailure,
+    WorkOutcome,
 };
 use std::time::Duration;
 use tokio::runtime::Builder;
@@ -75,22 +76,30 @@ async fn refused_initialization_preserves_original_child_work_identity_and_prove
         )),
     }
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) =
-        Application::with_topology(root, worker_application::Topology::new())
-            .run_with(move |application| async move {
-                application
-                    .lifecycle()
-                    .shutdown()
-                    .expect("shutdown admitted");
-                work
-            })
-            .await
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("entered host");
-            })
-            .into_parts();
-    let (work, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(root, worker_application::Topology::new())
+        .run_with(move |application| async move {
+            application
+                .lifecycle()
+                .shutdown()
+                .expect("shutdown admitted");
+            work
+        })
+        .await
+        .unwrap_or_else(|original| {
+            drop(original);
+            panic!("entered host");
+        })
+        .into_parts();
+    let CompletedWork {
+        output: work,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("work returned independently of cleanup");
     });
@@ -149,7 +158,13 @@ async fn refused_initialization_preserves_original_child_work_identity_and_prove
 fn blocking_runner_keeps_root_initialization_refusal() {
     let payload: Box<[u8]> = Box::from([11, 19]);
     let allocation = payload.as_ptr();
-    let (work, _, retirement, notifications, ()) = Application::new(RefusedWorker { payload })
+    let ApplicationParts {
+        disposition: work,
+        root: retirement,
+        notifications,
+        families: (),
+        ..
+    } = Application::new(RefusedWorker { payload })
         .run_blocking(Builder::new_current_thread())
         .unwrap_or_else(|_| panic!("the blocking runner owns its host"))
         .unwrap_or_else(|_| panic!("the owned host was entered"))
@@ -197,7 +212,13 @@ fn blocking_runner_keeps_child_allocation_refusal() {
         allocations: ApplicationAddresses::from_next(u64::MAX),
         ..ApplicationScope::new()
     };
-    let (work, _, retirement, notifications, ()) = scope
+    let ApplicationParts {
+        disposition: work,
+        root: retirement,
+        notifications,
+        families: (),
+        ..
+    } = scope
         .with_topology(root, worker_application::Topology::new())
         .run_blocking(Builder::new_current_thread())
         .unwrap_or_else(|_| panic!("the blocking runner owns its host"))
@@ -271,12 +292,17 @@ fn blocking_runner_starts_after_accepted_child_initialization_refusal() {
     let root = root.with_one_shot(Duration::ZERO, |_| Actions::stop());
     let mut builder = Builder::new_current_thread();
     builder.enable_time();
-    let (work, _, retirement, notifications, ()) =
-        Application::with_topology(root, worker_application::Topology::new())
-            .run_blocking(builder)
-            .unwrap_or_else(|_| panic!("the blocking runner owns its host"))
-            .unwrap_or_else(|_| panic!("the owned host was entered"))
-            .into_parts();
+    let ApplicationParts {
+        disposition: work,
+        root: retirement,
+        notifications,
+        families: (),
+        ..
+    } = Application::with_topology(root, worker_application::Topology::new())
+        .run_blocking(builder)
+        .unwrap_or_else(|_| panic!("the blocking runner owns its host"))
+        .unwrap_or_else(|_| panic!("the owned host was entered"))
+        .into_parts();
 
     let WorkOutcome::Completed {
         output: None,

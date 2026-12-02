@@ -1,9 +1,9 @@
 //! One-way producer sharing does not duplicate reply or lifecycle authority.
 
-use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{ClassifySettlement, SettlementStatus};
 use bombay::prelude::{ActorRetirement, Application, Completion, MailAddr};
+use bombay::{CompletedApplicationWork, RetirementOutcome};
 use std::thread;
 
 #[path = "../../../examples/counter/src/counter.rs"]
@@ -44,7 +44,10 @@ async fn two_threads_borrow_one_sender_and_the_actor_processes_both_commands() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual application starts"));
-    let (count, retirement) = report
+    let CompletedApplicationWork {
+        output: count,
+        retirement,
+    } = report
         .try_into_completed()
         .unwrap_or_else(|_| panic!("both producers and native retirement complete"));
     assert_eq!(count, 2);

@@ -1,7 +1,5 @@
-use bombay::ActorNotificationReceipts;
-use bombay::RetirementOutcome;
-use bombay::WorkOutcome;
 use bombay::composition::replies::ExactReplies;
+use bombay::{ActorNotificationReceipts, ApplicationParts, RetirementOutcome, WorkOutcome};
 use core::convert::Infallible;
 use core::time::Duration;
 use std::sync::Arc;
@@ -222,19 +220,21 @@ async fn closed_replacement_source_preserves_original_request_actor_work_and_cle
             panic!("live entered application");
         })
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: (work, termination),
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, retirement)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = outcome
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: (work, termination),
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, retirement)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = outcome
     else {
         panic!("caller work and full independent cleanup return");
     };

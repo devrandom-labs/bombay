@@ -9,7 +9,10 @@ use bombay::behavior::{
 use bombay::lifecycle::StopOnShutdown;
 use bombay::prelude::Exit;
 use bombay::timing::OneShot;
-use bombay::{ActorNotificationReceipts, ActorRetirement, Application, MailAddr};
+use bombay::{
+    ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts, CompletedWork,
+    MailAddr,
+};
 use core::time::Duration;
 use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -208,7 +211,13 @@ async fn inferred_cold_parent_preserves_its_original_actor_and_nested_timer_cust
         Actions::cont().with_send(ReportToParent::new(worker.order))
     })
     .stop_on_shutdown();
-    let (outcome, _root_report, native, notifications, ()) = Application::with_topology(
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = Application::with_topology(
         TimedParent::new().stop_on_shutdown(),
         timed_application::Topology::new(),
     )
@@ -225,7 +234,10 @@ async fn inferred_cold_parent_preserves_its_original_actor_and_nested_timer_cust
     .await
     .unwrap_or_else(|_| panic!("the native host is entered"))
     .into_parts();
-    let (termination, cleanup) = outcome
+    let CompletedWork {
+        output: termination,
+        cleanup,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("both actual report journeys complete"));
     assert_eq!(termination, Ok(Exit::Normal));

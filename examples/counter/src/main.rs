@@ -1,6 +1,7 @@
 //! For learning direct Level-1 actor authoring through one stateful counter:
 //! messages, state, typed reply, domain error, and transition remain together.
 
+use bombay::CompletedApplicationWork;
 use bombay::prelude::*;
 
 mod counter;
@@ -27,7 +28,10 @@ async fn main() {
         })
         .await
         .unwrap_or_else(|_| panic!("the counter application starts"));
-    let (value, retirement) = outcome
+    let CompletedApplicationWork {
+        output: value,
+        retirement,
+    } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the counter work completes"));
     println!("counter: {value}");

@@ -7,8 +7,8 @@ use bombay::remote::{
     NodeStartupRefusal, RefusalRetention, json, reply, stop,
 };
 use bombay::{
-    ActorFailureAssessment, ActorRetirementReport, ApplicationScope, RetirementAssessment,
-    WorkOutcome,
+    ActorFailureAssessment, ActorRetirementReport, ApplicationParts, ApplicationScope,
+    RetirementAssessment, WorkOutcome,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -594,7 +594,9 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
     {
         return Err(Refusal::Retirement { report });
     }
-    let (work, ..) = outcome.into_parts();
+    let ApplicationParts {
+        disposition: work, ..
+    } = outcome.into_parts();
     let output = match work {
         WorkOutcome::Completed { output, .. } => output.ok_or(Refusal::Result)?,
         WorkOutcome::StagingRejected { .. } => return Err(Refusal::WorkStagingRejected),

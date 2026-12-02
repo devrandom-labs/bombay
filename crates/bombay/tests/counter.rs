@@ -201,7 +201,7 @@ where
 
 mod tests {
     use bombay::RetirementOutcome;
-    use bombay::{ActorNotificationReceipts, WorkOutcome};
+    use bombay::{ActorNotificationReceipts, ApplicationParts, WorkOutcome};
     use futures_util::FutureExt;
     use std::panic::AssertUnwindSafe;
 
@@ -224,7 +224,16 @@ mod tests {
     )]
     fn correlated_increments_publish_after_the_actual_mutation() {
         let host = Builder::new_current_thread().enable_all().build().unwrap();
-        let (execution, (work, _root_report, native, notifications, ())) = host.block_on(async {
+        let (
+            execution,
+            ApplicationParts {
+                disposition: work,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            },
+        ) = host.block_on(async {
             let prepared = Application::new(Counter::new().stop_on_shutdown()).execute_with(
                 |application| async move {
                     let lifecycle = application.lifecycle();
@@ -365,9 +374,22 @@ mod tests {
         assert_increment_processing_actions(processing_reply_to, values_reply_to);
     }
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep the overflowing increment failure, absence of processing reply, and full native custody together"
+    )]
     fn overflowing_increment_keeps_the_original_error_without_processing_success() {
         let host = Builder::new_current_thread().enable_all().build().unwrap();
-        let (execution, (work, _root_report, native, notifications, ())) = host.block_on(async {
+        let (
+            execution,
+            ApplicationParts {
+                disposition: work,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            },
+        ) = host.block_on(async {
             let prepared = Application::new(Counter::at_maximum().stop_on_shutdown()).execute_with(
                 |application| async move {
                     let lifecycle = application.lifecycle();
@@ -480,7 +502,16 @@ mod tests {
     )]
     fn separate_read_ports_preserve_cancelled_waits_and_refuse_late_replies() {
         let host = Builder::new_current_thread().enable_all().build().unwrap();
-        let (execution, (work, _root_report, native, notifications, ())) = host.block_on(async {
+        let (
+            execution,
+            ApplicationParts {
+                disposition: work,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            },
+        ) = host.block_on(async {
             let prepared = Application::new(Counter::new().stop_on_shutdown()).execute_with(
                 |application| async move {
                     let lifecycle = application.lifecycle();

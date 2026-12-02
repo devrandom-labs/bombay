@@ -20,8 +20,9 @@ use bombay::entity::{
 };
 use bombay::prelude::{Completion, Exit, StopOnShutdown};
 use bombay::{
-    ActorFailureAssessment, ActorRetirement, ActorRetirementReport, ApplicationScope, ChildFailure,
-    InterpreterFactory, MailAddr, RetirementAssessment, RetirementSchema,
+    ActorFailureAssessment, ActorRetirement, ActorRetirementReport, ApplicationParts,
+    ApplicationScope, ChildFailure, CompletedWork, InterpreterFactory, MailAddr,
+    RetirementAssessment, RetirementSchema,
 };
 use bombay_engine::DriverError;
 use core::num::NonZeroUsize;
@@ -325,7 +326,13 @@ async fn entity_hydration_keeps_configured_services_and_original_constructor_fai
         let command_pointer = command.as_ptr() as usize;
         let rejected = Box::<[u8]>::from([229, 233]);
         let rejected_pointer = rejected.as_ptr() as usize;
-        let (work, _root_report, root, notifications, (family, ())) = application.run_with(|application| async move {
+        let ApplicationParts {
+            disposition: work,
+            root_report: _root_report,
+            root,
+            notifications,
+            families: (family, ()),
+        } = application.run_with(|application| async move {
             let ledgers = application.entities(LedgersRole);
             let caller = application.sender_to(ledgers.entity(1))
                 .unwrap_or_else(|_| panic!("the typed Entity recipient is established"));
@@ -356,7 +363,10 @@ async fn entity_hydration_keeps_configured_services_and_original_constructor_fai
             assert_eq!(termination, Ok(Exit::Normal));
             reports
         }).await.unwrap_or_else(|_| panic!("the configured Entity application enters its native host")).into_parts();
-        let (reports, cleanup) = work
+        let CompletedWork {
+            output: reports,
+            cleanup,
+        } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("both genuine Entity journeys finish"));
         cleanup.expect("the original application joins the complete Entity family");
@@ -827,7 +837,13 @@ async fn child_constructor_failure_retains_its_original_cause() {
         );
     let command = Box::<[u8]>::from([223, 227]);
     let command_pointer = command.as_ptr() as usize;
-    let (work, root_report, root, notifications, (family, ())) = application
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root,
+        notifications,
+        families: (family, ()),
+    } = application
         .run_with(|application| async move {
             let caller = application
                 .sender_to(application.entities(LedgersRole).entity(1))
@@ -859,7 +875,10 @@ async fn child_constructor_failure_retains_its_original_cause() {
         .await
         .unwrap_or_else(|_| panic!("the configured application enters its current-thread host"))
         .into_parts();
-    let ((reports, mut replies), cleanup) = work
+    let CompletedWork {
+        output: (reports, mut replies),
+        cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the parent work survives its child's constructor failure"));
     cleanup.expect("the original application cleanup completed");

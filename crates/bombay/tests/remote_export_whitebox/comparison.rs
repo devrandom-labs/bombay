@@ -11,7 +11,8 @@ use super::counter::{Counter, CounterMessage, CounterValue};
 use crate::actors::ActorExt;
 use crate::remote::identity::IdentityPreflight;
 use crate::{
-    ActorFailureAssessment, ApplicationScope, MailAddr, RetirementAssessment, TrySendError,
+    ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
+    RetirementAssessment, TrySendError,
 };
 use behavior::{EstablishedRecipient, Never};
 use core::future::{Future, poll_fn};
@@ -323,17 +324,24 @@ queued_queries: maximum,
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Application host is entered"));
-    let (work, root_report, native, notifications, ()) = outcome.into_parts();
-    let (
-        (
-            export,
-            (allocation, declared_owners),
-            first,
-            snapshot,
-            (released, (replies, admission, value, shutdown)),
-        ),
+    let ApplicationParts {
+        disposition: work,
+        root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output:
+            (
+                export,
+                (allocation, declared_owners),
+                first,
+                snapshot,
+                (released, (replies, admission, value, shutdown)),
+            ),
         cleanup,
-    ) = work
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual Work and native cleanup complete"));
     let closed = session.close().await;

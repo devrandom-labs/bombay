@@ -4,7 +4,7 @@ use bombay::behavior::{BehaviorSettlements, ClassifySettlement, Protocol, Settle
 #[cfg(feature = "axum")]
 use bombay::http::Router;
 use bombay::prelude::*;
-use bombay::{ActorSpace, ApplicationLifecycle};
+use bombay::{ActorSpace, ApplicationLifecycle, ApplicationParts, CompletedWork};
 use core::time::Duration;
 
 #[path = "../../../examples/counter/src/counter.rs"]
@@ -129,7 +129,13 @@ async fn shutdown_outside_timer_keeps_business_and_complete_retirement() {
             panic!("live application host");
         })
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -137,7 +143,10 @@ async fn shutdown_outside_timer_keeps_business_and_complete_retirement() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("business work completes");
     });
@@ -171,7 +180,13 @@ async fn timer_outside_shutdown_infers_the_actual_lifecycle_lane() {
             panic!("live application host");
         })
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -179,7 +194,10 @@ async fn timer_outside_shutdown_infers_the_actual_lifecycle_lane() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("business work completes");
     });
@@ -219,7 +237,13 @@ async fn natural_completion_needs_no_unused_shutdown_capability() {
             panic!("live application host");
         })
         .into_parts();
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -227,7 +251,10 @@ async fn natural_completion_needs_no_unused_shutdown_capability() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let ((), cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: (),
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("business work completes");
     });
@@ -287,7 +314,13 @@ async fn http_ends_with_the_domain_session_without_a_shutdown_lane() {
         .expect("original customer task returns")
         .await
         .expect("customer completes independently");
-    let (outcome, _root_report, native, notifications, ()) = outcome;
+    let ApplicationParts {
+        disposition: outcome,
+        root_report: _root_report,
+        root: native,
+        notifications,
+        families: (),
+    } = outcome;
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),
@@ -295,7 +328,10 @@ async fn http_ends_with_the_domain_session_without_a_shutdown_lane() {
     else {
         panic!("both original actor notifications succeed");
     };
-    let (serving, cleanup) = outcome.try_into_completed().unwrap_or_else(|original| {
+    let CompletedWork {
+        output: serving,
+        cleanup,
+    } = outcome.try_into_completed().unwrap_or_else(|original| {
         drop(original);
         panic!("graceful serving completes");
     });

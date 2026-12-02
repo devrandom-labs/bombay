@@ -1,7 +1,6 @@
-use bombay::ActorNotificationReceipts;
-use bombay::RetirementOutcome;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorActed, Never};
+use bombay::{ActorNotificationReceipts, ApplicationParts, RetirementOutcome};
 
 struct Worker;
 #[bombay::actor(message = Never)]
@@ -60,8 +59,20 @@ async fn matching_incoming_births_preserve_declaration_order_independence() {
         drop(original);
         panic!("right declaration keeps its original application");
     });
-    let (left_outcome, _root_report, left_native, left_notifications, ()) = left.into_parts();
-    let (right_outcome, _root_report, right_native, right_notifications, ()) = right.into_parts();
+    let ApplicationParts {
+        disposition: left_outcome,
+        root_report: _root_report,
+        root: left_native,
+        notifications: left_notifications,
+        families: (),
+    } = left.into_parts();
+    let ApplicationParts {
+        disposition: right_outcome,
+        root_report: _root_report,
+        root: right_native,
+        notifications: right_notifications,
+        families: (),
+    } = right.into_parts();
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),

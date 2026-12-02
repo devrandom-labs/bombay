@@ -12,7 +12,7 @@ mod documents {
         BehaviorBase, BehaviorSettlements, ClassifySettlement, Never, SettlementStatus,
     };
     use bombay::lifecycle::shutdown_after_children;
-    use bombay::{ActorCustody, ActorNotificationReceipts};
+    use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
     use tokio::runtime::Builder;
 
     const INDEXER_NONCE: u64 = 0;
@@ -45,19 +45,21 @@ mod documents {
             })
             .into_parts();
         drop(application_host);
-        let (
-            WorkOutcome::Completed {
-                output: termination,
-                cleanup: Ok(()),
-            },
-            _root_report,
-            Ok((origin, retirement)),
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            (),
-        ) = application_outcome
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: termination,
+                    cleanup: Ok(()),
+                },
+            root_report: _root_report,
+            root: Ok((origin, retirement)),
+            notifications:
+                Ok(ActorNotificationReceipts {
+                    termination: Ok(()),
+                    retirement: Ok(()),
+                }),
+            families: (),
+        } = application_outcome
         else {
             panic!("the original completed Work and joined root remain independently owned");
         };

@@ -19,12 +19,17 @@ mod order_book {
         use bombay::http::axum::body::Body;
         use bombay::http::types::{Request, StatusCode, header};
         use bombay::testing::InfallibleResultExt;
+        use bombay::{ApplicationParts, CompletedApplicationWork};
         use http_body_util::BodyExt;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tower::ServiceExt;
 
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "keep HTTP order admission, separate shutdown capability, and complete retirement assertions together"
+        )]
         fn order_admission_and_shutdown_use_separate_capabilities() {
             let shutdowns = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&shutdowns);
@@ -105,7 +110,10 @@ mod order_book {
                     ),
                 )
                 .unwrap_or_else(|_| panic!("the actual application starts"));
-            let (request, retirement) = outcome
+            let CompletedApplicationWork {
+                output: request,
+                retirement,
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("HTTP capability work completes"));
             assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
@@ -122,7 +130,11 @@ mod order_book {
             let expected_orders = BTreeMap::from([(request.order_id, request)]);
             assert_eq!(orders, &expected_orders);
             drop(expected_orders);
-            let (_, _root_report, native, _, ()) = retirement.into_parts();
+            let ApplicationParts {
+                root: native,
+                families: (),
+                ..
+            } = retirement.into_parts();
             assert_application_stopped(native.expect("the original root joins"));
         }
 
@@ -175,7 +187,10 @@ mod order_book {
                     ),
                 )
                 .unwrap_or_else(|_| panic!("the actual application starts"));
-            let (request, retirement) = outcome
+            let CompletedApplicationWork {
+                output: request,
+                retirement,
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("HTTP admission completes"));
             assert!(retirement.cleanup().is_ok());
@@ -191,7 +206,11 @@ mod order_book {
             let expected_orders = BTreeMap::from([(request.order_id, request)]);
             assert_eq!(orders, &expected_orders);
             drop(expected_orders);
-            let (_, _root_report, native, _, ()) = retirement.into_parts();
+            let ApplicationParts {
+                root: native,
+                families: (),
+                ..
+            } = retirement.into_parts();
             assert_application_stopped(native.expect("the original root joins"));
         }
 
@@ -221,7 +240,10 @@ mod http {
 
     #[cfg(test)]
     mod tests {
-        use bombay::{ActorNotificationReceipts, WorkOutcome};
+        use bombay::{
+            ActorNotificationReceipts, ApplicationParts, CompletedApplicationWork, CompletedWork,
+            WorkOutcome,
+        };
         use std::future::Future;
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -292,11 +314,18 @@ mod http {
                 ),
             )
             .unwrap_or_else(|_| panic!("the actual application starts"));
-            let ((), retirement) = outcome
+            let CompletedApplicationWork {
+                output: (),
+                retirement,
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("HTTP rejection completes"));
             assert!(retirement.cleanup().is_ok());
-            let (_, _root_report, native, _, ()) = retirement.into_parts();
+            let ApplicationParts {
+                root: native,
+                families: (),
+                ..
+            } = retirement.into_parts();
             assert_application_stopped(native.expect("the original root joins"));
         }
 
@@ -336,8 +365,17 @@ mod http {
                 panic!("the caller's actual runtime is entered");
             })
             .into_parts();
-            let (rejected, _root_report, native, notifications, ()) = rejected;
-            let (original, cleanup) = rejected.try_into_completed().unwrap_or_else(|original| {
+            let ApplicationParts {
+                disposition: rejected,
+                root_report: _root_report,
+                root: native,
+                notifications,
+                families: (),
+            } = rejected;
+            let CompletedWork {
+                output: original,
+                cleanup,
+            } = rejected.try_into_completed().unwrap_or_else(|original| {
                 drop(original);
                 panic!("the completed rejection preserves independent actor cleanup");
             });
@@ -410,35 +448,39 @@ mod http {
                 panic!("the live caller host is entered");
             });
             let outcome = outcome.into_parts();
-            if let (
-                WorkOutcome::Completed {
-                    output: _,
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((_, ActorRetirement::ActorTaskFailed(_))),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = &outcome
+            if let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: _,
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = &outcome
             {
                 panic!("the original serving result and joined root must both remain acquired");
             }
-            let (
-                WorkOutcome::Completed {
-                    output: Ok(()),
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, retirement)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = outcome
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: Ok(()),
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, retirement)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = outcome
             else {
                 panic!("the original serving result and joined root must both remain acquired");
             };

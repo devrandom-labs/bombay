@@ -8,7 +8,9 @@ use crate::ports::identity::{DeploymentId, DeploymentMode, IdentityStartupError,
 use crate::remote::{
     Attempt, Export, ExportError, ExportLimits, IdentityDeployment, RefusalRetention, submission,
 };
-use crate::{Application, RetirementAssessment, TrySendError, WorkOutcome};
+use crate::{
+    Application, ApplicationParts, CompletedWork, RetirementAssessment, TrySendError, WorkOutcome,
+};
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -48,6 +50,10 @@ async fn runtime_identity_matches_its_owner_before_and_after_close() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single end-to-end nested application address collision and custody check"
+)]
 async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     let outcome = tokio::time::timeout(Duration::from_secs(10), async {
         Application::new(Counter::new().stop_on_shutdown())
@@ -88,15 +94,31 @@ async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     })
     .await
     .expect("both actual applications join without a timing delay");
-    let (work, first_report, first_native, first_notifications, ()) = outcome.into_parts();
-    let ((first_address, second, first_shutdown, first_retirement), first_cleanup) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: first_report,
+        root: first_native,
+        notifications: first_notifications,
+        families: (),
+    } = outcome.into_parts();
+    let CompletedWork {
+        output: (first_address, second, first_shutdown, first_retirement),
+        cleanup: first_cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("first actual Work completes"));
-    let (work, second_report, second_native, second_notifications, ()) = second.into_parts();
-    let (
-        (second_address, own, after_retirement, foreign, reply, second_shutdown, second_retirement),
-        second_cleanup,
-    ) = work
+    let ApplicationParts {
+        disposition: work,
+        root_report: second_report,
+        root: second_native,
+        notifications: second_notifications,
+        families: (),
+    } = second.into_parts();
+    let CompletedWork {
+        output:
+            (second_address, own, after_retirement, foreign, reply, second_shutdown, second_retirement),
+        cleanup: second_cleanup,
+    } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("second actual Work completes"));
     let (first_origin, first_native) = first_native.expect("first original root retirement");
@@ -216,7 +238,7 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
             .unwrap();
         assert_eq!(invocations.get(), 0);
         assert!(matches!(
-            outcome.into_parts().0,
+            outcome.into_parts().disposition,
             WorkOutcome::NotInvoked { .. }
         ));
         assert_eq!(

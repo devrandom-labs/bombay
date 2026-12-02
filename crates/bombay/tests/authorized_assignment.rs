@@ -2,7 +2,9 @@
 use bombay::RetirementOutcome;
 use bombay::behavior::{Behavior, BehaviorBase, EstablishedDelivery, MessageProtocol, User};
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, TrySendError, WorkOutcome};
+use bombay::{
+    ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
+};
 use std::time::{Duration, Instant};
 use tokio::{runtime::Builder, sync::oneshot};
 mod application_support;
@@ -279,19 +281,21 @@ fn authorized_assignments_survive_application_replacement() {
                 .await
                 .unwrap_or_else(|_| panic!("Application owns its execution"))
                 .into_parts();
-            let (
-                WorkOutcome::Completed {
-                    output: observed,
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, terminal)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = received
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: observed,
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, terminal)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = received
             else {
                 panic!("complete first Work/native/notification custody");
             };
@@ -373,19 +377,21 @@ fn authorized_assignments_survive_application_replacement() {
                 .await
                 .unwrap_or_else(|_| panic!("Application owns its replacement"))
                 .into_parts();
-            let (
-                WorkOutcome::Completed {
-                    output: observed,
-                    cleanup: Ok(()),
-                },
-                _root_report,
-                Ok((origin, terminal)),
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-                (),
-            ) = received
+            let ApplicationParts {
+                disposition:
+                    WorkOutcome::Completed {
+                        output: observed,
+                        cleanup: Ok(()),
+                    },
+                root_report: _root_report,
+                root: Ok((origin, terminal)),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
+                families: (),
+            } = received
             else {
                 panic!("complete replacement Work/native/notification custody");
             };
@@ -513,19 +519,21 @@ fn cached_deadlines_and_full_retries_sample_current_time() {
         )
         .unwrap_or_else(|_| panic!("Application owns expiry execution"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: observed,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, terminal)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = received
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: observed,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, terminal)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = received
     else {
         panic!("complete expiry Work/native/notification custody");
     };
@@ -617,19 +625,21 @@ async fn export_assignment(
         .await
         .unwrap_or_else(|_| panic!("every actual export still cleaned up"))
         .into_parts();
-    let (
-        WorkOutcome::Completed {
-            output: observed,
-            cleanup: Ok(()),
-        },
-        _root_report,
-        Ok((origin, terminal)),
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        }),
-        (),
-    ) = received
+    let ApplicationParts {
+        disposition:
+            WorkOutcome::Completed {
+                output: observed,
+                cleanup: Ok(()),
+            },
+        root_report: _root_report,
+        root: Ok((origin, terminal)),
+        notifications:
+            Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+        families: (),
+    } = received
     else {
         panic!("complete startup export native and both notifications");
     };

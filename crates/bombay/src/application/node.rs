@@ -2,8 +2,11 @@
 
 use super::composition::ComposeApplication;
 use super::execution::{ApplicationWorkPresence, RootInterpreter};
-use super::work::invoke;
-use super::{Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, WorkOutcome};
+use super::work::{EntityWorkOutcome, invoke};
+use super::{
+    Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, EntityStagingRejection,
+    WorkOutcome,
+};
 use crate::NativeHost;
 use crate::address::MailAddr;
 use crate::capabilities::children::{
@@ -35,6 +38,48 @@ use std::sync::Arc;
 use tokio::runtime::{Handle, TryCurrentError};
 
 type Panic = Box<dyn Any + Send>;
+
+#[doc(hidden)]
+pub trait NodeWork<Work> {
+    type Outcome;
+}
+
+impl<Root, Spaces, Members, Families, Actor, StagingFailure, Work, WorkFuture> NodeWork<Work>
+    for Node<Root, Spaces, Members, Families>
+where
+    Root: Behavior<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
+    Members: ComposeApplication<Root, Actor = Actor, StagingFailure = StagingFailure>,
+    Actor: BehaviorSettlements<Protocol = Root::Protocol, Ph = Never>,
+    Spaces: ApplicationTopology<Root, Members>,
+    Families: InstallEntityFamilies<Spaces>,
+    Work: FnOnce(
+        ApplicationHandle<Root::Protocol, Actor::Event, Families::Receptionists>,
+    ) -> WorkFuture,
+    WorkFuture: Future,
+{
+    type Outcome = ApplicationOutcome<
+        EntityWorkOutcome<
+            Application<Root, Spaces, Members, Families>,
+            Work,
+            WorkFuture::Output,
+            (),
+            Root,
+            Spaces,
+            Families,
+            StagingFailure,
+            (Actor, Arc<Spaces>, ApplicationScope),
+        >,
+        (
+            RootOrigin<Root>,
+            ActorRetirement<
+                Actor,
+                Spaces::Descendants,
+                Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
+            >,
+        ),
+        Families::Shutdowns,
+    >;
+}
 
 enum Binding<Call, Receipt> {
     Uninvoked(Call),
@@ -441,14 +486,7 @@ where
                 Work,
                 WorkFuture::Output,
                 (),
-                (
-                    Root,
-                    Spaces,
-                    Families,
-                    Work,
-                    StagingFailure,
-                    ApplicationScope,
-                ),
+                EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (
@@ -533,44 +571,13 @@ where
     /// # Errors
     /// Returns original Work for closed Session, already-issued declaration or
     /// missing host; only the latter restores the original declaration for retry.
-    #[expect(
-        clippy::type_complexity,
-        reason = "retain existing independent native and notification products without a new receiving wrapper"
-    )]
     pub fn execute_with<Work, WorkFuture>(
         &mut self,
         work: Work,
     ) -> Result<
         (
             impl Future<Output = ()>,
-            impl Future<
-                Output = ApplicationOutcome<
-                    WorkOutcome<
-                        Application<Root, Spaces, Members, Families>,
-                        Work,
-                        <WorkFuture as Future>::Output,
-                        (),
-                        (
-                            Root,
-                            Spaces,
-                            Families,
-                            Work,
-                            StagingFailure,
-                            ApplicationScope,
-                        ),
-                        (Actor, Arc<Spaces>, ApplicationScope),
-                    >,
-                    (
-                        RootOrigin<Root>,
-                        ActorRetirement<
-                            Actor,
-                            <Spaces as ApplicationTopology<Root, Members>>::Descendants,
-                            Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                        >,
-                    ),
-                    Families::Shutdowns,
-                >,
-            >,
+            impl Future<Output = <Self as NodeWork<Work>>::Outcome>,
         ),
         NodeExecutionRefusal<Work>,
     >
@@ -809,14 +816,7 @@ where
                 Work,
                 WorkFuture::Output,
                 (),
-                (
-                    Root,
-                    Spaces,
-                    Families,
-                    Work,
-                    StagingFailure,
-                    ApplicationScope,
-                ),
+                EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (
@@ -963,14 +963,7 @@ where
                 Option<Never>,
                 Option<Never>,
                 (),
-                (
-                    Root,
-                    Spaces,
-                    Families,
-                    Option<Never>,
-                    StagingFailure,
-                    ApplicationScope,
-                ),
+                EntityStagingRejection<Root, Spaces, Families, Option<Never>, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
             (
