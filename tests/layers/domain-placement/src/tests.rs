@@ -12,6 +12,7 @@ use crate::placement::{
 };
 
 mod constraints;
+mod failover;
 mod model;
 
 fn positive(value: u64) -> NonZeroU64 {

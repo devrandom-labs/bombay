@@ -7,12 +7,20 @@
 )]
 
 mod constraints;
+mod failover;
 mod grant;
 
 pub use crate::domain::durable::HostingEpoch as OwnershipEpoch;
 pub use constraints::{
     Affinity, Candidacy, Candidate, Durability, EligibilityRefusal, FamilyPolicy, PlacementMode,
     PlacementPolicy, ReplicationMode, Resources,
+};
+pub(crate) use failover::{
+    AdmissionRefusal, LeaseLossRestriction, MigrationAttempt, MigrationId, OwnershipLoss,
+    PeerContact, PeerFollowUp, PeerHealth, PeerHealthState, PeerObservation, PeerObservationResult,
+    PeerOwnershipObservation, PeerReport, PeerReportRefusal, RetirementEvidence, SourceGate,
+    VolatileDecision, VolatileLossEvidence, VolatileLossPolicy, VolatileRecovery, VolatileRefusal,
+    VolatileState,
 };
 pub use grant::{
     AuthorityView, FenceRefusal, Holder, Lease, Ownership, PlacementClaim, PlacementGrant,
