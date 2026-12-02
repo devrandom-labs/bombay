@@ -42,11 +42,11 @@ Layer 3 (Single-Technology Adapters — enforced by cargo-deny + ast-grep):
   crates/bombay/src/http/   (sole owner of axum*, verified by tests/layers/axum/Cargo.toml)
 
 Layer 4 (Public Composition Facade & Portable Conformance):
-  crates/bombay/src/{lib.rs,application,testing}/ (published as bombay-rs; feature = "conformance" for mnesis-bombay & selo)
+  crates/bombay/src/{lib.rs,application,testing}/ (published as bombay-rs; optional driver-free `durable` + `conformance` features)
   examples/* | ops/k8s
 ```
 
-3. **First-principles upstream authority:** `bombay` finishes 100% standalone first (verified via `ClusterSimulator`, reference stores, and `bombay::testing::conformance::{identity,durable,placement}`), after which downstream `mnesis-bombay` and `selo` adapt to Bombay 1.0's proven contracts.
+3. **First-principles standalone design & crate reuse:** `bombay` owns its actor, entity, placement, SIM, and narrow port contracts directly on first principles (reusing published `cesr-rs` / `keri-events` / `keri-rs` primitives via `#626` and integrating driver-free `mnesis` + `mnesis-store` behind optional `feature = "durable"` via `#626` + `#479`, retiring the separate `mnesis-bombay` bridge while keeping physical database drivers and downstream product choices outside `bombay-rs`).
 
 ## Consequences
 

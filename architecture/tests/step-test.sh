@@ -30,15 +30,21 @@ domain_src=crates/bombay/src/domain/placement/mod.rs
 zenoh_src=crates/bombay/src/remote/mod.rs
 axum_src=crates/bombay/src/http/mod.rs
 contract=crates/contracts/src/lib.rs
-bombay_skill=.agents/skills/rust-best-practices/references/bombay.md
+ponytail_skill=.agents/skills/ponytail/SKILL.md
+bombay_only_skill=.agents/skills/rust-best-practices/references/bombay.md
+bombay_skill="$ponytail_skill $bombay_only_skill"
 adr_doc=docs/adr/0001-layer-bombay-crates.md
 sec_skill=.agents/skills/security-threat-model/SKILL.md
 axum_skill=.agents/skills/axum/SKILL.md
-mkdir -p apps/server/tests/requests/snapshots "${domain_src%/*}" "${zenoh_src%/*}" "${axum_src%/*}" "${contract%/*}"
+mkdir -p apps/server/tests/requests/snapshots "${domain_src%/*}" "${zenoh_src%/*}" "${axum_src%/*}" "${contract%/*}" \
+  crates/bombay/src/local crates/bombay-runtime/src
 printf '%s\n' 'pub const READY: u8 = 0;' > "$domain_src"
 printf '%s\n' 'pub const READY: u8 = 0;' > "$zenoh_src"
 printf '%s\n' 'pub const READY: u8 = 0;' > "$axum_src"
 printf '%s\n' 'pub const READY: u8 = 1;' > "${contract%/*}/state.rs"
+: > "$contract"
+: > crates/bombay/src/local/mod.rs
+for f in session dto inner seq_a seq_b; do : > "crates/bombay-runtime/src/$f.rs"; done
 write_count() {
   printf 'assert_eq!(document["paths"].as_object().unwrap().len(), %s);\n' "$2" > "$1"
 }
@@ -99,15 +105,66 @@ branch; git mv app/src/main.rs app/src/moved.rs; lines 500 doc >> notes.md
 git add . && git commit --quiet --message move
 expect 0 "a moved file and a document do not count" '^step: 0 changed Rust lines, 0 added production lines$'
 
-branch; lines 151 production >> app/src/new.rs
-git add . && git commit --quiet --message new
-expect 1 "new production code without a reuse note fails" 'error\[reuse-note\]'
+branch; lines 81 production >> app/src/main.rs
+git add . && git commit --quiet --message new --trailer "Skills: $bombay_skill"
+expect 1 "production addition above threshold without a reuse note fails" 'error\[reuse-note\]'
+git commit --quiet --allow-empty --message "Body mentions Reuse" --message "Reuse: cesr-rs" --message "Not a trailer paragraph."
+expect 1 "a Reuse line in commit-body prose does not count" 'error\[reuse-note\]'
+git commit --quiet --allow-empty --message $'weak1\n\nReuse: borrowed slices and standard integer primitives'
+expect 1 "generic std-only reuse filler fails" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message $'weak2\n\nReuse: we used standard integer primitives'
+expect 1 "ordinary prose filler fails" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message $'weak3\n\nReuse: not needed for this step'
+expect 1 "negation filler fails" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message $'weak4\n\nReuse: only standard-library integer primitives'
+expect 1 "hyphenated English prose filler fails" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message $'weak5\n\nReuse: only project-specific integer primitives'
+expect 1 "arbitrary hyphenated prose filler fails" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message $'weak6\n\nReuse: tokio-inspired state machine'
+expect 1 "allowlist prefix followed by hyphenated suffix fails" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message $'weak7\n\nReuse: mnesis-inspired state machine'
+expect 1 "first-party family prefix with an invented suffix fails" 'error\[weak-reuse-note\]'
 git commit --quiet --allow-empty --message $'note\n\nReuse: no crate parses this format; checked lib.rs'
-expect 0 "a Reuse trailer admits new production code"
+expect 0 "a Reuse trailer naming a checked .rs file admits new production code"
 
-branch; lines 150 production >> app/src/edge.rs
-git add . && git commit --quiet --message edge
-expect 0 "production code at the note threshold passes"
+branch; lines 5 production > app/src/small_mod.rs
+git add . && git commit --quiet --message small_mod --trailer "Skills: $bombay_skill"
+expect 1 "a small new production module without a reuse note fails" 'error\[reuse-note\]'
+git commit --quiet --allow-empty --message $'crate\n\nReuse: keri-codec'
+expect 0 "a published first-party crate name in Reuse admits a new module"
+
+branch; lines 5 production > app/src/ext_mod.rs
+printf '[package]\nname = "fixture-pkg"\ndefault-run = "demo"\n[package.metadata.release.dependencies]\nrelease-only = "1"\n[features]\nprotected-transport = []\n[dependencies]\n# package = "comment-only"\n' >> Cargo.toml
+printf 'version = 4\n\n[[package]]\nname = "type-map"\nversion = "0.5.0"\n' > Cargo.lock
+git add . && git commit --quiet --message ext_mod --trailer "Skills: $bombay_skill" --trailer 'Lanes: fixture manifest and module' --trailer 'Reuse: default-run'
+expect 1 "a Cargo.toml package setting key does not count as a crate" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message 'feat_key' --trailer 'Reuse: protected-transport'
+expect 1 "a Cargo.toml feature key does not count as a crate" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message 'metadata_key' --trailer 'Reuse: release-only'
+expect 1 "a package.metadata dependencies key does not count as a crate" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message 'comment_key' --trailer 'Reuse: comment-only'
+expect 1 "a commented package name does not count as a crate" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message 'real_dep' --trailer 'Reuse: type-map'
+expect 0 "a hyphenated package resolved in Cargo.lock admits a new module"
+
+branch; lines 5 production > app/src/crate_word.rs
+printf 'version = 4\n\n[[package]]\nname = "syn"\nversion = "2.0.0"\n' > Cargo.lock
+git add . && git commit --quiet --message crate_word --trailer "Skills: $bombay_skill" --trailer 'Lanes: fixture lockfile and module' --trailer 'Reuse: no crate fits'
+expect 1 "crate followed by an unknown word does not count" 'error\[weak-reuse-note\]'
+git commit --quiet --allow-empty --message 'whole_dep' --trailer 'Reuse: syn'
+expect 0 "a whole Reuse trailer naming a locked crate admits a new module"
+
+branch; lines 5 production > app/src/checked_ext.rs
+git add . && git commit --quiet --message checked_ext --trailer "Skills: $bombay_skill" --trailer "Reuse: checked \`type-map\`; requires no-alloc lookup"
+expect 0 "an explicit backticked crate reference in Reuse admits a new module"
+
+branch; lines 81 production >> app/src/main.rs
+git add . && git commit --quiet --message path_reuse --trailer "Skills: $bombay_skill" --trailer 'Reuse: bytes::Bytes'
+expect 0 "a Rust path in Reuse admits production additions"
+
+branch; lines 80 production >> app/src/main.rs
+git add . && git commit --quiet --message edge --trailer "Skills: $bombay_skill"
+expect 0 "extending an existing module at the 80-line threshold passes"
 
 branch; mkdir -p .cargo
 lines 5 domain >> "$domain_src"
@@ -247,12 +304,14 @@ compare_base=advanced expect 0 "the branch uses the merge base" '^step: ' '[Oo]r
 # --- Skills routing self-tests (#1363) ---
 branch; printf '%s\n' 'pub mod state;' > "$contract"
 git add "$contract" && git commit --quiet --message 'Add one line of shared Rust'
-expect 1 "one shared Rust line needs the Bombay code rules" "^error\[skills-routed\].*$bombay_skill"
+expect 1 "one shared Rust line needs the Bombay code rules" "^error\[skills-routed\].*$bombay_only_skill"
 git commit --quiet --allow-empty --message "Mention a skill in prose" --message "Skills: $bombay_skill" --message "End of the body."
-expect 1 "a Skills line in the commit body does not count" "^error\[skills-routed\].*$bombay_skill"
-git commit --quiet --allow-empty --message 'Name a backup path' --trailer "Skills: $bombay_skill.bak"
-expect 1 "a path with a suffix does not count" "^error\[skills-routed\].*$bombay_skill"
-git commit --quiet --allow-empty --message 'Name the Bombay code rules' --trailer "Skills: $bombay_skill"
+expect 1 "a Skills line in the commit body does not count" "^error\[skills-routed\].*$bombay_only_skill"
+git commit --quiet --allow-empty --message 'Name a backup path' --trailer "Skills: $ponytail_skill $bombay_only_skill.bak"
+expect 1 "a path with a suffix does not count" "^error\[skills-routed\].*$bombay_only_skill"
+git commit --quiet --allow-empty --message 'Omit ponytail skill' --trailer "Skills: $bombay_only_skill"
+expect 1 "omitting ponytail fails" "^error\[skills-routed\].*$ponytail_skill"
+git commit --quiet --allow-empty --message 'Name ponytail and Bombay code rules' --trailer "Skills: $bombay_skill"
 expect_exact 0 "a matching Skills trailer admits the shared change" 'step: 1 changed Rust lines, 1 added production lines'
 
 domain_skills_error=$(cat <<EXPECTED
@@ -264,24 +323,24 @@ EXPECTED
 )
 branch; printf '%s\n' 'pub const READY: u8 = 1;' > "$domain_src"
 git add . && git commit --quiet --message 'Change Domain source'
-expect_exact 1 "the diagnostic lists both required paths and the fix" "$domain_skills_error"
-git commit --quiet --amend --no-edit --trailer "Skills: ./$bombay_skill"
+expect_exact 1 "the diagnostic lists all required paths and the fix" "$domain_skills_error"
+git commit --quiet --amend --no-edit --trailer "Skills: ./$ponytail_skill ./$bombay_only_skill"
 expect 1 "Domain source also needs ADR 0001" "^error\[skills-routed\].*$adr_doc"
 git commit --quiet --allow-empty --message 'Name ADR 0001' --trailer "Skills: ./$adr_doc"
 expect 1 "splitting Skills across two commits fails" '^error\[skills-routed\]'
-git commit --quiet --allow-empty --message 'Name both Domain paths' --trailer "Skills: ./$bombay_skill ./$adr_doc"
-expect_exact 0 "one commit names both Domain paths with ./ prefixes" 'step: 2 changed Rust lines, 1 added production lines'
+git commit --quiet --allow-empty --message 'Name all Domain paths' --trailer "Skills: ./$ponytail_skill ./$bombay_only_skill ./$adr_doc"
+expect_exact 0 "one commit names all Domain paths with ./ prefixes" 'step: 2 changed Rust lines, 1 added production lines'
 
 branch; printf '%s\n' 'pub const READY: u8 = 1;' > "$domain_src"
 git add "$domain_src" && git commit --quiet --message 'Edit Domain source without Skills'
 git restore --source=main -- "$domain_src"
 git add "$domain_src" && git commit --quiet --message 'Restore Domain source'
-expect_exact 1 "editing then restoring Domain source needs both Skills paths" "$domain_skills_error"
-git commit --quiet --allow-empty --message 'Name both Domain paths' --trailer "Skills: $bombay_skill $adr_doc"
-expect_exact 0 "both Skills paths admit an edit followed by a restore" 'step: 0 changed Rust lines, 0 added production lines'
+expect_exact 1 "editing then restoring Domain source needs all Skills paths" "$domain_skills_error"
+git commit --quiet --allow-empty --message 'Name all Domain paths' --trailer "Skills: $bombay_skill $adr_doc"
+expect_exact 0 "all Skills paths admit an edit followed by a restore" 'step: 0 changed Rust lines, 0 added production lines'
 
 branch; printf '%s\n' 'pub const READY: u8 = 1;' > "$axum_src"
-git add . && git commit --quiet --message 'Name Axum paths separated by a comma' --trailer "Skills: $bombay_skill,$axum_skill"
+git add . && git commit --quiet --message 'Name Axum paths separated by a comma' --trailer "Skills: $ponytail_skill,$bombay_only_skill,$axum_skill"
 expect_exact 0 "commas can separate paths without spaces" 'step: 2 changed Rust lines, 1 added production lines'
 
 # --- Hard AST signature & test-unreachable self-tests (#1346) ---
@@ -1646,4 +1705,4 @@ git add . && git commit --quiet --message 'Allow non-expression punctuation toke
 expect_exact 0 "macro with non-expression punctuation token (~) in Result error type keeps paired execution exemption" \
   'step: 21 changed Rust lines, 21 added production lines'
 
-echo "step-test: 167 cases pass"
+echo "step-test: all cases pass"

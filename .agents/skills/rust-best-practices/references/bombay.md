@@ -1,12 +1,16 @@
 # Bombay Rust & Distributed Systems Code Rules
 
-Root [AGENTS.md](../../../../AGENTS.md) owns workflow, lanes, review tiers, and merge rules. This document owns how Rust and distributed actor code are designed and written across `bombay`, `mnesis-bombay`, and `selo`, grounded directly in Joel's verified engineering book library.
+Root [AGENTS.md](../../../../AGENTS.md) owns workflow, lanes, review tiers, and merge rules. This document owns how Rust and distributed actor code are designed and written in `bombay`, grounded directly in Joel's verified engineering book library.
 
 ## Reuse and dependencies
 
-- Search existing `bombay-behavior`, `bombay-behavior-actors`, `bombay-engine`, `bombay-address`, `bombay-communication`, `bombay-timers`, `bombay-observe`, and the Rust standard library before writing new machinery.
-- Any step adding a new module or more than 150 `src` lines requires a `Reuse: <crate/primitive used, or concrete gap>` commit trailer.
-- Add dependencies only via `nix develop -c cargo add` in a dedicated `Shared` step after checking locked-version docs, `deny.toml` license/advisory gates, and layer boundary rules ([ADR 0001](../../../../docs/adr/0001-layer-bombay-crates.md)). Never work around a missing workspace crate dependency by erasing types into generics or passing closure callbacks across functions.
+- **Zero Hand-Rolling ([ponytail](../../ponytail/SKILL.md) & [AGENTS.md](../../../../AGENTS.md#steps-reviews--merge)):** Before writing new machinery, check and reuse the published `devrandom-labs` crates (at the minimum versions specified in [AGENTS.md](../../../../AGENTS.md#steps-reviews--merge)) and maintained permissively-licensed `crates.io` crates:
+  - **CESR & KERI primitives (`devrandom-labs/cesr`, `#![no_std]`, `sans-IO`):** `cesr-rs` (`cesr`), `keri-events` (`Identifier`, `Said`), `keri-codec`, `cesr-stream`, and `keri-rs` (`keri` — `KeyState`, `delegation`, `discovery`, `credential`). Never hand-roll string AID/SAID wrappers, base64url codecs, digests, sequence/nonce primitives, or KERI verification.
+  - **Event-sourced aggregates & store traits (`devrandom-labs/mnesis`):** `mnesis` and `mnesis-store` (driver-free behind `bombay-rs` `feature = "durable"`, keeping physical database drivers outside `bombay-rs` while tests and examples use `mnesis-inmemory` / `mnesis-fjall`). Never hand-roll binary disk journals, WAL framing, CRC32 segment scanners, or duplicate `mnesis` command/upcaster engines.
+  - **Actor algebra, templates & runtime primitives:** `bombay-behavior`, `bombay-behavior-actors`, `bombay-engine`, `bombay-address`, `bombay-communication`, `bombay-timers`, `src/observe`, plus `serde` / `serde_json`, `bytes`, `thiserror`, `parking_lot`, `triomphe`, `axum` / `tower`, and `bombay-zenoh`.
+- **Zero-Ceremony Trait + Mode-Enum DX (`mnesis` pattern):** Expose both a narrow static Port/Backend trait and a 1-enum runtime mode config (`DeploymentMode`, `DurabilityMode`, `AuthMode`) plus validated `Default` / `::standard()` presets on bounded config/limit structs so single-node, SIM, and cluster code share identical ~50-line ceremony (`architecture/dx-audit.sh`).
+- Any step adding a new production `.rs` module or `> 80` `src` lines requires a concrete `Reuse: <crate/item used, or checked crates for any gap>` Git trailer (`step.sh` `error[reuse-note]` / `error[weak-reuse-note]`).
+- Add dependencies only via `nix develop -c cargo add` in a dedicated `Shared` step after checking locked-version docs, `deny.toml` license/advisory gates, and layer boundary rules ([ADR 0001](../../../../docs/adr/0001-layer-bombay-crates.md)). Never work around a missing workspace crate dependency by hand-rolling a substitute, erasing types into generics, or passing closure callbacks across functions.
 
 ## Signature & Module Integrity
 

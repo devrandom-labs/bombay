@@ -17,6 +17,8 @@ if [ "$#" = 0 ]; then
   exit 2
 fi
 architecture=$(cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
+# shellcheck disable=SC2034 # The registry passes root when checks run.
+root=$(cd -- "$architecture/.." && pwd) || exit 1
 # shellcheck source=architecture/project.env
 source "$architecture/project.env"
 if [ "$#" = 1 ]; then
@@ -39,6 +41,7 @@ oracle|check|Removed and added assertions by card (which work touched the tests 
 hot-design|check|Files with a design signal, by the number of cards that changed them|tool graph/q.sh "$state" hot-design | tail -n +2
 merged-open|check|Cards that are Merged with an open issue|tool cards/close-merged.sh
 open-prs|check|Open pull requests that are conflicting, failing checks, missing auto-merge or past the merge age limit|tool open-prs.sh --check
+dx-audit|check|Example ceremony, missing config presets, and hand-rolled primitive drift|tool dx-audit.sh "$root"
 recorders|check|The host recorder and the gate time recorder are alive|status=0; tool host-series.sh status "$state" || status=$?; tool gate-times.sh status "$state" "$worktrees" || status=$?; exit "$status"
 doctor|check|The machine can start the harness|HARNESS_STATE="$state" HARNESS_WORKTREES="$worktrees" tool harness.sh doctor
 owner-loop|check|The owner check loop is running|HARNESS_STATE="$state" HARNESS_WORKTREES="$worktrees" tool owner/session.sh loop status

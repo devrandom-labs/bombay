@@ -32,6 +32,7 @@ run_rules() (
   ast-grep scan --config architecture/sgconfig.yml "${scope[@]}"
   ast-grep scan --config architecture/sgconfig.yml --filter '^no-((axum|tokio-listener)-outside-http|zenoh-outside-remote)$' crates examples tests
   bash architecture/trybuild-group.sh
+  bash architecture/dx-audit.sh
 
   echo "architecture: rules pass for ${scope[*]}"
 )

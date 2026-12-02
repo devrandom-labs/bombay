@@ -1,0 +1,405 @@
+# Rust AST rules consumed by architecture/dx-audit.sh.
+id: mod-scope
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: mod_item
+  all:
+    - not: {matches: in-cfg-test}
+    - has: {field: name, pattern: $NAME}
+    - has: {field: body, kind: declaration_list}
+---
+id: config-struct
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: struct_item
+  all:
+    - has: {kind: visibility_modifier, regex: '^pub$'}
+    - has: {field: name, regex: '^(r#)?[A-Za-z0-9_]*(Config|Limits|Capacity)$', pattern: $NAME}
+    - not: {matches: in-cfg-test}
+---
+id: derive-default-struct
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: struct_item
+  all:
+    - has: {field: name, pattern: $NAME}
+    - not: {matches: in-cfg-test}
+    - follows:
+        kind: attribute_item
+        stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+        has:
+          kind: attribute
+          all:
+            - has: {kind: identifier, regex: '^(r#)?derive$'}
+            - has:
+                field: arguments
+                kind: token_tree
+                has: {kind: identifier, regex: '^(r#)?Default$'}
+---
+id: impl-default
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+  target-type-name:
+    any:
+      - {kind: type_identifier, pattern: $NAME}
+      - kind: scoped_type_identifier
+        all:
+          - has: {field: path, pattern: $SCOPE_PATH}
+          - has: {field: name, pattern: $NAME}
+      - kind: generic_type
+        has:
+          field: type
+          any:
+            - {kind: type_identifier, pattern: $NAME}
+            - kind: scoped_type_identifier
+              all:
+                - has: {field: path, pattern: $SCOPE_PATH}
+                - has: {field: name, pattern: $NAME}
+rule:
+  kind: impl_item
+  all:
+    - not: {matches: in-cfg-test}
+    - has:
+        field: trait
+        any:
+          - {kind: type_identifier, regex: '^(r#)?Default$'}
+          - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?Default$'}}
+    - has: {field: type, matches: target-type-name}
+---
+id: impl-standard
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+  target-type-name:
+    any:
+      - {kind: type_identifier, pattern: $NAME}
+      - kind: scoped_type_identifier
+        all:
+          - has: {field: path, pattern: $SCOPE_PATH}
+          - has: {field: name, pattern: $NAME}
+      - kind: generic_type
+        has:
+          field: type
+          any:
+            - {kind: type_identifier, pattern: $NAME}
+            - kind: scoped_type_identifier
+              all:
+                - has: {field: path, pattern: $SCOPE_PATH}
+                - has: {field: name, pattern: $NAME}
+  ret-target:
+    any:
+      - {kind: type_identifier, pattern: $RET_NAME}
+      - kind: scoped_type_identifier
+        all:
+          - has: {field: path, pattern: $RET_SCOPE}
+          - has: {field: name, pattern: $RET_NAME}
+      - kind: generic_type
+        has:
+          field: type
+          any:
+            - kind: type_identifier
+              not: {regex: '^(r#)?(Result|Option)$'}
+              pattern: $RET_NAME
+            - kind: scoped_type_identifier
+              all:
+                - has: {field: path, pattern: $RET_SCOPE}
+                - has:
+                    field: name
+                    not: {regex: '^(r#)?(Result|Option)$'}
+                    pattern: $RET_NAME
+  constructor-return:
+    any:
+      - kind: generic_type
+        all:
+          - has:
+              field: type
+              any:
+                - {kind: type_identifier, regex: '^(r#)?(Result|Option)$'}
+                - {kind: scoped_type_identifier, has: {field: name, regex: '^(r#)?(Result|Option)$'}}
+          - has:
+              field: type_arguments
+              has:
+                nthChild:
+                  position: 1
+                  ofRule:
+                    not:
+                      any:
+                        - {regex: '^(<|>|,)$'}
+                        - {kind: 'line_comment, block_comment'}
+                matches: ret-target
+      - matches: ret-target
+rule:
+  kind: function_item
+  all:
+    - not: {matches: in-cfg-test}
+    - has: {kind: visibility_modifier, regex: '^pub$'}
+    - has: {field: name, regex: '^(r#)?standard$'}
+    - has:
+        field: parameters
+        not: {has: {kind: 'parameter, self_parameter'}}
+    - has: {field: return_type, matches: constructor-return}
+    - inside:
+        kind: declaration_list
+        inside:
+          kind: impl_item
+          all:
+            - not: {matches: in-cfg-test}
+            - not: {has: {field: trait, regex: '.'}}
+            - has: {field: type, matches: target-type-name}
+---
+id: explicit-file-journal
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: 'struct_item, enum_item'
+  all:
+    - not: {matches: in-cfg-test}
+    - has: {field: name, regex: '(FileJournal|DiskJournal|WalStore|AppendLog)'}
+---
+id: storage-type
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: 'struct_item, enum_item'
+  all:
+    - not: {matches: in-cfg-test}
+    - has: {field: name, regex: '(Journal|Wal|EventStore|SnapshotStore)'}
+---
+id: fs-io
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  all:
+    - not: {matches: in-cfg-test}
+    - any:
+        - kind: 'identifier, type_identifier'
+          regex: '^(r#)?(OpenOptions|sync_all|sync_data)$'
+        - kind: identifier
+          regex: '^(r#)?fs$'
+          inside: {kind: 'scoped_identifier, scoped_type_identifier, scoped_use_list, use_as_clause'}
+---
+id: names-macro-aid
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: identifier
+  regex: '^(r#)?([A-Za-z0-9_]*(Aid|Said)|GrantId)$'
+  all:
+    - not: {matches: in-cfg-test}
+    - inside:
+        kind: token_tree
+        inside:
+          kind: macro_invocation
+          has: {field: macro, kind: identifier, regex: '^(r#)?names$'}
+    - not:
+        follows:
+          regex: '^,$'
+          stopBy: {not: {kind: 'line_comment, block_comment'}}
+---
+id: tuple-string-aid
+language: Rust
+utils:
+  cfg-test-attr:
+    kind: attribute_item
+    has:
+      kind: attribute
+      all:
+        - has: {kind: identifier, regex: '^(r#)?cfg$'}
+        - has:
+            field: arguments
+            kind: token_tree
+            has: {kind: identifier, regex: '^(r#)?test$'}
+  cfg-test-item:
+    follows:
+      matches: cfg-test-attr
+      stopBy: {not: {kind: 'attribute_item, line_comment, block_comment'}}
+  in-cfg-test:
+    any:
+      - matches: cfg-test-item
+      - inside: {matches: cfg-test-item, stopBy: end}
+rule:
+  kind: struct_item
+  all:
+    - not: {matches: in-cfg-test}
+    - has: {field: name, regex: '^(r#)?[A-Za-z0-9_]*(Aid|Said)$'}
+    - has:
+        field: body
+        kind: ordered_field_declaration_list
+        has:
+          any:
+            - {kind: type_identifier, regex: '^String$'}
+            - {kind: scoped_type_identifier, has: {field: name, regex: '^String$'}}
+            - kind: generic_type
+              all:
+                - has:
+                    field: type
+                    any:
+                      - {kind: type_identifier, regex: '^Box$'}
+                      - {kind: scoped_type_identifier, has: {field: name, regex: '^Box$'}}
+                - has:
+                    field: type_arguments
+                    has: {kind: primitive_type, regex: '^str$'}
