@@ -319,40 +319,40 @@ impl<Command, Snapshot> Loaded<Command, Snapshot> {
         self,
         decision: CommandDecision<Mutation, Reply, Rejection>,
     ) -> Decision<Command, Mutation, Reply, Rejection> {
+        match decision {
+            CommandDecision::NoOp {
+                reply,
+                disposition: NoOpDisposition::Transient,
+            } => Decision::Finished(CommandResult::NoOpAccepted {
+                reply,
+                retention: ResultRetention::Transient,
+            }),
+            CommandDecision::Reject {
+                rejection,
+                disposition: NoOpDisposition::Transient,
+            } => Decision::Finished(CommandResult::DomainRejected {
+                rejection,
+                retention: ResultRetention::Transient,
+            }),
+            recorded => Decision::Write(self.decide_recorded(recorded)),
+        }
+    }
+
+    /// Plan a durable result for every admitted decision, including no-ops and rejections.
+    pub fn decide_recorded<Mutation, Reply, Rejection>(
+        self,
+        decision: CommandDecision<Mutation, Reply, Rejection>,
+    ) -> PendingWrite<Command, Mutation, Reply, Rejection> {
         let plan = match decision {
             CommandDecision::Change { mutation, reply } => CommitPlan::Change { mutation, reply },
-            CommandDecision::NoOp {
-                reply,
-                disposition: NoOpDisposition::Recorded,
-            } => CommitPlan::RecordNoOp(reply),
-            CommandDecision::Reject {
-                rejection,
-                disposition: NoOpDisposition::Recorded,
-            } => CommitPlan::RecordRejection(rejection),
-            CommandDecision::NoOp {
-                reply,
-                disposition: NoOpDisposition::Transient,
-            } => {
-                return Decision::Finished(CommandResult::NoOpAccepted {
-                    reply,
-                    retention: ResultRetention::Transient,
-                });
-            }
-            CommandDecision::Reject {
-                rejection,
-                disposition: NoOpDisposition::Transient,
-            } => {
-                return Decision::Finished(CommandResult::DomainRejected {
-                    rejection,
-                    retention: ResultRetention::Transient,
-                });
-            }
+            CommandDecision::NoOp { reply, .. } => CommitPlan::RecordNoOp(reply),
+            CommandDecision::Reject { rejection, .. } => CommitPlan::RecordRejection(rejection),
         };
-        Decision::Write(PendingWrite {
+        PendingWrite {
             attempt: self.attempt,
             expected: self.version,
             plan,
-        })
+        }
     }
 }
 
@@ -418,6 +418,10 @@ pub struct PendingWrite<Command, Mutation, Reply, Rejection> {
 }
 
 impl<Command, Mutation, Reply, Rejection> PendingWrite<Command, Mutation, Reply, Rejection> {
+    pub const fn command(&self) -> &Command {
+        &self.attempt.request.command
+    }
+
     pub fn fence(&self) -> WriteFence {
         WriteFence {
             epoch: self.attempt.epoch(),
