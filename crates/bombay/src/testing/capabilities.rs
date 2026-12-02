@@ -3,8 +3,17 @@ use crate::actors::external::{Outcome, Service};
 use behavior::ActionItem;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-type CapabilitySender<Operation, Uncertainty> =
+/// Service that forwards each operation to the test's request queue.
+pub type CapabilitySender<Operation, Uncertainty> =
     mpsc::Sender<PendingCapability<Operation, Uncertainty>>;
+
+/// The service and request queue for a test-controlled capability.
+pub struct CapabilityHost<Operation: ActionItem, Uncertainty> {
+    /// Give this sender to the actor as its capability service.
+    pub sender: CapabilitySender<Operation, Uncertainty>,
+    /// Receive pending operations here so the test can settle them.
+    pub requests: mpsc::Receiver<PendingCapability<Operation, Uncertainty>>,
+}
 
 /// Configure the sender as a service and receive each operation in the test.
 ///
@@ -22,17 +31,15 @@ type CapabilitySender<Operation, Uncertainty> =
 #[must_use]
 pub fn capability_host<Operation, Uncertainty>(
     capacity: MailboxCapacity,
-) -> (
-    CapabilitySender<Operation, Uncertainty>,
-    mpsc::Receiver<PendingCapability<Operation, Uncertainty>>,
-)
+) -> CapabilityHost<Operation, Uncertainty>
 where
     Operation: ActionItem + 'static,
     Operation::Accepted: 'static,
     Operation::Rejection: 'static,
     Uncertainty: Send + 'static,
 {
-    mpsc::channel(capacity.get().min(Semaphore::MAX_PERMITS))
+    let (sender, requests) = mpsc::channel(capacity.get().min(Semaphore::MAX_PERMITS));
+    CapabilityHost { sender, requests }
 }
 
 /// The original operation and the test's single permission to settle it.

@@ -14,7 +14,7 @@ use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCanc
 use crate::local::observation::TerminationObservations;
 use crate::local::reports::LocalTerminalReports;
 use crate::local::timers::LocalTimers;
-use crate::testing::capability_host;
+use crate::testing::{CapabilityHost, capability_host};
 use crate::{ActorExecutionOutcome, MailboxCapacity};
 #[cfg(not(bombay_layer_check))]
 use crate::{ActorRetirement, Application, RetirementOutcome};
@@ -787,7 +787,10 @@ async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
         let space = ActorSpace::<Commands>::new();
         let address = MailAddr(113);
         let mut replies = reply_endpoint();
-        let (host, mut requests) = capability_host(mailbox());
+        let CapabilityHost {
+            sender: host,
+            mut requests,
+        } = capability_host(mailbox());
         let (original, original_gate) = operation(71, [11, 13]);
         let mut old = launch(
             &space,
