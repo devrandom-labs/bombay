@@ -10,7 +10,7 @@ use crate::actors::ActorExt;
 use crate::application::node::{Binding, Node};
 use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
 use crate::local::endpoint::ExtractLocalEndpoint;
-use crate::remote::{Export, ExportLimits, RefusalRetention, reply};
+use crate::remote::{Export, ExportLimits, NodeParts, RefusalRetention, reply};
 use crate::{
     ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
     MailAddr, RetirementAssessment, WorkOutcome,
@@ -205,7 +205,15 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
         let _counter = completed_actor(root_origin, root);
         let notifications = notifications.expect("both original notification results remain");
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = extraction
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = extraction
             .unwrap_or_else(|_| panic!("joined Node execution retains its actual binding and close"));
         let (_inputs, _declarations, startup, withdrawal, diagnostics, requests) = export.into_parts();
         let bound = bound.expect("the original binder returned").expect("the original binder succeeded");

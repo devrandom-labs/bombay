@@ -9,7 +9,7 @@ use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeParts,
     ProducerPanics, RefusalRetention, RequestParts, submission,
 };
 use crate::{
@@ -286,7 +286,15 @@ async fn constructor_refusal() {
     let (outcome, (withdrawal, retirement, publications, admission, original, peer_closed)) =
         tokio::join!(execution, exchange);
     let outcome = outcome.unwrap_or_else(|_| panic!("actual absent-Work execution issued"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("issued cleanup acquired"));
     let ApplicationParts {
@@ -641,7 +649,15 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 })
                 .await
                 .unwrap_or_else(|_| panic!("the actual refusal host accepts execution"));
-            let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+            let NodeParts {
+                exports: export,
+                binding: bound,
+                close: closed,
+                execution_poll_panic: polling,
+                execution_disposal_panic: disposal,
+                withdrawal_poll_panic: withdrawal_polling,
+                withdrawal_disposal_panic: withdrawal_disposal,
+            } = node
                 .into_parts()
                 .unwrap_or_else(|_| panic!("startup always acquires withdrawal and native close"));
             let (inputs, declarations, startup, withdrawal, diagnostics, requests) =

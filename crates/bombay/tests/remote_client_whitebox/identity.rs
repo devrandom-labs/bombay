@@ -24,8 +24,8 @@ use crate::remote::client::{
 };
 use crate::remote::identity::{FORBIDDEN, IdentityDeployment, NodeIdentity};
 use crate::remote::{
-    Attempt, Export, ExportLimits, ExportProtocol, Exports, IdentityExportConfig, RefusalRetention,
-    SubmissionPermission, json, submission,
+    Attempt, Export, ExportLimits, ExportProtocol, Exports, IdentityExportConfig, NodeParts,
+    RefusalRetention, SubmissionPermission, json, submission,
 };
 use crate::{ApplicationScope, MailAddr, WorkOutcome};
 use behavior::{Actions, BehaviorActed, EstablishedRecipient, MessageProtocol, Never, User};
@@ -756,6 +756,10 @@ impl ReturnActor {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep both startup dispositions and their original Node owners in one comparison"
+)]
 async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
     timeout(Duration::from_secs(10), async {
         for expected in [Err(IdentityStartupError::Runtime), Ok(())] {
@@ -820,7 +824,12 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
                 .await
                 .expect("the Node retains joined startup and Work");
             assert_eq!(node.identity_startup(), Some(&expected));
-            let (((first, second), export), _, close, ..) = node.into_parts().expect("joined Node");
+            let NodeParts {
+                exports: ((first, second), export),
+                binding: _,
+                close,
+                ..
+            } = node.into_parts().expect("joined Node");
             close.expect("the native session closes");
             let (_, _, declaration, _, _, _) = export.into_parts();
             if expected.is_ok() {

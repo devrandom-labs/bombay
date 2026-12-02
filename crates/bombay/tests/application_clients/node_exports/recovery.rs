@@ -11,8 +11,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
-    RefusalRetention, RequestParts, json, reply,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, RequestParts, json, reply,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use protocol::{
@@ -306,7 +306,15 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
     };
     let ((outcome, publication), (peer, shutdown)) = tokio::join!(execution, exchange);
     let outcome = outcome.unwrap_or_else(|_| panic!("actual recovery Work runs"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node close and binding remain"));
     let ApplicationParts {
@@ -820,9 +828,17 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
             (streams, eof, refused, release, queries_published, shutdown, peer),
         ) = tokio::join!(execution, exchange);
         let outcome = outcome.unwrap_or_else(|_| panic!("actual same-Node Work remains owned"));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts()
-                .unwrap_or_else(|_| panic!("actual binding and Node close remain"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("actual binding and Node close remain"));
         let ApplicationParts {
             disposition: work,
             root_report: report,

@@ -11,8 +11,8 @@ use super::{
 use bombay::actors::ActorExt;
 use bombay::prelude::*;
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair,
-    RefusalRetention, RequestParts, json, reply, stop,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
+    ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use counter::{Counter, CounterMessage, CounterValue};
@@ -189,7 +189,15 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Node execution starts"));
-    let (export, binding, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined execution returns its owning Export"));
     let ApplicationParts {
@@ -637,7 +645,15 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
         })
         .await
         .unwrap_or_else(|_| panic!("the public Node executes"));
-    let (export, binding, closed, poll, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node returns its owning Export"));
     let ApplicationParts {

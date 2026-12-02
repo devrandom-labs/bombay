@@ -6,7 +6,8 @@ use crate::actors::ActorExt;
 use crate::address::MailAddr;
 use crate::ports::identity::{DeploymentId, DeploymentMode, IdentityStartupError, NodeAid};
 use crate::remote::{
-    Attempt, Export, ExportError, ExportLimits, IdentityDeployment, RefusalRetention, submission,
+    Attempt, Export, ExportError, ExportLimits, IdentityDeployment, NodeParts, RefusalRetention,
+    submission,
 };
 use crate::{
     Application, ApplicationParts, CompletedWork, RetirementAssessment, TrySendError, WorkOutcome,
@@ -245,7 +246,12 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
             node.identity_startup(),
             Some(&Err(IdentityStartupError::EndpointMode))
         );
-        let (export, _, close, ..) = node.into_parts().unwrap();
+        let NodeParts {
+            exports: export,
+            binding: _,
+            close,
+            ..
+        } = node.into_parts().unwrap();
         close.expect("the native session closes");
         let (_, _, declaration, _, _, requests) = export.into_parts();
         assert!(declaration.is_none());

@@ -37,5 +37,5 @@ pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::{ProducerPanics, verify};
 
 #[cfg(not(bombay_layer_check))]
-pub use crate::application::node::{IdentityNodeOpenError, Node, NodeExecutionRefusal};
+pub use crate::application::node::{IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeParts};
 pub use crate::domain::wire::{Metadata, json};

@@ -709,31 +709,43 @@ where
         }
     }
 }
-type NodeParts<Exports, Targets, BindError> = (
-    Exports,
-    Option<Result<Targets, BindError>>,
-    Result<(), NodeCloseError>,
-    Option<Panic>,
-    Option<Panic>,
-    Option<Panic>,
-    Option<Panic>,
-);
+/// Owned parts of an attached [`Node`] after joined execution.
+///
+/// Debug output omits retained values.
+#[must_use]
+pub struct NodeParts<Exports, Targets, BindError> {
+    /// Original exports or clients owned by the node.
+    pub exports: Exports,
+    /// Original binding result. [`Node::into_parts`] always returns it as `Some`.
+    pub binding: Option<Result<Targets, BindError>>,
+    /// Independent close disposition, including interrupted close polling.
+    pub close: Result<(), NodeCloseError>,
+    /// Original panic payload from polling execution.
+    pub execution_poll_panic: Option<Box<dyn Any + Send>>,
+    /// Original panic payload from disposing of execution.
+    pub execution_disposal_panic: Option<Box<dyn Any + Send>>,
+    /// Original panic payload from polling withdrawal.
+    pub withdrawal_poll_panic: Option<Box<dyn Any + Send>>,
+    /// Original panic payload from disposing of withdrawal.
+    pub withdrawal_disposal_panic: Option<Box<dyn Any + Send>>,
+}
+
+impl<Exports, Targets, BindError> fmt::Debug for NodeParts<Exports, Targets, BindError> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("NodeParts").finish_non_exhaustive()
+    }
+}
 
 impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
     Node<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>
 {
     /// Consume exports, binding, close disposition and original panic causes.
     ///
-    /// The seven values are exports, binding, close, execution poll panic,
-    /// execution disposal panic, withdrawal poll panic and withdrawal disposal
-    /// panic, in that order. Each panic payload transfers without replacement.
-    /// Withdrawal panic does not certify complete withdrawal or draining;
-    /// the close disposition remains an independent fact. Native results and
-    /// interrupted close polling are distinct; a polling panic does not certify
-    /// joined native close. Refuse with the same Node until joined Application
-    /// execution acquired a close disposition.
-    /// A returned binding result survives disposal of its producer future,
-    /// including when that disposal panics.
+    /// Each panic payload transfers without replacement. A withdrawal panic
+    /// can leave withdrawal or draining incomplete. The close disposition is
+    /// independent and distinguishes interrupted polling from a native result.
+    /// On success, [`NodeParts::binding`] holds the original `Some(Ok(_))` or
+    /// `Some(Err(_))`, even if disposal of the binding future panicked.
     ///
     /// # Errors
     /// Returns the same Node if either its binding result or close result is absent.
@@ -752,15 +764,15 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, Targets, BindError>
                 withdrawal_poll_panic,
                 withdrawal_disposal_panic,
                 ..
-            } => Ok((
+            } => Ok(NodeParts {
                 exports,
-                bound,
-                closed,
-                poll_panic,
-                disposal_panic,
+                binding: bound,
+                close: closed,
+                execution_poll_panic: poll_panic,
+                execution_disposal_panic: disposal_panic,
                 withdrawal_poll_panic,
                 withdrawal_disposal_panic,
-            )),
+            }),
             original => Err(original),
         }
     }

@@ -7,7 +7,7 @@ use bombay::lifecycle::{TaskResult, TaskState};
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
     Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, IngressError, Metadata,
-    NodeCloseError, ProducerPanics, RefusalRetention, json, reply, try_retain, verify,
+    NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, json, reply, try_retain, verify,
 };
 use bombay::{
     ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, ApplicationCleanupError,
@@ -565,7 +565,15 @@ async fn read_counter<Receipt>(
         })
         .await
         .unwrap_or_else(|_| panic!("the receiving Counter Node enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Counter Node finalizes"));
     let ApplicationParts {
@@ -898,7 +906,15 @@ async fn read_ledger<Receipt>(
         })
         .await
         .unwrap_or_else(|_| panic!("the receiving Ledger Node enters its host"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Ledger Node finalizes"));
     let ApplicationParts {

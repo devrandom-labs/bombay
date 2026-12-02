@@ -4,7 +4,7 @@ use bombay::behavior::{Never, User};
 use bombay::ports::identity::{AuthorizationPolicy, Identity, IdentityPort};
 use bombay::remote::{
     Client, ClientError, ClientLimits, ClientProtocol, IdentityClient, IdentityClientConfig,
-    Network, json,
+    Network, NodeParts, json,
 };
 use bombay::{ApplicationScope, ExternalActor};
 use futures_util::future::Either;
@@ -127,7 +127,15 @@ async fn configured(
         panic!("the supplied host executes the actual caller")
     });
     // This is a compile-only consumer. No native/runtime evidence is claimed.
-    let (client, _, _, _, _, _, _) = node.into_parts().unwrap_or_else(|original| {
+    let NodeParts {
+        exports: client,
+        binding: _,
+        close: _,
+        execution_poll_panic: _,
+        execution_disposal_panic: _,
+        withdrawal_poll_panic: _,
+        withdrawal_disposal_panic: _,
+    } = node.into_parts().unwrap_or_else(|original| {
         drop(original);
         panic!("joined execution returns native originals")
     });

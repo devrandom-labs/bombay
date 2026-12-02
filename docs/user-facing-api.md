@@ -603,9 +603,10 @@ The latter establishes no joined native cleanup. This source-breaking error is
 Send but may be !Sync because the original payload need not be Sync; forward or
 match it directly instead of requiring a Sync error box. Abort, construction/
 disposal panics and whole-operation cancellation remain outside this poll catch.
-Runtime0.5.0 publishes this close-error contract and the seven-value extraction
-below. Runtime0.4.0 has the same extraction positions with a native-only close
-error.
+Runtime0.5.0 introduced this close-error contract with a seven-value tuple.
+Runtime0.4.0 used the same tuple positions with a native-only close error.
+The current API exposes those values as named fields on
+`bombay::remote::NodeParts`.
 For independently driven basic transport operations, use
 `node.execute_with(|application| async move { ... })` and retain both returned
 futures. This uses the same actor-only Work contract.
@@ -638,16 +639,16 @@ callback. Existing actor behaviors and their `ActorExt` policies stay unchanged.
 
 Run an attached node with `run_with` for supplied caller work or `run` for genuine
 work absence. The node owns declaration startup, receiving, withdrawal, joined
-Application/family cleanup and connection close. Optional `node.into_parts()`
-returns seven values in order: exports, the original binding result, close
-disposition, execution poll/disposal panic payloads and withdrawal poll/disposal panic
-payloads. This deliberately replaces its former five-value tuple. It transfers
-each acquired cause only after joined execution has acquired close and a binding
-result; otherwise it returns the same Node. A withdrawal panic does not prove
-complete withdrawal or draining, even when the independent close succeeds.
-A close-poll panic returns through `NodeCloseError::PollPanic` in that third
-position while the already acquired complete Application outcome still returns
-from run. It is distinct from a returned native close error or successful join.
+Application/family cleanup and connection close. Call `node.into_parts()` after
+joined execution has acquired a binding result and a close disposition. It
+returns the same Node if either is missing. Replace tuple destructuring with
+`NodeParts { exports, binding, close, execution_poll_panic, execution_disposal_panic,
+withdrawal_poll_panic, withdrawal_disposal_panic }`. The `binding` field carries
+the original `Some(Ok(_))` or `Some(Err(_))`. Each panic payload transfers
+independently. A withdrawal panic can leave withdrawal or draining incomplete
+even when close succeeds. `close` reports interrupted polling through
+`NodeCloseError::PollPanic` while `run` still returns the acquired Application
+outcome.
 Cached replies remain available after target retirement while supplied Work
 continues. The existing Application cleanup signal ends declaration serving;
 each new native operation still observes its target's actual retirement.

@@ -8,9 +8,12 @@ use super::super::protocol::{
 use super::super::{Counter, CounterMessage};
 use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
 use crate::actors::ActorExt;
+use crate::application::node::Binding as NodeBinding;
 use crate::application::{Application, ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{BehaviorBase, Never, User};
-use crate::remote::{Attempt, Export, ExportLimits, RefusalRetention, reply, submission};
+use crate::remote::{
+    Attempt, Export, ExportLimits, NodeCloseError, NodeParts, RefusalRetention, reply, submission,
+};
 use crate::{
     ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment, RetirementOutcome,
     TrySendError, WorkOutcome,
@@ -43,6 +46,65 @@ impl Wake for WithdrawalWake {
             panic_any(original);
         }
     }
+}
+
+struct DropMark {
+    name: &'static str,
+    drops: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Drop for DropMark {
+    fn drop(&mut self) {
+        self.drops.lock().unwrap().push(self.name);
+    }
+}
+
+#[test]
+fn intact_node_parts_drop_originals_in_order() {
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let mark = |name| DropMark {
+        name,
+        drops: Arc::clone(&drops),
+    };
+    let parts = NodeParts {
+        exports: mark("exports"),
+        binding: Some(Ok::<_, DropMark>(mark("binding"))),
+        close: Err(NodeCloseError::PollPanic {
+            original: Box::new(mark("close")),
+        }),
+        execution_poll_panic: Some(Box::new(mark("execution poll"))),
+        execution_disposal_panic: Some(Box::new(mark("execution disposal"))),
+        withdrawal_poll_panic: Some(Box::new(mark("withdrawal poll"))),
+        withdrawal_disposal_panic: Some(Box::new(mark("withdrawal disposal"))),
+    };
+    assert_eq!(format!("{parts:?}"), "NodeParts { .. }");
+    drop(parts);
+    assert_eq!(
+        *drops.lock().unwrap(),
+        [
+            "exports",
+            "binding",
+            "close",
+            "execution poll",
+            "execution disposal",
+            "withdrawal poll",
+            "withdrawal disposal",
+        ],
+    );
+}
+
+#[test]
+fn node_parts_debug_omits_caller_values() {
+    let parts = NodeParts {
+        exports: (),
+        binding: Some(Err::<(), _>("caller binding error")),
+        close: Ok(()),
+        execution_poll_panic: None,
+        execution_disposal_panic: None,
+        withdrawal_poll_panic: None,
+        withdrawal_disposal_panic: None,
+    };
+    assert_eq!(format!("{parts:?}"), "NodeParts { .. }");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -185,10 +247,29 @@ async fn joined_node_extraction_transfers_each_original_panic() {
         node.disposal_panic = Some(Box::new(disposal));
         node.withdrawal_poll_panic = Some(Box::new(withdrawal_polling));
         node.withdrawal_disposal_panic = Some(Box::new(withdrawal_disposal));
-        let (export, binding, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts().unwrap_or_else(|_| {
-                panic!("the consuming public method transfers all seven values")
-            });
+        let close = node.closed.take();
+        let Err(mut node) = node.into_parts() else {
+            panic!("an acquired binding without a close disposition must be refused");
+        };
+        node.closed = close;
+
+        let binding = node.binding.replace(NodeBinding::Invoked(None));
+        let Err(mut node) = node.into_parts() else {
+            panic!("an invoked binder without a result must be refused even after close");
+        };
+        node.binding = binding;
+
+        let NodeParts {
+            exports: export,
+            binding,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("the consuming public method transfers all seven values"));
         let polling = polling.expect("execution poll original transfers");
         let polling = polling
             .downcast_ref::<Box<u64>>()
@@ -435,8 +516,15 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         let Ok(Poll::Ready(Ok(outcome))) = caught else {
             panic!("the acquired Application outcome survives both original causes");
         };
-        let ((first, sibling), binding, closed, poll_panic, disposal_panic,
-            withdrawal_poll_panic, withdrawal_disposal_panic) = node.into_parts()
+        let NodeParts {
+            exports: (first, sibling),
+            binding,
+            close: closed,
+            execution_poll_panic: poll_panic,
+            execution_disposal_panic: disposal_panic,
+            withdrawal_poll_panic,
+            withdrawal_disposal_panic,
+        } = node.into_parts()
             .unwrap_or_else(|_| panic!("joined Node transfers all seven original values"));
         let notification = withdrawal_poll_panic
             .expect("successful finalization retains the original withdrawal notification cause");

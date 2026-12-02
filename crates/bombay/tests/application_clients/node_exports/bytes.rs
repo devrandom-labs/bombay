@@ -10,8 +10,8 @@ use super::{peer, protocol, same_ledger, wire};
 use bombay::RetirementOutcome;
 use bombay::prelude::Application;
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
-    RefusalRetention, json, submission,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, json, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
@@ -249,7 +249,15 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
     };
     let ((outcome, publication), exchange) = tokio::join!(execution, exchange);
     let outcome = outcome.unwrap_or_else(|_| panic!("actual Ledger Work is invoked"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalizes"));
     let ApplicationParts {

@@ -2,7 +2,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::Never;
 use bombay::ports::identity::{AuthorizationPolicy, Identity, IdentityPort, OperationName, VerifiedEvidence};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportProtocol, IdentityExportConfig, Network,
+    Attempt, Export, ExportLimits, ExportProtocol, IdentityExportConfig, Network, NodeParts,
     SubmissionPermission, json, reply, stop, submission,
 };
 use bombay::{Application, MailAddr, TrySendError};
@@ -104,7 +104,15 @@ async fn configured(
             panic!("the supplied host executes the actual Counter")
         });
     // This is a compile-only consumer. No native/runtime evidence is claimed.
-    let (export, ..) = node.into_parts().expect("legacy Export handoff");
+    let NodeParts {
+        exports: export,
+        binding: _,
+        close: _,
+        execution_poll_panic: _,
+        execution_disposal_panic: _,
+        withdrawal_poll_panic: _,
+        withdrawal_disposal_panic: _,
+    } = node.into_parts().expect("legacy Export handoff");
     drop((outcome, export.into_parts()));
 }
 

@@ -10,8 +10,8 @@ use super::super::{Counter, CounterMessage};
 use bombay::actors::ActorExt;
 use bombay::behavior::{EstablishedRecipient, Never, User};
 use bombay::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, ProducerPanics,
-    RefusalRetention, reply,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeParts,
+    ProducerPanics, RefusalRetention, reply,
 };
 use bombay::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -291,9 +291,17 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
             })
             .await
             .unwrap_or_else(|_| panic!("the actual Node enters its host"));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) =
-            node.into_parts()
-                .unwrap_or_else(|_| panic!("the original Node finalization is acquired"));
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node
+            .into_parts()
+            .unwrap_or_else(|_| panic!("the original Node finalization is acquired"));
         let ApplicationParts {
             disposition: work,
             root_report: report,

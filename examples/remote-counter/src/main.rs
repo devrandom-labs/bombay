@@ -3,7 +3,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::*;
 use bombay::remote::{
-    Client, ClientLimits, Export, ExportLimits, NodeCloseError, NodeExecutionRefusal,
+    Client, ClientLimits, Export, ExportLimits, NodeCloseError, NodeExecutionRefusal, NodeParts,
     NodeStartupRefusal, RefusalRetention, json, reply, stop,
 };
 use bombay::{
@@ -407,7 +407,15 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
         NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
         NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
     })?;
-    let (_export, binding, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) = node
+    let NodeParts {
+        exports: _export,
+        binding,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_poll,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .map_err(|node| handoff_refusal(&node, outcome.work()))?;
     binding.ok_or(Refusal::Binding)??;
@@ -571,7 +579,15 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
             NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
             NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
         })?;
-    let (_client, binding, closed, poll, disposal, withdrawal_poll, withdrawal_disposal) = node
+    let NodeParts {
+        exports: _client,
+        binding,
+        close: closed,
+        execution_poll_panic: poll,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_poll,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .map_err(|node| handoff_refusal(&node, outcome.work()))?;
     binding.ok_or(Refusal::Binding)??;

@@ -10,7 +10,7 @@ use super::{protocol, same_counter, wire};
 use bombay::actors::ActorExt;
 use bombay::behavior::EstablishedRecipient;
 use bombay::prelude::{Application, Completion};
-use bombay::remote::{Export, ExportError, ExportLimits, RefusalRetention, reply};
+use bombay::remote::{Export, ExportError, ExportLimits, NodeParts, RefusalRetention, reply};
 use bombay::{
     ActorFailureAssessment, ApplicationParts, CompletedWork, MailAddr, RetirementAssessment,
     WorkOutcome,
@@ -155,15 +155,15 @@ async fn refused(selection: Selection) {
             })
             .await
             .unwrap_or_else(|_| panic!("actual host accepts the cold Node operation"));
-        let (
-            (first, second),
-            bound,
-            closed,
-            polling,
-            disposal,
-            withdrawal_polling,
-            withdrawal_disposal,
-        ) = node.into_parts().unwrap_or_else(|_| {
+        let NodeParts {
+            exports: (first, second),
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node.into_parts().unwrap_or_else(|_| {
             panic!("actual startup refusal cleanup and native close are acquired")
         });
         let ApplicationParts {

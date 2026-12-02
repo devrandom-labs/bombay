@@ -10,8 +10,8 @@ use super::{peer, protocol, same_counter, wire};
 use bombay::actors::ActorExt;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
-    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics,
-    RefusalRetention, RequestParts, reply,
+    Attempt, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
+    ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use protocol::{
@@ -258,7 +258,15 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     };
     let ((outcome, publication), (peer, shutdown, target)) = tokio::join!(execution, exchange);
     let outcome = outcome.unwrap_or_else(|_| panic!("actual quota execution is issued"));
-    let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node
+    let NodeParts {
+        exports: export,
+        binding: bound,
+        close: closed,
+        execution_poll_panic: polling,
+        execution_disposal_panic: disposal,
+        withdrawal_poll_panic: withdrawal_polling,
+        withdrawal_disposal_panic: withdrawal_disposal,
+    } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual quota cleanup and network close complete"));
     let ApplicationParts {

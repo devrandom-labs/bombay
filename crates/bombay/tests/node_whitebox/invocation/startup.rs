@@ -11,7 +11,7 @@ use crate::actors::ActorExt;
 use crate::application::execution::ApplicationWorkPresence;
 use crate::application::work::invoke;
 use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
-use crate::remote::{Export, ExportLimits, RefusalRetention, reply};
+use crate::remote::{Export, ExportLimits, NodeParts, RefusalRetention, reply};
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, ApplicationHandle, ApplicationParts,
     ApplicationScope, MailAddr, RetirementAssessment, WorkOutcome,
@@ -496,7 +496,15 @@ queued_queries: maximum, retained_queries: maximum,
         assert_eq!(ptr::from_ref(recovered.0.as_ref()), output_allocation);
         assert_eq!(*recovered.0, 239);
         assert_eq!(recovered.2, retired);
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = match node.into_parts() {
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = match node.into_parts() {
             Ok(originals) => originals,
             Err(node) => {
                 let closed = node.closed.as_ref().expect("the refused extraction still owns close");
@@ -642,7 +650,15 @@ queued_queries: maximum, retained_queries: maximum,
         assert_eq!(panic.as_slice(), [241, 251]);
         assert!(node.disposal_panic.is_none());
         assert_eq!((verified.get(), protected.get(), constructions.get()), (0, 0, 0));
-        let (export, bound, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = match node.into_parts() {
+        let NodeParts {
+            exports: export,
+            binding: bound,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = match node.into_parts() {
             Ok(originals) => originals,
             Err(node) => {
                 let closed = node.closed.as_ref().expect("refused extraction still owns native close");

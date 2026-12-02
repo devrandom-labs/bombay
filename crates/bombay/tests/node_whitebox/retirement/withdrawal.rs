@@ -11,8 +11,8 @@ use crate::actors::ActorExt;
 use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{EstablishedRecipient, Never, User};
 use crate::remote::{
-    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, ProducerPanics, RefusalRetention,
-    reply,
+    Attempt, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts, ProducerPanics,
+    RefusalRetention, reply,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
@@ -283,7 +283,15 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
                 first_matching, sibling_matching, first_inspection, sibling_inspection,
             )
         }).await.unwrap_or_else(|_| panic!("the public Node execution starts"));
-        let ((first, second), binding_result, closed, polling, disposal, withdrawal_polling, withdrawal_disposal) = node.into_parts()
+        let NodeParts {
+            exports: (first, second),
+            binding: binding_result,
+            close: closed,
+            execution_poll_panic: polling,
+            execution_disposal_panic: disposal,
+            withdrawal_poll_panic: withdrawal_polling,
+            withdrawal_disposal_panic: withdrawal_disposal,
+        } = node.into_parts()
             .unwrap_or_else(|_| panic!("the Node retains its actual joined finalization"));
         let ApplicationParts {
             disposition: work,
