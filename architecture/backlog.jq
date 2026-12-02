@@ -14,7 +14,8 @@ def streams: {
   studio: ["Studio"]
 };
 def phases: ["Phase 1", "Phase 2", "Phase 3"];
-def target_assignee: ($ARGS.named.assignee // error("backlog: pass --arg assignee"));
+# Supervisors already running may reach this file before they pass --arg assignee.
+def target_assignee: ($ARGS.named.assignee // $ENV.HARNESS_ASSIGNEE // "joeldsouzax");
 def done:
   if .status == "Merged" then "merged"
   elif (.labels // []) | index("linux-owed") then "linux-owed"

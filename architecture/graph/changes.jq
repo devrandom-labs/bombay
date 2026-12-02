@@ -1,4 +1,4 @@
-# Merged pull requests (gh pr list --json number,title,mergedAt,mergeCommit,headRefName,files)
+# Merged pull requests (pulls.json from graph/build.sh)
 # -> N-Quads for the harness graph, version 0.
 # Use: jq -r -L . --arg project bombay -f changes.jq pulls.json > changes.nq
 # A change implements the card whose number is the first digits-only part of its branch

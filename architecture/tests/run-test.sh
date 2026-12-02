@@ -1003,6 +1003,18 @@ cards outside the run of this lane that block open cards:
   #77 not in the project blocks 1
 EXPECTED
 
+name="rolling upgrades can select cards before the supervisor passes --arg assignee"
+printf '{"items":[%s,%s,%s]}\n' "$(card 1)" \
+  "$(card 2 | jq -c '.assignees = ["operator"]')" \
+  "$(card 3 | jq -c '.assignees = ["joeldsouzax"]')" > rolling.json
+rolling_next() { jq -er --arg lane studio --arg mode next --arg skip '' "$@" -f "$backlog" rolling.json; }
+HARNESS_ASSIGNEE=operator rolling_next --arg assignee fixture-assignee > out || fail "$name: explicit assignee failed"
+expect "$name" '^#1[[:space:]]'
+HARNESS_ASSIGNEE=operator rolling_next > out || fail "$name: environment assignee failed"
+expect "$name" '^#2[[:space:]]'
+(unset HARNESS_ASSIGNEE; rolling_next) > out || fail "$name: default assignee failed"
+expect "$name" '^#3[[:space:]]'
+
 name="status lists the lane's loop cards and their loop dependencies"
 case_number=$((case_number + 1))
 dir=$work/status-loops; mkdir -p "$dir"; cd "$dir"

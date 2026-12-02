@@ -9,7 +9,7 @@ trap 'rm -rf -- "$work"' EXIT
 tree=$work/architecture
 data=$work/data
 mkdir -p "$tree" "$work/bin"
-cp -R "$architecture/graph" "$architecture/backlog.jq" "$architecture/project.env" "$tree/"
+cp -R "$architecture/graph" "$architecture/backlog.jq" "$architecture/project.env" "$architecture/read-retry.sh" "$tree/"
 chmod -R u+w "$tree/"
 unset HARNESS_ASSIGNEE GRAPH_PULLS
 # shellcheck source=architecture/project.env
@@ -21,8 +21,8 @@ cat "$BOARD"
 BOARD
 cat > "$work/bin/gh" <<'GH'
 #!/bin/sh
-[ "$1 $2" = 'pr list' ] || exit 98
-printf '[]\n'
+[ "$1 $2" = 'api graphql' ] || exit 98
+printf '{"data":{"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}\n'
 GH
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH"
@@ -62,7 +62,7 @@ jq -n --arg assignee "$HARNESS_ASSIGNEE" '
 
 bash "$tree/graph/build.sh" "$data" > /dev/null
 while read -r lane stream; do
-  jq -r --arg lane "$lane" --arg mode status --arg skip '' --arg assignee "$HARNESS_ASSIGNEE" \
+  HARNESS_ASSIGNEE=$HARNESS_ASSIGNEE jq -r --arg lane "$lane" --arg mode status --arg skip '' \
     -f "$tree/backlog.jq" "$BOARD" |
     awk '/^ready now:$/ {ready=1; next} ready && /^  #/ {sub(/^  /, ""); print; next} {ready=0}' |
     jq -Rr --slurpfile board "$BOARD" --arg stream "$stream" '

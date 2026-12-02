@@ -44,6 +44,10 @@ case "$*" in
   "api graphql --paginate -f login=$owner -F number=$project -f query="*)
     [[ "$9" == *'number title body state repository'* && "$9" == *'pageInfo { hasNextPage endCursor }'* ]] ||
       unexpected "$@"
+    if [ "${BOARD_TIMEOUT:-0}" = 1 ] && [ "$(wc -l < "$work/calls")" -eq 1 ]; then
+      echo 'dial tcp: i/o timeout' >&2
+      exit 3
+    fi
     cat "${BOARD:-$work/board.json}"
     exit "${BOARD_EXIT:-0}" ;;
   "api repos/$repo/issues/31")
@@ -212,7 +216,7 @@ diff -u - <(tail -n 2 "$work/writes") <<'EXPECTED'
 EXPECTED
 
 mkdir "$work/alternate"
-cp -R "$cards" "$architecture/project.env" "$work/alternate/"
+cp -R "$cards" "$architecture/project.env" "$architecture/read-retry.sh" "$work/alternate/"
 chmod -R u+w "$work/alternate/"
 sed 's/^def phases:.*/def phases: ["Phase 2", "Phase 1"];/' "$architecture/backlog.jq" > "$work/alternate/backlog.jq"
 run 'new dry run uses the changed backlog default' 0 bash "$work/alternate/cards/new.sh" 'Owner task' 'body draft.md' Studio 1 --dry-run
@@ -485,6 +489,17 @@ before_reads
 run 'extra close argument' 2 bash "$cards/close-merged.sh" close close
 refused 'Usage: close-merged.sh [close] [--dry-run]'
 before_reads
+
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/sleep"
+chmod +x "$work/bin/sleep"
+run 'transient GitHub timeout is retried before closing' 0 env BOARD_TIMEOUT=1 bash "$cards/close-merged.sh" close
+silent
+output <<'EXPECTED'
+#6 closed: Done
+#8 KEPT OPEN: Status Merged with 2 open boxes: Waiting
+EXPECTED
+[ "$(wc -l < "$work/calls")" -eq 3 ] || fail 'expected two board reads and one close'
+[ "$(wc -l < "$work/writes")" -eq 1 ] || fail 'only one issue should be closed'
 
 run 'GitHub fails after returning a board' 1 env BOARD_EXIT=3 bash "$cards/close-merged.sh" close
 refused 'close-merged.sh: the board could not be read'
