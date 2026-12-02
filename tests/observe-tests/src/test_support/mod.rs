@@ -124,6 +124,79 @@ impl CountWake {
     pub fn count(&self) -> usize {
         self.wakes.load(Ordering::SeqCst)
     }
+
+    /// Every handle has a distinct pointer, including successive clones.
+    #[must_use]
+    pub fn distinct_clones() -> (Waker, Arc<Self>) {
+        Self::wrapped_waker(&DISTINCT_CLONE_VTABLE)
+    }
+
+    /// Clones compare equal to each other and have a distinct original.
+    #[must_use]
+    pub fn shared_clones() -> (Waker, Arc<Self>) {
+        Self::wrapped_waker(&SHARED_CLONE_VTABLE)
+    }
+
+    fn wrapped_waker(vtable: &'static RawWakerVTable) -> (Waker, Arc<Self>) {
+        let probe = Arc::new(Self::default());
+        let raw = RawWaker::new(
+            Box::into_raw(Box::new(WakeClone(Arc::clone(&probe)))).cast(),
+            vtable,
+        );
+        // SAFETY: both vtables below accept an owned WakeClone and keep its
+        // thread-safe counter alive in every clone.
+        let waker = unsafe { Waker::from_raw(raw) };
+        (waker, probe)
+    }
+}
+
+struct WakeClone(Arc<CountWake>);
+
+static DISTINCT_CLONE_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    distinct_clone,
+    wrapped_wake,
+    wrapped_wake_by_ref,
+    wrapped_drop,
+);
+
+static SHARED_CLONE_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    shared_clone,
+    wrapped_wake,
+    wrapped_wake_by_ref,
+    wrapped_drop,
+);
+
+unsafe fn distinct_clone(pointer: *const ()) -> RawWaker {
+    // SAFETY: the original waker keeps this WakeClone alive.
+    let original = unsafe { &*pointer.cast::<WakeClone>() };
+    let clone = Box::new(WakeClone(Arc::clone(&original.0)));
+    RawWaker::new(Box::into_raw(clone).cast(), &DISTINCT_CLONE_VTABLE)
+}
+
+unsafe fn shared_clone(pointer: *const ()) -> RawWaker {
+    // SAFETY: the original waker keeps this WakeClone alive.
+    let original = unsafe { &*pointer.cast::<WakeClone>() };
+    RawWaker::new(
+        Arc::into_raw(Arc::clone(&original.0)).cast(),
+        &COUNT_WAKE_VTABLE,
+    )
+}
+
+unsafe fn wrapped_wake(pointer: *const ()) {
+    // SAFETY: wake consumes this waker's owned WakeClone.
+    let clone = unsafe { Box::from_raw(pointer.cast_mut().cast::<WakeClone>()) };
+    clone.0.wakes.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe fn wrapped_wake_by_ref(pointer: *const ()) {
+    // SAFETY: the borrowed waker keeps this WakeClone alive.
+    let clone = unsafe { &*pointer.cast::<WakeClone>() };
+    clone.0.wakes.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe fn wrapped_drop(pointer: *const ()) {
+    // SAFETY: drop consumes this waker's owned WakeClone.
+    drop(unsafe { Box::from_raw(pointer.cast_mut().cast::<WakeClone>()) });
 }
 
 /// A waker that unparks a captured thread on `wake`. Lets a test park a
