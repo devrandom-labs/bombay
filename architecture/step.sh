@@ -162,7 +162,7 @@ mask_test_modules() {
     return 1
   fi
   if [[ -s $work/test_spans ]]; then
-    if ! LC_ALL=C awk '
+    if ! awk '
       BEGIN { RS = "\0"; ORS = "" }
       NR == FNR {
         n = split($0, lines, "\n")
@@ -199,7 +199,7 @@ mask_test_modules() {
 
 line_byte_starts() {
   tr '\0' ' ' < "$1" |
-    LC_ALL=C awk 'BEGIN { printf "[0" } { off += length($0) + 1; printf ",%d", off } END { printf "]\n" }'
+    awk 'BEGIN { printf "[0" } { off += length($0) + 1; printf ",%d", off } END { printf "]\n" }'
 }
 
 signature_findings() {
@@ -232,6 +232,7 @@ design_findings() {
   # contribute to the base count. A move within tests keeps the same count.
   git diff --raw --no-abbrev --no-relative -z -M "$base...HEAD" | (
     set -eo pipefail
+    export LC_ALL=C
     work=
     trap 'if [[ -n $work ]]; then rm -rf -- "$work"; fi' EXIT
     base_count=0 head_count=0
