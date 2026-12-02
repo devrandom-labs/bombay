@@ -129,36 +129,110 @@ unreachable_count() {
 changed_ranges() {
   # Compare the blobs paired by rename detection. A new file is all new lines.
   # A deletion of old lines falls between new lines <line> and <line + 1>.
+  # The fourth field records old_count - new_count so findings.jq can map an
+  # untouched item's new start line back to its base-blob start line.
   if [[ $1 != 100* ]]; then
     git cat-file blob "$3" | awk 'END { if (NR) print 1, NR }'
     return
   fi
   git diff --text --no-color --no-ext-diff --no-textconv -U0 --inter-hunk-context=0 "$2" "$3" |
     awk '/^@@ -[0-9]/ {
+      old_fields = split(substr($2, 2), old_range, ",")
+      old_count = old_fields == 1 ? 1 : old_range[2]
       fields = split(substr($3, 2), range, ",")
       count = fields == 1 ? 1 : range[2]
-      if (count > 0) print range[1], range[1] + count - 1
-      else print range[1], range[1] + 1, "deleted"
+      if (count > 0) print range[1], range[1] + count - 1, "added", old_count - count
+      else print range[1], range[1] + 1, "deleted", old_count
     }'
 }
 
-signature_findings() {
-  local file=$1 ranges=$2
-  if ! ast-grep scan --config "$work/mask.yml" --filter '^test-module$' --update-all -- \
-    "$work/source.rs" > /dev/null 2>"$work/mask.log"; then
+mask_test_modules() {
+  # Blank #[cfg(test)] mod interiors byte-for-byte (preserving newlines, `{`,
+  # `}`, and UTF-8 byte offsets) so line and column coordinates outside test
+  # modules remain identical between base and HEAD blobs.
+  local target=$1 status=0
+  ast-grep scan --config "$work/mask.yml" --filter '^test-module$' --json=stream -- \
+    "$target" > "$work/test_mods.jsonl" 2>"$work/mask.log" || status=$?
+  if (( status > 1 )); then
     cat "$work/mask.log" >&2
     return 1
   fi
-  ast-grep scan --rule "$here/step-rules/signatures.yml" --json=stream -- "$work/source.rs" |
-    jq -rs --arg file "$file" --arg ranges "$ranges" --argjson callbacks 3 \
-      -f "$here/step-rules/findings.jq"
+  if ! jq -r '"\(.range.byteOffset.start)\t\(.range.byteOffset.end)"' "$work/test_mods.jsonl" |
+    sort -k1,1n -k2,2n > "$work/test_spans"; then
+    return 1
+  fi
+  if [[ -s $work/test_spans ]]; then
+    if ! awk '
+      BEGIN { RS = "\0"; ORS = "" }
+      NR == FNR {
+        n = split($0, lines, "\n")
+        for (i = 1; i <= n; i++) {
+          if (lines[i] == "") continue
+          split(lines[i], parts, "\t")
+          starts[++count] = parts[1] + 2
+          ends[count] = parts[2] - 1
+        }
+        next
+      }
+      { full = (FNR == 1 ? "" : full) $0 RT }
+      END {
+        pos = 1
+        for (i = 1; i <= count; i++) {
+          s = starts[i]
+          e = ends[i]
+          if (e < s || e < pos) continue
+          if (s < pos) s = pos
+          if (s > pos) printf "%s", substr(full, pos, s - pos)
+          seg = substr(full, s, e - s + 1)
+          gsub(/[^\n]/, " ", seg)
+          printf "%s", seg
+          pos = e + 1
+        }
+        if (pos <= length(full)) printf "%s", substr(full, pos)
+      }
+    ' "$work/test_spans" "$target" > "$work/masked.rs"; then
+      return 1
+    fi
+    mv -- "$work/masked.rs" "$target"
+  fi
+}
+
+line_byte_starts() {
+  tr '\0' ' ' < "$1" |
+    awk 'BEGIN { printf "[0" } { off += length($0) + 1; printf ",%d", off } END { printf "]\n" }'
+}
+
+signature_findings() {
+  local file=$1 ranges=$2 old_mode=$3 old_blob=$4
+  mask_test_modules "$work/source.rs"
+  ast-grep scan --rule "$here/step-rules/signatures.yml" --json=stream -- "$work/source.rs" > "$work/head.jsonl"
+  printf '[0]\n' > "$work/head_starts.json"
+  printf 'null\n' > "$work/old_suppressed.json"
+  if grep -q '"ruleId":"suppressed-dto-lint"' "$work/head.jsonl"; then
+    line_byte_starts "$work/source.rs" > "$work/head_starts.json"
+    if [[ $old_mode == 100* ]]; then
+      hook_source "$old_blob" > "$work/old_source.rs"
+      mask_test_modules "$work/old_source.rs"
+      line_byte_starts "$work/old_source.rs" > "$work/old_starts.json"
+      ast-grep scan --rule "$here/step-rules/signatures.yml" --json=stream -- "$work/old_source.rs" |
+        jq -cs --slurpfile starts "$work/old_starts.json" \
+          '[.[] | select(.ruleId == "suppressed-dto-lint") | [.range.start.line + 1, (.range.byteOffset.start - $starts[0][.range.start.line]), (.metaVariables.single.NAME.text | ltrimstr("r#"))]]' \
+          > "$work/old_suppressed.json"
+    fi
+  fi
+  printf '%s\n' "$ranges" > "$work/ranges.txt"
+  jq -rs --arg file "$file" --rawfile ranges "$work/ranges.txt" --argjson callbacks 3 \
+    --slurpfile head_starts "$work/head_starts.json" \
+    --slurpfile old_suppressed "$work/old_suppressed.json" \
+    -f "$here/step-rules/findings.jq" "$work/head.jsonl"
 }
 
 design_findings() {
   # Read committed blobs and both paths of a rename. Deleted test files still
   # contribute to the base count. A move within tests keeps the same count.
   git diff --raw --no-abbrev --no-relative -z -M "$base...HEAD" | (
-    set -e
+    set -eo pipefail
+    export LC_ALL=C
     work=
     trap 'if [[ -n $work ]]; then rm -rf -- "$work"; fi' EXIT
     base_count=0 head_count=0
@@ -183,7 +257,7 @@ design_findings() {
           jq -n --arg dir "$here/design" '{ruleDirs: [$dir]}' > "$work/mask.yml"
         fi
         hook_source "$new_blob" > "$work/source.rs"
-        signature_findings "$path" "$ranges"
+        signature_findings "$path" "$ranges" "$old_mode" "$old_blob"
       fi
     done
     if (( head_count > base_count )); then

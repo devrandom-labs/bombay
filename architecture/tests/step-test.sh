@@ -846,4 +846,804 @@ printf '%s\n' 'static B: Ordering = Ordering::SeqCst;' > crates/bombay-runtime/s
 git add . && git commit --quiet --message 'Add fences in NUL and non-newline files' --trailer "Skills: $bombay_skill"
 expect 1 "a NUL-containing file without a final newline still counts both fences" '^  seqcst-ordering: 0 -> 2 (+2)$'
 
-echo "step-test: 135 cases pass"
+git checkout --quiet main
+paired=crates/bombay-runtime/src/paired_exec.rs
+cat > "$paired" <<'RUST'
+pub struct Runner;
+
+impl Runner {
+    #[expect(clippy::type_complexity)]
+    pub fn execute_with(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+
+    #[expect(clippy::type_complexity)]
+    pub(crate) fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            (
+                impl ::core::future::Future<Output = u8>,
+                impl ::core::future::Future<Output = u16>,
+            ),
+        ),
+        u8,
+    > {
+        Ok((async {}, (async { 1 }, async { 2 })))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Keep rooted paired execution methods on main'
+
+branch; sed -i 's/async { 1 }/async { 3 }/g' "$paired"
+git add . && git commit --quiet --message 'Edit paired execution method bodies' --trailer "Skills: $bombay_skill"
+expect_exact 0 "rooted paired execution methods keep pre-existing type_complexity suppressions" \
+  'step: 4 changed Rust lines, 2 added production lines'
+
+branch; sed -i '0,/#\[expect(clippy::type_complexity)\]/s//#[expect(clippy::type_complexity, clippy::too_many_arguments)]/' "$paired"
+git add . && git commit --quiet --message 'Add too_many_arguments alongside type_complexity on execute_with' --trailer "Skills: $bombay_skill"
+expect_exact 1 "too_many_arguments in the same attribute on execute_with is still rejected" \
+  "error[signature-design]: suppressed-dto-lint at $paired:4 (too_many_arguments)
+$lint_note
+error[design-ratchet]: book-grounded AST fitness regressions detected in crates/:
+  too-many-arguments-suppression: 3 -> 4 (+1)
+note: Source: AGENTS.md & bombay.md (Ford & Richards, Software Architecture: The Hard Parts, ch. 1).
+      Fix: eliminate the structural anti-pattern, or justify an intentional exception with:
+      Design: <reason>"
+
+branch; sed -i '0,/#\[expect(clippy::type_complexity)\]/s//#[cfg_attr(test, expect(clippy::type_complexity, clippy::too_many_arguments))]/' "$paired"
+git add . && git commit --quiet --message 'Add cfg_attr mixed lints on execute_with' --trailer "Skills: $bombay_skill" --trailer 'Design: test mixed cfg_attr'
+expect_exact 1 "cfg_attr mixed lints on execute_with still reject too_many_arguments" \
+  "error[signature-design]: suppressed-dto-lint at $paired:4 (too_many_arguments)
+$lint_note"
+
+branch; sed -i 's/::core::future::Future/core::future::Future/g' "$paired"
+git add . && git commit --quiet --message 'Drop leading :: from core::future::Future on paired methods' --trailer "Skills: $bombay_skill"
+expect 1 "unrooted core::future::Future on execute_with rejects type_complexity suppression" \
+  "^error\\[signature-design\\]: suppressed-dto-lint at $paired:4 (type_complexity)$"
+
+branch; sed -i 's/pub(crate) fn execute_with_entities_invocation/pub fn execute_with_entities_invocation/' "$paired"
+git add . && git commit --quiet --message 'Expose nested receiving tuple on public method' --trailer "Skills: $bombay_skill"
+expect 1 "exposing nested receiving futures on a public method rejects type_complexity suppression" \
+  "^error\\[signature-design\\]: suppressed-dto-lint at $paired:17 (type_complexity)$"
+
+branch; cat >> "$paired" <<'RUST'
+
+impl Runner {
+    #[expect(clippy::type_complexity)]
+    pub fn execute_with_entities_invocation_flat(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+sed -i 's/execute_with_entities_invocation_flat/execute_with_entities_invocation/; s/pub(crate) fn execute_with_entities_invocation/pub(crate) fn other_helper/' "$paired"
+git add . && git commit --quiet --message 'Expose flat paired futures on public execute_with_entities_invocation' --trailer "Skills: $bombay_skill" --trailer 'Design: test public helper rejection'
+expect 1 "public execute_with_entities_invocation with flat pair still rejects type_complexity suppression" \
+  "^error\\[signature-design\\]: suppressed-dto-lint at $paired:35 (type_complexity)$"
+
+branch; cat >> "$paired" <<'RUST'
+
+pub trait TurboLaunch<T> {
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = T>,
+        ),
+        u8,
+    >;
+}
+
+impl TurboLaunch::<u8> for Runner {
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+
+impl TurboLaunch::<u8> for &Runner {
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Add turbofish trait impls on Runner and &Runner' --trailer "Skills: $bombay_skill" --trailer 'Design: test turbofish trait impl rejection'
+expect_exact 1 "turbofish trait impls on Runner and &Runner reject type_complexity suppression" \
+  "error[signature-design]: suppressed-dto-lint at $paired:47 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $paired:62 (type_complexity)
+$lint_note"
+
+branch; sed -i 's/pub fn execute_with/pub fn launch_with/' "$paired"
+git add . && git commit --quiet --message 'Rename execute_with outside paired execution contract' --trailer "Skills: $bombay_skill"
+expect 1 "non-execute method returning paired futures still rejects type_complexity suppression" \
+  "^error\\[signature-design\\]: suppressed-dto-lint at $paired:4 (type_complexity)$"
+
+branch; sed -i 's/pub fn execute_with/pub async fn execute_with/' "$paired"
+git add . && git commit --quiet --message 'Make execute_with async while keeping type_complexity suppression' --trailer "Skills: $bombay_skill"
+expect 1 "async execute_with returning paired futures still rejects type_complexity suppression" \
+  "^error\\[signature-design\\]: suppressed-dto-lint at $paired:4 (type_complexity)$"
+
+branch; cat > "$paired" <<'RUST'
+pub struct Runner;
+
+pub trait Run {
+    fn execute(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::std::future::Future<Output = ()>,
+            impl ::std::future::Future<Output = u8>,
+        ),
+        u8,
+    >;
+}
+
+impl Run for Runner {
+    #[expect(clippy::type_complexity)]
+    fn execute(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::std::future::Future<Output = ()>,
+            impl ::std::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+
+impl Runner {
+    #[expect(clippy::type_complexity)]
+    pub fn execute_axum(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> (::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    >) {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Allow trait execute, parenthesized Result, and flat private helper' --trailer "Skills: $bombay_skill" --trailer 'Design: test valid paired execution shapes'
+expect_exact 0 "trait execute, parenthesized Result, and flat private helper allow type_complexity" \
+  'step: 42 changed Rust lines, 33 added production lines'
+
+branch; cat >> "$paired" <<'RUST'
+
+mod array_and_turbofish {
+    pub struct ArrayWrap;
+
+    impl ArrayWrap {
+        #[expect(clippy::type_complexity)]
+        pub fn execute(
+            self,
+        ) -> [::core::result::Result<
+            (
+                impl ::core::future::Future<Output = ()>,
+                impl ::core::future::Future<Output = ()>,
+            ),
+            (),
+        >; 1] {
+            [Ok((async {}, async {}))]
+        }
+
+        #[expect(clippy::type_complexity)]
+        pub fn execute_with(
+            self,
+        ) -> ::core::result::Result<
+            (
+                impl ::core::future::Future::<Output = ()>,
+                impl ::core::future::Future::<Output = u8>,
+            ),
+            (),
+        > {
+            Ok((async {}, async { 1 }))
+        }
+
+        #[expect(clippy::type_complexity)]
+        pub fn execute_axum(
+            self,
+        ) -> ::core::result::Result<
+            (
+                impl ::core::future::Future<Output = bool>,
+                impl ::core::future::Future<Output = u8>,
+            ),
+            (),
+        > {
+            Ok((async { true }, async { 1 }))
+        }
+    }
+
+    pub struct ResultTurbofish;
+
+    impl ResultTurbofish {
+        #[expect(clippy::type_complexity)]
+        pub fn execute(
+            self,
+        ) -> ::core::result::Result::<
+            (
+                impl ::core::future::Future<Output = ()>,
+                impl ::core::future::Future<Output = ()>,
+            ),
+            (),
+        > {
+            Ok((async {}, async {}))
+        }
+    }
+
+    pub struct BoundSlot;
+
+    impl BoundSlot {
+        #[expect(clippy::type_complexity)]
+        pub fn execute(
+            self,
+        ) -> ::core::result::Result<
+            (
+                impl ::core::future::Future<Output = ()>,
+                impl ::core::future::Future<Output: Copy>,
+            ),
+            (),
+        > {
+            Ok((async {}, async { 1u8 }))
+        }
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Reject array return type, bare turbofish Result, turbofish Future, non-unit slot 1, and non-equality Output' --trailer "Skills: $bombay_skill" --trailer 'Design: test array, turbofish, and Output slot rejections'
+expect_exact 1 "array return type, bare turbofish Result, turbofish Future, non-unit execution slot, and Output trait bound reject type_complexity suppression" \
+  "error[signature-design]: suppressed-dto-lint at $paired:38 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $paired:51 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $paired:64 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $paired:81 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $paired:98 (type_complexity)
+$lint_note"
+
+git checkout --quiet main
+paired_header=crates/bombay-runtime/src/paired_header.rs
+cat > "$paired_header" <<'RUST'
+pub struct HeaderRunner;
+
+pub trait HeaderLaunch<T> {
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = T>,
+        ),
+        u8,
+    >;
+}
+
+impl HeaderRunner {
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        u8,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Seed inherent helper for header-only edit checks'
+
+branch; sed -i 's/^impl HeaderRunner {$/impl HeaderLaunch<u8> for HeaderRunner {/' "$paired_header"
+git add . && git commit --quiet --message 'Turn inherent impl into trait impl without touching attribute' --trailer "Skills: $bombay_skill"
+expect_exact 1 "editing only the impl header from inherent to trait impl revokes helper exemption" \
+  "error[signature-design]: suppressed-dto-lint at $paired_header:16 (type_complexity)
+$lint_note"
+
+branch; sed -i 's/^impl HeaderRunner {$/impl HeaderLaunch::<u8> for \&HeaderRunner {/' "$paired_header"
+git add . && git commit --quiet --message 'Turn inherent impl into turbofish reference trait impl without touching attribute' --trailer "Skills: $bombay_skill"
+expect_exact 1 "editing only the impl header to a turbofish reference trait impl revokes helper exemption" \
+  "error[signature-design]: suppressed-dto-lint at $paired_header:16 (type_complexity)
+$lint_note"
+
+branch; sed -i 's/^        self,$/        value: u8,/' "$paired_header"
+git add . && git commit --quiet --message 'Drop self receiver from paired execution helper' --trailer "Skills: $bombay_skill"
+expect_exact 1 "associated function without self receiver rejects paired execution type_complexity suppression" \
+  "error[signature-design]: suppressed-dto-lint at $paired_header:16 (type_complexity)
+$lint_note"
+
+git checkout --quiet main
+adjacent_impl=crates/bombay-runtime/src/adjacent_impl.rs
+cat > "$adjacent_impl" <<'RUST'
+pub struct AdjacentRunner;
+
+pub trait AdjacentLaunch {
+    fn ping(&self) {}
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        Vec<u8>,
+    > {
+        Ok((async {}, async {}))
+    }
+}
+
+impl AdjacentLaunch for AdjacentRunner {
+    fn ping(&self) {}
+}
+impl AdjacentRunner {
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        Vec<u8>,
+    > {
+        Ok((async {}, async {}))
+    }
+}
+
+pub mod alias_mod {
+    #[allow(clippy::type_complexity)]
+    pub type execute = (u16, u16);
+}
+RUST
+git add . && git commit --quiet --message 'Seed adjacent impl and type alias fixtures'
+
+branch; sed -i '20,21d' "$adjacent_impl"
+git add . && git commit --quiet --message 'Delete inherent impl boundary into preceding trait impl' --trailer "Skills: $bombay_skill"
+expect_exact 1 "deleting closing brace and inherent impl header into a trait impl revokes helper exemption" \
+  "error[signature-design]: suppressed-dto-lint at $adjacent_impl:20 (type_complexity)
+$lint_note"
+
+branch; sed -i '20d; 21s|^.*$|    // Keep the default entry points together.|' "$adjacent_impl"
+git add . && git commit --quiet --message 'Replace inherent impl boundary with comment into preceding trait impl' --trailer "Skills: $bombay_skill"
+expect_exact 1 "replacing closing brace and inherent impl header with a comment revokes helper exemption" \
+  "error[signature-design]: suppressed-dto-lint at $adjacent_impl:21 (type_complexity)
+$lint_note"
+
+branch; sed -i '30s/Vec<u8>/Vec::<u8>/' "$adjacent_impl"
+git add . && git commit --quiet --message 'Use turbofish in Result error type on paired helper' --trailer "Skills: $bombay_skill"
+expect_exact 1 "turbofish in the Result error type rejects paired execution type_complexity suppression" \
+  "error[signature-design]: suppressed-dto-lint at $adjacent_impl:22 (type_complexity)
+$lint_note"
+
+branch; cat >> "$adjacent_impl" <<'RUST'
+
+impl AdjacentRunner {
+    pub fn r#execute() -> Result<
+        (
+            impl ::core::future::Future<Output = u8>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        (),
+    > {
+        Ok((async { 1 }, async { 2 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Add raw-identifier static r#execute returning future pair' --trailer "Skills: $bombay_skill" --trailer 'Design: test pub-result-tuple on r#execute'
+expect 1 "pub-result-tuple still flags raw-identifier r#execute returning unnamed future tuple" \
+  "^error\\[signature-design\\]: pub-result-tuple at $adjacent_impl:42 (execute)$"
+
+branch; sed -i 's/^pub mod alias_mod {$/pub mod renamed_alias_mod {/' "$adjacent_impl"
+git add . && git commit --quiet --message 'Rename module above untouched type alias named execute' --trailer "Skills: $bombay_skill"
+expect_exact 0 "renaming a module above an untouched type alias named execute passes" \
+  'step: 2 changed Rust lines, 1 added production lines'
+
+git checkout --quiet main
+sibling_delete=crates/bombay-runtime/src/sibling_delete.rs
+cat > "$sibling_delete" <<'RUST'
+pub struct LegacyTraitRunner;
+
+pub trait LegacyLaunch {
+    fn ping(&self);
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        (),
+    >;
+}
+
+impl LegacyLaunch for LegacyTraitRunner {
+    fn ping(&self) {
+        let _unused = 1u8;
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        (),
+    > {
+        Ok((async {}, async {}))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Seed legacy trait impl with sibling method statement'
+
+branch; sed -i '/let _unused = 1u8;/d' "$sibling_delete"
+git add . && git commit --quiet --message 'Delete statement in sibling method before untouched legacy helper' --trailer "Skills: $bombay_skill"
+expect_exact 0 "deleting a statement in a sibling method does not report an untouched legacy helper" \
+  'step: 1 changed Rust lines, 0 added production lines'
+
+git checkout --quiet main
+mixed_and_macro=crates/bombay-runtime/src/mixed_and_macro.rs
+cat > "$mixed_and_macro" <<'RUST'
+macro_rules! ty {
+    ($inner:ty) => { $inner };
+}
+
+pub struct MixedFirst;
+pub struct MixedSecond;
+pub struct SameLineRunner;
+
+pub trait MixedLaunch {
+    fn ping(&self) {}
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        (),
+    >;
+}
+
+impl MixedFirst {
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        (),
+    > {
+        Ok((async {}, async {}))
+    }
+}
+
+impl MixedSecond {
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::std::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = ()>,
+        ),
+        (),
+    > {
+        Ok((async {}, async {}))
+    }
+}
+
+impl SameLineRunner {
+    #[allow(clippy::type_complexity)] fn ping(&self) {} #[allow(clippy::type_complexity)] fn execute_with_entities_invocation(self) -> ::std::result::Result<(impl ::core::future::Future<Output = ()>, impl ::core::future::Future<Output = ()>), ()> { Ok((async {}, async {})) }
+}
+RUST
+git add . && git commit --quiet --message 'Seed mixed-lint, same-line, and macro-return fixtures'
+
+branch; sed -i 's/^impl MixedFirst {$/impl MixedLaunch for MixedFirst {/; s/^impl MixedSecond {$/impl MixedLaunch for MixedSecond {/' "$mixed_and_macro"
+git add . && git commit --quiet --message 'Revoke type_complexity on both mixed-attribute lint orders' --trailer "Skills: $bombay_skill"
+expect_exact 1 "header-only edits report newly unexempted type_complexity regardless of lint order in mixed attributes" \
+  "error[signature-design]: suppressed-dto-lint at $mixed_and_macro:23 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $mixed_and_macro:38 (type_complexity)
+$lint_note"
+
+branch; sed -i 's/^impl SameLineRunner {$/impl MixedLaunch for SameLineRunner {/' "$mixed_and_macro"
+git add . && git commit --quiet --message 'Revoke helper exemption sharing a line with a legacy suppression' --trailer "Skills: $bombay_skill"
+expect_exact 1 "header-only edit reports newly unexempted helper sharing a line with a legacy suppression" \
+  "error[signature-design]: suppressed-dto-lint at $mixed_and_macro:53 (type_complexity)
+$lint_note"
+
+branch; cat >> "$mixed_and_macro" <<'RUST'
+
+pub struct MacroOk;
+
+impl MacroOk {
+    #[expect(clippy::type_complexity)]
+    pub fn execute(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        ty!(Vec<u8>),
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Allow non-turbofish macro-forwarded error type' --trailer "Skills: $bombay_skill" --trailer 'Design: test macro error control'
+expect_exact 0 "macro-forwarded Vec<u8> error type without turbofish keeps paired execution exemption" \
+  'step: 17 changed Rust lines, 17 added production lines'
+
+branch; cat >> "$mixed_and_macro" <<'RUST'
+
+pub struct MacroBad;
+
+impl MacroBad {
+    #[expect(clippy::type_complexity)]
+    pub fn execute(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        ty!(Vec::<u8>),
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Reject turbofish inside macro-forwarded error type' --trailer "Skills: $bombay_skill" --trailer 'Design: test macro turbofish rejection'
+expect_exact 1 "turbofish inside macro-forwarded error type rejects paired execution type_complexity suppression" \
+  "error[signature-design]: suppressed-dto-lint at $mixed_and_macro:59 (type_complexity)
+$lint_note"
+
+git checkout --quiet main
+mask_cols=crates/bombay-runtime/src/mask_cols.rs
+cat > "$mask_cols" <<'RUST'
+#[cfg(test)]
+mod tests { fn é() {} } #[allow(clippy::type_complexity)] fn legacy() {}
+RUST
+mask_collide=crates/bombay-runtime/src/mask_collide.rs
+cat > "$mask_collide" <<'RUST'
+#[cfg(test)]
+mod tests {  #[allow(clippy::type_complexity)] fn exposed() {} } #[allow(clippy::type_complexity)] fn legacy() {}
+RUST
+incomplete_hdr=crates/bombay-runtime/src/incomplete_hdr.rs
+cat > "$incomplete_hdr" <<'RUST'
+pub struct Incomplete<T>(core::marker::PhantomData<T>);
+
+impl<T> Incomplete<T> {
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        (),
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Seed column-preserving test-module mask and incomplete header fixtures'
+
+branch; sed -i '1d' "$mask_cols"
+git add . && git commit --quiet --message 'Remove cfg(test) before UTF-8 inline test module sharing line with legacy suppression' --trailer "Skills: $bombay_skill"
+expect_exact 0 "removing cfg(test) does not falsely report an untouched same-line legacy suppression after UTF-8 test module" \
+  'step: 1 changed Rust lines, 0 added production lines'
+
+branch; sed -i '1d' "$mask_collide"
+git add . && git commit --quiet --message 'Remove cfg(test) exposing test-module suppression at former collapsed column' --trailer "Skills: $bombay_skill" --trailer 'Design: test newly exposed cfg(test) suppression'
+expect_exact 1 "removing cfg(test) reports newly exposed suppression inside test module without reporting trailing legacy suppression" \
+  "error[signature-design]: suppressed-dto-lint at $mask_collide:1 (type_complexity)
+$lint_note"
+
+branch; sed -i 's/^impl<T> Incomplete<T> {$/impl<T Incomplete<T> {/' "$incomplete_hdr"
+git add . && git commit --quiet --message 'Delete closing angle bracket in inherent impl header' --trailer "Skills: $bombay_skill"
+expect_exact 1 "incomplete impl header with missing angle bracket revokes paired helper exemption" \
+  "error[signature-design]: suppressed-dto-lint at $incomplete_hdr:4 (type_complexity)
+$lint_note"
+
+branch; cat >> "$incomplete_hdr" <<'RUST'
+
+pub struct RawStringArrayLen;
+
+impl RawStringArrayLen {
+    #[expect(clippy::type_complexity)]
+    pub fn execute(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        [u8; r"".len()],
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Allow empty raw string literal inside return-type array length' --trailer "Skills: $bombay_skill" --trailer 'Design: test empty raw string array length'
+expect_exact 0 "empty raw string literal inside return-type array length keeps paired execution exemption" \
+  'step: 17 changed Rust lines, 17 added production lines'
+
+branch; cat >> "$incomplete_hdr" <<'RUST'
+
+pub struct MalformedOutputBindings;
+
+impl MalformedOutputBindings {
+    #[expect(clippy::type_complexity)]
+    pub fn execute(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output<'static> = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        (),
+    > {
+        Ok((async {}, async { 1 }))
+    }
+
+    #[expect(clippy::type_complexity)]
+    pub fn execute_with(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = (), Output = u8>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        (),
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Reject parameterized Output GAT and duplicate Output bindings' --trailer "Skills: $bombay_skill" --trailer 'Design: test malformed Output bindings'
+expect_exact 1 "parameterized Output GAT and duplicate Output bindings reject paired execution type_complexity suppression" \
+  "error[signature-design]: suppressed-dto-lint at $incomplete_hdr:21 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $incomplete_hdr:34 (type_complexity)
+$lint_note"
+
+branch; sed -i 's/^impl MixedFirst {$/impl MixedLaunch for MixedFirst {/; 33s/async {}/async { () }/' "$mixed_and_macro"
+git add . && git commit --quiet --message 'Edit both header and body on mixed-attribute helper' --trailer "Skills: $bombay_skill"
+expect_exact 1 "editing both header and body on a mixed-attribute helper reports both too_many_arguments and newly unexempted type_complexity" \
+  "error[signature-design]: suppressed-dto-lint at $mixed_and_macro:23 (too_many_arguments)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $mixed_and_macro:23 (type_complexity)
+$lint_note"
+
+branch; cat >> "$incomplete_hdr" <<'RUST'
+
+pub struct NonTypeResultArg;
+
+impl NonTypeResultArg {
+    #[expect(clippy::type_complexity)]
+    pub fn execute(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        3,
+    > {
+        Ok((async {}, async { 1 }))
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn execute_with_entities_invocation(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            (
+                impl ::core::future::Future<Output = u8>,
+                impl ::core::future::Future<Output = u16>,
+            ),
+        ),
+        3,
+    > {
+        Ok((async {}, (async { 1 }, async { 2 })))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Reject non-type literal Result error arguments' --trailer "Skills: $bombay_skill" --trailer 'Design: test non-type Result error slot'
+expect_exact 1 "non-type Result error argument rejects paired execution type_complexity suppression on public and helper shapes" \
+  "error[signature-design]: suppressed-dto-lint at $incomplete_hdr:21 (type_complexity)
+$lint_note
+error[signature-design]: suppressed-dto-lint at $incomplete_hdr:34 (type_complexity)
+$lint_note"
+
+branch; cat >> "$mixed_and_macro" <<'RUST'
+
+macro_rules! tilde_error_type {
+    (~) => { u8 };
+}
+
+pub struct TildeMacroOk;
+
+impl TildeMacroOk {
+    #[expect(clippy::type_complexity)]
+    pub fn execute(
+        self,
+    ) -> ::core::result::Result<
+        (
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<Output = u8>,
+        ),
+        tilde_error_type!(~),
+    > {
+        Ok((async {}, async { 1 }))
+    }
+}
+RUST
+git add . && git commit --quiet --message 'Allow non-expression punctuation tokens inside return-type macro' --trailer "Skills: $bombay_skill" --trailer 'Design: test tilde macro error type'
+expect_exact 0 "macro with non-expression punctuation token (~) in Result error type keeps paired execution exemption" \
+  'step: 21 changed Rust lines, 21 added production lines'
+
+echo "step-test: 167 cases pass"
