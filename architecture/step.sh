@@ -6,7 +6,7 @@
 set -euo pipefail
 
 base=${STEP_BASE:-origin/main}
-note=150
+note=80
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 
 if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
@@ -61,12 +61,118 @@ if [ "$lanes" -gt 1 ] && ! grep -qE '^Lanes: .+' <<< "$trailers"; then
   failed=1
 fi
 
-if [ "$added" -gt "$note" ] && ! grep -qE '^Reuse: .+' <<< "$trailers"; then
-  echo "error[reuse-note]: this branch adds $added production lines without a reuse note."
-  echo "note: Source: AGENTS.md, Workflow, Steps."
-  echo "      Fix: search the standard library, the accepted stack and maintained crates."
-  echo "      Then add a commit trailer: Reuse: <crate or tool used, or the gap that none fills>"
-  failed=1
+new_prod_modules=$(git diff -M --diff-filter=A --name-only "$base...HEAD" |
+  awk '
+    "^(app|apps|crates)/(.+/)?src/.*[.]rs$" && $0 ~ "^(app|apps|crates)/(.+/)?src/.*[.]rs$" &&
+    $0 !~ "(^|/)(tests|fuzz|benches|_entities)/" &&
+    $0 !~ "(^|/)(test|tests)[.]rs$" { print }
+  ')
+
+# shellcheck disable=SC2016 # $0 in awk programs refers to the current input record.
+if [ "$added" -gt "$note" ] || [ -n "$new_prod_modules" ]; then
+  reuse_lines=$(git log --format='%(trailers:key=Reuse,valueonly,unfold)' "$base..HEAD")
+  if ! grep -q '[^[:space:]]' <<< "$reuse_lines"; then
+    if [ -n "$new_prod_modules" ]; then
+      echo "error[reuse-note]: this branch adds new production module(s) without a reuse note: $(tr '\n' ' ' <<< "$new_prod_modules")"
+    else
+      echo "error[reuse-note]: this branch adds $added production lines without a reuse note."
+    fi
+    echo "note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse."
+    echo "      Fix: search devrandom-labs crates (cesr-rs, keri-events, keri-rs, mnesis*, bombay-*),"
+    echo "           maintained crates.io crates, and existing workspace primitives before writing code."
+    echo "      Then add a Git trailer: Reuse: <crate/item used, or checked crates for any gap>"
+    failed=1
+  else
+    # Known crates come from the resolved dependency graph (Cargo.lock [[package]]
+    # names) plus the published first-party crates a step may adopt next.
+    known_crates=$(
+      {
+        printf '%s\n' cesr-rs keri-events keri-codec cesr-stream keri-rs \
+          mnesis mnesis-store mnesis-inmemory mnesis-fjall mnesis-postgres \
+          bombay-behavior bombay-behavior-actors bombay-engine bombay-address \
+          bombay-communication bombay-timers bombay-zenoh
+        lock_files=$(git ls-files -- 'Cargo.lock' ':(glob)**/Cargo.lock')
+        if [ -n "$lock_files" ]; then
+          while IFS= read -r lf; do
+            [ -f "$lf" ] || continue
+            awk '
+              /^\[\[package\]\][[:space:]]*$/ { in_pkg = 1; next }
+              /^\[/ { in_pkg = 0; next }
+              in_pkg && /^name[[:space:]]*=[[:space:]]*"[A-Za-z0-9_-]+"[[:space:]]*$/ {
+                line = $0; sub(/^[^"]*"/, "", line); sub(/".*$/, "", line); print line
+              }
+            ' "$lf"
+          done <<< "$lock_files"
+        fi
+      } | sort -u
+    )
+    if ! env LC_ALL=C awk -v known_list="$known_crates" '
+      BEGIN {
+        n = split(known_list, items, "\n")
+        for (i = 1; i <= n; i++) {
+          if (items[i] != "") known[tolower(items[i])] = 1
+        }
+      }
+      function has_known_or_family_crate(text,    rest, tok) {
+        rest = tolower(text)
+        while (match(rest, /[a-z][a-z0-9_-]*/)) {
+          tok = substr(rest, RSTART, RLENGTH)
+          if (tok ~ /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/ && (tok in known)) {
+            return 1
+          }
+          rest = substr(rest, RSTART + RLENGTH)
+        }
+        return 0
+      }
+      function has_explicit_crate_ref(text,    rest, tok) {
+        rest = tolower(text)
+        while (match(rest, /`[a-z][a-z0-9_-]*`/)) {
+          tok = substr(rest, RSTART + 1, RLENGTH - 2)
+          if (tok !~ /^(none|na|not-needed|not-applicable|standard-library|project-specific|built-in|in-memory)$/) {
+            return 1
+          }
+          rest = substr(rest, RSTART + RLENGTH)
+        }
+        # `crate <name>` counts only for a resolved crate; an unknown crate needs
+        # backticks or a crates.io URL.
+        rest = tolower(text)
+        while (match(rest, /(^|[^[:alnum:]_-])crate[[:space:]]+[a-z][a-z0-9_-]*/)) {
+          tok = substr(rest, RSTART, RLENGTH)
+          sub(/^.*crate[[:space:]]+/, "", tok)
+          if (tok in known) return 1
+          rest = substr(rest, RSTART + RLENGTH)
+        }
+        if (tolower(text) ~ /crates\.io\/crates\/[a-z][a-z0-9_-]*/) {
+          return 1
+        }
+        return 0
+      }
+      {
+        raw = $0
+        gsub(/^[[:space:]]+|[[:space:].]+$/, "", raw)
+        if (raw == "") next
+        low = tolower(raw)
+        if (low ~ /^(none|n\/a|na|not[[:space:]]+(needed|applicable)|nothing)([[:space:]].*)?$/) next
+        if ((low in known) ||
+            has_known_or_family_crate(raw) ||
+            has_explicit_crate_ref(raw) ||
+            raw ~ /[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*/ ||
+            raw ~ "(^|[^[:alnum:]_])[A-Za-z0-9_/-]+\\.rs([^[:alnum:]_]|$)" ||
+            raw ~ /(^|[^[:alnum:]_-])[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*([^[:alnum:]_-]|$)/ ||
+            raw ~ /(^|[^[:alnum:]_-])[a-z][a-z0-9]*_[a-z0-9_]+([^[:alnum:]_-]|$)/ ||
+            low ~ /(^|[^[:alnum:]_-])(cesr|keri|mnesis|fjall|serde|tokio|axum|tower|zenoh|bytes|proptest|thiserror|triomphe|loom|criterion|dhat)([^[:alnum:]_-]|$)/) {
+          ok = 1
+        }
+      }
+      END { exit (ok ? 0 : 1) }
+    ' <<< "$reuse_lines"; then
+      echo "error[weak-reuse-note]: Reuse trailer lacks a concrete crate, path, file, or Rust symbol."
+      echo "note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse."
+      echo "      Fix: name the concrete crate or workspace item (e.g. Reuse: cesr-rs, Reuse: crate type-map,"
+      echo "           Reuse: \`type-map\`, Reuse: bytes::Bytes, or Reuse: checked lib.rs)."
+      failed=1
+    fi
+  fi
 fi
 
 rust_paths=(':(glob)apps/**/*.rs' ':(glob)crates/**/*.rs' ':(glob)examples/**/*.rs' ':(glob)tests/**/*.rs' ':(glob)tools/**/*.rs')
@@ -76,7 +182,10 @@ rust_files=$(
     git log --no-renames --no-merges --full-history --name-only --format= "$base..HEAD" -- "${rust_paths[@]}"
 )
 if [ -n "$rust_files" ]; then
-  required_skills=(.agents/skills/rust-best-practices/references/bombay.md)
+  required_skills=(
+    .agents/skills/ponytail/SKILL.md
+    .agents/skills/rust-best-practices/references/bombay.md
+  )
   if grep -Eq '^"?(crates/bombay/src/(observe|domain)/|tests/(observe-tests|layers/domain-[^/]+)/)' <<< "$rust_files"; then
     required_skills+=(docs/adr/0001-layer-bombay-crates.md)
   fi

@@ -31,4 +31,5 @@ suites=(
   host-series
   diagnostics
   trybuild-group
+  dx-audit
 )
