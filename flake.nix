@@ -29,7 +29,8 @@
           builtins.readFile ./crates/bombay/tests/compile/diagnostics/compilers.json
         );
         diagnosticCargoArgs = "-p bombay-rs -p bombay-engine -p observe-tests --features axum";
-        minimumRemoteCargoArgs = "-p bombay-rs --all-features";
+        # Mnesis (`durable`) targets Rust 1.99+; the 1.96 MSRV gate checks every 1.96-compatible feature.
+        minimumRemoteCargoArgs = "-p bombay-rs --features remote,axum,conformance";
         minimumRust = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.rust-version;
 
         # Nix and rustup resolve the same pinned toolchain declaration.
