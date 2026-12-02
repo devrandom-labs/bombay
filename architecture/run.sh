@@ -136,7 +136,7 @@ summary() {
   [ -z "$parked_lines" ] || { say "parked in this run:"; printf '%b' "$parked_lines"; }
 }
 
-# Use the same GitHub items for selection and the owner check at STEP later.
+# Use the same GitHub items for selection and the owner check on a wait.
 # The branch is read again: a lead may switch it during its session.
 choice() {
   local branch=""
@@ -1152,21 +1152,25 @@ while true; do
       fi ;;
     "STEP waiting"* | "STEP later"*)
       down=0
+      read -r _ wait_action kind rest <<< "$result"
       wait_limit=120
-      if [[ "$result" == "STEP later"* ]]; then
+      set_aside=0
+      if [[ "$wait_action" == later* || "$kind" =~ ^[0-9]+$ ]]; then
         change_owner=$(choice "") || change_owner=0
         change_owner=${change_owner%%$'\t'*}
-        if ! open_change || { [ "$change_owner" != 0 ] && [ "$change_owner" != "$number" ]; }; then wait_limit=720; fi
+        if ! open_change || { [ "$change_owner" != 0 ] && [ "$change_owner" != "$number" ]; }; then
+          set_aside=1
+          if [[ "$wait_action" == later* ]]; then wait_limit=720; fi
+        fi
       fi
-      read -r _ _ kind rest <<< "$result"
       # Reuse this pass's read: a Checks run ending during the session returns the card next pass.
-      if [ "$wait_limit" = 720 ] && [ "$kind" = checks ] && checks_run; then
+      if [ "$set_aside" = 1 ] && [ "$kind" = checks ] && checks_run; then
         aside_ends[number]=$(($(now) + checks_limit * unit))
         aside_runs[number]=${checks_latest%%$'\t'*}
         say "set aside #$number until the next Checks run: $rest"
         note "set aside #$number until the next Checks run: $rest"
       else
-        if [ "$wait_limit" = 720 ] && [ "$kind" = checks ]; then
+        if [ "$set_aside" = 1 ] && [ "$kind" = checks ]; then
           say "the Checks runs could not be read; using STEP later 120 $rest"
           kind=120
           result="STEP later 120 $rest"
@@ -1177,7 +1181,7 @@ while true; do
         kind=$((10#$kind))
         [ "$kind" -le "$wait_limit" ] || kind=$wait_limit
         if [ "$waits" -gt 6 ]; then park "$card" "waited six times: ${result#STEP * }"
-        elif [ "$wait_limit" = 720 ]; then
+        elif [ "$set_aside" = 1 ]; then
           aside_ends[number]=$(($(now) + kind * unit))
           say "set aside #$number for $kind minutes: $rest"
           note "set aside #$number for $kind minutes: $rest"
