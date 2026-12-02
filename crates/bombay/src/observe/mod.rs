@@ -683,18 +683,23 @@ struct SlotEntry<O> {
     slot: Arc<Slot<O>>,
 }
 
+struct InlineSlot<K, O> {
+    key: K,
+    entry: SlotEntry<O>,
+}
+
 /// Upper bound on recycled slots retained per space.
 const SLOT_POOL_CAP: usize = 128;
 
 /// Number of inline key entries before promoting to a hash map.
 const INLINE_CAP: usize = 4;
 
-/// Key-table storage: an inline vector of `(key, entry)` pairs for the
-/// common transient case (few live generations at once), promoting to a
-/// hash map at [`INLINE_CAP`] entries so retention-scale workloads stay
-/// O(1). The inline path avoids hashing and probing entirely.
+/// Key-table storage: an inline vector of slots for the common transient case
+/// (few live generations at once), promoting to a hash map at [`INLINE_CAP`]
+/// entries so retention-scale workloads stay O(1). The inline path avoids
+/// hashing and probing entirely.
 enum SmallMap<K, O> {
-    Inline(Vec<(K, SlotEntry<O>)>),
+    Inline(Vec<InlineSlot<K, O>>),
     Hash(HashMap<K, SlotEntry<O>, BuildRetainedKeyHasher>),
 }
 
@@ -707,7 +712,10 @@ impl<K, O> Default for SmallMap<K, O> {
 impl<K: Eq + Hash, O> SmallMap<K, O> {
     fn get(&self, key: &K) -> Option<&SlotEntry<O>> {
         match self {
-            Self::Inline(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, e)| e),
+            Self::Inline(entries) => entries
+                .iter()
+                .find(|slot| &slot.key == key)
+                .map(|slot| &slot.entry),
             Self::Hash(map) => map.get(key),
         }
     }
@@ -715,7 +723,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     /// Whether `key` has no entry.
     fn is_vacant(&self, key: &K) -> bool {
         match self {
-            Self::Inline(entries) => !entries.iter().any(|(k, _)| k == key),
+            Self::Inline(entries) => !entries.iter().any(|slot| &slot.key == key),
             Self::Hash(map) => !map.contains_key(key),
         }
     }
@@ -731,11 +739,15 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
                         INLINE_CAP * 2,
                         BuildRetainedKeyHasher::default(),
                     );
-                    map.extend(entries.drain(..));
+                    map.extend(
+                        entries
+                            .drain(..)
+                            .map(|InlineSlot { key, entry }| (key, entry)),
+                    );
                     map.insert(key, entry);
                     *self = Self::Hash(map);
                 } else {
-                    entries.push((key, entry));
+                    entries.push(InlineSlot { key, entry });
                 }
             }
             Self::Hash(map) => {
@@ -748,8 +760,8 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     fn remove_if(&mut self, key: &K, generation: usize) -> bool {
         match self {
             Self::Inline(entries) => {
-                if let Some(index) = entries.iter().position(|(k, _)| k == key)
-                    && entries[index].1.generation == generation
+                if let Some(index) = entries.iter().position(|slot| &slot.key == key)
+                    && entries[index].entry.generation == generation
                 {
                     entries.swap_remove(index);
                     return true;
