@@ -79,13 +79,13 @@ enum Resolution {
     Panic(Box<[u8]>),
 }
 
-struct Ticket {
+struct Gate {
     started: oneshot::Receiver<()>,
     release: oneshot::Sender<Resolution>,
     allocation: usize,
 }
 
-fn operation(correlation: u64, bytes: [u8; 2]) -> (Operation, Ticket) {
+fn operation(correlation: u64, bytes: [u8; 2]) -> (Operation, Gate) {
     let bytes = Box::<[u8]>::from(bytes);
     let allocation = bytes.as_ptr() as usize;
     let (started, reached) = oneshot::channel();
@@ -97,7 +97,7 @@ fn operation(correlation: u64, bytes: [u8; 2]) -> (Operation, Ticket) {
             started: Some(started),
             release: released,
         },
-        Ticket {
+        Gate {
             started: reached,
             release,
             allocation,
@@ -277,14 +277,14 @@ fn reply_endpoint() -> ExternalActor<Notices> {
         .expect("the notice recipient is established")
 }
 
-async fn launch<Provider>(
+async fn launch<Services>(
     space: &ActorSpace<Commands>,
     address: MailAddr,
     recorder: Recorder,
-    provider: &Provider,
+    provider: &Services,
 ) -> RecorderRoot
 where
-    Provider: Service<Operation, Uncertainty> + Clone + Sync + 'static,
+    Services: Service<Operation, Uncertainty> + Clone + Sync + 'static,
 {
     let provider = provider.clone();
     let host = Arc::new((
@@ -828,6 +828,10 @@ async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
         let Ok(ActorExecutionOutcome::Completed {
             behavior,
             residual: LocalResidual::Retired { resources, .. },
+            completion:
+                Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                    OwnerCancellation,
+                )),
             ..
         }) = old_outcome
         else {
@@ -835,18 +839,10 @@ async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
         };
         assert_eq!(behavior.base().trace, []);
         assert!(behavior.base().outcomes.is_empty());
-        let [
-            EventLayer::Inner(EventLayer::Owned(Outcome::Rejected {
-                operation: original,
-                reason: Rejection::Missing,
-            })),
-        ] = resources.ingress.control.as_slice()
-        else {
-            panic!("exactly the original rejection remains in the old actor");
-        };
-        assert_eq!(original.correlation, 71);
-        assert_eq!(original.bytes.as_ref(), [11, 13]);
-        assert_eq!(original.bytes.as_ptr() as usize, original_gate.allocation);
+        assert!(resources.activation_tasks.is_empty());
+        assert!(resources.capability_failures.is_empty());
+        assert!(resources.ingress.user.is_empty());
+        expect_retired_rejection(&resources.ingress.control, original_gate.allocation);
 
         let sent = replacement.uncertain(Uncertainty::Disconnected);
         assert!(sent.is_ok());
@@ -881,9 +877,26 @@ async fn shared_test_host_keeps_equal_correlations_with_their_own_actor() {
             replacement_gate.allocation
         );
         assert!(resources.ingress.control.is_empty());
+        assert!(resources.ingress.user.is_empty());
+        assert!(resources.capability_failures.is_empty());
     })
     .await
     .expect("both requests are independently settled and joined");
+}
+
+fn expect_retired_rejection(events: &[RecorderEvent], allocation: usize) {
+    let [
+        EventLayer::Inner(EventLayer::Owned(Outcome::Rejected {
+            operation,
+            reason: Rejection::Missing,
+        })),
+    ] = events
+    else {
+        panic!("exactly the original rejection remains in the old actor");
+    };
+    assert_eq!(operation.correlation, 71);
+    assert_eq!(operation.bytes.as_ref(), [11, 13]);
+    assert_eq!(operation.bytes.as_ptr() as usize, allocation);
 }
 
 #[cfg(not(bombay_layer_check))]

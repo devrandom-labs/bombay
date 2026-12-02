@@ -11,12 +11,14 @@ type CapabilitySender<Operation, Uncertainty> =
 /// A root can use `with_interpreter(move || sender.clone())`. For a topology,
 /// put the sender in its interpreter factory and clone it for each actor.
 ///
-/// The pending queue uses the effective mailbox capacity, capped at Tokio's
-/// maximum. Hold a ticket to delay its operation or settle tickets in any order.
-/// Each reply returns to the task that supplied the ticket.
+/// The queue of unread tickets uses the effective mailbox capacity, capped at
+/// Tokio's maximum. Hold a ticket to delay its outcome or settle tickets in any
+/// order. Each reply returns to the task that supplied the ticket.
 ///
 /// Sending to a closed request queue or dropping an unanswered ticket fails
-/// the corresponding provider task.
+/// the corresponding provider task. Tickets already received can still reply
+/// after the queue closes. Settle or drop held tickets before waiting for
+/// normal actor retirement, which joins their tasks.
 #[must_use]
 pub fn capability_host<Operation, Uncertainty>(
     capacity: MailboxCapacity,
