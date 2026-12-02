@@ -13,7 +13,9 @@ use crate::placement::{
 
 mod constraints;
 mod failover;
+mod migration;
 mod model;
+mod restore;
 
 fn positive(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()

@@ -50,6 +50,15 @@ impl StreamHead {
     pub const fn new(epoch: Option<HostingEpoch>, version: StreamVersion) -> Self {
         Self { epoch, version }
     }
+
+    #[must_use]
+    pub const fn epoch(&self) -> Option<HostingEpoch> {
+        self.epoch
+    }
+
+    pub const fn version(&self) -> StreamVersion {
+        self.version
+    }
 }
 
 /// Authority and expected version to check in the same transaction as the write.

@@ -40,6 +40,17 @@ fn head(current: Option<HostingEpoch>, version: u64) -> StreamHead {
     StreamHead::new(current, StreamVersion::new(version))
 }
 
+#[test]
+fn stream_head_exposes_the_observed_epoch_and_version_independently() {
+    let recovered = head(Some(epoch(3)), 11);
+    assert_eq!(recovered.epoch(), Some(epoch(3)));
+    assert_eq!(recovered.version(), StreamVersion::new(11));
+
+    let empty_authority = head(None, 7);
+    assert_eq!(empty_authority.epoch(), None);
+    assert_eq!(empty_authority.version(), StreamVersion::new(7));
+}
+
 fn change(attempt: Attempt<Token>, version: u64, command_address: *const u64) -> CommandWrite {
     let current = attempt.epoch();
     let snapshot = Arc::new(version);

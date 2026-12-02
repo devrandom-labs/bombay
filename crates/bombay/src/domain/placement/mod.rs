@@ -15,6 +15,16 @@ pub use constraints::{
     Affinity, Candidacy, Candidate, Durability, EligibilityRefusal, FamilyPolicy, PlacementMode,
     PlacementPolicy, ReplicationMode, Resources,
 };
+pub(crate) use failover::migration::{
+    CutoverProposal, CutoverRefusal, CutoverView, MigrationCutover, MigrationGateRefusal,
+    MigrationImage, MigrationRecovery, MigrationStartRefusal, QuiescedMigration, Quiescence,
+    QuiescenceProgress, QuiescenceRefusal,
+};
+pub(crate) use failover::restore::{
+    CredentialHead, CredentialScope, ExternalHistory, RestoreCredential, RestoreHead,
+    RestoreRefusal, RestoreRequest, RestoreScope, RestoreSnapshot, RestoreStream, SnapshotId,
+    SnapshotRestoreFence,
+};
 pub(crate) use failover::{
     AdmissionRefusal, LeaseLossRestriction, MigrationAttempt, MigrationId, OwnershipLoss,
     PeerContact, PeerFollowUp, PeerHealth, PeerHealthState, PeerObservation, PeerObservationResult,
