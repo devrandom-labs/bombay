@@ -13,13 +13,14 @@ architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 script=$architecture/owner/session.sh
 settings=$harness_main/architecture/owner/settings.json
 agy_settings=$harness_main/architecture/owner/agy-settings.json
-owner_cli=${HARNESS_OWNER_CLI:-agy}
+owner_cli=${HARNESS_OWNER_CLI:-auto}
 owner_model=${HARNESS_OWNER_MODEL:-gemini-4-carbon-high}
 lock=$harness_state/owner.lock
 history=$harness_state/owner.history
 logs=$harness_state/owner-checks
 loop_file=$harness_state/owner-loop.pid
 next_file=$harness_state/owner-loop.next
+reservation=$harness_state/owner-agy.last
 child='' watch='' timeout_note='' active_log='' check_started=''
 claim_dir=$harness_state/owner.claim
 held_signal=''
@@ -173,18 +174,21 @@ take_session() {
 
 valid_runner() {
   case "$owner_cli" in
-    agy|claude) return 0 ;;
-    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be agy or claude' ;;
+    auto|agy|claude) return 0 ;;
+    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be auto, agy or claude' ;;
   esac
 }
 
-check_agy_files() {
+agy_files_available() {
   local file hooks=$harness_main/.agents/hooks.json
   for file in "$harness_main/.agents/agents/harness-owner.md" "$hooks" "$agy_settings"; do
-    [ -f "$file" ] && [ -r "$file" ] ||
-      { fail_start 1 'owner: harness-owner or owner settings missing'; return; }
+    [ -f "$file" ] && [ -r "$file" ] || return 1
   done
-  grep -Fq 'architecture/owner/guard.sh' "$hooks" ||
+  grep -Fq 'architecture/owner/guard.sh' "$hooks"
+}
+
+check_agy_files() {
+  agy_files_available ||
     fail_start 1 'owner: harness-owner or owner settings missing'
 }
 
@@ -227,6 +231,7 @@ release_signals() {
 talk() {
   local code=0 arg skip_value=false model=() permission=()
   valid_runner || return
+  if [ "$owner_cli" = auto ]; then owner_cli=claude; fi
   if [ "$owner_cli" = agy ]; then
     command -v agy >/dev/null || { fail_start 127 'owner: agy is not on PATH'; return; }
     check_agy_files || return
@@ -272,10 +277,70 @@ format_epoch() {
   date -d "@$1" "$2" 2>/dev/null || date -r "$1" "$2"
 }
 
+automatic_check() {
+  local last
+  owner_cli=claude
+  # 2026-12-06 00:00 UTC.
+  [ "$check_started" -ge 1796515200 ] || return 0
+  if ! command -v agy >/dev/null; then
+    echo 'owner: agy is not on PATH; using Claude' >&2
+    return 0
+  fi
+  case "${OWNER_PERMISSION_MODE:-}" in
+    ''|auto|plan) ;;
+    *) echo 'owner: using Claude for the configured permission mode' >&2; return 0 ;;
+  esac
+  if ! agy_files_available; then
+    echo 'owner: Gemini settings unavailable; using Claude' >&2
+    return 0
+  fi
+  if [ -e "$reservation" ]; then
+    if [ ! -f "$reservation" ] || ! IFS= read -r last < "$reservation" ||
+       ! [[ $last =~ ^[1-9][0-9]{0,10}$ ]]; then
+      echo 'owner: invalid Gemini reservation; using Claude' >&2
+      if [ -f "$reservation" ]; then reserve_gemini || true; fi
+      return 0
+    fi
+    [ "$((check_started - last))" -ge 86400 ] || return 0
+  fi
+  owner_cli=agy
+  owner_model=gemini-4-carbon-medium
+}
+
+# The owner lock covers the reservation and the run. Save the attempt before
+# launching Gemini so provider errors and process restarts also cost a slot.
+reserve_gemini() {
+  local temporary granted
+  granted=$(date +%s) || return 1
+  temporary=$(mktemp "$harness_state/.agy.XXXXXX") || return 1
+  if printf '%s\n' "$granted" > "$temporary" && mv -f -- "$temporary" "$reservation"; then
+    return 0
+  fi
+  rm -f -- "$temporary"
+  return 1
+}
+
+check_runner() {
+  command -v "$owner_cli" >/dev/null || { fail_start 127 "owner: $owner_cli is not on PATH"; return; }
+  if [ "$owner_cli" = agy ]; then check_agy_files; else check_claude_files; fi
+}
+
 check() {
   local stamp log limit=${OWNER_CHECK_LOG_LIMIT:-50} permission=()
-  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result
+  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode
+  local prompt='Run one harness check and stop.'
   valid_runner || return
+  # A loop started on an older revision can still export agy. Apply the
+  # budget in its check process as well as in newly started harnesses.
+  if [ "$owner_cli" = agy ] && [ "$PPID" = "$(loop_pid)" ]; then owner_cli=auto; fi
+  mode=$owner_cli
+  if ! [[ $minutes =~ ^[0-9]+([.][0-9]+)?$ && $minutes =~ [1-9] &&
+          $limit =~ ^[1-9][0-9]*$ ]]; then
+    fail_start 2 'owner: the check minutes and log limit must be positive'
+    return
+  fi
+  check_started=$(date +%s) || { fail_start 1 'owner: cannot read the clock'; return; }
+  if [ "$mode" = auto ]; then automatic_check; fi
   if [ "$owner_cli" = agy ]; then
     if ! [[ $owner_model =~ [^[:space:]] ]]; then
       fail_start 2 'owner: HARNESS_OWNER_MODEL must be non-empty'
@@ -290,15 +355,8 @@ check() {
       permission=(--mode "$OWNER_PERMISSION_MODE")
     fi
   fi
-  if ! [[ $minutes =~ ^[0-9]+([.][0-9]+)?$ && $minutes =~ [1-9] &&
-          $limit =~ ^[1-9][0-9]*$ ]]; then
-    fail_start 2 'owner: the check minutes and log limit must be positive'
-    return
-  fi
-  command -v "$owner_cli" >/dev/null || { fail_start 127 "owner: $owner_cli is not on PATH"; return; }
-  if [ "$owner_cli" = agy ]; then check_agy_files || return; else check_claude_files || return; fi
+  check_runner || return
   mkdir -p -- "$logs" || { fail_start 1 "owner: cannot create $logs"; return; }
-  check_started=$(date +%s) || { fail_start 1 'owner: cannot read the clock'; return; }
   stamp=$check_started
   while :; do
     log=$(format_epoch "$stamp" '+%Y%m%d-%H%M%S') ||
@@ -315,21 +373,32 @@ check() {
   done
   seconds=$(env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { printf "%.9f", minutes * 60 }') ||
     { fail_start 1 'owner: cannot calculate the check deadline'; return; }
+  if [ "$mode/$owner_cli" = auto/agy ]; then
+    if reserve_gemini; then
+      if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then seconds=900; fi
+      prompt='Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.'
+    else
+      echo 'owner: cannot reserve Gemini usage; using Claude' >&2
+      owner_cli=claude
+      check_runner || return
+    fi
+  fi
   active_log=$log
   timeout_note=$log.timeout
+  if [ "$mode" = auto ]; then printf 'owner: runner %s\n' "$owner_cli" >> "$log"; fi
   # As in tools.sh, job control gives each tree a separate process group.
   set -m
   hold_signals
   if [ "$owner_cli" = agy ]; then
     HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
       agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-      "${permission[@]}" -p 'Run one harness check and stop.' \
-      </dev/null > "$log" 2>&1 &
+      "${permission[@]}" -p "$prompt" \
+      </dev/null >> "$log" 2>&1 &
   else
     HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-      claude -p --agent harness-owner --settings "$settings" \
+      claude -p --model sonnet --agent harness-owner --settings "$settings" \
       --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
-      </dev/null > "$log" 2>&1 &
+      </dev/null >> "$log" 2>&1 &
   fi
   child=$!
   (
@@ -517,10 +586,8 @@ case "${1:-}" in
     fi
     case "$2" in
       start|run)
-        case "$owner_cli" in
-          agy|claude) ;;
-          *) echo 'owner: HARNESS_OWNER_CLI must be agy or claude' >&2; exit 2 ;;
-        esac
+        kind=loop
+        valid_runner || exit $?
         hours=${OWNER_CHECK_HOURS:-2}
         poll=${OWNER_POLL_SECONDS:-30}
         if ! [[ $hours =~ ^[1-9][0-9]*$ ]]; then

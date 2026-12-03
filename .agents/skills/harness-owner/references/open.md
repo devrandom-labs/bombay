@@ -12,9 +12,8 @@ changes the state of a piece, and remove a piece when its acceptance holds on
 ### The supervisor as an agent
 
 A person clones the repository and runs `bash architecture/owner/session.sh talk`.
-Antigravity CLI (`agy`) runs the harness owner with `gemini-4-carbon-high`.
 The owner checks the machine, reports what needs a person and starts the workflow.
-Codex and Claude Code keep their lane roles until 2026-12-05.
+See [Models](../../../project.md#models) for the Gemini budget and Claude coverage.
 
 - See [Models](../../../project.md#models) for the runner and
   `architecture/owner/session.sh` for startup.

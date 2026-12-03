@@ -76,9 +76,10 @@ if ! call=$(jq -jers --arg format "$hook_format" '
       elif $name == "manage_task" then
         if (.toolCall.args.Action // "") == "send_input" then "send_input" else "other" end
       elif $name == "send_command_input" then "send_input"
+      elif $name == "invoke_subagent" or $name == "define_subagent" or $name == "manage_subagents" then "subagent"
       elif (["read_file", "view_file", "list_dir", "find_by_name", "grep_search", "search_web",
              "read_url_content", "schedule", "ask_question", "update_steps", "list_permissions",
-             "ask_permission", "invoke_subagent", "define_subagent", "manage_subagents",
+             "ask_permission",
              "send_message", "generate_image", "list_resources", "read_resource"] | index($name)) != null
       then "other"
       else "unknown:" + $name end;
@@ -107,6 +108,7 @@ case "$call" in
   invalid) unreadable 'invalid JSON or tool input' ;;
   other) allow ;;
   send_input) deny_reason 'owner guard: interactive input to a background task is not allowed; run a direct command' ;;
+  subagent) deny_reason 'owner guard: run the harness check in one Gemini session' ;;
   unknown:*)
     unknown_tool=${call#unknown:}
     deny_reason "owner guard: unknown Antigravity tool $unknown_tool; add it to guard.sh"
