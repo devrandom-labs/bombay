@@ -521,13 +521,22 @@ impl Collector {
             && let Some(carried) = self.carried.get(&label).copied()
             && carried.role == Role::Request
         {
-            self.staged.entry(boot).or_default().push_back(Staged {
-                attempt: carried.attempt,
-                packet: label,
-            });
+            self.staged
+                .entry(boot.clone())
+                .or_default()
+                .push_back(Staged {
+                    attempt: carried.attempt,
+                    packet: label,
+                });
         }
-        let packet = self.packets[&label];
-        self.packet_row(turn.id, packet, event);
+        // The row names the boot that actually staged the copy, not the enqueued route.
+        let row = PacketRow {
+            packet: label,
+            from: self.ends[&label].from.clone(),
+            to: boot,
+            event,
+        };
+        self.push(turn.id, Row::Packet(row));
     }
 
     fn submission(

@@ -15,9 +15,11 @@ use super::campaign::{
 use super::oracle::{Assessment, Cut, Failure, Law, Milestone, Mismatch, Subject, check};
 use super::runner::Fixture;
 use super::script::{Action, NetworkAction, PacketLabel, Scenario};
+#[cfg(feature = "conformance")]
+use super::trace::{BindingRow, Role};
 use super::trace::{
     Boot, CallerOutcome, ControlRow, DropCause, Inapplicable, Mailbox, Observation, OutcomeRow,
-    PacketEvent, Stage, Trace, TraceRow,
+    PacketEvent, PacketRow, Stage, Trace, TraceRow,
 };
 
 const SEED: Seed = Seed {
@@ -775,5 +777,267 @@ fn an_equal_binding_may_settle_a_markerless_denial_for_another_attempt() {
         Assessment::Passed {
             exercised: BTreeSet::from([Cut::Grant])
         }
+    );
+}
+
+fn grouped(build: impl FnOnce(&mut Schedule)) -> Scenario {
+    let mut schedule = Schedule::new();
+    schedule.try_group(1, build);
+    schedule.scenario()
+}
+
+#[test]
+fn effect_pending_needs_an_admitted_unobserved_effect_at_that_boot() {
+    let scenario = grouped(|schedule| {
+        let attempt = schedule.attempt(0);
+        schedule.request(attempt);
+        schedule.push(Action::Read(1));
+    });
+    assert_eq!(passed(&scenario), BTreeSet::new());
+    let read = scenario.actions.last().expect("authored read").id;
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if row.action == read {
+                row.observation =
+                    Observation::Control(ControlRow::Inapplicable(Inapplicable::EffectPending));
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::HistoryCompleteness);
+    assert_eq!(failure.action, read);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Row));
+}
+
+#[test]
+fn an_inbox_below_capacity_must_stage_its_delivery() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        let staged = trace
+            .rows
+            .iter_mut()
+            .find_map(|row| match &mut row.observation {
+                Observation::Packet(packet) => match &packet.event {
+                    PacketEvent::Staged { from } => Some((from.clone(), packet)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the request is staged");
+        let (from, packet) = staged;
+        packet.event = PacketEvent::InboxFull { from };
+    }));
+    assert_eq!(failure.law, Law::PacketAccounting);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+}
+
+#[test]
+fn an_absent_copy_cannot_share_a_turn_with_its_admission() {
+    let scenario = one(Group::Request);
+    let attempt = AttemptId(4);
+    let failure = violated(mutated(&scenario, |trace| {
+        let index = trace
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(&row.observation, Observation::Admission(admission)
+                    if admission.stage == Stage::Mailbox(Mailbox::Admitted))
+            })
+            .expect("the request is admitted");
+        let mut absent = trace.rows[index].clone();
+        if let Observation::Admission(admission) = &mut absent.observation {
+            admission.stage = Stage::NotStaged;
+            admission.packet = None;
+            admission.boot = Boot {
+                host: 0,
+                session: "sim-0-1".to_owned(),
+            };
+        }
+        trace.rows.insert(index + 1, absent);
+    }));
+    assert_eq!(failure.law, Law::HostOwnership);
+    assert_eq!(failure.subject, Subject::Attempt(attempt));
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+}
+
+/// Two attempts share one binding; the first reply reaches the second's acceptance.
+fn equal_bindings() -> Scenario {
+    grouped(|schedule| {
+        let (first, second) = (schedule.attempt(0), schedule.attempt(1));
+        let sent = schedule.submit(first, sequence(first));
+        schedule.submit(second, sequence(first));
+        schedule.deliver(sent);
+        schedule.push(Action::Admit(first));
+        let reply = schedule.publish(first);
+        schedule.deliver(reply);
+        schedule.push(Action::AcceptReply(second));
+    })
+}
+
+#[test]
+fn a_reply_marker_mismatch_settles_only_as_payload() {
+    let scenario = equal_bindings();
+    let payload = run_twice(Fixture::Healthy, &scenario).expect("deterministic fresh topologies");
+    let mismatch = payload.rows.iter().any(|row| {
+        matches!(&row.observation, Observation::Outcome(outcome)
+            if outcome.attempt == AttemptId(5) && outcome.outcome == CallerOutcome::Payload)
+    });
+    assert!(
+        mismatch,
+        "the host reports the marker mismatch: {payload:?}"
+    );
+    assert_eq!(passed(&scenario), BTreeSet::new());
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if let Observation::Outcome(outcome) = &mut row.observation
+                && outcome.outcome == CallerOutcome::Payload
+            {
+                outcome.outcome = CallerOutcome::Authorization("forged".to_owned());
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Outcome));
+}
+
+#[test]
+fn uncertainty_cannot_answer_an_acceptance() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        trace.rows.retain(|row| {
+            !matches!(&row.observation, Observation::Outcome(outcome)
+                if matches!(outcome.outcome, CallerOutcome::Verified { .. }))
+        });
+        for row in &mut trace.rows {
+            if let Observation::Outcome(outcome) = &mut row.observation
+                && outcome.outcome == CallerOutcome::Completed
+            {
+                outcome.outcome = CallerOutcome::Uncertain;
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Outcome));
+}
+
+#[test]
+fn a_copy_of_a_dropped_packet_must_be_refused() {
+    let scenario = grouped(|schedule| {
+        let attempt = schedule.attempt(0);
+        let sent = schedule.submit(attempt, sequence(attempt));
+        schedule.network(sent, NetworkAction::Drop);
+        schedule.copy(sent);
+        schedule.push(Action::Expire(attempt));
+    });
+    assert_eq!(
+        assess(Fixture::Healthy, &scenario),
+        Assessment::Incomplete {
+            missing: BTreeSet::from([Cut::Duplicate])
+        },
+        "the refused copy explains the missing duplicate"
+    );
+    let copy = scenario
+        .actions
+        .iter()
+        .find(|action| matches!(action.action, Action::Copy { .. }))
+        .expect("authored copy");
+    let Action::Copy {
+        original,
+        duplicate,
+    } = copy.action
+    else {
+        panic!("authored copy names its labels");
+    };
+    let failure = violated(mutated(&scenario, |trace| {
+        let enqueued = trace
+            .rows
+            .iter()
+            .find_map(|row| match &row.observation {
+                Observation::Packet(packet) if packet.packet == original => Some(packet.clone()),
+                _ => None,
+            })
+            .expect("the original was enqueued");
+        for row in &mut trace.rows {
+            if row.action == copy.id {
+                row.observation = Observation::Packet(PacketRow {
+                    packet: duplicate,
+                    event: PacketEvent::Copied { original },
+                    ..enqueued.clone()
+                });
+            }
+        }
+        trace.pending.push(duplicate);
+    }));
+    assert_eq!(failure.law, Law::PacketAccounting);
+    assert_eq!(failure.action, copy.id);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Copy));
+}
+
+#[cfg(feature = "conformance")]
+#[test]
+fn a_denial_for_another_binding_cannot_settle_the_selected_attempt() {
+    let scenario = grouped(|schedule| {
+        let (denied, other) = (schedule.attempt(0), schedule.attempt(1));
+        let sent = schedule.submit(denied, sequence(denied));
+        schedule.submit(other, sequence(other));
+        schedule.deliver(sent);
+        schedule.push(Action::Revoke(1));
+        schedule.push(Action::Admit(denied));
+        let publication = schedule.push(Action::Publish(denied));
+        schedule.deliver(PacketLabel {
+            send: publication,
+            copy: 0,
+        });
+        schedule.push(Action::AcceptReply(other));
+    });
+    assert_eq!(passed(&scenario), BTreeSet::from([Cut::Grant]));
+    let other = AttemptId(5);
+    let failure = violated(mutated(&scenario, |trace| {
+        let received = trace
+            .rows
+            .iter()
+            .find_map(|row| match &row.observation {
+                Observation::Admission(admission) => match &admission.stage {
+                    Stage::Verified(binding) => Some(binding.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the receiver verified the denied request");
+        let index = trace
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(&row.observation, Observation::Outcome(outcome)
+                    if outcome.attempt == other)
+            })
+            .expect("the other attempt's acceptance is refused");
+        let Observation::Outcome(refused) = trace.rows[index].observation.clone() else {
+            panic!("an outcome row");
+        };
+        let binding = BindingRow {
+            sequence: sequence(other),
+            ..received
+        };
+        trace.rows[index].observation = Observation::Outcome(OutcomeRow {
+            outcome: CallerOutcome::Verified {
+                role: Role::Denial,
+                binding,
+            },
+            ..refused.clone()
+        });
+        let denied = TraceRow {
+            action: trace.rows[index].action,
+            observation: Observation::Outcome(OutcomeRow {
+                outcome: CallerOutcome::Denied,
+                ..refused
+            }),
+        };
+        trace.rows.insert(index + 1, denied);
+    }));
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(failure.subject, Subject::Attempt(other));
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Verification)
     );
 }

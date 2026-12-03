@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use super::super::actor::AttemptId;
+use super::super::host::INBOX_CAPACITY;
 use super::super::script::{Action, ActionId, BootRef, PacketLabel};
 use super::super::trace::{
     AdmissionRow, BindingRow, Boot, CallerOutcome, ControlRow, Disposition, EffectRow,
@@ -32,7 +33,6 @@ struct Receiving {
     responses: VecDeque<PacketLabel>,
     admitted: BTreeMap<AttemptId, VecDeque<Sequence>>,
     owed: BTreeMap<AttemptId, Role>,
-    admissions: usize,
 }
 
 /// Whether this action has already taken its staged copy, and which one.
@@ -65,11 +65,20 @@ struct Admitting {
     attempt: AttemptId,
 }
 
+/// The single admission result of one turn: absent, or staged stages for one copy.
+#[derive(Clone, Default)]
+enum AdmissionTurn {
+    #[default]
+    Open,
+    Absent,
+    Staged(Admitting),
+}
+
 /// What one action's rows have established so far.
 #[derive(Default)]
 struct Turn {
     action: Option<ActionId>,
-    admitting: Option<Admitting>,
+    admission: AdmissionTurn,
     finals: usize,
     delivered: Option<PacketLabel>,
     paired: Taken,
@@ -204,7 +213,13 @@ impl Contract<'_, '_> {
                     );
                     return;
                 }
-                if *from != packet.from {
+                let held = self.boots.get(&packet.to).map_or(0, |receiving| {
+                    receiving.requests.len() + receiving.responses.len()
+                });
+                let full = held >= INBOX_CAPACITY;
+                if *from != packet.from
+                    || full != matches!(packet.event, PacketEvent::InboxFull { .. })
+                {
                     self.fail(
                         action,
                         delivery(packet.packet, Mismatch::Conflicting(Milestone::Delivery)),
@@ -262,6 +277,20 @@ impl Contract<'_, '_> {
         }
     }
 
+    /// An admission row answers the authored `Admit` at the live boot of its route.
+    fn selects(&self, action: ActionId, admitting: &Admitting) -> bool {
+        let scripted = matches!(
+            self.history.scripted.get(&action),
+            Some(Action::Admit(attempt)) if *attempt == admitting.attempt
+        );
+        let receiver = self
+            .history
+            .attempts
+            .get(&admitting.attempt)
+            .and_then(|authored| self.live.get(&authored.route.host));
+        scripted && receiver == Some(&admitting.boot)
+    }
+
     fn admission(&mut self, action: ActionId, admission: &AdmissionRow) {
         let finding = |cut, mismatch| Finding {
             law: Law::HostOwnership,
@@ -269,26 +298,32 @@ impl Contract<'_, '_> {
             subject: Subject::Attempt(admission.attempt),
             mismatch,
         };
-        if admission.stage != Stage::NotStaged {
-            let admitting = Admitting {
-                boot: admission.boot.clone(),
-                attempt: admission.attempt,
+        let admitting = Admitting {
+            boot: admission.boot.clone(),
+            attempt: admission.attempt,
+        };
+        let absent = admission.stage == Stage::NotStaged;
+        let consistent = self.selects(action, &admitting)
+            && match &self.turn.admission {
+                AdmissionTurn::Open => true,
+                AdmissionTurn::Staged(first) => !absent && *first == admitting,
+                AdmissionTurn::Absent => false,
             };
-            match &self.turn.admitting {
-                None => self.turn.admitting = Some(admitting),
-                Some(first) if *first != admitting => {
-                    self.fail(
-                        action,
-                        finding(
-                            Cut::BeforeAdmission,
-                            Mismatch::Conflicting(Milestone::Delivery),
-                        ),
-                    );
-                    return;
-                }
-                Some(_) => {}
-            }
+        if !consistent {
+            self.fail(
+                action,
+                finding(
+                    Cut::BeforeAdmission,
+                    Mismatch::Conflicting(Milestone::Delivery),
+                ),
+            );
+            return;
         }
+        self.turn.admission = if absent {
+            AdmissionTurn::Absent
+        } else {
+            AdmissionTurn::Staged(admitting)
+        };
         let Some(receiving) = self.boots.get_mut(&admission.boot) else {
             return;
         };
@@ -373,10 +408,6 @@ impl Contract<'_, '_> {
                 if let Some(binding) = self.turn.binding.clone()
                     && let Some(receiving) = self.boots.get_mut(&admission.boot)
                 {
-                    receiving.admissions = receiving
-                        .admissions
-                        .checked_add(1)
-                        .expect("finite admissions");
                     receiving
                         .admitted
                         .entry(admission.attempt)
@@ -451,7 +482,23 @@ impl Contract<'_, '_> {
             | CallerOutcome::Denied
             | CallerOutcome::Authorization(_)
             | CallerOutcome::Payload => self.settle(action, outcome),
-            CallerOutcome::Uncertain => self.close(action, outcome),
+            CallerOutcome::Uncertain => {
+                let expired = matches!(
+                    self.history.scripted.get(&action),
+                    Some(Action::Expire(attempt)) if *attempt == outcome.attempt
+                );
+                if expired {
+                    self.close(action, outcome);
+                } else {
+                    self.fail(
+                        action,
+                        finding(
+                            Cut::BeforeAdmission,
+                            Mismatch::Conflicting(Milestone::Outcome),
+                        ),
+                    );
+                }
+            }
             CallerOutcome::Refused(cause) => {
                 if self.turn.refused != Some(Disposition::Refused(*cause)) {
                     self.fail(
@@ -502,6 +549,8 @@ impl Contract<'_, '_> {
             CallerOutcome::Completed => verified.role == Role::Reply && own,
             CallerOutcome::Denied => verified.role == Role::Denial,
             CallerOutcome::Payload => verified.role == Role::Reply && !own,
+            // Authority is checked only after the payload matched its role.
+            CallerOutcome::Authorization(_) => verified.role == Role::Denial || own,
             _ => true,
         };
         if !compatible {
@@ -557,7 +606,7 @@ impl Contract<'_, '_> {
             );
             return;
         }
-        if !self.expected(outcome.attempt, binding) {
+        if !self.expected(outcome.attempt, binding) || !self.expected(carried.attempt, binding) {
             self.fail(
                 action,
                 finding(Cut::Restart, Mismatch::Conflicting(Milestone::Verification)),
@@ -674,7 +723,9 @@ impl Contract<'_, '_> {
                     .live
                     .get(host)
                     .and_then(|boot| self.boots.get(boot))
-                    .is_some_and(|receiving| receiving.admissions > 0),
+                    .is_some_and(|receiving| {
+                        receiving.admitted.values().any(|queue| !queue.is_empty())
+                    }),
                 _ => false,
             },
             Inapplicable::UnknownCopy(packet) => !self.history.enqueued(*packet),

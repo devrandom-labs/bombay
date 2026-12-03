@@ -936,6 +936,26 @@ struct Life {
     terminal: Option<usize>,
 }
 
+/// A new copy needs free transport custody; a duplicate needs a still-pending
+/// source with the same endpoints.
+fn admissible(lives: &BTreeMap<PacketLabel, Life>, packet: &PacketRow) -> Option<Mismatch> {
+    let custody = lives
+        .values()
+        .filter(|life| life.terminal.is_none())
+        .count();
+    if custody >= PACKET_LIMIT.get() {
+        return Some(Mismatch::Conflicting(Milestone::Enqueue));
+    }
+    let PacketEvent::Copied { original } = packet.event else {
+        return None;
+    };
+    let Some(source) = lives.get(&original) else {
+        return Some(Mismatch::Missing(Milestone::Enqueue));
+    };
+    let same = source.terminal.is_none() && source.from == packet.from && source.to == packet.to;
+    (!same).then_some(Mismatch::Conflicting(Milestone::Copy))
+}
+
 struct PacketLedger {
     lives: BTreeMap<PacketLabel, Life>,
 }
@@ -955,16 +975,8 @@ impl PacketLedger {
             };
             match &packet.event {
                 PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. } => {
-                    let source = match packet.event {
-                        PacketEvent::Copied { original } => lives.contains_key(&original),
-                        _ => true,
-                    };
-                    if !source {
-                        fail(
-                            failures,
-                            row.action,
-                            finding(Cut::Duplicate, Mismatch::Missing(Milestone::Enqueue)),
-                        );
+                    if let Some(mismatch) = admissible(&lives, packet) {
+                        fail(failures, row.action, finding(Cut::Duplicate, mismatch));
                     }
                     if let PacketEvent::Enqueued { marker } = packet.event
                         && !history.marked(packet.packet, marker)
