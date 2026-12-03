@@ -11,9 +11,9 @@ use super::script::{
     Action, ActionId, Attempt, HORIZON, Link, NetworkAction, PacketLabel, Scenario, ScheduledAction,
 };
 use super::trace::{
-    Boot, ControlRow, Disposition, DropCause, EffectRow, LinkCause, Marker, Observation,
-    PacketEvent, PacketRow, ReadbackRow, Refusal, Role, Stage, SubmissionRow, Trace, TraceRow,
-    Verification,
+    Boot, CallerOutcome, ControlRow, Disposition, DropCause, EffectRow, Inapplicable, LinkCause,
+    Marker, Observation, PacketEvent, PacketRow, ReadbackRow, Refusal, Role, Stage, SubmissionRow,
+    Trace, TraceRow, Verification,
 };
 
 /// Laws in declared order; a tie at one action reports the earliest law.
@@ -176,6 +176,7 @@ struct History<'a> {
     starts: BTreeMap<ActionId, Boot>,
     carried: BTreeMap<PacketLabel, Carried>,
     scripted: BTreeMap<ActionId, Action>,
+    clock: Vec<Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,7 +215,12 @@ impl<'a> History<'a> {
         let mut starts = BTreeMap::new();
         let mut carried = BTreeMap::new();
         let mut now = Duration::ZERO;
+        let mut clock = Vec::with_capacity(trace.rows.len());
         for (index, row) in trace.rows.iter().enumerate() {
+            if let Observation::Control(ControlRow::Tick(tick)) = &row.observation {
+                now = *tick;
+            }
+            clock.push(now);
             match &row.observation {
                 Observation::Started(boot) => {
                     starts.insert(row.action, boot.clone());
@@ -230,7 +236,6 @@ impl<'a> History<'a> {
                         span.crashed.get_or_insert(index);
                     }
                 }
-                Observation::Control(ControlRow::Tick(tick)) => now = *tick,
                 Observation::Submission(sent) | Observation::Publication(sent) => {
                     if let Some(packet) = sent.packet {
                         carried.insert(
@@ -266,7 +271,37 @@ impl<'a> History<'a> {
                 .iter()
                 .map(|scheduled| (scheduled.id, scheduled.action))
                 .collect(),
+            clock,
         }
+    }
+
+    /// The monotonic time observed at a row; past the end, the final time.
+    fn now_at(&self, index: usize) -> Duration {
+        self.clock
+            .get(index)
+            .or_else(|| self.clock.last())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The eligibility time of a copy just before a row, from its enqueue, copy and delays.
+    fn due(&self, label: PacketLabel, before: usize) -> Duration {
+        let mut due = Duration::ZERO;
+        for (index, row) in self.trace.rows.iter().enumerate().take(before) {
+            let Observation::Packet(packet) = &row.observation else {
+                continue;
+            };
+            if packet.packet != label {
+                continue;
+            }
+            match packet.event {
+                PacketEvent::Enqueued { .. } => due = self.now_at(index),
+                PacketEvent::Copied { original } => due = self.due(original, index),
+                PacketEvent::Delayed { until } => due = until,
+                _ => {}
+            }
+        }
+        due
     }
 
     /// The marker in the enqueued bytes must name the submitting attempt and role.
@@ -639,10 +674,9 @@ impl<'a> History<'a> {
             let answered = self.trace.rows.iter().any(|row| {
                 row.action == scheduled.id
                     && (answers(&scheduled.action, &row.observation)
-                        || matches!(
-                            row.observation,
-                            Observation::Control(ControlRow::Inapplicable(_))
-                        ))
+                        || matches!(&row.observation,
+                            Observation::Control(ControlRow::Inapplicable(cause))
+                            if excuses(&scheduled.action, cause)))
             });
             if !answered {
                 fail(
@@ -1038,9 +1072,11 @@ impl PacketLedger {
                 continue;
             };
             let open = life.enqueued < first && life.terminal.is_none_or(|end| end >= first);
-            if !open || explained {
+            if !open {
                 continue;
             }
+            let now = history.now_at(first);
+            let due = history.due(anchor, first);
             let rows: Vec<&PacketRow> = history
                 .trace
                 .rows
@@ -1051,24 +1087,30 @@ impl PacketLedger {
                     _ => None,
                 })
                 .collect();
-            let partitioned = links.get(&Direction {
-                from: life.from,
-                to: life.to.host,
-            }) == Some(&Link::Partitioned);
-            let arrival = if partitioned {
-                PacketEvent::Dropped(DropCause::Partitioned)
-            } else if history.live(&life.to, first) {
-                PacketEvent::Delivered(life.to.clone())
-            } else if history
-                .boots
-                .keys()
-                .any(|boot| boot.host == life.to.host && history.live(boot, first))
-            {
-                PacketEvent::Dropped(DropCause::StaleDestination)
-            } else {
-                PacketEvent::Dropped(DropCause::DestinationDown)
+            let arrival = arrival(history, life, &links, first);
+            let verdict = match expected {
+                // An early delivery attempt is refused and the copy stays pending.
+                Expected::Network(NetworkAction::Deliver) if now < due => rows
+                    .iter()
+                    .any(|row| {
+                        matches!(
+                            row.event,
+                            PacketEvent::Delivered(_) | PacketEvent::Dropped(_)
+                        )
+                    })
+                    .then_some(Breach {
+                        cut: Cut::Delay,
+                        mismatch: Mismatch::Conflicting(Milestone::Delivery),
+                    }),
+                Expected::Network(NetworkAction::Delay { until })
+                    if explained && (until < due || until < now) =>
+                {
+                    None
+                }
+                Expected::Copy(_) if explained => None,
+                _ => judge(&rows, expected, &arrival),
             };
-            if let Some(breach) = judge(&rows, expected, &arrival) {
+            if let Some(breach) = verdict {
                 fail(
                     failures,
                     scheduled.id,
@@ -1108,6 +1150,32 @@ impl PacketLedger {
                 },
             );
         }
+    }
+}
+
+/// The disposition the simulator owes an attempted delivery at this row.
+fn arrival(
+    history: &History<'_>,
+    life: &Life,
+    links: &BTreeMap<Direction, Link>,
+    first: usize,
+) -> PacketEvent {
+    let partitioned = links.get(&Direction {
+        from: life.from,
+        to: life.to.host,
+    }) == Some(&Link::Partitioned);
+    if partitioned {
+        PacketEvent::Dropped(DropCause::Partitioned)
+    } else if history.live(&life.to, first) {
+        PacketEvent::Delivered(life.to.clone())
+    } else if history
+        .boots
+        .keys()
+        .any(|boot| boot.host == life.to.host && history.live(boot, first))
+    {
+        PacketEvent::Dropped(DropCause::StaleDestination)
+    } else {
+        PacketEvent::Dropped(DropCause::DestinationDown)
     }
 }
 
@@ -1248,9 +1316,53 @@ fn answers(action: &Action, observation: &Observation) -> bool {
         (Action::Admit(attempt), Observation::Admission(row)) => row.attempt == *attempt,
         (Action::ObserveEffect(attempt), Observation::Effect(row)) => row.attempt == *attempt,
         (Action::Publish(attempt), Observation::Publication(row)) => row.attempt == *attempt,
-        (Action::AcceptReply(attempt) | Action::Expire(attempt), Observation::Outcome(row)) => {
-            row.attempt == *attempt
+        (Action::AcceptReply(attempt), Observation::Outcome(row)) => row.attempt == *attempt,
+        (Action::Expire(attempt), Observation::Outcome(row)) => {
+            row.attempt == *attempt && row.outcome == CallerOutcome::Uncertain
         }
+        _ => false,
+    }
+}
+
+/// Whether a typed precondition names this action's own subject; the contract
+/// walk separately checks that the earlier rows agree with it.
+fn excuses(action: &Action, cause: &Inapplicable) -> bool {
+    match (action, cause) {
+        (_, Inapplicable::Rejected(_))
+        | (Action::ObserveEffect(_), Inapplicable::NoEffect)
+        | (Action::Read(_), Inapplicable::EffectPending) => true,
+        (
+            Action::Expire(attempt),
+            Inapplicable::NotOutstanding(named) | Inapplicable::UnknownAttempt(named),
+        )
+        | (
+            Action::AcceptReply(attempt),
+            Inapplicable::NotOutstanding(named)
+            | Inapplicable::NoReply(named)
+            | Inapplicable::UnknownAttempt(named),
+        )
+        | (
+            Action::Publish(attempt),
+            Inapplicable::NoPublication(named) | Inapplicable::UnknownAttempt(named),
+        )
+        | (
+            Action::Admit(attempt) | Action::ObserveEffect(attempt),
+            Inapplicable::UnknownAttempt(named),
+        ) => attempt == named,
+        (
+            Action::Network { packet, .. }
+            | Action::Copy {
+                original: packet, ..
+            },
+            Inapplicable::UnknownCopy(named),
+        ) => packet == named,
+        (
+            Action::Submit(attempt),
+            Inapplicable::UnknownBoot(boot)
+            | Inapplicable::NotHosted(boot)
+            | Inapplicable::StaleCaller(boot),
+        ) => [attempt.from, attempt.route, attempt.target].contains(boot),
+        (Action::Rotate(host), Inapplicable::UnknownBoot(boot)) => boot.host == *host,
         _ => false,
     }
 }

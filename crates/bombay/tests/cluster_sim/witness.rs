@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::mem;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use proptest::strategy::ValueTree;
 
@@ -14,7 +16,8 @@ use super::oracle::{Assessment, Cut, Law, Milestone, Mismatch, Subject, check};
 use super::runner::Fixture;
 use super::script::{Action, NetworkAction, PacketLabel, Scenario};
 use super::trace::{
-    CallerOutcome, ControlRow, DropCause, Inapplicable, Observation, PacketEvent, Trace,
+    Boot, CallerOutcome, ControlRow, DropCause, Inapplicable, Mailbox, Observation, OutcomeRow,
+    PacketEvent, Stage, Trace, TraceRow,
 };
 
 const SEED: Seed = Seed {
@@ -462,4 +465,199 @@ fn an_authorization_refused_reply_leaves_the_request_open_for_expiry() {
             exercised: BTreeSet::new()
         }
     );
+}
+
+#[test]
+fn every_admission_stage_names_the_copy_its_turn_consumed() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if let Observation::Admission(admission) = &mut row.observation
+                && admission.stage == Stage::Mailbox(Mailbox::Admitted)
+            {
+                admission.packet = None;
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::HostOwnership);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+}
+
+#[test]
+fn a_receiver_binding_for_another_actor_cannot_reserve_or_admit() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if let Observation::Admission(admission) = &mut row.observation
+                && let Stage::Verified(binding) = &mut admission.stage
+            {
+                binding.generation = binding.generation.wrapping_add(1);
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::HostOwnership);
+    assert_eq!(failure.subject, Subject::Attempt(AttemptId(4)));
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Verification)
+    );
+}
+
+#[test]
+fn a_completion_must_settle_the_attempt_whose_response_was_verified() {
+    let scenario = one(Group::Reordered);
+    let (first, second) = (AttemptId(4), AttemptId(5));
+    let failure = violated(mutated(&scenario, |trace| {
+        let completed = trace
+            .rows
+            .iter_mut()
+            .find(|row| {
+                matches!(&row.observation, Observation::Outcome(outcome)
+                    if outcome.attempt == first && outcome.outcome == CallerOutcome::Completed)
+            })
+            .expect("the first attempt completes");
+        if let Observation::Outcome(outcome) = &mut completed.observation {
+            outcome.attempt = second;
+        }
+    }));
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(failure.subject, Subject::Attempt(second));
+    assert_eq!(failure.mismatch, Mismatch::Missing(Milestone::Verification));
+}
+
+#[test]
+fn a_staged_copy_needs_its_own_delivery_on_that_turn() {
+    let scenario = one(Group::Lost);
+    let failure = violated(mutated(&scenario, |trace| {
+        let index = trace
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(&row.observation, Observation::Packet(packet)
+                    if packet.event == PacketEvent::Dropped(DropCause::Scheduled))
+            })
+            .expect("the request is dropped");
+        let mut staged = trace.rows[index].clone();
+        if let Observation::Packet(packet) = &mut staged.observation {
+            packet.event = PacketEvent::Staged {
+                from: packet.from.clone(),
+            };
+        }
+        trace.rows.insert(index + 1, staged);
+    }));
+    assert_eq!(failure.law, Law::PacketAccounting);
+    assert_eq!(failure.mismatch, Mismatch::Missing(Milestone::Delivery));
+}
+
+#[test]
+fn an_outstanding_expiry_is_answered_only_by_uncertainty() {
+    let scenario = one(Group::Lost);
+    let attempt = AttemptId(4);
+    let replace = |replacement: Observation| {
+        violated(mutated(&scenario, |trace| {
+            for row in &mut trace.rows {
+                if matches!(&row.observation, Observation::Outcome(outcome) if outcome.attempt == attempt)
+                {
+                    row.observation = replacement.clone();
+                }
+            }
+        }))
+    };
+    let payload = replace(Observation::Outcome(OutcomeRow {
+        attempt,
+        boot: Boot {
+            host: 0,
+            session: "sim-0-1".to_owned(),
+        },
+        outcome: CallerOutcome::Payload,
+    }));
+    assert_eq!(payload.law, Law::OutcomeEvidence);
+    assert_eq!(payload.subject, Subject::Attempt(attempt));
+    assert_eq!(payload.mismatch, Mismatch::Missing(Milestone::Verification));
+    let foreign = replace(Observation::Control(ControlRow::Inapplicable(
+        Inapplicable::NotOutstanding(AttemptId(99)),
+    )));
+    assert_eq!(foreign.law, Law::HistoryCompleteness);
+    assert_eq!(foreign.subject, Subject::Attempt(attempt));
+    assert_eq!(foreign.mismatch, Mismatch::Missing(Milestone::Row));
+}
+
+fn early_delivery() -> Scenario {
+    let mut schedule = Schedule::new();
+    schedule.try_group(1, |schedule| {
+        let attempt = schedule.attempt(0);
+        let sent = schedule.submit(attempt, sequence(attempt));
+        schedule.network(
+            sent,
+            NetworkAction::Delay {
+                until: Duration::from_secs(3),
+            },
+        );
+        schedule.deliver(sent);
+        schedule.tick_to(Duration::from_secs(3));
+        schedule.deliver(sent);
+        schedule.push(Action::Admit(attempt));
+        let reply = schedule.publish(attempt);
+        schedule.deliver(reply);
+        schedule.push(Action::AcceptReply(attempt));
+    });
+    schedule.scenario()
+}
+
+#[test]
+fn a_copy_delivered_before_its_due_time_violates_packet_accounting() {
+    let scenario = early_delivery();
+    assert_eq!(passed(&scenario), BTreeSet::from([Cut::Delay]));
+    let deliveries: Vec<_> = scenario
+        .actions
+        .iter()
+        .filter(|action| {
+            matches!(
+                action.action,
+                Action::Network {
+                    operation: NetworkAction::Deliver,
+                    ..
+                }
+            )
+        })
+        .map(|action| action.id)
+        .collect();
+    let [early, late, ..] = deliveries.as_slice() else {
+        panic!("two delivery attempts precede the reply");
+    };
+    let failure = violated(mutated(&scenario, |trace| {
+        let arrived: Vec<TraceRow> = trace
+            .rows
+            .iter()
+            .filter(|row| row.action == *late)
+            .map(|row| TraceRow {
+                action: *early,
+                ..row.clone()
+            })
+            .collect();
+        let refused: Vec<TraceRow> = trace
+            .rows
+            .iter()
+            .filter(|row| row.action == *early)
+            .map(|row| TraceRow {
+                action: *late,
+                ..row.clone()
+            })
+            .collect();
+        let rows = mem::take(&mut trace.rows);
+        let (mut arrived, mut refused) = (Some(arrived), Some(refused));
+        for row in rows {
+            if row.action == *early {
+                trace.rows.extend(arrived.take().into_iter().flatten());
+            } else if row.action == *late {
+                trace.rows.extend(refused.take().into_iter().flatten());
+            } else {
+                trace.rows.push(row);
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::PacketAccounting);
+    assert_eq!(failure.cut, Cut::Delay);
+    assert_eq!(failure.action, *early);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
 }

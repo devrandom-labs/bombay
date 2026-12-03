@@ -1,17 +1,19 @@
 //! One forward walk of the externally visible caller/receiver contract.
 //!
-//! The walk keeps only what the rows establish: staged copies per boot, admitted
-//! bindings awaiting an actor effect, effects awaiting publication, and requests
-//! outstanding at their caller boot. Each definitive outcome and each typed
-//! precondition is checked against that state.
+//! The walk keeps only what the rows establish: deliveries awaiting staging,
+//! staged copies per boot, admitted bindings awaiting an actor effect,
+//! publications the receiver owes, and requests outstanding at their caller
+//! boot. Each definitive outcome and each typed precondition is checked
+//! against that state.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use super::super::actor::AttemptId;
-use super::super::script::{Action, ActionId, PacketLabel};
+use super::super::script::{Action, ActionId, BootRef, PacketLabel};
 use super::super::trace::{
     AdmissionRow, BindingRow, Boot, CallerOutcome, ControlRow, Disposition, EffectRow,
-    Inapplicable, Mailbox, Observation, OutcomeRow, PacketEvent, PacketRow, Role, Stage,
+    Inapplicable, Mailbox, Observation, OutcomeRow, PacketEvent, PacketRow, Refusal, Role, Stage,
     SubmissionRow, TraceRow,
 };
 use super::{
@@ -29,7 +31,7 @@ struct Receiving {
     requests: VecDeque<Staged>,
     responses: VecDeque<PacketLabel>,
     admitted: BTreeMap<AttemptId, VecDeque<Sequence>>,
-    unpublished: BTreeSet<AttemptId>,
+    owed: BTreeSet<AttemptId>,
 }
 
 /// Whether this action has already taken its staged copy, and which one.
@@ -40,14 +42,31 @@ enum Taken {
     Copy(Option<PacketLabel>),
 }
 
+/// Whether the verified request names the actor running at the receiving boot.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Addressed {
+    Here,
+    Elsewhere,
+}
+
+/// The response a caller verified on this turn.
+#[derive(Clone)]
+struct Verified {
+    attempt: AttemptId,
+    role: Role,
+    boot: Boot,
+}
+
 /// What one action's rows have established so far.
 #[derive(Default)]
 struct Turn {
     action: Option<ActionId>,
+    delivered: Option<PacketLabel>,
     paired: Taken,
     binding: Option<Sequence>,
+    addressed: Option<Addressed>,
     response: Taken,
-    verified: Option<Role>,
+    verified: Option<Verified>,
     refused: Option<Disposition>,
 }
 
@@ -64,6 +83,9 @@ struct Contract<'h, 'a> {
     live: BTreeMap<u32, Boot>,
     hosted: BTreeMap<Boot, u64>,
     outstanding: BTreeMap<AttemptId, Boot>,
+    submitted: BTreeSet<AttemptId>,
+    now: Duration,
+    authority: u64,
     turn: Turn,
     failures: &'h mut Vec<Failure>,
 }
@@ -76,6 +98,9 @@ pub(super) fn walk(history: &History<'_>, failures: &mut Vec<Failure>) {
         live: BTreeMap::new(),
         hosted: BTreeMap::new(),
         outstanding: BTreeMap::new(),
+        submitted: BTreeSet::new(),
+        now: Duration::ZERO,
+        authority: 0,
         turn: Turn::default(),
         failures,
     };
@@ -111,18 +136,16 @@ impl Contract<'_, '_> {
             }) => {
                 self.hosted.insert(boot.clone(), *generation);
             }
+            Observation::Control(ControlRow::Tick(now)) => self.now = *now,
+            Observation::Control(ControlRow::Authority(now)) => self.authority = *now,
             Observation::Control(ControlRow::Inapplicable(cause)) => {
                 self.precondition(row.action, cause);
             }
             Observation::Packet(packet) => self.packet(row.action, packet),
             Observation::Submission(sent) => self.submitted(sent),
             Observation::Publication(sent) => {
-                let taken = matches!(
-                    sent.disposition,
-                    Disposition::Enqueued | Disposition::Uncertain(_)
-                );
-                if taken && let Some(receiving) = self.boots.get_mut(&sent.boot) {
-                    receiving.unpublished.remove(&sent.attempt);
+                if let Some(receiving) = self.boots.get_mut(&sent.boot) {
+                    receiving.owed.remove(&sent.attempt);
                 }
             }
             Observation::Admission(admission) => self.admission(row.action, admission),
@@ -133,15 +156,31 @@ impl Contract<'_, '_> {
     }
 
     fn packet(&mut self, action: ActionId, packet: &PacketRow) {
-        let PacketEvent::Staged { from } = &packet.event else {
-            return;
-        };
-        if *from != packet.from {
-            self.fail(
-                action,
-                delivery(packet.packet, Mismatch::Conflicting(Milestone::Delivery)),
-            );
+        match &packet.event {
+            PacketEvent::Delivered(_) => self.turn.delivered = Some(packet.packet),
+            PacketEvent::Staged { from } | PacketEvent::InboxFull { from } => {
+                if self.turn.delivered.take() != Some(packet.packet) {
+                    self.fail(
+                        action,
+                        delivery(packet.packet, Mismatch::Missing(Milestone::Delivery)),
+                    );
+                    return;
+                }
+                if *from != packet.from {
+                    self.fail(
+                        action,
+                        delivery(packet.packet, Mismatch::Conflicting(Milestone::Delivery)),
+                    );
+                }
+                if matches!(packet.event, PacketEvent::Staged { .. }) {
+                    self.stage(packet);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn stage(&mut self, packet: &PacketRow) {
         let Some(carried) = self.history.carried.get(&packet.packet).copied() else {
             return;
         };
@@ -158,6 +197,7 @@ impl Contract<'_, '_> {
     }
 
     fn submitted(&mut self, sent: &SubmissionRow) {
+        self.submitted.insert(sent.attempt);
         match &sent.disposition {
             Disposition::Enqueued | Disposition::Uncertain(_) => {
                 self.outstanding.insert(sent.attempt, sent.boot.clone());
@@ -168,6 +208,12 @@ impl Contract<'_, '_> {
     }
 
     fn admission(&mut self, action: ActionId, admission: &AdmissionRow) {
+        let finding = |cut, mismatch| Finding {
+            law: Law::HostOwnership,
+            cut,
+            subject: Subject::Attempt(admission.attempt),
+            mismatch,
+        };
         let Some(receiving) = self.boots.get_mut(&admission.boot) else {
             return;
         };
@@ -175,37 +221,78 @@ impl Contract<'_, '_> {
             .requests
             .iter()
             .position(|staged| staged.attempt == admission.attempt);
-        let finding = |mismatch| Finding {
-            law: Law::HostOwnership,
-            cut: Cut::BeforeAdmission,
-            subject: Subject::Attempt(admission.attempt),
-            mismatch,
-        };
         if admission.stage == Stage::NotStaged {
             if staged.is_some() {
-                self.fail(action, finding(Mismatch::Conflicting(Milestone::Delivery)));
+                self.fail(
+                    action,
+                    finding(
+                        Cut::BeforeAdmission,
+                        Mismatch::Conflicting(Milestone::Delivery),
+                    ),
+                );
             }
             return;
         }
-        if let Taken::Pending = self.turn.paired {
-            let oldest = staged
-                .and_then(|index| receiving.requests.remove(index))
-                .map(|staged| staged.packet);
-            self.turn.paired = Taken::Copy(oldest);
-            match oldest {
-                None => self.fail(action, finding(Mismatch::Missing(Milestone::Delivery))),
-                Some(packet) if Some(packet) != admission.packet => {
-                    self.fail(action, finding(Mismatch::Conflicting(Milestone::Delivery)));
+        let paired = match self.turn.paired {
+            Taken::Copy(paired) => paired,
+            Taken::Pending => {
+                let oldest = staged
+                    .and_then(|index| receiving.requests.remove(index))
+                    .map(|staged| staged.packet);
+                self.turn.paired = Taken::Copy(oldest);
+                if oldest.is_none() {
+                    self.fail(
+                        action,
+                        finding(Cut::BeforeAdmission, Mismatch::Missing(Milestone::Delivery)),
+                    );
                 }
-                Some(_) => {}
+                oldest
             }
+        };
+        if paired.is_some() && admission.packet != paired {
+            self.fail(
+                action,
+                finding(
+                    Cut::BeforeAdmission,
+                    Mismatch::Conflicting(Milestone::Delivery),
+                ),
+            );
         }
+        self.stage_admission(action, admission);
+    }
+
+    fn stage_admission(&mut self, action: ActionId, admission: &AdmissionRow) {
+        let finding = |mismatch| Finding {
+            law: Law::HostOwnership,
+            cut: Cut::Route,
+            subject: Subject::Attempt(admission.attempt),
+            mismatch,
+        };
         match &admission.stage {
             Stage::Verified(binding) => {
+                if !self.expected(admission.attempt, binding) {
+                    self.fail(
+                        action,
+                        finding(Mismatch::Conflicting(Milestone::Verification)),
+                    );
+                }
+                let here = binding.target == admission.boot.session
+                    && self.hosted.get(&admission.boot) == Some(&binding.generation);
+                self.turn.addressed = Some(if here {
+                    Addressed::Here
+                } else {
+                    Addressed::Elsewhere
+                });
                 self.turn.binding = Some(Sequence {
                     caller: binding.caller.clone(),
                     sequence: binding.sequence,
                 });
+            }
+            Stage::Target if self.turn.addressed != Some(Addressed::Elsewhere) => {
+                self.fail(action, finding(Mismatch::Conflicting(Milestone::Admission)));
+            }
+            Stage::Reserved | Stage::Mailbox(_) if self.turn.addressed != Some(Addressed::Here) => {
+                self.fail(action, finding(Mismatch::Conflicting(Milestone::Admission)));
             }
             Stage::Mailbox(Mailbox::Admitted) => {
                 if let Some(binding) = self.turn.binding.clone()
@@ -216,6 +303,15 @@ impl Contract<'_, '_> {
                         .entry(admission.attempt)
                         .or_default()
                         .push_back(binding);
+                }
+            }
+            Stage::Refused(Refusal::Replayed | Refusal::Replay(_)) => {}
+            Stage::Refused(_) => {
+                // The conformance fixture owes a denial publication after an authority refusal.
+                if cfg!(feature = "conformance")
+                    && let Some(receiving) = self.boots.get_mut(&admission.boot)
+                {
+                    receiving.owed.insert(admission.attempt);
                 }
             }
             _ => {}
@@ -247,7 +343,7 @@ impl Contract<'_, '_> {
                     attempt: effect.attempt,
                 });
                 if let Some(receiving) = self.boots.get_mut(&effect.boot) {
-                    receiving.unpublished.insert(effect.attempt);
+                    receiving.owed.insert(effect.attempt);
                 }
             }
         }
@@ -262,34 +358,27 @@ impl Contract<'_, '_> {
         };
         match &outcome.outcome {
             CallerOutcome::Verified { role, binding } => {
-                let response = self.consume(&outcome.boot);
-                let carried = response.and_then(|packet| self.history.carried.get(&packet));
-                let delivered = carried.is_some_and(|carried| {
-                    carried.attempt == outcome.attempt && carried.role == *role
-                });
-                if !delivered {
+                self.verified(action, outcome, *role, binding);
+            }
+            CallerOutcome::VerificationRefused(_) => {
+                if self.consume(&outcome.boot).is_none() {
                     self.fail(
                         action,
                         finding(Cut::AfterReply, Mismatch::Missing(Milestone::Delivery)),
                     );
-                } else if !self.expected(outcome.attempt, binding) {
-                    self.fail(
-                        action,
-                        finding(Cut::Restart, Mismatch::Conflicting(Milestone::Verification)),
-                    );
-                } else {
-                    self.turn.verified = Some(*role);
                 }
-            }
-            CallerOutcome::VerificationRefused(_) => {
-                self.consume(&outcome.boot);
             }
             CallerOutcome::Completed | CallerOutcome::Denied => {
                 let role = match outcome.outcome {
                     CallerOutcome::Completed => Role::Reply,
                     _ => Role::Denial,
                 };
-                if self.turn.verified != Some(role) {
+                let settled = self.turn.verified.as_ref().is_some_and(|verified| {
+                    verified.attempt == outcome.attempt
+                        && verified.role == role
+                        && verified.boot == outcome.boot
+                });
+                if !settled {
                     self.fail(
                         action,
                         finding(Cut::AfterReply, Mismatch::Missing(Milestone::Verification)),
@@ -311,8 +400,61 @@ impl Contract<'_, '_> {
                     );
                 }
             }
-            CallerOutcome::Authorization(_) | CallerOutcome::Payload => {}
+            CallerOutcome::Authorization(_) | CallerOutcome::Payload => {
+                if self.turn.verified.is_none() {
+                    self.fail(
+                        action,
+                        finding(Cut::AfterReply, Mismatch::Missing(Milestone::Verification)),
+                    );
+                }
+            }
         }
+    }
+
+    /// A verified response must be the one consumed on this turn, and must name
+    /// the caller's original binding, including the authored target boot.
+    fn verified(
+        &mut self,
+        action: ActionId,
+        outcome: &OutcomeRow,
+        role: Role,
+        binding: &BindingRow,
+    ) {
+        let finding = |cut, mismatch| Finding {
+            law: Law::OutcomeEvidence,
+            cut,
+            subject: Subject::Attempt(outcome.attempt),
+            mismatch,
+        };
+        let carried = self
+            .consume(&outcome.boot)
+            .and_then(|packet| self.history.carried.get(&packet).copied());
+        let Some(carried) = carried else {
+            self.fail(
+                action,
+                finding(Cut::AfterReply, Mismatch::Missing(Milestone::Delivery)),
+            );
+            return;
+        };
+        if carried.role != role {
+            self.fail(
+                action,
+                finding(Cut::AfterReply, Mismatch::Conflicting(Milestone::Delivery)),
+            );
+            return;
+        }
+        if !self.expected(outcome.attempt, binding) {
+            self.fail(
+                action,
+                finding(Cut::Restart, Mismatch::Conflicting(Milestone::Verification)),
+            );
+            return;
+        }
+        self.turn.verified = Some(Verified {
+            attempt: carried.attempt,
+            role,
+            boot: outcome.boot.clone(),
+        });
     }
 
     /// A completed reply needs an actor effect in the authored target boot.
@@ -371,34 +513,16 @@ impl Contract<'_, '_> {
             && authored.sequence == binding.sequence
     }
 
-    /// A typed precondition is valid only when the earlier rows agree with it.
+    fn boot_of(&self, boot: BootRef) -> Option<&Boot> {
+        self.history.starts.get(&boot.started_by)
+    }
+
+    /// A typed precondition or simulator refusal is valid only when earlier rows agree.
     fn precondition(&mut self, action: ActionId, cause: &Inapplicable) {
         let Some(scripted) = self.history.scripted.get(&action).copied() else {
             return;
         };
-        let authored =
-            attempt_of(&scripted).and_then(|attempt| self.history.attempts.get(&attempt));
-        let caller = authored.and_then(|authored| self.live.get(&authored.from.host));
-        let receiver = authored
-            .and_then(|authored| self.live.get(&authored.route.host))
-            .and_then(|boot| self.boots.get(boot));
-        let contradicted = match cause {
-            Inapplicable::NotOutstanding(attempt) => {
-                caller.is_some_and(|boot| self.outstanding.get(attempt) == Some(boot))
-            }
-            Inapplicable::NoReply(_) => caller
-                .and_then(|boot| self.boots.get(boot))
-                .is_some_and(|receiving| !receiving.responses.is_empty()),
-            Inapplicable::NoPublication(attempt) => {
-                receiver.is_some_and(|receiving| receiving.unpublished.contains(attempt))
-            }
-            Inapplicable::NoEffect => receiver.is_some_and(|receiving| {
-                receiving.admitted.values().any(|queue| !queue.is_empty())
-            }),
-            Inapplicable::UnknownCopy(packet) => self.history.enqueued(*packet),
-            _ => false,
-        };
-        if contradicted {
+        if !self.excused(&scripted, cause) {
             self.fail(
                 action,
                 Finding {
@@ -408,6 +532,66 @@ impl Contract<'_, '_> {
                     mismatch: Mismatch::Conflicting(Milestone::Row),
                 },
             );
+        }
+    }
+
+    fn excused(&self, scripted: &Action, cause: &Inapplicable) -> bool {
+        let authored = attempt_of(scripted).and_then(|attempt| self.history.attempts.get(&attempt));
+        let caller = authored.and_then(|authored| self.live.get(&authored.from.host));
+        let receiver = authored
+            .and_then(|authored| self.live.get(&authored.route.host))
+            .and_then(|boot| self.boots.get(boot));
+        match cause {
+            Inapplicable::NotOutstanding(attempt) => {
+                caller.is_none_or(|boot| self.outstanding.get(attempt) != Some(boot))
+            }
+            Inapplicable::NoReply(_) => caller
+                .and_then(|boot| self.boots.get(boot))
+                .is_none_or(|receiving| receiving.responses.is_empty()),
+            Inapplicable::NoPublication(attempt) => {
+                receiver.is_none_or(|receiving| !receiving.owed.contains(attempt))
+            }
+            Inapplicable::NoEffect => {
+                receiver.is_none_or(|receiving| receiving.admitted.values().all(VecDeque::is_empty))
+            }
+            Inapplicable::EffectPending => true,
+            Inapplicable::UnknownCopy(packet) => !self.history.enqueued(*packet),
+            Inapplicable::UnknownAttempt(attempt) => !self.submitted.contains(attempt),
+            Inapplicable::UnknownBoot(boot) => self.boot_of(*boot).is_none(),
+            Inapplicable::NotHosted(boot) => self
+                .boot_of(*boot)
+                .is_none_or(|boot| !self.hosted.contains_key(boot)),
+            Inapplicable::StaleCaller(boot) => self.boot_of(*boot) != self.live.get(&boot.host),
+            Inapplicable::Rejected(_) => self.rejected(scripted),
+        }
+    }
+
+    /// The simulator refuses a controller action only for a state the rows show.
+    fn rejected(&self, scripted: &Action) -> bool {
+        let down = |host: &u32| !self.live.contains_key(host);
+        match scripted {
+            Action::Start(host) => !down(host),
+            Action::Crash(host)
+            | Action::Rehost(host)
+            | Action::Read(host)
+            | Action::Revoke(host)
+            | Action::Rotate(host) => down(host),
+            Action::Time(now) => *now < self.now,
+            Action::Authority(now) => *now < self.authority,
+            Action::Link { .. } | Action::ReceiptLoss { .. } => false,
+            Action::Network { .. } | Action::Copy { .. } => true,
+            Action::Submit(attempt) => down(&attempt.from.host),
+            Action::Admit(attempt) | Action::ObserveEffect(attempt) | Action::Publish(attempt) => {
+                self.history
+                    .attempts
+                    .get(attempt)
+                    .is_some_and(|authored| down(&authored.route.host))
+            }
+            Action::AcceptReply(attempt) | Action::Expire(attempt) => self
+                .history
+                .attempts
+                .get(attempt)
+                .is_some_and(|authored| down(&authored.from.host)),
         }
     }
 }

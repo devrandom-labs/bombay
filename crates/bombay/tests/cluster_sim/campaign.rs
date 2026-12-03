@@ -11,14 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use super::actor::AttemptId;
 use super::identity::GRANT_EXPIRY;
-use super::oracle::{Assessment, Cut, Failure, Law, Subject, check};
+use super::oracle::{Assessment, Cut, Failure, Law, Milestone, Mismatch, Subject, check};
 use super::runner::{Fixture, run};
 use super::script::{
     ACTION_LIMIT, Action, ActionId, Attempt, BootRef, GROUP_STRIDE, Link, NetworkAction,
     PacketLabel, Scenario, ScheduledAction, ScriptError,
 };
 use super::trace::{
-    BindingRow, Boot, Mailbox, Observation, PacketEvent, PacketRow, Refusal, Stage, Trace,
+    BindingRow, Boot, EffectRow, Observation, PacketEvent, PacketRow, Refusal, Stage, Trace,
 };
 
 pub(super) const VERSION: u16 = 1;
@@ -93,6 +93,8 @@ pub(super) enum ReplayError {
     Version,
     #[error("the artifact did not reproduce its failure and trace")]
     NotReproduced,
+    #[error("the failing case lacks its cut's causal anchors")]
+    Unanchored,
     #[error("the shrink budget ran out before the deletion fixed point")]
     Exhausted(Box<Replay>),
 }
@@ -540,6 +542,9 @@ pub(super) fn shrink(
         scenario: tree.current(),
         trace,
     };
+    if !anchored(&best.scenario, &best.trace, failure) {
+        return Err(ReplayError::Unanchored);
+    }
     let mut budget = Budget(BUDGET);
     let mut moved = tree.simplify();
     while moved {
@@ -549,7 +554,10 @@ pub(super) fn shrink(
         let scenario = tree.current();
         moved = match reproduce(fixture, &scenario, failure)? {
             Some(trace) => {
-                best = Candidate { scenario, trace };
+                // The tree keeps simplifying; the artifact keeps the smallest reproduced schedule.
+                if scenario.actions.len() <= best.scenario.actions.len() {
+                    best = Candidate { scenario, trace };
+                }
                 tree.simplify()
             }
             None => tree.complicate(),
@@ -586,7 +594,7 @@ fn reproduce(
     Ok((recurred && anchored(scenario, &trace, failure)).then_some(trace))
 }
 
-/// The independent causal evidence a failure's cut needs, not just the same key.
+/// The independent causal evidence a failure needs, in order, through its failing row.
 fn anchored(scenario: &Scenario, trace: &Trace, failure: Failure) -> bool {
     let present = !failure.action.authored()
         || scenario
@@ -594,41 +602,66 @@ fn anchored(scenario: &Scenario, trace: &Trace, failure: Failure) -> bool {
             .iter()
             .any(|action| action.id == failure.action);
     present
-        && match (failure.law, failure.subject) {
-            (Law::ReplayLifetime, Subject::Attempt(attempt)) => {
-                retained(trace, failure.action, attempt)
-            }
-            (Law::PacketAccounting, Subject::Packet(packet)) if failure.cut == Cut::Loss => {
-                let dropped = scenario.actions.iter().any(|action| {
-                    action.action
-                        == Action::Network {
-                            packet,
-                            operation: NetworkAction::Drop,
-                        }
-                });
-                dropped
-                    && trace.rows.iter().any(|row| {
-                        matches!(&row.observation, Observation::Packet(PacketRow {
-                            packet: actual,
-                            event: PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. },
-                            ..
-                        }) if *actual == packet)
-                    })
-            }
-            (Law::NoDoubleEffect, Subject::Attempt(attempt)) => {
-                let effects = trace
-                    .rows
-                    .iter()
-                    .filter(|row| matches!(&row.observation, Observation::Effect(effect) if effect.attempt == attempt))
-                    .count();
-                let admitted = trace.rows.iter().any(|row| {
-                    matches!(&row.observation, Observation::Admission(admission)
-                        if admission.attempt == attempt && admission.stage == Stage::Mailbox(Mailbox::Admitted))
-                });
-                admitted && effects > 1
-            }
+        && match (failure.law, failure.mismatch, failure.subject) {
+            (
+                Law::ReplayLifetime,
+                Mismatch::Missing(Milestone::Reservation),
+                Subject::Attempt(attempt),
+            ) if failure.cut == Cut::Restart => retained(trace, failure.action, attempt),
+            (
+                Law::NoDoubleEffect,
+                Mismatch::Repeated(Milestone::Effect),
+                Subject::Attempt(attempt),
+            ) => repeated_effect(trace, failure.action, attempt),
+            (
+                Law::PacketAccounting,
+                Mismatch::Missing(Milestone::Terminal),
+                Subject::Packet(packet),
+            ) if failure.cut == Cut::Loss => dropped(scenario, trace, failure.action, packet),
             _ => true,
         }
+}
+
+/// An omitted drop is anchored by the authored drop of a copy enqueued before it.
+fn dropped(scenario: &Scenario, trace: &Trace, action: ActionId, packet: PacketLabel) -> bool {
+    let authored = scenario.actions.iter().any(|scheduled| {
+        scheduled.id == action
+            && scheduled.action
+                == Action::Network {
+                    packet,
+                    operation: NetworkAction::Drop,
+                }
+    });
+    let position = scenario.position(action);
+    let enqueued = trace.rows.iter().any(|row| {
+        scenario.position(row.action) < position
+            && matches!(&row.observation, Observation::Packet(PacketRow {
+                packet: actual,
+                event: PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. },
+                ..
+            }) if *actual == packet)
+    });
+    authored && enqueued
+}
+
+/// A repeated effect is anchored by an earlier effect of the same caller and
+/// sequence in the same boot, before the failing effect row.
+fn repeated_effect(trace: &Trace, action: ActionId, attempt: AttemptId) -> bool {
+    let mut earlier: Vec<&EffectRow> = Vec::new();
+    for row in &trace.rows {
+        let Observation::Effect(effect) = &row.observation else {
+            continue;
+        };
+        if row.action == action && effect.attempt == attempt {
+            return earlier.iter().any(|seen| {
+                seen.boot == effect.boot
+                    && seen.caller == effect.caller
+                    && seen.sequence == effect.sequence
+            });
+        }
+        earlier.push(effect);
+    }
+    false
 }
 
 /// A refused rebound needs a reservation of the same caller and sequence in an earlier,
