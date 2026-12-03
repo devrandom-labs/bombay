@@ -29,8 +29,8 @@ use crate::testing::{HostInput, HostStep, LinkError, SimHost};
 use super::actor::{AttemptId, Effect, Expiry, Native, Notice, Ticket};
 use super::identity::{Directory, Policy, ProofError, Provider, deployment};
 
-const REQUEST: u8 = 1;
-const REPLY: u8 = 2;
+pub(super) const REQUEST: u8 = 1;
+pub(super) const REPLY: u8 = 2;
 const REPLAY_CAPACITY: NonZeroUsize = NonZeroUsize::new(8).expect("eight fixture callers");
 pub(super) const INBOX_CAPACITY: usize = 8;
 const LEASE: u8 = 0;
@@ -512,9 +512,14 @@ impl Host {
         else {
             panic!("selected native turn must return an increment");
         };
-        if let Some(request) = self.admitted.remove(&effect.attempt) {
-            self.publications
-                .insert(effect.attempt, Publication::Reply(request));
+        match self.admitted.remove(&effect.attempt) {
+            Some(request) => {
+                self.publications
+                    .insert(effect.attempt, Publication::Reply(request));
+            }
+            // The injected defect's second effect has no admitted request of its own.
+            None if self.effects == Effects::Twice => {}
+            None => panic!("effect belongs to an admitted request"),
         }
         if let Some(ledger) = self.retained_ledger.as_ref() {
             ledger.borrow_mut().push(effect.clone());

@@ -1,3 +1,5 @@
+mod contract;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -9,9 +11,9 @@ use super::script::{
     Action, ActionId, Attempt, HORIZON, Link, NetworkAction, PacketLabel, Scenario, ScheduledAction,
 };
 use super::trace::{
-    AdmissionRow, Boot, CallerOutcome, ControlRow, Disposition, DropCause, EffectRow, LinkCause,
-    Mailbox, Observation, PacketEvent, PacketRow, ReadbackRow, Refusal, Role, Stage, SubmissionRow,
-    Trace, TraceRow, Verification,
+    Boot, ControlRow, Disposition, DropCause, EffectRow, LinkCause, Marker, Observation,
+    PacketEvent, PacketRow, ReadbackRow, Refusal, Role, Stage, SubmissionRow, Trace, TraceRow,
+    Verification,
 };
 
 /// Laws in declared order; a tie at one action reports the earliest law.
@@ -129,7 +131,7 @@ pub(super) fn check(scenario: &Scenario, trace: &Trace) -> Assessment {
     history.packets(&mut failures);
     history.effects(&mut failures);
     history.replay(&mut failures);
-    history.outcomes(&mut failures);
+    contract::walk(&history, &mut failures);
     history.completeness(&mut failures);
     if let Some(failure) = history.first(failures) {
         let rows = trace
@@ -173,6 +175,7 @@ struct History<'a> {
     boots: BTreeMap<Boot, Span>,
     starts: BTreeMap<ActionId, Boot>,
     carried: BTreeMap<PacketLabel, Carried>,
+    scripted: BTreeMap<ActionId, Action>,
 }
 
 #[derive(Clone, Copy)]
@@ -258,7 +261,31 @@ impl<'a> History<'a> {
             boots,
             starts,
             carried,
+            scripted: scenario
+                .actions
+                .iter()
+                .map(|scheduled| (scheduled.id, scheduled.action))
+                .collect(),
         }
+    }
+
+    /// The marker in the enqueued bytes must name the submitting attempt and role.
+    fn marked(&self, label: PacketLabel, marker: Marker) -> bool {
+        self.carried.get(&label).is_none_or(|carried| match marker {
+            Marker::Request(attempt) => carried.role == Role::Request && carried.attempt == attempt,
+            Marker::Reply(attempt) => carried.role == Role::Reply && carried.attempt == attempt,
+            Marker::Opaque => carried.role == Role::Denial,
+        })
+    }
+
+    fn enqueued(&self, label: PacketLabel) -> bool {
+        self.trace.rows.iter().any(|row| {
+            matches!(&row.observation, Observation::Packet(PacketRow {
+                packet,
+                event: PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. },
+                ..
+            }) if *packet == label)
+        })
     }
 
     fn rows(&self) -> impl Iterator<Item = (usize, &'a TraceRow)> + 'a {
@@ -337,7 +364,7 @@ impl<'a> History<'a> {
                 }
                 | PacketRow {
                     to: boot,
-                    event: PacketEvent::Staged | PacketEvent::InboxFull,
+                    event: PacketEvent::Staged { .. } | PacketEvent::InboxFull { .. },
                     ..
                 },
             )
@@ -354,6 +381,7 @@ impl<'a> History<'a> {
     fn ownership(&self, failures: &mut Vec<Failure>) {
         let mut running: BTreeMap<u32, Boot> = BTreeMap::new();
         let mut hosted: BTreeMap<Boot, u64> = BTreeMap::new();
+        let mut issued: BTreeSet<&str> = BTreeSet::new();
         for (index, row) in self.rows() {
             let finding = |milestone| Finding {
                 law: Law::HostOwnership,
@@ -367,7 +395,19 @@ impl<'a> History<'a> {
                         .boots
                         .get(boot)
                         .is_some_and(|span| span.started == index);
-                    if !fresh || running.contains_key(&boot.host) {
+                    let authored =
+                        self.scripted.get(&row.action) == Some(&Action::Start(boot.host));
+                    if !issued.insert(boot.session.as_str()) {
+                        fail(
+                            failures,
+                            row.action,
+                            Finding {
+                                mismatch: Mismatch::Repeated(Milestone::Boot),
+                                ..finding(Milestone::Boot)
+                            },
+                        );
+                    }
+                    if !fresh || !authored || running.contains_key(&boot.host) {
                         fail(failures, row.action, finding(Milestone::Boot));
                     }
                     running.insert(boot.host, boot.clone());
@@ -403,6 +443,7 @@ impl<'a> History<'a> {
 
     fn packets(&self, failures: &mut Vec<Failure>) {
         let ledger = PacketLedger::new(self, failures);
+        ledger.pending(self, failures);
         ledger.authored(self, failures);
         ledger.unterminated(self, failures);
         self.claimed(failures);
@@ -413,7 +454,7 @@ impl<'a> History<'a> {
             match &row.observation {
                 Observation::Packet(PacketRow {
                     packet,
-                    event: PacketEvent::Enqueued,
+                    event: PacketEvent::Enqueued { .. },
                     ..
                 }) if !self.carried.contains_key(packet) => fail(
                     failures,
@@ -442,7 +483,7 @@ impl<'a> History<'a> {
             self.trace.rows.iter().any(|row| {
                 row.action == action
                     && matches!(&row.observation, Observation::Packet(PacketRow {
-                        packet: actual, event: PacketEvent::Enqueued, ..
+                        packet: actual, event: PacketEvent::Enqueued { .. }, ..
                     }) if *actual == packet)
             })
         });
@@ -462,23 +503,9 @@ impl<'a> History<'a> {
 
     fn effects(&self, failures: &mut Vec<Failure>) {
         let mut seen: BTreeMap<Boot, BTreeSet<Sequence>> = BTreeMap::new();
-        let mut admitted: BTreeMap<Boot, BTreeMap<AttemptId, usize>> = BTreeMap::new();
         let mut observed: BTreeMap<Boot, Vec<&EffectRow>> = BTreeMap::new();
         for row in &self.trace.rows {
             match &row.observation {
-                Observation::Admission(AdmissionRow {
-                    attempt,
-                    boot,
-                    stage: Stage::Mailbox(Mailbox::Admitted),
-                    ..
-                }) => {
-                    let count = admitted
-                        .entry(boot.clone())
-                        .or_default()
-                        .entry(*attempt)
-                        .or_default();
-                    *count = count.checked_add(1).expect("finite admissions");
-                }
                 Observation::Effect(effect) => {
                     let finding = |mismatch| Finding {
                         law: Law::NoDoubleEffect,
@@ -495,20 +522,6 @@ impl<'a> History<'a> {
                             failures,
                             row.action,
                             finding(Mismatch::Repeated(Milestone::Effect)),
-                        );
-                    }
-                    let remaining = admitted
-                        .get_mut(&effect.boot)
-                        .and_then(|attempts| attempts.get_mut(&effect.attempt))
-                        .and_then(|count| {
-                            *count = count.checked_sub(1)?;
-                            Some(())
-                        });
-                    if remaining.is_none() {
-                        fail(
-                            failures,
-                            row.action,
-                            finding(Mismatch::Missing(Milestone::Admission)),
                         );
                     }
                     observed
@@ -621,109 +634,17 @@ impl<'a> History<'a> {
         }
     }
 
-    fn outcomes(&self, failures: &mut Vec<Failure>) {
-        let mut settled: BTreeSet<AttemptId> = BTreeSet::new();
-        for (index, row) in self.rows() {
-            let Observation::Outcome(outcome) = &row.observation else {
-                continue;
-            };
-            let Some(attempt) = self.attempts.get(&outcome.attempt) else {
-                continue;
-            };
-            let finding = |cut, mismatch| Finding {
-                law: Law::OutcomeEvidence,
-                cut,
-                subject: Subject::Attempt(outcome.attempt),
-                mismatch,
-            };
-            if self.starts.get(&attempt.from.started_by) != Some(&outcome.boot) {
-                fail(
-                    failures,
-                    row.action,
-                    finding(Cut::Restart, Mismatch::Conflicting(Milestone::Outcome)),
-                );
-            }
-            let terminal = !matches!(
-                outcome.outcome,
-                CallerOutcome::Verified { .. } | CallerOutcome::VerificationRefused(_)
-            );
-            if terminal && !settled.insert(outcome.attempt) {
-                fail(
-                    failures,
-                    row.action,
-                    finding(Cut::AfterReply, Mismatch::Repeated(Milestone::Outcome)),
-                );
-            }
-            let missing = match &outcome.outcome {
-                CallerOutcome::Completed => self.completion(attempt, &outcome.boot, index),
-                CallerOutcome::Denied => (!self.verified(attempt, Role::Denial, index))
-                    .then_some(Milestone::Verification),
-                CallerOutcome::Refused(cause) => {
-                    (!self.refused(attempt, *cause, index)).then_some(Milestone::Submission)
-                }
-                _ => None,
-            };
-            if let Some(milestone) = missing {
-                fail(
-                    failures,
-                    row.action,
-                    finding(Cut::AfterReply, Mismatch::Missing(milestone)),
-                );
-            }
-        }
-    }
-
-    fn completion(&self, attempt: &Attempt, caller: &Boot, index: usize) -> Option<Milestone> {
-        let before = || self.trace.rows.iter().take(index);
-        let target = self.starts.get(&attempt.target.started_by)?;
-        if !self.verified(attempt, Role::Reply, index) {
-            return Some(Milestone::Verification);
-        }
-        let effect = before().any(|row| {
-            matches!(&row.observation, Observation::Effect(effect)
-                if effect.attempt == attempt.id && effect.boot == *target)
-        });
-        if !effect {
-            return Some(Milestone::Effect);
-        }
-        let delivered = before().any(|row| match &row.observation {
-            Observation::Packet(PacketRow {
-                packet,
-                event: PacketEvent::Delivered(boot),
-                ..
-            }) => {
-                boot == caller
-                    && self.carried.get(packet).is_some_and(|carried| {
-                        carried.attempt == attempt.id && carried.role == Role::Reply
-                    })
-            }
-            _ => false,
-        });
-        (!delivered).then_some(Milestone::Delivery)
-    }
-
-    fn verified(&self, attempt: &Attempt, role: Role, index: usize) -> bool {
-        let caller = self.starts.get(&attempt.from.started_by);
-        self.trace.rows.iter().take(index).any(|row| {
-            matches!(&row.observation, Observation::Outcome(outcome)
-                if outcome.attempt == attempt.id
-                && matches!(&outcome.outcome, CallerOutcome::Verified { role: actual, binding }
-                    if *actual == role
-                    && binding.sequence == attempt.sequence
-                    && caller.is_some_and(|boot| boot.session == binding.caller)))
-        })
-    }
-
-    fn refused(&self, attempt: &Attempt, cause: LinkCause, index: usize) -> bool {
-        self.trace.rows.iter().take(index).any(|row| {
-            matches!(&row.observation, Observation::Submission(sent)
-                if sent.attempt == attempt.id && sent.disposition == Disposition::Refused(cause))
-        })
-    }
-
     fn completeness(&self, failures: &mut Vec<Failure>) {
         for scheduled in &self.scenario.actions {
-            if !self.trace.rows.iter().any(|row| row.action == scheduled.id) {
+            let answered = self.trace.rows.iter().any(|row| {
+                row.action == scheduled.id
+                    && (answers(&scheduled.action, &row.observation)
+                        || matches!(
+                            row.observation,
+                            Observation::Control(ControlRow::Inapplicable(_))
+                        ))
+            });
+            if !answered {
                 fail(
                     failures,
                     scheduled.id,
@@ -825,7 +746,7 @@ impl<'a> History<'a> {
                 continue;
             };
             match packet.event {
-                PacketEvent::Enqueued | PacketEvent::Copied { .. } => {
+                PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. } => {
                     enqueued.insert(packet.packet, index);
                 }
                 PacketEvent::Delivered(_) => {
@@ -879,7 +800,7 @@ impl<'a> History<'a> {
                     Observation::Packet(PacketRow {
                         packet,
                         to,
-                        event: PacketEvent::Staged,
+                        event: PacketEvent::Staged { .. },
                         ..
                     }) if to == boot
                         && !admitted.contains(packet)
@@ -956,6 +877,7 @@ struct Direction {
 
 struct Life {
     enqueued: usize,
+    from: u32,
     to: Boot,
     terminal: Option<usize>,
 }
@@ -978,7 +900,7 @@ impl PacketLedger {
                 mismatch,
             };
             match &packet.event {
-                PacketEvent::Enqueued | PacketEvent::Copied { .. } => {
+                PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. } => {
                     let source = match packet.event {
                         PacketEvent::Copied { original } => lives.contains_key(&original),
                         _ => true,
@@ -988,6 +910,15 @@ impl PacketLedger {
                             failures,
                             row.action,
                             finding(Cut::Duplicate, Mismatch::Missing(Milestone::Enqueue)),
+                        );
+                    }
+                    if let PacketEvent::Enqueued { marker } = packet.event
+                        && !history.marked(packet.packet, marker)
+                    {
+                        fail(
+                            failures,
+                            row.action,
+                            finding(Cut::Route, Mismatch::Conflicting(Milestone::Enqueue)),
                         );
                     }
                     if lives.contains_key(&packet.packet) {
@@ -1001,6 +932,7 @@ impl PacketLedger {
                         packet.packet,
                         Life {
                             enqueued: index,
+                            from: packet.from.host,
                             to: packet.to.clone(),
                             terminal: None,
                         },
@@ -1038,15 +970,22 @@ impl PacketLedger {
                 }
             }
         }
+        Self { lives }
+    }
+
+    fn pending(&self, history: &History<'_>, failures: &mut Vec<Failure>) {
+        let mut listed = BTreeSet::new();
         for packet in &history.trace.pending {
-            let terminated = lives.get(packet).map(|life| life.terminal.is_some());
+            let terminated = self.lives.get(packet).map(|life| life.terminal.is_some());
             let mismatch = match terminated {
+                _ if !listed.insert(*packet) => Some(Mismatch::Repeated(Milestone::Terminal)),
                 None => Some(Mismatch::Missing(Milestone::Enqueue)),
                 Some(true) => Some(Mismatch::Conflicting(Milestone::Terminal)),
                 Some(false) => None,
             };
             if let Some(mismatch) = mismatch {
-                let action = lives
+                let action = self
+                    .lives
                     .get(packet)
                     .map_or(packet.send, |life| history.trace.rows[life.enqueued].action);
                 fail(
@@ -1061,7 +1000,6 @@ impl PacketLedger {
                 );
             }
         }
-        Self { lives }
     }
 
     fn authored(&self, history: &History<'_>, failures: &mut Vec<Failure>) {
@@ -1113,7 +1051,24 @@ impl PacketLedger {
                     _ => None,
                 })
                 .collect();
-            if let Some(breach) = judge(&rows, expected, &links) {
+            let partitioned = links.get(&Direction {
+                from: life.from,
+                to: life.to.host,
+            }) == Some(&Link::Partitioned);
+            let arrival = if partitioned {
+                PacketEvent::Dropped(DropCause::Partitioned)
+            } else if history.live(&life.to, first) {
+                PacketEvent::Delivered(life.to.clone())
+            } else if history
+                .boots
+                .keys()
+                .any(|boot| boot.host == life.to.host && history.live(boot, first))
+            {
+                PacketEvent::Dropped(DropCause::StaleDestination)
+            } else {
+                PacketEvent::Dropped(DropCause::DestinationDown)
+            };
+            if let Some(breach) = judge(&rows, expected, &arrival) {
                 fail(
                     failures,
                     scheduled.id,
@@ -1162,11 +1117,7 @@ struct Breach {
 }
 
 /// Compare the authored network control with the rows it produced for its packet.
-fn judge(
-    rows: &[&PacketRow],
-    expected: Expected,
-    links: &BTreeMap<Direction, Link>,
-) -> Option<Breach> {
+fn judge(rows: &[&PacketRow], expected: Expected, arrival: &PacketEvent) -> Option<Breach> {
     let breach = |cut, mismatch| Some(Breach { cut, mismatch });
     let any = |event: &PacketEvent| rows.iter().any(|row| row.event == *event);
     match expected {
@@ -1196,15 +1147,14 @@ fn judge(
             let Some(row) = terminal else {
                 return breach(Cut::Route, Mismatch::Missing(Milestone::Terminal));
             };
-            let direction = Direction {
-                from: row.from.host,
-                to: row.to.host,
-            };
-            let partitioned = links.get(&direction) == Some(&Link::Partitioned);
-            if partitioned && row.event != PacketEvent::Dropped(DropCause::Partitioned) {
-                return breach(Cut::Partition, Mismatch::Conflicting(Milestone::Delivery));
+            if row.event == *arrival {
+                return None;
             }
-            None
+            let cut = match arrival {
+                PacketEvent::Dropped(DropCause::Partitioned) => Cut::Partition,
+                _ => Cut::Route,
+            };
+            breach(cut, Mismatch::Conflicting(Milestone::Delivery))
         }
     }
 }
@@ -1256,6 +1206,52 @@ fn row_cut(row: &TraceRow) -> Option<Cut> {
         .then_some(Cut::ReceiptLoss),
         Observation::Control(ControlRow::Timer { .. }) => Some(Cut::Timer),
         _ => None,
+    }
+}
+
+/// Whether a row is the observation the authored action asks for.
+fn answers(action: &Action, observation: &Observation) -> bool {
+    match (action, observation) {
+        (Action::Start(host), Observation::Started(boot))
+        | (Action::Crash(host), Observation::Crashed(boot))
+        | (Action::Rehost(host), Observation::Control(ControlRow::Hosted { boot, .. }))
+        | (Action::Revoke(host), Observation::Control(ControlRow::Revoked(boot)))
+        | (Action::Rotate(host), Observation::Control(ControlRow::Rotated(boot)))
+        | (Action::Read(host), Observation::Readback(ReadbackRow { boot, .. })) => {
+            boot.host == *host
+        }
+        (Action::Time(now), Observation::Control(ControlRow::Tick(tick))) => now == tick,
+        (Action::Authority(now), Observation::Control(ControlRow::Authority(tick))) => now == tick,
+        (
+            Action::Link { from, to, state },
+            Observation::Control(ControlRow::Link {
+                from: actual_from,
+                to: actual_to,
+                state: actual,
+            }),
+        ) => from == actual_from && to == actual_to && state == actual,
+        (
+            Action::ReceiptLoss { from, to },
+            Observation::Control(ControlRow::ReceiptLossArmed {
+                from: actual_from,
+                to: actual_to,
+            }),
+        ) => from == actual_from && to == actual_to,
+        (
+            Action::Network { packet, .. }
+            | Action::Copy {
+                duplicate: packet, ..
+            },
+            Observation::Packet(row),
+        ) => row.packet == *packet,
+        (Action::Submit(attempt), Observation::Submission(sent)) => sent.attempt == attempt.id,
+        (Action::Admit(attempt), Observation::Admission(row)) => row.attempt == *attempt,
+        (Action::ObserveEffect(attempt), Observation::Effect(row)) => row.attempt == *attempt,
+        (Action::Publish(attempt), Observation::Publication(row)) => row.attempt == *attempt,
+        (Action::AcceptReply(attempt) | Action::Expire(attempt), Observation::Outcome(row)) => {
+            row.attempt == *attempt
+        }
+        _ => false,
     }
 }
 

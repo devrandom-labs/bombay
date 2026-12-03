@@ -13,7 +13,9 @@ use super::campaign::{
 use super::oracle::{Assessment, Cut, Law, Milestone, Mismatch, Subject, check};
 use super::runner::Fixture;
 use super::script::{Action, NetworkAction, PacketLabel, Scenario};
-use super::trace::{ControlRow, Observation};
+use super::trace::{
+    CallerOutcome, ControlRow, DropCause, Inapplicable, Observation, PacketEvent, Trace,
+};
 
 const SEED: Seed = Seed {
     value: 0x0b0b_ba11_5eed_0473,
@@ -298,10 +300,22 @@ fn campaign_replays_an_explicit_json_artifact_or_seed() {
     let seed = Seed { value, ..SEED };
     match run_seeded(Fixture::Healthy, seed) {
         Ok(SeededRun::Passed { exercised }) => {
-            assert!(exercised.is_subset(&BTreeSet::from(Cut::ALL)));
+            let missing: BTreeSet<Cut> = BTreeSet::from(Cut::ALL)
+                .difference(&exercised)
+                .copied()
+                .collect();
+            assert_eq!(
+                missing,
+                BTreeSet::new(),
+                "seed {value} leaves cuts unexercised"
+            );
         }
-        Ok(SeededRun::Failed(replay)) | Err(ReplayError::Exhausted(replay)) => panic!(
-            "campaign failure; replay with BOMBAY_SIM_REPLAY:\n{}",
+        Ok(SeededRun::Failed(replay)) => panic!(
+            "campaign failure, minimized to the deletion fixed point; replay with BOMBAY_SIM_REPLAY:\n{}",
+            serde_json::to_string_pretty(&replay).expect("replay serializes")
+        ),
+        Err(ReplayError::Exhausted(replay)) => panic!(
+            "campaign failure; the shrink budget ran out, so this is the smallest reproduced candidate, not a minimal one:\n{}",
             serde_json::to_string_pretty(&replay).expect("replay serializes")
         ),
         Ok(SeededRun::Incomplete {
@@ -315,4 +329,137 @@ fn campaign_replays_an_explicit_json_artifact_or_seed() {
         ),
         Err(error) => panic!("campaign infrastructure failed: {error}"),
     }
+}
+
+fn mutated(scenario: &Scenario, edit: impl FnOnce(&mut Trace)) -> Assessment {
+    let mut trace = run_twice(Fixture::Healthy, scenario).expect("deterministic fresh topologies");
+    edit(&mut trace);
+    check(scenario, &trace)
+}
+
+fn violated(assessment: Assessment) -> super::oracle::Failure {
+    let Assessment::Violated(violation) = assessment else {
+        panic!("the mutated history must violate a law, got {assessment:?}");
+    };
+    violation.failure
+}
+
+#[test]
+fn an_admission_must_consume_the_oldest_delivered_copy_at_its_boot() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if let Observation::Admission(admission) = &mut row.observation {
+                admission.packet = None;
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::HostOwnership);
+    assert_eq!(failure.subject, Subject::Attempt(AttemptId(4)));
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+}
+
+#[test]
+fn a_verified_reply_for_another_target_boot_cannot_complete_the_caller() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if let Observation::Outcome(outcome) = &mut row.observation
+                && let CallerOutcome::Verified { binding, .. } = &mut outcome.outcome
+            {
+                binding.generation = binding.generation.wrapping_add(1);
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(failure.subject, Subject::Attempt(AttemptId(4)));
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Verification)
+    );
+}
+
+#[test]
+fn a_typed_precondition_cannot_replace_an_outstanding_caller_outcome() {
+    let scenario = one(Group::Lost);
+    let attempt = AttemptId(4);
+    let failure = violated(mutated(&scenario, |trace| {
+        for row in &mut trace.rows {
+            if matches!(&row.observation, Observation::Outcome(outcome) if outcome.attempt == attempt)
+            {
+                row.observation = Observation::Control(ControlRow::Inapplicable(
+                    Inapplicable::NotOutstanding(attempt),
+                ));
+            }
+        }
+    }));
+    assert_eq!(failure.law, Law::HistoryCompleteness);
+    assert_eq!(failure.subject, Subject::Attempt(attempt));
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Row));
+}
+
+#[test]
+fn a_due_copy_on_a_healthy_link_must_reach_its_live_session() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        let row = trace
+            .rows
+            .iter_mut()
+            .find(|row| {
+                matches!(&row.observation, Observation::Packet(packet)
+                    if matches!(packet.event, PacketEvent::Delivered(_)))
+            })
+            .expect("the request is delivered");
+        if let Observation::Packet(packet) = &mut row.observation {
+            packet.event = PacketEvent::Dropped(DropCause::Scheduled);
+        }
+    }));
+    assert_eq!(failure.law, Law::PacketAccounting);
+    assert_eq!(failure.cut, Cut::Route);
+    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+}
+
+#[test]
+fn two_hosts_cannot_share_one_runtime_session() {
+    let scenario = one(Group::Request);
+    let failure = violated(mutated(&scenario, |trace| {
+        let json = serde_json::to_string(&*trace).expect("trace serializes");
+        let shared = json.replace("\"sim-1-1\"", "\"sim-0-1\"");
+        *trace = serde_json::from_str(&shared).expect("renamed trace parses");
+    }));
+    assert_eq!(failure.law, Law::HostOwnership);
+    assert_eq!(failure.subject, Subject::Host(1));
+    assert_eq!(failure.mismatch, Mismatch::Repeated(Milestone::Boot));
+}
+
+#[test]
+fn an_authorization_refused_reply_leaves_the_request_open_for_expiry() {
+    let mut schedule = Schedule::new();
+    schedule.try_group(1, |schedule| {
+        let attempt = schedule.attempt(0);
+        let sent = schedule.submit(attempt, sequence(attempt));
+        schedule.deliver(sent);
+        schedule.push(Action::Admit(attempt));
+        let reply = schedule.publish(attempt);
+        schedule.deliver(reply);
+        schedule.push(Action::Revoke(1));
+        schedule.push(Action::AcceptReply(attempt));
+        schedule.push(Action::Expire(attempt));
+    });
+    let scenario = schedule.scenario();
+    let trace = run_twice(Fixture::Healthy, &scenario).expect("deterministic fresh topologies");
+    let refused = trace.rows.iter().any(|row| {
+        matches!(&row.observation, Observation::Outcome(outcome)
+            if matches!(outcome.outcome, CallerOutcome::Authorization(_)))
+    });
+    assert!(
+        refused,
+        "the caller's authority refuses the reply: {trace:?}"
+    );
+    assert_eq!(
+        check(&scenario, &trace),
+        Assessment::Passed {
+            exercised: BTreeSet::new()
+        }
+    );
 }

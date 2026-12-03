@@ -82,13 +82,21 @@ pub(super) enum DropCause {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum PacketEvent {
-    Enqueued,
+    Enqueued { marker: Marker },
     Copied { original: PacketLabel },
     Delayed { until: Duration },
     Delivered(Boot),
     Dropped(DropCause),
-    Staged,
-    InboxFull,
+    Staged { from: Boot },
+    InboxFull { from: Boot },
+}
+
+/// The fixture marker read from the enqueued protected bytes.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum Marker {
+    Request(AttemptId),
+    Reply(AttemptId),
+    Opaque,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

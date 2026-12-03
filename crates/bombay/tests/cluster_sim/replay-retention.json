@@ -256,7 +256,13 @@
               "host": 1,
               "session": "sim-1-1"
             },
-            "event": "Enqueued"
+            "event": {
+              "Enqueued": {
+                "marker": {
+                  "Request": 12
+                }
+              }
+            }
           }
         }
       },
@@ -319,7 +325,14 @@
               "host": 1,
               "session": "sim-1-1"
             },
-            "event": "Staged"
+            "event": {
+              "Staged": {
+                "from": {
+                  "host": 0,
+                  "session": "sim-0-1"
+                }
+              }
+            }
           }
         }
       },
@@ -463,7 +476,13 @@
               "host": 1,
               "session": "sim-1-2"
             },
-            "event": "Enqueued"
+            "event": {
+              "Enqueued": {
+                "marker": {
+                  "Request": 13
+                }
+              }
+            }
           }
         }
       },
@@ -526,7 +545,14 @@
               "host": 1,
               "session": "sim-1-2"
             },
-            "event": "Staged"
+            "event": {
+              "Staged": {
+                "from": {
+                  "host": 0,
+                  "session": "sim-0-1"
+                }
+              }
+            }
           }
         }
       },

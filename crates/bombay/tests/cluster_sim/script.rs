@@ -13,6 +13,8 @@ pub(super) const GROUP_STRIDE: u32 = 32;
 pub(super) const HORIZON: u32 = 1 << 20;
 pub(super) const ACTION_LIMIT: usize = 64;
 pub(super) const HOST_LIMIT: u32 = 4;
+/// Virtual instants stay far enough below `Duration::MAX` for any fixture deadline.
+pub(super) const TIME_LIMIT: Duration = Duration::from_secs(1 << 32);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -136,6 +138,8 @@ pub(super) enum ScriptError {
     Attempt(ActionId),
     #[error("action {0:?} names a packet label that no earlier send or copy authored")]
     Packet(ActionId),
+    #[error("action {0:?} sets a virtual instant beyond the schedule limit")]
+    Time(ActionId),
 }
 
 #[derive(Default)]
@@ -230,6 +234,11 @@ impl Authored {
                 host(from)?;
                 host(to)?;
             }
+            Action::Time(now)
+            | Action::Network {
+                operation: NetworkAction::Delay { until: now },
+                ..
+            } if now > TIME_LIMIT => return Err(ScriptError::Time(id)),
             Action::Time(_) | Action::Authority(_) => {}
             Action::Network { packet, .. } => self.packet(id, packet)?,
             Action::Copy {

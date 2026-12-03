@@ -26,8 +26,9 @@ use super::script::{
 };
 use super::trace::{
     AdmissionRow, BindingRow, Boot, CallerOutcome, ControlRow, Disposition, DropCause, EffectRow,
-    Inapplicable, LedgerRow, LinkCause, Mailbox, Observation as Row, OutcomeRow, PacketEvent,
-    PacketRow, ReadbackRow, Refusal, Role, Stage, SubmissionRow, Trace, TraceRow, Verification,
+    Inapplicable, LedgerRow, LinkCause, Mailbox, Marker, Observation as Row, OutcomeRow,
+    PacketEvent, PacketRow, ReadbackRow, Refusal, Role, Stage, SubmissionRow, Trace, TraceRow,
+    Verification,
 };
 
 /// Each boot arms one native lease timer at this virtual offset.
@@ -345,8 +346,19 @@ impl Collector {
                 },
             ),
             ScenarioEvent::Enqueued {
-                packet, from, to, ..
-            } => self.enqueued(turn, packet, &from, &to),
+                packet,
+                from,
+                to,
+                datagram,
+            } => {
+                let marker = match datagram.protected() {
+                    [host::REQUEST, attempt] => Marker::Request(AttemptId(*attempt)),
+                    [host::REPLY, attempt] => Marker::Reply(AttemptId(*attempt)),
+                    _ => Marker::Opaque,
+                };
+                drop(datagram);
+                self.enqueued(turn, packet, &from, &to, marker);
+            }
             ScenarioEvent::Delayed { packet, until } => {
                 self.packet_row(turn.id, packet, PacketEvent::Delayed { until });
             }
@@ -387,7 +399,14 @@ impl Collector {
         self.push(id, Row::Started(boot));
     }
 
-    fn enqueued(&mut self, turn: &mut Turn, packet: PacketId, from: &Endpoint, to: &Endpoint) {
+    fn enqueued(
+        &mut self,
+        turn: &mut Turn,
+        packet: PacketId,
+        from: &Endpoint,
+        to: &Endpoint,
+        marker: Marker,
+    ) {
         let label = PacketLabel {
             send: turn.id,
             copy: 0,
@@ -400,7 +419,7 @@ impl Collector {
         self.labels.insert(packet, label);
         self.ends.insert(label, ends);
         turn.enqueued = Some(label);
-        self.packet_row(turn.id, packet, PacketEvent::Enqueued);
+        self.packet_row(turn.id, packet, PacketEvent::Enqueued { marker });
     }
 
     fn duplicated(&mut self, turn: &Turn, original: PacketId, copy: PacketId) {
@@ -464,11 +483,13 @@ impl Collector {
                     booted_at,
                 })
             }
-            host::Observation::Staged { .. } => {
-                return self.staged(turn, boot, PacketEvent::Staged);
+            host::Observation::Staged { from } => {
+                let from = self.boot(&from);
+                return self.staged(turn, boot, PacketEvent::Staged { from });
             }
-            host::Observation::InboxFull { .. } => {
-                return self.staged(turn, boot, PacketEvent::InboxFull);
+            host::Observation::InboxFull { from, .. } => {
+                let from = self.boot(&from);
+                return self.staged(turn, boot, PacketEvent::InboxFull { from });
             }
             host::Observation::Submission {
                 attempt,
@@ -495,7 +516,7 @@ impl Collector {
         let label = turn
             .delivered
             .expect("a host stages only the packet delivered on this turn");
-        if event == PacketEvent::Staged
+        if matches!(event, PacketEvent::Staged { .. })
             && let Some(carried) = self.carried.get(&label).copied()
             && carried.role == Role::Request
         {

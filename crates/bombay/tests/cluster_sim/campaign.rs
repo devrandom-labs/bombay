@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -11,13 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use super::actor::AttemptId;
 use super::identity::GRANT_EXPIRY;
-use super::oracle::{Assessment, Cut, Failure, Law, check};
+use super::oracle::{Assessment, Cut, Failure, Law, Subject, check};
 use super::runner::{Fixture, run};
 use super::script::{
     ACTION_LIMIT, Action, ActionId, Attempt, BootRef, GROUP_STRIDE, Link, NetworkAction,
     PacketLabel, Scenario, ScheduledAction, ScriptError,
 };
-use super::trace::Trace;
+use super::trace::{
+    BindingRow, Boot, Mailbox, Observation, PacketEvent, PacketRow, Refusal, Stage, Trace,
+};
 
 pub(super) const VERSION: u16 = 1;
 pub(super) const GENERATOR: u16 = 1;
@@ -87,7 +89,7 @@ pub(super) enum ReplayError {
     Generation(String),
     #[error("two fresh topologies produced different traces")]
     Nondeterministic,
-    #[error("unsupported replay format or generator version")]
+    #[error("unsupported replay format version")]
     Version,
     #[error("the artifact did not reproduce its failure and trace")]
     NotReproduced,
@@ -499,14 +501,29 @@ struct Candidate {
     trace: Trace,
 }
 
-/// Delete single groups to a fixed point while the exact failure key and its anchors recur.
+/// The shared deterministic candidate budget of one shrink.
+struct Budget(usize);
+
+impl Budget {
+    fn spend(&mut self) -> bool {
+        self.0.checked_sub(1).is_some_and(|left| {
+            self.0 = left;
+            true
+        })
+    }
+}
+
+/// Shrink through the retained proptest tree, then delete single groups to a fixed point.
+///
+/// Every candidate runs on a fresh topology and is kept only when the exact failure
+/// key and its causal anchors recur.
 pub(super) fn shrink(
     case: FailingCase<impl ValueTree<Value = Scenario>>,
 ) -> Result<Replay, ReplayError> {
     let FailingCase {
         fixture,
         seed,
-        tree,
+        mut tree,
         trace,
         failure,
     } = case;
@@ -523,13 +540,26 @@ pub(super) fn shrink(
         scenario: tree.current(),
         trace,
     };
-    let mut budget = BUDGET;
+    let mut budget = Budget(BUDGET);
+    let mut moved = tree.simplify();
+    while moved {
+        if !budget.spend() {
+            return Err(ReplayError::Exhausted(Box::new(artifact(best))));
+        }
+        let scenario = tree.current();
+        moved = match reproduce(fixture, &scenario, failure)? {
+            Some(trace) => {
+                best = Candidate { scenario, trace };
+                tree.simplify()
+            }
+            None => tree.complicate(),
+        };
+    }
     'search: loop {
         for group in best.scenario.groups() {
-            let Some(left) = budget.checked_sub(1) else {
+            if !budget.spend() {
                 return Err(ReplayError::Exhausted(Box::new(artifact(best))));
-            };
-            budget = left;
+            }
             let scenario = best.scenario.without_group(group);
             if let Some(trace) = reproduce(fixture, &scenario, failure)? {
                 best = Candidate { scenario, trace };
@@ -545,55 +575,119 @@ fn reproduce(
     scenario: &Scenario,
     failure: Failure,
 ) -> Result<Option<Trace>, ReplayError> {
-    if scenario.validate().is_err() || !anchored(scenario, failure) {
+    if scenario.validate().is_err() {
         return Ok(None);
     }
     let trace = run_twice(fixture, scenario)?;
-    Ok(match check(scenario, &trace) {
-        Assessment::Violated(violation) if violation.failure == failure => Some(trace),
-        Assessment::Passed { .. } | Assessment::Incomplete { .. } | Assessment::Violated(_) => None,
-    })
+    let recurred = matches!(
+        check(scenario, &trace),
+        Assessment::Violated(violation) if violation.failure == failure
+    );
+    Ok((recurred && anchored(scenario, &trace, failure)).then_some(trace))
 }
 
-/// The authored controls that independently anchor a failure's cut.
-fn anchored(scenario: &Scenario, failure: Failure) -> bool {
+/// The independent causal evidence a failure's cut needs, not just the same key.
+fn anchored(scenario: &Scenario, trace: &Trace, failure: Failure) -> bool {
     let present = !failure.action.authored()
         || scenario
             .actions
             .iter()
             .any(|action| action.id == failure.action);
-    let any =
-        |wanted: fn(&Action) -> bool| scenario.actions.iter().any(|action| wanted(&action.action));
-    let cut = match failure.cut {
-        Cut::Restart if failure.law == Law::ReplayLifetime => {
-            let starts = scenario
-                .actions
-                .iter()
-                .filter(|action| action.action == Action::Start(RECEIVER))
-                .count();
-            starts > 1 && any(|action| *action == Action::Crash(RECEIVER))
+    present
+        && match (failure.law, failure.subject) {
+            (Law::ReplayLifetime, Subject::Attempt(attempt)) => {
+                retained(trace, failure.action, attempt)
+            }
+            (Law::PacketAccounting, Subject::Packet(packet)) if failure.cut == Cut::Loss => {
+                let dropped = scenario.actions.iter().any(|action| {
+                    action.action
+                        == Action::Network {
+                            packet,
+                            operation: NetworkAction::Drop,
+                        }
+                });
+                dropped
+                    && trace.rows.iter().any(|row| {
+                        matches!(&row.observation, Observation::Packet(PacketRow {
+                            packet: actual,
+                            event: PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. },
+                            ..
+                        }) if *actual == packet)
+                    })
+            }
+            (Law::NoDoubleEffect, Subject::Attempt(attempt)) => {
+                let effects = trace
+                    .rows
+                    .iter()
+                    .filter(|row| matches!(&row.observation, Observation::Effect(effect) if effect.attempt == attempt))
+                    .count();
+                let admitted = trace.rows.iter().any(|row| {
+                    matches!(&row.observation, Observation::Admission(admission)
+                        if admission.attempt == attempt && admission.stage == Stage::Mailbox(Mailbox::Admitted))
+                });
+                admitted && effects > 1
+            }
+            _ => true,
         }
-        Cut::Loss => any(|action| {
-            matches!(
-                action,
-                Action::Network {
-                    operation: NetworkAction::Drop,
-                    ..
+}
+
+/// A refused rebound needs a reservation of the same caller and sequence in an earlier,
+/// crashed boot of the same host, and the refused copy must itself have been verified.
+fn retained(trace: &Trace, action: ActionId, attempt: AttemptId) -> bool {
+    let mut verified: BTreeMap<ActionId, BindingRow> = BTreeMap::new();
+    let mut reserved: Vec<Reservation> = Vec::new();
+    let mut crashed: BTreeSet<&Boot> = BTreeSet::new();
+    for row in &trace.rows {
+        match &row.observation {
+            Observation::Crashed(boot) => {
+                crashed.insert(boot);
+            }
+            Observation::Admission(admission) => match &admission.stage {
+                Stage::Verified(binding) => {
+                    verified.insert(row.action, binding.clone());
                 }
-            )
-        }),
-        Cut::Duplicate if failure.law == Law::NoDoubleEffect => {
-            any(|action| matches!(action, Action::Admit(_)))
+                Stage::Reserved => {
+                    if let Some(binding) = verified.get(&row.action) {
+                        reserved.push(Reservation {
+                            boot: admission.boot.clone(),
+                            caller: binding.caller.clone(),
+                            sequence: binding.sequence,
+                        });
+                    }
+                }
+                Stage::Refused(Refusal::Replayed)
+                    if row.action == action && admission.attempt == attempt =>
+                {
+                    let Some(binding) = verified.get(&row.action) else {
+                        return false;
+                    };
+                    return reserved.iter().any(|earlier| {
+                        earlier.boot.host == admission.boot.host
+                            && earlier.boot != admission.boot
+                            && crashed.contains(&earlier.boot)
+                            && earlier.caller == binding.caller
+                            && earlier.sequence == binding.sequence
+                    });
+                }
+                _ => {}
+            },
+            _ => {}
         }
-        _ => true,
-    };
-    present && cut
+    }
+    false
+}
+
+struct Reservation {
+    boot: Boot,
+    caller: String,
+    sequence: u64,
 }
 
 /// Re-run an artifact on fresh topologies and require its exact failure and trace.
 pub(super) fn replay_json(input: &[u8]) -> Result<Replay, ReplayError> {
     let recorded: Replay = serde_json::from_slice(input)?;
-    if recorded.version != VERSION || recorded.generator != GENERATOR {
+    // The generator version is seed provenance; an expanded schedule replays without it.
+    if recorded.version != VERSION {
         return Err(ReplayError::Version);
     }
     let trace = run_twice(recorded.fixture, &recorded.scenario)?;
