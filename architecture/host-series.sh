@@ -4,6 +4,7 @@
 # The disk path selects the filesystem whose free space appears in host-series.tsv and host-top.tsv.
 # New host-series.tsv and host-disk.tsv rows use UTC. host-top.tsv keeps local time.
 # Run in the Nix shell for GNU timeout.
+# Status exits 1 when the recorder is stopped.
 set -euo pipefail
 export LC_ALL=C
 unset CDPATH
@@ -161,7 +162,7 @@ control() {
       echo "host-series started as process $!"
       ;;
     start:75) echo 'host-series already runs' ;;
-    status:0) echo 'host-series is stopped' ;;
+    status:0) echo 'host-series is stopped'; return 1 ;;
     status:75) echo 'host-series is running' ;;
     stop:0) echo 'host-series is stopped' ;;
     stop:75)
@@ -200,6 +201,7 @@ case "$action" in
     [ "$#" -eq 2 ] || usage
     if [ ! -d "$directory" ]; then
       echo 'host-series is stopped'
+      if [ "$action" = status ]; then exit 1; fi
       exit 0
     fi
     ;;

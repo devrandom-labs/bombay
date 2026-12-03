@@ -508,4 +508,42 @@ check_interruption "BASH_ENV=$work/signals" "TERM_TREE=$work/term-tree"
 check_interruption "BASH_ENV=$work/signals" \
   "TERM_TREE=$work/forced-tree" "TERM_FALLBACK=$work/term-fallback"
 [ -e "$work/term-fallback" ]
+
+# Exercise the registry with the real recorder status commands. Hold the same
+# locks the recorders hold so this check needs no sampling or log followers.
+cp "$architecture/host-series.sh" "$architecture/gate-times.sh" "$tree/"
+lock_recorder() {
+  if [[ $OSTYPE == darwin* ]]; then /usr/bin/lockf -s -t 0 "$1"
+  else flock -w 0 "$1"; fi
+}
+
+check_recorders() {
+  local status=$1 host_status=$2 gate_status=$3
+  local summary='passed: 12; failed: 0'
+  if [ "$status" = 1 ]; then summary='passed: 11; failed: 1 (recorders)'; fi
+  expect_error "$status" '' bash "$registry" check "$state" "$worktrees" 6>&- 7>&-
+  sed -e "s/  host-series is stopped/  host-series is $host_status/" \
+    -e "s/  gate-times is stopped/  gate-times is $gate_status/" \
+    -e "s/passed: 12; failed: 0/$summary/" "$work/passed" | diff -u - "$work/out"
+}
+
+check_recorders 1 stopped 'not running'
+(
+  lock_recorder 6
+  check_recorders 1 running 'not running'
+  (
+    lock_recorder 7
+    check_recorders 0 running running
+  ) 7>> "$state/gate-times-recorder.lock"
+) 6>> "$state/recorder.lock"
+(
+  lock_recorder 7
+  check_recorders 1 stopped running
+) 7>> "$state/gate-times-recorder.lock"
+
+expect_error 1 '' bash "$tree/host-series.sh" status "$work/missing state"
+diff -u <(printf '%s\n' 'host-series is stopped') "$work/out"
+expect_error 1 '' bash "$tree/gate-times.sh" status "$work/missing state" "$worktrees"
+diff -u <(printf '%s\n' 'gate-times is not running') "$work/out"
+[ ! -e "$work/missing state" ]
 echo 'owner-tools-test: registry, snapshot changes and errors pass'
