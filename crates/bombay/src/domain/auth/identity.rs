@@ -83,7 +83,12 @@ pub enum IdentifierError {
     /// The input exceeds Bombay's identifier byte limit.
     TooLong,
     /// A complete frame must occupy the entire input.
-    Length { expected: usize, actual: usize },
+    Length {
+        /// Size declared by the CESR code, in bytes.
+        expected: usize,
+        /// Size of the entire input, in bytes.
+        actual: usize,
+    },
     /// CESR rejected the encoding, code or material.
     Cesr(MatterBuildError),
 }
@@ -130,25 +135,28 @@ fn parse_matter(text: &str) -> Result<Matter<'_, MatterCode>, IdentifierError> {
         .map_err(IdentifierError::Cesr)
 }
 
-fn validate_material<Code: CesrCode>(matter: &Matter<'_, Code>) -> Result<(), ValidationError> {
-    let code = matter.code();
+fn validate_material(
+    code: &impl CesrCode,
+    raw_size: usize,
+    soft_size: usize,
+) -> Result<(), ValidationError> {
     let expected = code.raw_size()?;
     // A padded stream may decode successfully with fewer bytes than the code requires.
-    if matter.raw().len() != expected {
+    if raw_size != expected {
         return Err(ValidationError::IncorrectRawSize {
             code: code.as_str().into(),
             expected,
-            found: matter.raw().len(),
+            found: raw_size,
         });
     }
 
     let sizage = code.get_sizage();
     let expected = sizage.ss().saturating_sub(sizage.xs());
-    if matter.soft().len() != expected {
+    if soft_size != expected {
         return Err(ValidationError::IncorrectSoftLength {
             code: code.as_str().into(),
             expected,
-            found: matter.soft().len(),
+            found: soft_size,
         });
     }
     Ok(())
@@ -175,8 +183,12 @@ fn parse_identifier(text: &str) -> Result<Identifier<'static>, IdentifierError> 
 
 fn validate_identifier(identifier: &Identifier<'_>) -> Result<(), ValidationError> {
     match identifier {
-        Identifier::Basic(basic) => validate_material(basic.as_matter()),
-        Identifier::SelfAddressing(digest) => validate_material(digest.as_matter()),
+        Identifier::Basic(basic) => {
+            validate_material(basic.code(), basic.raw().len(), basic.soft().len())
+        }
+        Identifier::SelfAddressing(digest) => {
+            validate_material(digest.code(), digest.raw().len(), digest.soft().len())
+        }
     }
 }
 
@@ -201,6 +213,11 @@ fn identifier_order<'a>(identifier: &'a Identifier<'_>) -> (&'static str, &'a [u
 }
 
 /// A principal identified by a canonical KERI identifier.
+///
+/// Accepts a basic key prefix or a self-addressing identifier. Text must be
+/// exactly one qualified Base64 CESR frame of at most 256 bytes. The identity
+/// provider establishes key authority. Ordering uses CESR code, raw bytes and
+/// soft field.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrincipalAid(Identifier<'static>);
 
@@ -248,6 +265,10 @@ impl PartialOrd for PrincipalAid {
 }
 
 /// A hosting node identified by a canonical KERI identifier.
+///
+/// Accepts a basic key prefix or a self-addressing identifier. Text must be
+/// exactly one qualified Base64 CESR frame of at most 256 bytes. The identity
+/// provider establishes key authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeAid(Identifier<'static>);
 
@@ -283,6 +304,9 @@ impl NodeAid {
 }
 
 /// The self-addressing identifier of a delegation grant.
+///
+/// Accepts a digest. Text must be exactly one qualified Base64 CESR frame of
+/// at most 256 bytes. Ordering uses CESR code, raw bytes and soft field.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GrantId(Said<'static>);
 
@@ -290,7 +314,7 @@ impl TryFrom<Said<'static>> for GrantId {
     type Error = ValidationError;
 
     fn try_from(digest: Said<'static>) -> Result<Self, Self::Error> {
-        validate_material(digest.as_matter())?;
+        validate_material(digest.code(), digest.raw().len(), digest.soft().len())?;
         Ok(Self(digest))
     }
 }

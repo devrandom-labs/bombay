@@ -1,9 +1,10 @@
 use core::cmp::Ordering;
 use std::error::Error;
 
+use cesr::core::matter::MatterPart;
 use cesr::core::matter::builder::MatterBuilder;
 use cesr::core::matter::code::{CesrCode, DigestCode, SeedCode, VerKeyCode};
-use cesr::core::matter::error::{MatterBuildError, ValidationError};
+use cesr::core::matter::error::{MatterBuildError, ParsingError, ValidationError};
 use cesr::core::matter::matter::Matter;
 use keri_events::{BasicPrefix, Identifier, Said};
 
@@ -20,6 +21,7 @@ use super::{
     IdentityNameError, InvalidEvidence, NodeAid, Operation, OperationName, OperationPermission,
     PrincipalAid, ProofEvidence, ProofPurpose, ProtocolName, RequestBinding, RequestScope,
     RuntimeSessionId, ScopedActorId, TenantId, VerificationEpoch, VerificationFailure,
+    validate_material,
 };
 
 fn binding() -> RequestBinding {
@@ -206,7 +208,12 @@ fn identifiers_round_trip_owned_keri_values_and_canonical_text() {
     assert_eq!(grant.to_qb64(), digest.to_qb64());
     assert_eq!(grant.to_qb64().parse::<GrantId>(), Ok(grant.clone()));
     assert_eq!(grant.as_ref().as_matter(), &digest);
-    assert!(basic.to_qb64().parse::<GrantId>().is_err());
+    assert_eq!(
+        basic.to_qb64().parse::<GrantId>(),
+        Err(IdentifierError::Cesr(
+            ValidationError::UnknownMatterCode("D".into()).into()
+        ))
+    );
 
     for (value, text) in [
         (
@@ -258,8 +265,23 @@ fn identifier_text_preserves_cesr_refusals() {
     let wrong_code = material(SeedCode::Ed25519Seed, vec![0; 32]).to_qb64();
     let damaged = format!("D!{}", "A".repeat(42));
     let noncanonical = format!("DQ{}", "A".repeat(42));
-    for input in ["", &wrong_code, &damaged, &noncanonical] {
+    let damaged_cause = MatterBuilder::new()
+        .from_qualified_base64(damaged.as_bytes())
+        .unwrap_err();
+    for (input, expected) in [
+        ("", ParsingError::EmptyStream.into()),
+        (
+            &wrong_code,
+            ValidationError::UnknownMatterCode("A".into()).into(),
+        ),
+        (&damaged, damaged_cause),
+        (
+            &noncanonical,
+            ValidationError::NonCanonicalEncoding(MatterPart::PadBits).into(),
+        ),
+    ] {
         let error = input.parse::<PrincipalAid>().unwrap_err();
+        assert_eq!(error, IdentifierError::Cesr(expected));
         let IdentifierError::Cesr(cause) = &error else {
             panic!("expected the original CESR error, got {error:?}");
         };
@@ -287,6 +309,18 @@ fn identifier_length_errors_format_only_the_lengths() {
     };
     assert_eq!(frame.to_string(), "identifier frame needs 44 bytes, got 45");
     assert!(frame.source().is_none());
+}
+
+#[test]
+fn identifier_sizes_reject_an_unexpected_soft_field() {
+    assert_eq!(
+        validate_material(&VerKeyCode::Ed25519, 32, 1),
+        Err(ValidationError::IncorrectSoftLength {
+            code: "D".into(),
+            expected: 0,
+            found: 1,
+        })
+    );
 }
 
 #[test]
