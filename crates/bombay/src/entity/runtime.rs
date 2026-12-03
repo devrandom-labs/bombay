@@ -1513,7 +1513,8 @@ mod tests {
             EntityCapacity::new(
                 NonZeroUsize::new(1).expect("one"),
                 NonZeroUsize::new(2).expect("two"),
-            ),
+            )
+            .expect("valid entity capacity"),
             Arc::new(EntityMetricState::default()),
             Handle::current(),
             MailboxCapacity::default(),

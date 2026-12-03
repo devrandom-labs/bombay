@@ -320,7 +320,8 @@ async fn entity_hydration_keeps_configured_services_and_original_constructor_fai
                 LedgersRole,
                 definition,
                 DirectoryConfig::default(),
-                EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+                EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
+                    .expect("valid entity capacity"),
             );
         let command = Box::<[u8]>::from([223, 227]);
         let command_pointer = command.as_ptr() as usize;
@@ -833,7 +834,8 @@ async fn child_constructor_failure_retains_its_original_cause() {
             LedgersRole,
             definition,
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
+                .expect("valid entity capacity"),
         );
     let command = Box::<[u8]>::from([223, 227]);
     let command_pointer = command.as_ptr() as usize;

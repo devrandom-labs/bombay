@@ -245,7 +245,8 @@ async fn refused(stage: RefusalStage) {
                 reports: Arc::clone(&reports),
             },
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
+                .expect("valid entity capacity"),
         );
     let node = application
         .open_node(configuration(&address, &EndpointRole::Receiver))

@@ -70,7 +70,7 @@ bombay::topology! {
 fn main() {
     let application = Application::with_topology(Root.stop_on_shutdown(), audit_application::Topology::new())
         .entity_family(AuditorsRole, Auditors, DirectoryConfig::default(), EntityCapacity::new(
-            NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap()));
+            NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap()).expect("valid entity capacity"));
     let host = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let _outcome = host.block_on(application.run_with(|application| async move {
         application.shutdown().unwrap();

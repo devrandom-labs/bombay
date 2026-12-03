@@ -9,6 +9,7 @@ use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
 use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::task::JoinError;
 #[cfg(not(bombay_layer_check))]
@@ -194,7 +195,7 @@ impl fmt::Debug for EntityRetirementFailure {
     }
 }
 
-/// Independent native activation bounds for one family.
+/// Validated native hydration and resident limits for one family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityCapacity {
     concurrent_hydrations: NonZeroUsize,
@@ -202,14 +203,52 @@ pub struct EntityCapacity {
 }
 
 impl EntityCapacity {
+    /// Largest supported value for either limit.
+    pub const MAX_PERMITS: usize = Semaphore::MAX_PERMITS;
+
     /// Bind independent hydration-work and active-or-activating limits.
-    #[must_use]
-    pub const fn new(concurrent_hydrations: NonZeroUsize, residents: NonZeroUsize) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns the bound and original value if either limit exceeds
+    /// [`Self::MAX_PERMITS`]. Hydrations are checked first.
+    pub const fn new(
+        concurrent_hydrations: NonZeroUsize,
+        residents: NonZeroUsize,
+    ) -> Result<Self, EntityCapacityError> {
+        if concurrent_hydrations.get() > Self::MAX_PERMITS {
+            return Err(EntityCapacityError::HydrationsAboveMaximum {
+                value: concurrent_hydrations,
+            });
+        }
+        if residents.get() > Self::MAX_PERMITS {
+            return Err(EntityCapacityError::ResidentsAboveMaximum { value: residents });
+        }
+        Ok(Self {
             concurrent_hydrations,
             residents,
+        })
+    }
+
+    /// Limits for a small family with two concurrent hydrations and 32 residents.
+    #[must_use]
+    pub const fn standard() -> Self {
+        const {
+            let hydrations = NonZeroUsize::new(2).expect("positive hydration limit");
+            let residents = NonZeroUsize::new(32).expect("positive resident limit");
+            match Self::new(hydrations, residents) {
+                Ok(capacity) => capacity,
+                Err(_) => panic!("standard Entity capacity must fit the native limit"),
+            }
         }
     }
+
+    // Trigger the native panic in the Axum unwind test after public validation.
+    #[cfg(all(test, not(bombay_layer_check)))]
+    #[cfg(feature = "axum")]
+    pub(crate) const OVERFLOWING_HYDRATIONS: Self = Self {
+        concurrent_hydrations: NonZeroUsize::MAX,
+        residents: NonZeroUsize::MIN,
+    };
 
     pub(crate) const fn concurrent_hydrations(self) -> NonZeroUsize {
         self.concurrent_hydrations
@@ -218,6 +257,32 @@ impl EntityCapacity {
     pub(crate) const fn residents(self) -> NonZeroUsize {
         self.residents
     }
+}
+
+impl Default for EntityCapacity {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+/// A rejected family capacity limit with its original value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EntityCapacityError {
+    /// The concurrent hydration limit exceeds the native maximum.
+    #[error(
+        "concurrent hydration limit {value} exceeds {}",
+        EntityCapacity::MAX_PERMITS
+    )]
+    HydrationsAboveMaximum {
+        /// The requested hydration limit.
+        value: NonZeroUsize,
+    },
+    /// The resident limit exceeds the native maximum.
+    #[error("resident limit {value} exceeds {}", EntityCapacity::MAX_PERMITS)]
+    ResidentsAboveMaximum {
+        /// The requested resident limit.
+        value: NonZeroUsize,
+    },
 }
 
 /// Exact phase and fact that prevented native activation.

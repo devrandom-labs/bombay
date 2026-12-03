@@ -171,7 +171,8 @@ fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(2).expect("two is non-zero"),
         NonZeroUsize::new(32).expect("32 is non-zero"),
-    );
+    )
+    .expect("valid entity capacity");
     let application = Application::with_topology(Root.stop_on_shutdown(), spaces).entity_family(
         AccountsRole,
         definition,
@@ -475,7 +476,8 @@ fn entity_retirement_waits_for_callback_and_preserves_independent_observers() {
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(2).expect("two"),
         NonZeroUsize::new(32).expect("32"),
-    );
+    )
+    .expect("valid entity capacity");
     let application = Application::with_topology(
         Root.stop_on_shutdown(),
         account_application::Topology::new(),
@@ -606,7 +608,8 @@ fn entity_retirement_keeps_callback_failure_in_the_family_outcome() {
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one"),
         NonZeroUsize::new(2).expect("two"),
-    );
+    )
+    .expect("valid entity capacity");
     let application = Application::with_topology(
         Root.stop_on_shutdown(),
         account_application::Topology::new(),
@@ -690,7 +693,8 @@ fn entity_retirement_preserves_the_forced_fence_reason() {
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one"),
         NonZeroUsize::new(2).expect("two"),
-    );
+    )
+    .expect("valid entity capacity");
     let application = Application::with_topology(
         Root.stop_on_shutdown(),
         account_application::Topology::new(),
@@ -792,7 +796,8 @@ fn reactivated_entity_cannot_reuse_the_previous_retirement_fact() {
         EntityCapacity::new(
             NonZeroUsize::new(1).expect("one"),
             NonZeroUsize::new(2).expect("two"),
-        ),
+        )
+        .expect("valid entity capacity"),
     );
     let host = Builder::new_multi_thread()
         .worker_threads(2)
@@ -954,7 +959,8 @@ mod account_reports {
             let capacity = EntityCapacity::new(
                 NonZeroUsize::new(2).expect("two concurrent hydrations"),
                 NonZeroUsize::new(32).expect("32 residents"),
-            );
+            )
+            .expect("valid entity capacity");
             let host = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

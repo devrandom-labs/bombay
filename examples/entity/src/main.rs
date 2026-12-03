@@ -1,6 +1,5 @@
 //! A native account family uses the same Application entry and joined outcomes.
 
-use core::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bombay::CompletedApplicationWork;
@@ -35,10 +34,6 @@ async fn main() {
     let definition = Accounts {
         reports: Arc::clone(&reports),
     };
-    let capacity = EntityCapacity::new(
-        NonZeroUsize::new(2).expect("two concurrent hydrations"),
-        NonZeroUsize::new(32).expect("32 residents"),
-    );
     let outcome = Application::with_topology(
         Root.stop_on_shutdown(),
         account_application::Topology::new(),
@@ -47,7 +42,7 @@ async fn main() {
         AccountsRole,
         definition,
         DirectoryConfig::default(),
-        capacity,
+        EntityCapacity::standard(),
     )
     .run_with(|application| async move {
         let caller = application

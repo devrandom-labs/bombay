@@ -37,7 +37,10 @@ use tokio::time::timeout;
 
 const ADDRESS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const WATCHDOG: Duration = Duration::from_secs(10);
-const CAPACITY: EntityCapacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+const CAPACITY: EntityCapacity = match EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN) {
+    Ok(capacity) => capacity,
+    Err(_) => panic!("one permit fits the native maximum"),
+};
 
 struct Prebind {
     address: SocketAddr,
@@ -669,7 +672,7 @@ async fn family_install_unwind_keeps_prepared_http_inputs() {
         EchoRole,
         Echoes::new(&counts),
         DirectoryConfig::default(),
-        EntityCapacity::new(NonZeroUsize::MAX, NonZeroUsize::MIN),
+        EntityCapacity::OVERFLOWING_HYDRATIONS,
     );
     let calls = Cell::new(0);
     let mut prebind = probe_prebind();

@@ -637,7 +637,8 @@ mod tests {
             EntityCapacity::new(
                 NonZeroUsize::new(1).expect("hydration capacity"),
                 NonZeroUsize::new(1).expect("resident capacity"),
-            ),
+            )
+            .expect("valid entity capacity"),
             Arc::clone(&metrics),
             Handle::current(),
             MailboxCapacity::default(),
@@ -841,7 +842,8 @@ mod tests {
                 definition,
                 Arc::clone(&hosts),
                 ApplicationAddresses::new(),
-                EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+                EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+                    .expect("valid entity capacity"),
                 Arc::new(EntityMetricState::default()),
                 Handle::current(),
                 MailboxCapacity::default(),
@@ -1178,7 +1180,8 @@ mod tests {
             forced: Mutex::new(Vec::new()),
             retirement: Mutex::new(None),
         });
-        let capacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let capacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .expect("valid entity capacity");
         let runtime = bombay_entity_runtime(
             Arc::clone(&definition),
             spaces,
@@ -1357,7 +1360,8 @@ mod tests {
             definition,
             Arc::clone(&spaces),
             allocations.clone(),
-            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+                .expect("valid entity capacity"),
             Arc::clone(&metrics),
             Handle::current(),
             MailboxCapacity::default(),
@@ -1483,7 +1487,8 @@ mod tests {
             Arc::new(JoinDefinition),
             Arc::new(ActorSpace::<JoinedActor>::new()),
             ApplicationAddresses::new(),
-            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+                .expect("valid entity capacity"),
             Arc::new(EntityMetricState::default()),
             executor,
             MailboxCapacity::default(),

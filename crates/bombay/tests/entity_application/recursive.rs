@@ -218,7 +218,8 @@ fn recursive_hydration_preserves_each_actor_and_original_launch_refusal() {
                 TreesRole,
                 definition,
                 DirectoryConfig::default(),
-                EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+                EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
+                    .expect("valid entity capacity"),
             );
     let host = tokio::runtime::Builder::new_current_thread()
         .enable_all()

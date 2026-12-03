@@ -368,7 +368,8 @@ fn actual_family_shutdown_survives_pure_root_startup_refusal() {
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one resident"),
         NonZeroUsize::new(1).expect("one hydration"),
-    );
+    )
+    .expect("valid entity capacity");
     let application = Application::with_topology(
         ReceivingAccount {
             admission: AccountAdmission::Reject,
@@ -1662,7 +1663,8 @@ fn family_report_disposal_preserves_acquired_products(panic_payload: Option<Arc<
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one resident"),
         NonZeroUsize::new(1).expect("one hydration"),
-    );
+    )
+    .expect("valid entity capacity");
     // entity_family prepends: declare tail, then faulting middle, then head.
     let application = Application::with_topology(
         ReceivingAccount {
@@ -2135,7 +2137,8 @@ fn root_and_family_disposal_preserve_original_results(
         EntityCapacity::new(
             NonZeroUsize::new(1).expect("one resident"),
             NonZeroUsize::new(1).expect("one hydration"),
-        ),
+        )
+        .expect("valid entity capacity"),
     );
     let outcome = {
         let runtime = Builder::new_current_thread()
@@ -3234,7 +3237,8 @@ fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<A
         EntityCapacity::new(
             NonZeroUsize::new(1).expect("one resident"),
             NonZeroUsize::new(1).expect("one hydration"),
-        ),
+        )
+        .expect("valid entity capacity"),
     );
     let mut returned = None;
     let caught = catch_unwind(AssertUnwindSafe(|| {
@@ -5269,7 +5273,8 @@ mod family_cleanup {
         let hydration_started = Arc::new(Semaphore::new(0));
         let hydration_release = Arc::new(Semaphore::new(0));
         let (head_publication, acquired_head) = oneshot::channel();
-        let capacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let capacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .expect("valid entity capacity");
         let application = Application::with_topology(
             ReceivingAccount { original: root }.stop_on_shutdown(),
             account_application::Topology::new(),
@@ -5583,7 +5588,8 @@ mod family_cleanup {
         let hydration_release = Arc::new(Semaphore::new(0));
         let (head_publication, acquired_head) = oneshot::channel();
         let (observation_publication, received_observations) = oneshot::channel();
-        let capacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let capacity = EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+            .expect("valid entity capacity");
         let application = Application::with_topology(
             ReceivingAccount { original: root }.stop_on_shutdown(),
             account_application::Topology::new(),

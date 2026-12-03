@@ -1217,6 +1217,12 @@ original limits in `DirectoryConfigError`. The limits are immutable. Declaring
 a family and constructing its directory/runtime then have no configuration
 error branch.
 
+Custom Entity capacities use the fallible `EntityCapacity::new`. Propagate
+`bombay::entity::EntityCapacityError` when limits come from configuration. It
+identifies the limit above `EntityCapacity::MAX_PERMITS` and preserves the
+requested value. `EntityCapacity::standard()` and `EntityCapacity::default()`
+use two concurrent hydrations and 32 residents.
+
 ```text
 struct Accounts;
 
@@ -1239,11 +1245,12 @@ impl EntityDefinition for Accounts {
     # /* ... */
 }
 
+let capacity = EntityCapacity::new(concurrent_hydrations, residents)?;
 let application = Application::with_topology(root, spaces).entity_family(
     AccountsRole,
     Accounts,
     DirectoryConfig::default(),
-    EntityCapacity::new(concurrent_hydrations, residents),
+    capacity,
 );
 
 let application_receiving = application.run_with(

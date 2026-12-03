@@ -350,11 +350,13 @@ fn application_runs_two_native_entity_families() {
     let account_capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one is non-zero"),
         NonZeroUsize::new(2).expect("two is non-zero"),
-    );
+    )
+    .expect("valid entity capacity");
     let profile_capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one is non-zero"),
         NonZeroUsize::new(1).expect("one is non-zero"),
-    );
+    )
+    .expect("valid entity capacity");
     let accounts = Accounts::new();
     let hydrations_started = Arc::clone(&accounts.hydrations_started);
     let hydration_releases = Arc::clone(&accounts.hydration_releases);

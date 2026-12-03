@@ -218,7 +218,8 @@ fn run_cold_account_family<Spaces, Descendants>(
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(2).expect("two is non-zero"),
         NonZeroUsize::new(32).expect("32 is non-zero"),
-    );
+    )
+    .expect("valid entity capacity");
     let application = Application::with_topology(
         Root {
             admission: RootAdmission::Ready,
@@ -622,7 +623,8 @@ fn combined_staging_rejection_returns_original_family_and_work() {
             EntityCapacity::new(
                 NonZeroUsize::new(2).expect("nonzero"),
                 NonZeroUsize::new(32).expect("nonzero"),
-            ),
+            )
+            .expect("valid entity capacity"),
         );
     let host = Builder::new_current_thread()
         .enable_all()
@@ -787,7 +789,8 @@ fn unstarted_combined_execution_returns_original_application_and_work() {
         EntityCapacity::new(
             NonZeroUsize::new(2).expect("nonzero"),
             NonZeroUsize::new(32).expect("nonzero"),
-        ),
+        )
+        .expect("valid entity capacity"),
     );
     let host = Builder::new_current_thread()
         .enable_all()
@@ -946,7 +949,8 @@ fn root_refusal_keeps_original_cold_actor_and_family_shutdown() {
         EntityCapacity::new(
             NonZeroUsize::new(2).expect("nonzero"),
             NonZeroUsize::new(32).expect("nonzero"),
-        ),
+        )
+        .expect("valid entity capacity"),
     );
     let host = Builder::new_current_thread()
         .enable_all()
