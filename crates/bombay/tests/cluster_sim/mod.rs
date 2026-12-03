@@ -134,11 +134,11 @@ fn submit(
     local(
         sim,
         CALLER,
-        Local::Submit(Attempt {
+        Local::Submit(Box::new(Attempt {
             id,
             route: receiver.endpoint.clone(),
             binding,
-        }),
+        })),
     )
 }
 
@@ -195,7 +195,7 @@ fn verify_admission(events: &[Event], attempt: AttemptId, binding: &RequestBindi
             ScenarioEvent::Observed { observation: Observation::Verified { attempt: verified, purpose: ProofPurpose::Request, binding: actual }, .. },
             ScenarioEvent::Observed { observation: Observation::Admission { attempt: reserved, admission: Admission::Reserved }, .. },
             ScenarioEvent::Observed { observation: Observation::Admission { attempt: mailed, admission: Admission::Mailbox(Ok(())) }, .. },
-        ] if *verified == attempt && *reserved == attempt && *mailed == attempt && actual == binding),
+        ] if *verified == attempt && *reserved == attempt && *mailed == attempt && actual.as_ref() == binding),
         "verified binding, reserved replay entry and native admission: {events:?}",
     );
 }
@@ -419,7 +419,7 @@ fn refuse_old_destination(sim: &mut Cluster, from: &Endpoint, old: Sent, reroute
         [
             ScenarioEvent::Observed { observation: Observation::Verified { binding: actual, .. }, .. },
             ScenarioEvent::Observed { observation: Observation::Admission { admission: Admission::Target, .. }, .. },
-        ] if actual == &binding
+        ] if actual.as_ref() == &binding
     ));
 }
 
@@ -428,7 +428,7 @@ fn assert_replayed(events: &[Event], attempt: AttemptId, binding: &RequestBindin
         matches!(events, [
             ScenarioEvent::Observed { observation: Observation::Verified { attempt: verified, binding: actual, .. }, .. },
             ScenarioEvent::Observed { observation: Observation::Admission { attempt: refused, admission: Admission::Refused(AuthorizationRefusal::Replay(ReplayRefusal::Replayed)) }, .. },
-        ] if *verified == attempt && *refused == attempt && actual == binding),
+        ] if *verified == attempt && *refused == attempt && actual.as_ref() == binding),
         "exact binding verified before replay refusal: {events:?}",
     );
 }
@@ -514,7 +514,7 @@ fn lost_enqueue_receipt_can_be_followed_by_a_correlated_actor_reply() {
         [
             ScenarioEvent::Observed { observation: Observation::Verified { attempt: checked, purpose: ProofPurpose::Reply, binding: actual }, .. },
             ScenarioEvent::Observed { observation: Observation::Outcome { attempt: completed, outcome: Outcome::Completed }, .. },
-        ] if *checked == attempt && *completed == attempt && actual == &request
+        ] if *checked == attempt && *completed == attempt && actual.as_ref() == &request
     ));
 }
 
@@ -616,7 +616,7 @@ fn assert_revoked(events: &[Event], request: &RequestBinding) {
         ScenarioEvent::Observed { observation: Observation::Admission {
             admission: Admission::Refused(AuthorizationRefusal::Delegation(GrantRefusal::Revoked)), ..
         }, .. },
-    ] if actual == request),
+    ] if actual.as_ref() == request),
         "the exact verified request must be refused by the revoked grant: {events:?}"
     );
 }
@@ -703,7 +703,7 @@ fn delegation_expires_at_its_exact_deadline_independently_of_timer_ticks() {
         ScenarioEvent::Observed { observation: Observation::Verified { binding: actual, .. }, .. },
         ScenarioEvent::Observed { observation: Observation::Admission { attempt: refused,
             admission: Admission::Refused(AuthorizationRefusal::Delegation(GrantRefusal::Expired)), .. }, .. },
-    ] if actual == &at && *refused == second));
+    ] if actual.as_ref() == &at && *refused == second));
     let tick = step(&mut sim, ScenarioInput::AdvanceMonotonic(deadline));
     assert_native_expirations(&tick, deadline, &caller, &receiver);
     let ledger = read(&mut sim, RECEIVER);
@@ -870,7 +870,7 @@ fn equal_forbidden_bytes_cannot_settle_the_wrong_outstanding_request() {
             ScenarioEvent::Observed { observation: Observation::Outcome {
                 attempt: refused, outcome: Outcome::Denied(AuthorizationDenial::Forbidden),
             }, .. },
-        ] if *verified == attempt && *refused == attempt && actual == &binding));
+        ] if *verified == attempt && *refused == attempt && actual.as_ref() == &binding));
     }
     let ledger = read(&mut sim, RECEIVER);
     assert_eq!(ledger.message.as_slice(), &[]);
@@ -899,7 +899,7 @@ fn native_mailbox_pressure_does_not_erase_verification_or_replay_reservation() {
                 ScenarioEvent::Observed { observation: Observation::Admission {
                     attempt: refused, admission: Admission::Mailbox(Err(TrySendError::Full(effect))),
                 }, .. },
-            ] if actual == &request && *refused == attempt && effect.attempt == attempt
+            ] if actual.as_ref() == &request && *refused == attempt && effect.attempt == attempt
                 && effect.caller == request.caller && effect.sequence == request.sequence));
         }
     }
@@ -989,7 +989,7 @@ fn a_verified_caller_without_a_registered_route_remains_uncertain() {
         ScenarioEvent::Observed { observation: Observation::Admission {
             attempt: refused, admission: Admission::Refused(AuthorizationRefusal::Session),
         }, .. },
-    ] if actual == &request && *refused == attempt));
+    ] if actual.as_ref() == &request && *refused == attempt));
     let events = local(&mut sim, RECEIVER, Local::Publish(attempt));
     assert!(matches!(events.as_slice(), [
         ScenarioEvent::Observed { observation: Observation::PublicationRefused {

@@ -231,7 +231,9 @@ fn credential_must_match_selected_issuer_and_the_restored_node_and_deployment() 
     let expected = restore.credential_scope();
     let other_deployment = DeploymentId::try_from(Box::from("other-deployment")).unwrap();
     let other_node = holder("other-node", "startup").node;
-    let other_issuer = PrincipalAid::try_from(Box::from("other-issuer")).unwrap();
+    let other_issuer = "DG90aGVyLWlzc3VlcgAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let current = SnapshotRestoreFence::Current(restore.head());
     for scope in [
         CredentialScope {
@@ -309,7 +311,9 @@ fn stream_refusal_precedes_revision_and_credential_scope_precedes_revocation() {
         })
     );
 
-    let other_issuer = PrincipalAid::try_from(Box::from("other-issuer")).unwrap();
+    let other_issuer = "DG90aGVyLWlzc3VlcgAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let mut request = restore.request();
     request.credential.scope.issuer = &other_issuer;
     let revoked = SnapshotRestoreFence::Current(RestoreHead {

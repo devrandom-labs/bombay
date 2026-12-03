@@ -28,11 +28,11 @@ pub use crate::domain::auth::{
     CacheLimits, CacheRecord, CachedVerification, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, EvidenceClaims,
     EvidenceOriginError, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant,
-    IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority, NodeAid, OperationName,
-    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName, ReplayRefusal,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, SequenceExhausted, TenantId,
-    VerificationCache, VerificationContext, VerificationEpoch, VerificationFailure,
-    VerificationInput, VerificationKey, VerifiedEvidence,
+    IdentifierError, IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority,
+    NodeAid, OperationName, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName,
+    ReplayRefusal, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
+    SequenceExhausted, TenantId, VerificationCache, VerificationContext, VerificationEpoch,
+    VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
 use std::any::Any;

@@ -6,10 +6,10 @@ use super::{
 use crate::domain::auth::GrantAuthority;
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId, DeploymentMode,
-    EvidenceOriginError, GrantRefusal, Identity, IdentityAssurance, IdentityNameError,
-    IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofBinding, ProofEvidence,
-    ProofPurpose, ProtectionInput, RequestBinding, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerifiedEvidence,
+    EvidenceOriginError, GrantRefusal, IdentifierError, Identity, IdentityAssurance,
+    IdentityNameError, IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofBinding,
+    ProofEvidence, ProofPurpose, ProtectionInput, RequestBinding, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 
 type Endpoint<Fixture> =
@@ -714,18 +714,18 @@ fn check_names<Setup, Proof, Policy>(
     node: &NodeAid,
 ) -> Result<(), IdentityConformanceError<Setup, Proof, Policy>> {
     let case = Case("ID-01");
-    let same_principal = PrincipalAid::try_from(Box::from(principal.as_str()));
-    let same_node = NodeAid::try_from(Box::from(node.as_str()));
+    let same_principal = principal.to_qb64().parse::<PrincipalAid>();
+    let same_node = node.to_qb64().parse::<NodeAid>();
     case.require(
         same_principal.as_ref() == Ok(principal) && same_node.as_ref() == Ok(node),
         "equal canonical names",
         "a different name",
     )?;
-    let too_long = "a".repeat(257).into_boxed_str();
-    let principal = PrincipalAid::try_from(too_long.clone());
-    let node = NodeAid::try_from(too_long);
+    let too_long = "a".repeat(257);
+    let principal = too_long.parse::<PrincipalAid>();
+    let node = too_long.parse::<NodeAid>();
     case.require(
-        principal == Err(IdentityNameError::TooLong) && node == Err(IdentityNameError::TooLong),
+        principal == Err(IdentifierError::TooLong) && node == Err(IdentifierError::TooLong),
         "bounded identifiers",
         "an unchecked identifier",
     )
@@ -740,6 +740,29 @@ fn alternate<Name: TryFrom<Box<str>, Error = IdentityNameError>>(original: &str)
     Name::try_from(label.into()).expect("both substitute names are valid")
 }
 
+const OTHER_PRINCIPAL: &str = "DGNvbmZvcm1hbmNlLW90aGVyAAAAAAAAAAAAAAAAAAAA";
+const ALTERNATE_PRINCIPAL: &str = "DGNvbmZvcm1hbmNlLWFsdGVybmF0ZQAAAAAAAAAAAAAA";
+
+fn alternate_principal(original: &PrincipalAid) -> PrincipalAid {
+    let other = OTHER_PRINCIPAL.parse().expect("valid substitute principal");
+    if original == &other {
+        ALTERNATE_PRINCIPAL
+            .parse()
+            .expect("valid substitute principal")
+    } else {
+        other
+    }
+}
+
+#[test]
+fn conformance_substitute_differs_even_for_either_fixture_principal() {
+    let other = OTHER_PRINCIPAL.parse::<PrincipalAid>().unwrap();
+    let alternate = ALTERNATE_PRINCIPAL.parse::<PrincipalAid>().unwrap();
+    assert_ne!(other, alternate);
+    assert_eq!(alternate_principal(&other), alternate);
+    assert_eq!(alternate_principal(&alternate), other);
+}
+
 async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Setup>(
     transcript: &IdentityTranscript,
     caller: &Identity<Provider, Policy>,
@@ -751,7 +774,7 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
     let original = &transcript.binding;
     let mut cases = Vec::new();
     let mut changed = original.clone();
-    changed.scope.actor.controller = alternate(original.scope.actor.controller.as_str());
+    changed.scope.actor.controller = alternate_principal(&original.scope.actor.controller);
     cases.push((Case("ID-02"), changed));
     let mut changed = original.clone();
     changed.deployment = alternate(original.deployment.as_str());
@@ -775,7 +798,7 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
     changed.scope.operation.name = alternate(original.scope.operation.name.as_str());
     cases.push((Case("AUTH-02"), changed));
     let mut changed = original.clone();
-    changed.caller.principal = alternate(original.caller.principal.as_str());
+    changed.caller.principal = alternate_principal(&original.caller.principal);
     cases.push((Case("AUTH-06"), changed));
 
     for (case, binding) in cases {

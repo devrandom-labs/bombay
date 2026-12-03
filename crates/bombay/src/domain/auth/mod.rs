@@ -19,10 +19,10 @@ pub use grant::{
 pub(crate) use identity::EvidenceIssuer;
 pub use identity::{
     ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
-    DeploymentId, EvidenceClaims, EvidenceOriginError, GrantId, HostedActor, IdentityAssurance,
-    IdentityNameError, InvalidEvidence, NodeAid, Operation, OperationName, OperationPermission,
-    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName, RequestBinding,
-    RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
+    DeploymentId, EvidenceClaims, EvidenceOriginError, GrantId, HostedActor, IdentifierError,
+    IdentityAssurance, IdentityNameError, InvalidEvidence, NodeAid, Operation, OperationName,
+    OperationPermission, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
     VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 pub use replay::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};

@@ -52,12 +52,15 @@ fn hosting_checks_the_exact_actor_and_runtime_in_this_deployment() {
     let mut deployment = request.clone();
     deployment.deployment = DeploymentId::try_from(Box::from("other")).unwrap();
     let mut controller = request.clone();
-    controller.scope.actor.controller =
-        PrincipalAid::try_from(Box::from("another-controller")).unwrap();
+    controller.scope.actor.controller = "DGFub3RoZXItY29udHJvbGxlcgAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let mut actor = request.clone();
     actor.scope.actor.name = ActorName::try_from(Box::from("another-actor")).unwrap();
     let mut node = request.clone();
-    node.target.node = NodeAid::try_from(Box::from("another-node")).unwrap();
+    node.target.node = "EGFub3RoZXItbm9kZQAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<NodeAid>()
+        .unwrap();
     let mut runtime = request.clone();
     runtime.target.runtime = RuntimeSessionId::try_from(Box::from("another-runtime")).unwrap();
     let mut generation = request;
@@ -93,9 +96,15 @@ fn construction_rejects_disconnected_or_unbounded_grants() {
     let mut missing_root = grants(&request);
     missing_root.remove(0);
     let mut wrong_parent = grants(&request);
-    wrong_parent[1].parent = GrantParent::Delegated(GrantId::try_from(Box::from("other")).unwrap());
+    wrong_parent[1].parent = GrantParent::Delegated(
+        "EG90aGVyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<GrantId>()
+            .unwrap(),
+    );
     let mut wrong_issuer = grants(&request);
-    wrong_issuer[1].issuer = PrincipalAid::try_from(Box::from("another-issuer")).unwrap();
+    wrong_issuer[1].issuer = "DGFub3RoZXItaXNzdWVyAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let mut repeated_id = grants(&request);
     repeated_id[1].id = repeated_id[0].id.clone();
     let mut repeated_principal = grants(&request);
@@ -135,7 +144,9 @@ fn delegation_authorizes_only_the_bound_caller_scope_and_issuer() {
     let mut tenant = request.clone();
     tenant.scope.tenant = TenantId::try_from(Box::from("other")).unwrap();
     let mut actor = request.clone();
-    actor.scope.actor.controller = PrincipalAid::try_from(Box::from("other")).unwrap();
+    actor.scope.actor.controller = "DG90aGVyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let mut protocol = request.clone();
     protocol.scope.protocol = ProtocolName::try_from(Box::from("counter-v2")).unwrap();
     let mut increment = request.clone();
@@ -152,7 +163,9 @@ fn delegation_authorizes_only_the_bound_caller_scope_and_issuer() {
     }
 
     let mut other_caller = request.clone();
-    other_caller.caller.principal = PrincipalAid::try_from(Box::from("other")).unwrap();
+    other_caller.caller.principal = "DG90aGVyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let mut other_issuer = request.clone();
     other_issuer.grant_issuer = request.scope.actor.controller.clone();
     let mut other_revision = request.clone();
@@ -226,6 +239,41 @@ fn authorization_rechecks_every_issuer_and_expiry() {
             );
         }
     }
+}
+
+#[test]
+fn delegation_requires_the_issuer_cesr_code_as_well_as_its_payload() {
+    let request = request();
+    let chain = DelegationChain::new(grants(&request), limits()).unwrap();
+    let root_grant = root(&request);
+    let mut issuers = issuers(&request);
+    let authority = GrantAuthority {
+        root: &root_grant,
+        issuers: &issuers,
+        now: AuthorityTime(24),
+    };
+    assert_eq!(chain.authorize(&request, authority), Ok(()));
+
+    let alternate = "BGJyb2tlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
+    assert_eq!(
+        alternate.as_ref().as_prefixer().unwrap().raw(),
+        request.grant_issuer.as_ref().as_prefixer().unwrap().raw()
+    );
+    let revision = issuers.remove(&request.grant_issuer).unwrap();
+    issuers.insert(alternate, revision);
+    assert_eq!(
+        chain.authorize(
+            &request,
+            GrantAuthority {
+                root: &root_grant,
+                issuers: &issuers,
+                now: AuthorityTime(24)
+            }
+        ),
+        Err(GrantRefusal::UnknownIssuer)
+    );
 }
 
 #[test]

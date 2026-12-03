@@ -42,7 +42,7 @@ pub(super) struct Attempt {
 
 pub(super) enum Local {
     Rehost,
-    Submit(Attempt),
+    Submit(Box<Attempt>),
     Forward {
         attempt: AttemptId,
         to: Endpoint,
@@ -89,7 +89,7 @@ pub(super) enum Observation {
     Verified {
         attempt: AttemptId,
         purpose: ProofPurpose,
-        binding: RequestBinding,
+        binding: Box<RequestBinding>,
     },
     VerificationRefused {
         attempt: AttemptId,
@@ -288,7 +288,7 @@ impl Host {
                     booted_at: self.booted_at,
                 });
             }
-            Local::Submit(attempt) => self.submit(attempt, step),
+            Local::Submit(attempt) => self.submit(*attempt, step),
             Local::Forward {
                 attempt,
                 to,
@@ -625,7 +625,7 @@ impl Host {
                 step.observe(Observation::Verified {
                     attempt,
                     purpose: evidence.purpose(),
-                    binding: evidence.binding().clone(),
+                    binding: Box::new(evidence.binding().clone()),
                 });
                 Some(evidence)
             }

@@ -27,7 +27,9 @@ fn epoch(value: u64) -> OwnershipEpoch {
 
 fn actor(name: &str) -> ScopedActorId {
     ScopedActorId {
-        controller: PrincipalAid::try_from(Box::from("controller")).unwrap(),
+        controller: "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .unwrap(),
         name: ActorName::try_from(Box::from(name)).unwrap(),
     }
 }
@@ -42,7 +44,20 @@ fn scope() -> PlacementScope {
 
 fn holder(node: &str, runtime: &str) -> Holder {
     Holder {
-        node: NodeAid::try_from(Box::from(node)).unwrap(),
+        node: match node {
+            "assigned" => "EGFzc2lnbmVkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "left" => "EGxlZnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "new-node" => "EG5ldy1ub2RlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "node" => "EG5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "old-node" => "EG9sZC1ub2RlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "other-node" => "EG90aGVyLW5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "right" => "EHJpZ2h0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "target" => "EHRhcmdldAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "wrong-node" => "EHdyb25nLW5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            _ => panic!("unknown placement fixture node {node}"),
+        }
+        .parse::<NodeAid>()
+        .unwrap(),
         runtime: RuntimeSessionId::try_from(Box::from(runtime)).unwrap(),
     }
 }
@@ -208,8 +223,9 @@ fn fence_refusals_identify_the_first_failed_check() {
     alternatives[0].tenant = TenantId::try_from(Box::from("other-tenant")).unwrap();
     alternatives[1].deployment = DeploymentId::try_from(Box::from("other-deployment")).unwrap();
     alternatives[2].actor = actor("other-actor");
-    alternatives[3].actor.controller =
-        PrincipalAid::try_from(Box::from("other-controller")).unwrap();
+    alternatives[3].actor.controller = "DG90aGVyLWNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     for other in alternatives {
         let grant = view(&other, &held, 3).grant().unwrap();
         assert_eq!(grant.claim().epoch, epoch(7));

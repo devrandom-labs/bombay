@@ -3,6 +3,10 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use cesr::core::matter::builder::MatterBuilder;
+use cesr::core::matter::code::DigestCode;
+use keri_events::{Identifier, Said};
+
 use crate::ports::identity::{AuthorityTime, NodeAid, RuntimeSessionId};
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 
@@ -36,9 +40,18 @@ impl HostId {
     }
 
     fn node(self) -> NodeAid {
-        // The fixed prefix and decimal u32 are a nonempty, short ASCII name.
-        NodeAid::try_from(format!("sim-{}", self.0).into_boxed_str())
-            .expect("the host index produces a short ASCII node name")
+        // A fixed simulator namespace and host index form a synthetic node address.
+        let mut raw = [0; 32];
+        raw[..16].copy_from_slice(b"bombay:sim:host:");
+        raw[28..].copy_from_slice(&self.0.to_be_bytes());
+        let digest = MatterBuilder::new()
+            .with_code(DigestCode::Blake3_256)
+            .with_raw(Vec::from(raw))
+            .expect("the synthetic node digest is nonempty")
+            .build()
+            .expect("the synthetic node digest has exactly 32 bytes");
+        NodeAid::try_from(Identifier::SelfAddressing(Said::from_matter(digest)))
+            .expect("the synthetic node digest has the required CESR size")
     }
 }
 

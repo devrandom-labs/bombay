@@ -102,14 +102,18 @@ impl Default for FakeIdentityFixture {
     fn default() -> Self {
         let permitted = RequestBinding {
             caller: CallerSession {
-                principal: name("fixture-caller"),
+                principal: "DGZpeHR1cmUtY2FsbGVyAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .parse()
+                    .expect("valid fixture identifier"),
                 runtime: name("fixture-caller-runtime"),
             },
             deployment: name("fixture-deployment"),
             scope: RequestScope {
                 tenant: name("fixture-tenant"),
                 actor: ScopedActorId {
-                    controller: name("fixture-controller"),
+                    controller: "DGZpeHR1cmUtY29udHJvbGxlcgAAAAAAAAAAAAAAAAAA"
+                        .parse()
+                        .expect("valid fixture identifier"),
                     name: name("fixture-counter"),
                 },
                 protocol: name("fixture-counter-v1"),
@@ -119,12 +123,16 @@ impl Default for FakeIdentityFixture {
                 },
             },
             target: ActorHost {
-                node: name("fixture-node"),
+                node: "EGZpeHR1cmUtbm9kZQAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .parse()
+                    .expect("valid fixture identifier"),
                 runtime: name("fixture-host-runtime"),
                 generation: 1,
             },
             sequence: 7,
-            grant_issuer: name("fixture-broker"),
+            grant_issuer: "DGZpeHR1cmUtYnJva2VyAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse()
+                .expect("valid fixture identifier"),
             authority_revision: BROKER_REVISION,
         };
         let issuers = active_issuers(&permitted);
@@ -291,7 +299,9 @@ impl FixtureState {
 
     fn delegation(&self, binding: &RequestBinding) -> Result<DelegationChain, GrantRefusal> {
         let permitted = self.binding(GrantScenario::Permitted);
-        let parent_id = name("fixture-parent");
+        let parent_id = "EGZpeHR1cmUtcGFyZW50AAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .expect("valid fixture identifier");
         let scopes = BTreeSet::from([permitted.scope.clone()]);
         let grants = if *binding == *self.binding(GrantScenario::WrongDepth) {
             vec![DelegationGrant {
@@ -317,7 +327,9 @@ impl FixtureState {
                     scopes: scopes.clone(),
                 },
                 DelegationGrant {
-                    id: name("fixture-leaf"),
+                    id: "EGZpeHR1cmUtbGVhZgAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        .parse()
+                        .expect("valid fixture identifier"),
                     deployment: binding.deployment.clone(),
                     parent: GrantParent::Delegated(parent_id),
                     issuer: permitted.grant_issuer.clone(),
@@ -521,7 +533,43 @@ impl FakeIdentityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::identity::ProofBinding;
+    use crate::ports::identity::{DeploymentMode, Identity, ProofBinding};
+
+    #[test]
+    fn hosting_requires_the_controller_cesr_code_as_well_as_its_payload() {
+        let fixture = FakeIdentityFixture::default();
+        let request = fixture
+            .transcript(GrantScenario::Permitted)
+            .unwrap()
+            .binding;
+        let endpoint = fixture.open(IdentityRole::Caller).unwrap();
+        let identity = Identity::new(
+            DeploymentMode::ExplicitTest,
+            request.deployment.clone(),
+            endpoint.provider,
+            endpoint.policy,
+        )
+        .unwrap();
+        assert!(identity.authorize_outgoing(&request).is_ok());
+
+        let controller = &request.scope.actor.controller;
+        let alternate = "BGZpeHR1cmUtY29udHJvbGxlcgAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .unwrap();
+        assert_eq!(
+            alternate.as_ref().as_prefixer().unwrap().raw(),
+            controller.as_ref().as_prefixer().unwrap().raw()
+        );
+        {
+            let mut state = lock(&fixture.state).unwrap();
+            let revision = state.issuers.remove(controller).unwrap();
+            state.issuers.insert(alternate, revision);
+        }
+        assert!(matches!(
+            identity.authorize_outgoing(&request),
+            Err(AuthorizationRefusal::Hosting)
+        ));
+    }
 
     #[tokio::test]
     async fn simulator_bounds_protected_bytes_and_retained_proof_pairs() {
