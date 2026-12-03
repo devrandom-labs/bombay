@@ -2,6 +2,7 @@
 # Record times for new build, Cargo and test lines in each lane's gate log.
 # Usage: gate-times.sh start|status|stop <state folder> <worktree parent>
 # Run in the Nix shell. The recorder stops after 24 hours.
+# Status exits 1 when the recorder is stopped.
 # Writes gate-times.tsv, gate-times.pid and two locks in the state folder.
 # Stop the recorder before removing its state folder or recorded output.
 set -euo pipefail
@@ -106,7 +107,7 @@ control() {
       echo "gate-times started (PID $pid), output $out"
       ;;
     start:75|status:75) echo 'gate-times is running' ;;
-    status:0) echo 'gate-times is not running' ;;
+    status:0) echo 'gate-times is not running'; return 1 ;;
     stop:75)
       read -r pid < "$pidfile"
       [[ $pid =~ ^[1-9][0-9]*$ ]] || { echo 'gate-times PID is invalid' >&2; return 1; }
@@ -129,7 +130,11 @@ case "$action" in
   start) mkdir -p -- "$directory" ;;
   status|stop)
     if [ ! -d "$directory" ]; then
-      if [ "$action" = status ]; then echo 'gate-times is not running'; else echo 'gate-times stopped'; fi
+      if [ "$action" = status ]; then
+        echo 'gate-times is not running'
+        exit 1
+      fi
+      echo 'gate-times stopped'
       exit 0
     fi
     ;;
