@@ -13,6 +13,12 @@ exit "${MEASURE_CODE:-0}"
 STUB
 cat > "$checkout/architecture/owner/tools.sh" <<'STUB'
 printf 'tools\t%s\t%s\t%s\n' "$1" "$2" "$3" >> "$FIXTURE/calls"
+if [ "${TOOLS_HANG:-0}" = 1 ]; then
+  trap 'echo stopped > "$FIXTURE/tools-stopped"; exit 143' TERM
+  mktemp -d > "$FIXTURE/tools-scratch"
+  for ((i = 0; i < 100; i++)); do sleep 0.03; done
+  exit 1
+fi
 echo 'tool output'
 echo "tools result ${TOOLS_CODE:-0}"
 exit "${TOOLS_CODE:-0}"
@@ -66,4 +72,17 @@ git -C "$checkout" remote set-url origin "$fixture/missing-remote"
 invoke 0 "$BASH" "$check"
 expect 'check: measure ok; tools tools result 0' "$(tail -n 1 <<< "$actual")"
 grep -Fxq 'check: could not fetch trunk' <<< "$actual"
+TOOLS_HANG=1 "$BASH" "$check" > "$fixture/interrupted" 2>&1 &
+check_pid=$!
+for ((i = 0; i < 500; i++)); do
+  [ ! -s "$fixture/tools-scratch" ] || break
+  sleep 0.02
+done
+kill -TERM "$check_pid"
+status=0
+wait "$check_pid" || status=$?
+[ "$status" = 143 ]
+[ -s "$fixture/tools-stopped" ]
+[ -s "$fixture/tools-scratch" ]
+[ ! -e "$(cat "$fixture/tools-scratch")" ]
 echo 'owner-check-test: fetch, update, both reports and failures pass'

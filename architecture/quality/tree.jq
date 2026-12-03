@@ -45,7 +45,7 @@ def comment_lines:
    )};
 
 def condition:
-  .metaVariables.single |
+  .captures |
   if has("IS_OK") then "is_ok"
   elif has("IS_ERR") then "is_err"
   elif has("IS_SOME") then "is_some"
@@ -86,8 +86,7 @@ def condition:
 ([$indirect[].tests[].id] | INDEX(.)) as $covered |
 [$nodes[] | select(.ruleId == "assertion" and test_code($tests_by_file)) | path] as $macro_paths |
 [$conditions[] | condition as $form |
-  (.metaVariables.single.ID.text | ltrimstr("quality_") | tonumber) as $index |
-  $assertions[0][$index] | select(test_code($tests_by_file)) | {form: $form, site: site}
+  $assertions[0][.index] | select(test_code($tests_by_file)) | {form: $form, site: site}
 ] as $weak |
 [$items[] | select(has("lint") and (.lint.text | test("^allow"))) ] as $allows |
 [$items[] | select(has("lint") and (.lint.text | test("^expect"))) ] as $expects |

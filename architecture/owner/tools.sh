@@ -124,15 +124,39 @@ stop_tree() {
   return 0
 }
 
+terminate_tree() {
+  local child descendants
+  kill -TERM -- "-$1" 2>/dev/null && return
+  descendants=$(children "$1")
+  # Signal the parent before its children so it can stop instead of starting
+  # more work after the command it was waiting for exits.
+  kill -TERM "$1" 2>/dev/null || true
+  while IFS= read -r child; do
+    [ -n "$child" ] && terminate_tree "$child"
+  done <<< "$descendants"
+  return 0
+}
+interrupted=0
+trap 'interrupted=129' HUP
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+
 run_check() {
   local job watch result=0
+  [ "$interrupted" = 0 ] || exit "$interrupted"
   rm -f -- "$work/absent" "$work/timeout" || return 1
   # Bash job control puts each job and its children in a separate process group.
   # A forked job reports a refused setpgid (the macOS build sandbox refuses some)
   # on the stderr it inherits, so the forks inherit a file instead of ours.
   set -m
   {
-    (eval "$command") </dev/null > "$work/out" 2>&1 &
+    # Cover a hard timeout too: the check's scratch files belong to this
+    # directory even when the child cannot run its own EXIT trap.
+    (
+      export TMPDIR="$work"
+      trap 'exit 143' TERM
+      eval "$command"
+    ) </dev/null > "$work/out" 2>&1 &
     job=$!
     (
       sleep "$limit"
@@ -142,9 +166,17 @@ run_check() {
     watch=$!
   } 2> "$work/spawn"
   set +m
-  wait "$job" 2>/dev/null || result=$?
+  if [ "$interrupted" = 0 ]; then wait "$job" 2>/dev/null || result=$?; fi
+  if [ "$interrupted" != 0 ]; then
+    trap '' HUP INT TERM
+    # The facts scan handles TERM. Let other tools finish under their existing
+    # deadline so an interrupted check does not cut a graph publication short.
+    if [ "$id" = facts ]; then terminate_tree "$job"; fi
+    wait "$job" 2>/dev/null
+  fi
   stop_tree "$watch"
   wait "$watch" 2>/dev/null || true
+  [ "$interrupted" = 0 ] || exit "$interrupted"
   return "$result"
 }
 

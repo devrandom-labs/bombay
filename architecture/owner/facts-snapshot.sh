@@ -23,6 +23,9 @@ state=$(cd -- "$1" && pwd)
 facts=$state/facts
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 snapshot() {
   local name=$1 tool=$2
@@ -32,7 +35,7 @@ snapshot() {
     printf '%s: not in this tree (%s)\n' "$name" "architecture/$tool"
     return 0
   fi
-  if ! (cd -- "$root" && bash "$architecture/$tool" "$@") > "$work/new.tsv" 2> "$work/error"; then
+  if ! (cd -- "$root" && TMPDIR="$work" bash "$architecture/$tool" "$@") > "$work/new.tsv" 2> "$work/error"; then
     printf '%s: the tool failed: %s\n' "$name" "$(tail -n 2 "$work/error" | tr '\n' ' ')"
     return 1
   fi
@@ -45,15 +48,20 @@ snapshot() {
     -f "$architecture/graph/facts.jq" "$work/new.tsv" > "$work/new.nq" || return 1
   hash=$(sha256sum < "$work/new.tsv" | cut -c1-12) || return 1
 
-  if [ -f "$latest.tsv" ] && ! cmp -s "$work/new.tsv" "$latest.tsv"; then
-    cp -- "$latest.tsv" "$previous.tsv" || return 1
-    if [ -f "$latest.commit" ]; then
-      cp -- "$latest.commit" "$previous.commit" || return 1
+  # Finish these related writes together when the scan is interrupted.
+  # The parent handles the signal and removes scratch after this shell exits.
+  (
+    trap '' HUP INT TERM
+    if [ -f "$latest.tsv" ] && ! cmp -s "$work/new.tsv" "$latest.tsv"; then
+      cp -- "$latest.tsv" "$previous.tsv" || exit 1
+      if [ -f "$latest.commit" ]; then
+        cp -- "$latest.commit" "$previous.commit" || exit 1
+      fi
     fi
-  fi
-  mv -f -- "$work/new.tsv" "$latest.tsv" || return 1
-  printf '%s\n' "$commit" > "$latest.commit" || return 1
-  mv -f -- "$work/new.nq" "$state/$name.nq" || return 1
+    mv -f -- "$work/new.tsv" "$latest.tsv" || exit 1
+    printf '%s\n' "$commit" > "$latest.commit" || exit 1
+    mv -f -- "$work/new.nq" "$state/$name.nq"
+  ) || return 1
 
   printf '%s at %s (%s):\n' "$name" "$commit" "$hash"
   awk -F '\t' '!/^#/ && NF >= 3 { n[$1]++; s[$1] += $3 }

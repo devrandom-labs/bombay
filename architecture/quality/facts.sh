@@ -65,6 +65,9 @@ git_read() {
 new_work() {
   work=$(mktemp -d)
   trap 'find "$work" -depth -delete' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 }
 
 # No rename detection: a rename can move into or out of the test paths.
@@ -229,8 +232,12 @@ done < "$work/files"
     awk '{ gsub(/ast-grep-ignore/, "ast-grep-IGNORE"); print }' "$path" > "$work/rust-copy"
     mv -- "$work/rust-copy" "$path"
   done < "$work/markers"
+  # Context lines and matched bodies repeat across matches. Keep only fields
+  # used to group matches, identify captures, and report locations.
   ast-grep scan --rule "$code/tree.yml" --json=stream \
-    --no-ignore hidden --no-ignore dot --no-ignore global --no-ignore vcs . > "$work/nodes"
+    --no-ignore hidden --no-ignore dot --no-ignore global --no-ignore vcs . |
+    jq -c '{ruleId, file, range, metaVariables: {single: .metaVariables.single}} +
+      (if .ruleId == "lint" then {text} else {} end)' > "$work/nodes"
 )
 jq -sc '[.[] | select(.ruleId == "assertion" and
   (.metaVariables.single.MACRO.text | test("^(r#)?(assert|debug_assert|prop_assert)$")))]' \
@@ -240,7 +247,10 @@ jq -r 'to_entries[] |
   "fn quality_\(.key)() { quality_condition(\($args[1:-1])); }"' \
   "$work/assertions" > "$work/conditions.rs"
 ast-grep scan --rule "$code/conditions.yml" --json=stream \
-  "$work/conditions.rs" > "$work/conditions"
+  "$work/conditions.rs" |
+  jq -c '.metaVariables.single |
+    {index: (.ID.text | ltrimstr("quality_") | tonumber), captures: (del(.ID) | map_values(true))}' \
+    > "$work/conditions"
 jq -L "$code" -nr --rawfile scopes "$work/scopes" --slurpfile nodes "$work/nodes" \
   --slurpfile comments "$work/comments" --slurpfile assertions "$work/assertions" \
   --slurpfile conditions "$work/conditions" --arg test_path "$test_path" \

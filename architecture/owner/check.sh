@@ -38,8 +38,23 @@ measure=ok
 "$BASH" "$harness_main/architecture/measure.sh" "$harness_worktrees" "$HARNESS_ASSIGNEE" "$hours" || measure=failed
 
 echo '== tools =='
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+interrupted=0
+trap 'interrupted=129' HUP
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
 tools_result=0
-tools_output=$("$BASH" "$harness_main/architecture/owner/tools.sh" check "$harness_state" "$harness_worktrees" 2>&1) || tools_result=$?
-if [ -n "$tools_output" ]; then printf '%s\n' "$tools_output"; fi
-printf 'check: measure %s; tools %s\n' "$measure" "$(last_line <<< "$tools_output")"
+TMPDIR="$work" "$BASH" "$harness_main/architecture/owner/tools.sh" check \
+  "$harness_state" "$harness_worktrees" > "$work/tools" 2>&1 &
+tools_pid=$!
+if [ "$interrupted" = 0 ]; then wait "$tools_pid" || tools_result=$?; fi
+if [ "$interrupted" != 0 ]; then
+  trap '' HUP INT TERM
+  kill -TERM "$tools_pid" 2>/dev/null || true
+  wait "$tools_pid" 2>/dev/null || true
+  exit "$interrupted"
+fi
+if [ -s "$work/tools" ]; then cat -- "$work/tools"; fi
+printf 'check: measure %s; tools %s\n' "$measure" "$(last_line < "$work/tools")"
 [ "$measure" = ok ] && [ "$tools_result" = 0 ]
