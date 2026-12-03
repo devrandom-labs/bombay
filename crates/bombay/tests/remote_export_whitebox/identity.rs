@@ -62,7 +62,7 @@ const VERIFY_DISPOSAL: u64 = 14;
 const PROTECT_DISPOSAL: u64 = 15;
 const RETRY_PERMITTED: u64 = 16;
 const VERIFY_ROTATION: u64 = 17;
-const ROTATION_ISSUER: &str = "rotation-delegate";
+const ROTATION_ISSUER: &str = "DHJvdGF0aW9uLWRlbGVnYXRlAAAAAAAAAAAAAAAAAAAA";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 enum Action {
@@ -98,8 +98,7 @@ impl Envelope {
         binding.sequence = self.sequence;
         binding.scope.operation = self.claimed.operation();
         if self.sequence == VERIFY_ROTATION {
-            binding.grant_issuer =
-                PrincipalAid::try_from(Box::<str>::from(ROTATION_ISSUER)).unwrap();
+            binding.grant_issuer = ROTATION_ISSUER.parse::<PrincipalAid>().unwrap();
         }
         binding
     }
@@ -133,12 +132,12 @@ enum GrantRoute {
 
 impl GrantRoute {
     fn issuer(self) -> PrincipalAid {
-        let name = match self {
-            Self::Primary => "primary-intermediate",
-            Self::Alternate => "alternate-intermediate",
-            Self::Retry => "retry-intermediate",
+        let qb64 = match self {
+            Self::Primary => "DHByaW1hcnktaW50ZXJtZWRpYXRlAAAAAAAAAAAAAAAA",
+            Self::Alternate => "DGFsdGVybmF0ZS1pbnRlcm1lZGlhdGUAAAAAAAAAAAAA",
+            Self::Retry => "DHJldHJ5LWludGVybWVkaWF0ZQAAAAAAAAAAAAAAAAAA",
         };
-        PrincipalAid::try_from(Box::<str>::from(name)).unwrap()
+        qb64.parse().unwrap()
     }
 
     fn proof(self) -> &'static [u8] {
@@ -165,11 +164,19 @@ impl Record {
         route: GrantRoute,
     ) -> Self {
         let binding = envelope.binding(template);
-        let root = PrincipalAid::try_from(Box::<str>::from("test-root")).unwrap();
+        let root = "DHRlc3Qtcm9vdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .unwrap();
         let middle = route.issuer();
-        let root_grant = GrantId::try_from(Box::<str>::from("root-grant")).unwrap();
-        let middle_grant = GrantId::try_from(Box::<str>::from("middle-grant")).unwrap();
-        let leaf_grant = GrantId::try_from(Box::<str>::from("leaf-grant")).unwrap();
+        let root_grant = "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<GrantId>()
+            .unwrap();
+        let middle_grant = "EG1pZGRsZS1ncmFudAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<GrantId>()
+            .unwrap();
+        let leaf_grant = "EGxlYWYtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<GrantId>()
+            .unwrap();
         let delegation = DelegationChain::new(
             [
                 (root_grant.clone(), GrantParent::Root, root, middle.clone()),
@@ -405,32 +412,42 @@ impl AuthorizationPolicy for Policy<'_> {
 fn request(runtime: &RuntimeSessionId, generation: MailAddr) -> RequestBinding {
     RequestBinding {
         caller: CallerSession {
-            principal: PrincipalAid::try_from(Box::<str>::from("test-caller")).unwrap(),
+            principal: "DHRlc3QtY2FsbGVyAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<PrincipalAid>()
+                .unwrap(),
             runtime: RuntimeSessionId::try_from(Box::<str>::from("test-caller-runtime")).unwrap(),
         },
         deployment: DeploymentId::try_from(Box::<str>::from("test-deployment")).unwrap(),
         scope: RequestScope {
             tenant: TenantId::try_from(Box::<str>::from("test-tenant")).unwrap(),
             actor: ScopedActorId {
-                controller: PrincipalAid::try_from(Box::<str>::from("private-controller")).unwrap(),
+                controller: "DHByaXZhdGUtY29udHJvbGxlcgAAAAAAAAAAAAAAAAAA"
+                    .parse::<PrincipalAid>()
+                    .unwrap(),
                 name: ActorName::try_from(Box::<str>::from("private-actor")).unwrap(),
             },
             protocol: ProtocolName::try_from(Box::<str>::from("counter-protocol")).unwrap(),
             operation: Action::Increment.operation(),
         },
         target: ActorHost {
-            node: NodeAid::try_from(Box::<str>::from("test-node")).unwrap(),
+            node: "EHRlc3Qtbm9kZQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<NodeAid>()
+                .unwrap(),
             runtime: runtime.clone(),
             generation: generation.0,
         },
         sequence: 0,
-        grant_issuer: PrincipalAid::try_from(Box::<str>::from("private-delegate")).unwrap(),
+        grant_issuer: "DHByaXZhdGUtZGVsZWdhdGUAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .unwrap(),
         authority_revision: 1,
     }
 }
 
 fn policy(request: &RequestBinding, scopes: BTreeSet<RequestScope>) -> AuthoritySnapshot {
-    let root = PrincipalAid::try_from(Box::<str>::from("test-root")).unwrap();
+    let root = "DHRlc3Qtcm9vdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     AuthoritySnapshot {
         epoch: VerificationEpoch(1),
         now: AuthorityTime(1),
@@ -474,7 +491,7 @@ fn policy(request: &RequestBinding, scopes: BTreeSet<RequestScope>) -> Authority
                 IssuerAuthority::Active { revision: 1 },
             ),
             (
-                PrincipalAid::try_from(Box::<str>::from(ROTATION_ISSUER)).unwrap(),
+                ROTATION_ISSUER.parse::<PrincipalAid>().unwrap(),
                 IssuerAuthority::Active { revision: 1 },
             ),
         ]),

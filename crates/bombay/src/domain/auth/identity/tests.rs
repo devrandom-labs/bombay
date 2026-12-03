@@ -1,4 +1,13 @@
-use std::collections::BTreeSet;
+use core::cmp::Ordering;
+use std::error::Error;
+
+use cesr::core::matter::builder::MatterBuilder;
+use cesr::core::matter::code::{CesrCode, DigestCode, SeedCode, VerKeyCode};
+use cesr::core::matter::error::{MatterBuildError, ValidationError};
+use cesr::core::matter::matter::Matter;
+use keri_events::{BasicPrefix, Identifier, Said};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -7,23 +16,27 @@ use super::super::{
 };
 use super::{
     ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
-    DeploymentId, EvidenceClaims, EvidenceOriginError, IdentityAssurance, IdentityNameError,
-    InvalidEvidence, NodeAid, Operation, OperationName, OperationPermission, PrincipalAid,
-    ProofEvidence, ProofPurpose, ProtocolName, RequestBinding, RequestScope, RuntimeSessionId,
-    ScopedActorId, TenantId, VerificationEpoch, VerificationFailure,
+    DeploymentId, EvidenceClaims, EvidenceOriginError, IdentifierError, IdentityAssurance,
+    IdentityNameError, InvalidEvidence, NodeAid, Operation, OperationName, OperationPermission,
+    PrincipalAid, ProofEvidence, ProofPurpose, ProtocolName, RequestBinding, RequestScope,
+    RuntimeSessionId, ScopedActorId, TenantId, VerificationEpoch, VerificationFailure,
 };
 
 fn binding() -> RequestBinding {
     RequestBinding {
         caller: CallerSession {
-            principal: PrincipalAid::try_from(Box::from("caller")).unwrap(),
+            principal: "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<PrincipalAid>()
+                .unwrap(),
             runtime: RuntimeSessionId::try_from(Box::from("caller-runtime")).unwrap(),
         },
         deployment: DeploymentId::try_from(Box::from("private-deployment")).unwrap(),
         scope: RequestScope {
             tenant: TenantId::try_from(Box::from("private-tenant")).unwrap(),
             actor: ScopedActorId {
-                controller: PrincipalAid::try_from(Box::from("controller")).unwrap(),
+                controller: "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .parse::<PrincipalAid>()
+                    .unwrap(),
                 name: ActorName::try_from(Box::from("private-actor")).unwrap(),
             },
             protocol: ProtocolName::try_from(Box::from("counter")).unwrap(),
@@ -33,12 +46,16 @@ fn binding() -> RequestBinding {
             },
         },
         target: ActorHost {
-            node: NodeAid::try_from(Box::from("host")).unwrap(),
+            node: "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<NodeAid>()
+                .unwrap(),
             runtime: RuntimeSessionId::try_from(Box::from("host-runtime")).unwrap(),
             generation: 9,
         },
         sequence: 52,
-        grant_issuer: PrincipalAid::try_from(Box::from("controller")).unwrap(),
+        grant_issuer: "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .unwrap(),
         authority_revision: 12,
     }
 }
@@ -46,27 +63,27 @@ fn binding() -> RequestBinding {
 #[test]
 fn names_preserve_bytes_and_apply_the_bound_to_utf8_bytes() {
     let bound = "é".repeat(128);
-    let exact = PrincipalAid::try_from(bound.clone().into_boxed_str()).unwrap();
+    let exact = ActorName::try_from(bound.clone().into_boxed_str()).unwrap();
     assert_eq!(exact.as_str(), bound);
     assert_eq!(
-        PrincipalAid::try_from(Box::from("")),
+        ActorName::try_from(Box::from("")),
         Err(IdentityNameError::Empty)
     );
     assert_eq!(
-        PrincipalAid::try_from((bound + "x").into_boxed_str()),
+        ActorName::try_from((bound + "x").into_boxed_str()),
         Err(IdentityNameError::TooLong)
     );
     assert_eq!(
-        NodeAid::try_from(Box::from("ab\u{0085}cd")),
+        TenantId::try_from(Box::from("ab\u{0085}cd")),
         Err(IdentityNameError::ControlCharacter)
     );
 }
 
 #[test]
 fn opaque_names_compare_by_the_original_text() {
-    let original = PrincipalAid::try_from(Box::from("é")).unwrap();
-    let same = PrincipalAid::try_from(Box::from("é")).unwrap();
-    let different = PrincipalAid::try_from(Box::from("e\u{0301}")).unwrap();
+    let original = ActorName::try_from(Box::from("é")).unwrap();
+    let same = ActorName::try_from(Box::from("é")).unwrap();
+    let different = ActorName::try_from(Box::from("e\u{0301}")).unwrap();
     assert_eq!(original, same);
     assert_ne!(original, different);
 }
@@ -75,7 +92,9 @@ fn opaque_names_compare_by_the_original_text() {
 fn evidence_retains_purpose_exact_claims_and_its_receiving_identity() {
     let binding = binding();
     let grant = DelegationGrant {
-        id: GrantId::try_from(Box::from("root-grant")).unwrap(),
+        id: "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<GrantId>()
+            .unwrap(),
         deployment: binding.deployment.clone(),
         parent: GrantParent::Root,
         issuer: binding.grant_issuer.clone(),
@@ -168,4 +187,207 @@ fn authorization_diagnostics_redact_policy_causes_and_keep_the_original() {
         panic!("expected the original typed policy cause");
     };
     assert_eq!(cause, "private-policy-marker");
+}
+
+fn material<Code: CesrCode>(code: Code, raw: Vec<u8>) -> Matter<'static, Code> {
+    MatterBuilder::new()
+        .with_code(code)
+        .with_raw(raw)
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn identifiers_round_trip_owned_keri_values_and_canonical_text() {
+    let basic = material(VerKeyCode::Ed25519, vec![1; 32]);
+    let digest = material(DigestCode::Blake3_512, vec![2; 64]);
+    let grant = GrantId::try_from(Said::from_matter(digest.clone())).unwrap();
+    assert_eq!(grant.to_qb64(), digest.to_qb64());
+    assert_eq!(grant.to_qb64().parse::<GrantId>(), Ok(grant.clone()));
+    assert_eq!(grant.as_ref().as_matter(), &digest);
+    assert!(basic.to_qb64().parse::<GrantId>().is_err());
+
+    for (value, text) in [
+        (
+            Identifier::Basic(BasicPrefix::from_matter(basic.clone())),
+            basic.to_qb64(),
+        ),
+        (
+            Identifier::SelfAddressing(Said::from_matter(digest.clone())),
+            digest.to_qb64(),
+        ),
+    ] {
+        let principal = PrincipalAid::try_from(value.clone()).unwrap();
+        let node = NodeAid::try_from(value.clone()).unwrap();
+        assert_eq!(principal.as_ref(), &value);
+        assert_eq!(node.as_ref(), &value);
+        assert_eq!(principal.to_qb64(), text);
+        assert_eq!(node.to_qb64(), text);
+        assert_eq!(text.parse::<PrincipalAid>(), Ok(principal));
+        assert_eq!(text.parse::<NodeAid>(), Ok(node));
+    }
+}
+
+#[test]
+fn identifier_text_requires_exactly_one_bounded_frame() {
+    let text = material(VerKeyCode::Ed25519, vec![0; 32]).to_qb64();
+    let expected = text.len();
+    for input in [
+        format!("{text}suffix"),
+        text[..expected - 1].to_owned(),
+        format!("{text}{}", "A".repeat(256 - expected)),
+    ] {
+        assert_eq!(
+            input.parse::<PrincipalAid>(),
+            Err(IdentifierError::Length {
+                expected,
+                actual: input.len()
+            })
+        );
+    }
+
+    assert_eq!(
+        format!("{text}{}", "A".repeat(257 - expected)).parse::<NodeAid>(),
+        Err(IdentifierError::TooLong)
+    );
+}
+
+#[test]
+fn identifier_text_preserves_cesr_refusals() {
+    let wrong_code = material(SeedCode::Ed25519Seed, vec![0; 32]).to_qb64();
+    let damaged = format!("D!{}", "A".repeat(42));
+    let noncanonical = format!("DQ{}", "A".repeat(42));
+    for input in ["", &wrong_code, &damaged, &noncanonical] {
+        let error = input.parse::<PrincipalAid>().unwrap_err();
+        let IdentifierError::Cesr(cause) = &error else {
+            panic!("expected the original CESR error, got {error:?}");
+        };
+        assert_eq!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<MatterBuildError>()),
+            Some(cause)
+        );
+        assert_eq!(
+            error.to_string(),
+            "identifier contains invalid CESR material"
+        );
+    }
+}
+
+#[test]
+fn identifier_length_errors_format_only_the_lengths() {
+    let over_limit = IdentifierError::TooLong;
+    assert_eq!(over_limit.to_string(), "identifier exceeds its byte limit");
+    assert!(over_limit.source().is_none());
+    let frame = IdentifierError::Length {
+        expected: 44,
+        actual: 45,
+    };
+    assert_eq!(frame.to_string(), "identifier frame needs 44 bytes, got 45");
+    assert!(frame.source().is_none());
+}
+
+#[test]
+fn both_construction_paths_reject_shortened_cesr_material() {
+    let padded_key = format!("D{}=", "A".repeat(42));
+    let padded_digest = format!("E{}=", "A".repeat(42));
+    let key = MatterBuilder::new()
+        .from_qualified_base64(padded_key.as_bytes())
+        .unwrap()
+        .narrow::<VerKeyCode>()
+        .unwrap();
+    let digest = MatterBuilder::new()
+        .from_qualified_base64(padded_digest.as_bytes())
+        .unwrap()
+        .narrow::<DigestCode>()
+        .unwrap();
+    let basic = Identifier::Basic(BasicPrefix::from_matter(key.into_static()));
+    let said = Said::from_matter(digest.into_static());
+    let key_error = || ValidationError::IncorrectRawSize {
+        code: "D".into(),
+        expected: 32,
+        found: 31,
+    };
+    let digest_error = || ValidationError::IncorrectRawSize {
+        code: "E".into(),
+        expected: 32,
+        found: 31,
+    };
+
+    assert_eq!(PrincipalAid::try_from(basic.clone()), Err(key_error()));
+    assert_eq!(NodeAid::try_from(basic), Err(key_error()));
+    assert_eq!(GrantId::try_from(said.clone()), Err(digest_error()));
+    assert_eq!(
+        NodeAid::try_from(Identifier::SelfAddressing(said)),
+        Err(digest_error())
+    );
+    assert_eq!(
+        padded_key.parse::<PrincipalAid>(),
+        Err(IdentifierError::Cesr(key_error().into()))
+    );
+    assert_eq!(
+        padded_key.parse::<NodeAid>(),
+        Err(IdentifierError::Cesr(key_error().into()))
+    );
+    assert_eq!(
+        padded_digest.parse::<GrantId>(),
+        Err(IdentifierError::Cesr(digest_error().into()))
+    );
+}
+
+fn assert_distinct_keys<Key: core::fmt::Debug + Ord>(first: Key, second: Key) {
+    assert_ne!(first, second);
+    let order = first.cmp(&second);
+    assert_ne!(order, Ordering::Equal);
+    assert_eq!(first.cmp(&first), Ordering::Equal);
+    assert_eq!(first.partial_cmp(&second), Some(order));
+    assert_eq!(second.partial_cmp(&first), Some(order.reverse()));
+    let map = BTreeMap::from([(first, 1), (second, 2)]);
+    assert_eq!(map.len(), 2);
+}
+
+#[test]
+fn principal_order_distinguishes_cesr_codes_and_payloads() {
+    let basic = |code, octet| {
+        PrincipalAid::try_from(Identifier::Basic(BasicPrefix::from_matter(material(
+            code,
+            vec![octet; 32],
+        ))))
+        .unwrap()
+    };
+    let digest = |code| {
+        PrincipalAid::try_from(Identifier::SelfAddressing(Said::from_matter(material(
+            code,
+            vec![1; 32],
+        ))))
+        .unwrap()
+    };
+
+    assert_distinct_keys(
+        basic(VerKeyCode::Ed25519, 1),
+        basic(VerKeyCode::Ed25519N, 1),
+    );
+    assert_distinct_keys(
+        basic(VerKeyCode::Ed25519, 1),
+        digest(DigestCode::Blake3_256),
+    );
+    assert_distinct_keys(digest(DigestCode::Blake3_256), digest(DigestCode::SHA2_256));
+    assert_distinct_keys(basic(VerKeyCode::Ed25519, 1), basic(VerKeyCode::Ed25519, 2));
+}
+
+#[test]
+fn grant_order_distinguishes_cesr_codes_and_payloads() {
+    let grant = |code, octet| {
+        GrantId::try_from(Said::from_matter(material(code, vec![octet; 32]))).unwrap()
+    };
+    assert_distinct_keys(
+        grant(DigestCode::Blake3_256, 1),
+        grant(DigestCode::SHA2_256, 1),
+    );
+    assert_distinct_keys(
+        grant(DigestCode::Blake3_256, 1),
+        grant(DigestCode::Blake3_256, 2),
+    );
 }

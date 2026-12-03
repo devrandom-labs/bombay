@@ -294,7 +294,9 @@ fn delegation(
     binding: &RequestBinding,
     view: &AuthoritySnapshot,
 ) -> Result<DelegationChain, GrantRefusal> {
-    let id = GrantId::try_from(Box::from("downstream-root")).expect("valid grant ID");
+    let id = "EGRvd25zdHJlYW0tcm9vdAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<GrantId>()
+        .expect("valid grant ID");
     let direct = binding.grant_issuer == view.root.issuer;
     let first = DelegationGrant {
         id: id.clone(),
@@ -313,7 +315,9 @@ fn delegation(
     let mut grants = vec![first];
     if !direct {
         grants.push(DelegationGrant {
-            id: GrantId::try_from(Box::from("downstream-leaf")).expect("valid grant ID"),
+            id: "EGRvd25zdHJlYW0tbGVhZgAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<GrantId>()
+                .expect("valid grant ID"),
             deployment: binding.deployment.clone(),
             parent: GrantParent::Delegated(id),
             issuer: binding.grant_issuer.clone(),

@@ -11,12 +11,13 @@ use crate::ports::identity::{
     ActorHost, AuthoritySnapshot, AuthorityTime, AuthorizationDenial, AuthorizationPolicy,
     AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode,
-    EvidenceClaims, EvidenceIssuance, GrantParent, GrantRefusal, HostedActor, HostingGrant,
-    Identity, IdentityAssurance, IdentityNameError, IdentityPort, IdentityStartupError,
-    IdentityVerificationFailure, InvalidEvidence, IssuanceRefusal, IssuerAuthority, Operation,
-    OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
+    EvidenceClaims, EvidenceIssuance, GrantId, GrantParent, GrantRefusal, HostedActor,
+    HostingGrant, IdentifierError, Identity, IdentityAssurance, IdentityNameError, IdentityPort,
+    IdentityStartupError, IdentityVerificationFailure, InvalidEvidence, IssuanceRefusal,
+    IssuerAuthority, Operation, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose,
+    ProtectionInput, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    VerifiedEvidence,
 };
 use crate::remote::client::tests::routes::configuration;
 use crate::remote::client::{
@@ -38,6 +39,7 @@ use std::convert::Infallible;
 use std::future::{Future, ready};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
+use std::str::FromStr;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Semaphore, oneshot};
@@ -74,6 +76,10 @@ fn name<Name: TryFrom<Box<str>, Error = IdentityNameError>>(raw: &str) -> Name {
     Name::try_from(raw.into()).expect("valid fixture name")
 }
 
+fn identifier<Value: FromStr<Err = IdentifierError>>(qb64: &str) -> Value {
+    qb64.parse().expect("valid fixture identifier")
+}
+
 struct Fixture {
     deployment: DeploymentId,
     caller: PrincipalAid,
@@ -89,21 +95,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let deployment: DeploymentId = name("deployment");
-        let caller: PrincipalAid = name("caller");
-        let root: PrincipalAid = name("root-issuer");
-        let middle: PrincipalAid = name("middle-issuer");
-        let leaf: PrincipalAid = name("leaf-issuer");
-        let target = HostedActor {
-            actor: ScopedActorId {
-                controller: name("host-controller"),
-                name: name("counter"),
-            },
-            placement: ActorHost {
-                node: name("remote-node"),
-                runtime: name("remote-runtime"),
-                generation: 37,
-            },
-        };
+        let caller: PrincipalAid = identifier("DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let root: PrincipalAid = identifier("DHJvb3QtaXNzdWVyAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let middle: PrincipalAid = identifier("DG1pZGRsZS1pc3N1ZXIAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let leaf: PrincipalAid = identifier("DGxlYWYtaXNzdWVyAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let target = Self::target();
         let scope = RequestScope {
             actor: target.actor.clone(),
             tenant: name("tenant"),
@@ -115,21 +111,27 @@ impl Fixture {
         };
         let expiration = AuthorityTime(90);
         let scopes = BTreeSet::from([scope.clone()]);
-        let first = name("grant-root");
-        let second = name("grant-middle");
+        let root_grant: GrantId = identifier("EGdyYW50LXJvb3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let middle_grant: GrantId = identifier("EGdyYW50LW1pZGRsZQAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        let leaf_grant: GrantId = identifier("EGdyYW50LWxlYWYAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
         let grants = [
-            ("grant-root", GrantParent::Root, &root, &middle),
+            (root_grant.clone(), GrantParent::Root, &root, &middle),
             (
-                "grant-middle",
-                GrantParent::Delegated(first),
+                middle_grant.clone(),
+                GrantParent::Delegated(root_grant),
                 &middle,
                 &leaf,
             ),
-            ("grant-leaf", GrantParent::Delegated(second), &leaf, &caller),
+            (
+                leaf_grant,
+                GrantParent::Delegated(middle_grant),
+                &leaf,
+                &caller,
+            ),
         ]
         .into_iter()
         .map(|(id, parent, issuer, subject)| DelegationGrant {
-            id: name(id),
+            id,
             deployment: deployment.clone(),
             parent,
             issuer: issuer.clone(),
@@ -187,11 +189,25 @@ impl Fixture {
         }
     }
 
+    fn target() -> HostedActor {
+        HostedActor {
+            actor: ScopedActorId {
+                controller: identifier("DGhvc3QtY29udHJvbGxlcgAAAAAAAAAAAAAAAAAAAAAA"),
+                name: name("counter"),
+            },
+            placement: ActorHost {
+                node: identifier("EHJlbW90ZS1ub2RlAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                runtime: name("remote-runtime"),
+                generation: 37,
+            },
+        }
+    }
+
     fn deployment(&self) -> IdentityDeployment {
         IdentityDeployment {
             mode: DeploymentMode::ExplicitTest,
             deployment: self.deployment.clone(),
-            host: name("local-node"),
+            host: identifier("EGxvY2FsLW5vZGUAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
             replay_sessions: bounded(4),
         }
     }

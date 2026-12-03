@@ -35,12 +35,15 @@ pub(super) fn deployment() -> DeploymentId {
 }
 
 pub(super) fn issuer() -> PrincipalAid {
-    name("counter-broker")
+    "DGNvdW50ZXItYnJva2VyAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .expect("valid fixture identifier")
 }
 
 pub(super) fn caller(endpoint: &Endpoint) -> CallerSession {
     CallerSession {
-        principal: name(endpoint.node().as_str()),
+        principal: PrincipalAid::try_from(endpoint.node().as_ref().clone())
+            .expect("valid node identifier"),
         runtime: endpoint.session().clone(),
     }
 }
@@ -61,7 +64,9 @@ fn scope() -> RequestScope {
     RequestScope {
         tenant: name("simulation"),
         actor: ScopedActorId {
-            controller: name("counter-controller"),
+            controller: "DGNvdW50ZXItY29udHJvbGxlcgAAAAAAAAAAAAAAAAAA"
+                .parse()
+                .expect("valid fixture identifier"),
             name: name("counter"),
         },
         protocol: name("counter-v1"),
@@ -73,7 +78,9 @@ fn scope() -> RequestScope {
 }
 
 fn delegation(request: &RequestBinding) -> DelegationChain {
-    let parent = name::<GrantId>("counter-parent");
+    let parent = "EGNvdW50ZXItcGFyZW50AAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<GrantId>()
+        .expect("valid fixture grant");
     let scopes = BTreeSet::from([scope()]);
     DelegationChain::new(
         vec![
@@ -88,7 +95,9 @@ fn delegation(request: &RequestBinding) -> DelegationChain {
                 scopes: scopes.clone(),
             },
             DelegationGrant {
-                id: name("counter-leaf"),
+                id: "EGNvdW50ZXItbGVhZgAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .parse()
+                    .expect("valid fixture identifier"),
                 deployment: deployment(),
                 parent: GrantParent::Delegated(parent),
                 issuer: issuer(),

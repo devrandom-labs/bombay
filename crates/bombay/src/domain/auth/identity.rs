@@ -1,8 +1,18 @@
+use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
+use core::str::FromStr;
 use std::sync::Arc;
 
+use cesr::core::matter::builder::MatterBuilder;
+use cesr::core::matter::code::{CesrCode, MatterCode};
+use cesr::core::matter::error::{MatterBuildError, ValidationError};
+use cesr::core::matter::matter::Matter;
+use keri_events::{BasicPrefix, Identifier, Said};
+
 use super::{DelegationChain, GrantRefusal, ReplayRefusal};
+
+const MAX_IDENTITY_BYTES: usize = 256;
 
 /// Why an opaque identity name could not be constructed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,7 +26,7 @@ fn validate_name(name: &str) -> Result<(), IdentityNameError> {
     if name.is_empty() {
         return Err(IdentityNameError::Empty);
     }
-    if name.len() > 256 {
+    if name.len() > MAX_IDENTITY_BYTES {
         return Err(IdentityNameError::TooLong);
     }
     if name.chars().any(char::is_control) {
@@ -53,10 +63,6 @@ macro_rules! names {
 }
 
 names! {
-    /// A provider-canonical principal identifier.
-    PrincipalAid, Ord, PartialOrd;
-    /// A provider-canonical hosting node identifier.
-    NodeAid;
     /// A provider-canonical identifier for one fresh runtime session.
     RuntimeSessionId, Ord, PartialOrd;
     /// An identity deployment selected by trusted configuration.
@@ -69,8 +75,259 @@ names! {
     ProtocolName, Ord, PartialOrd;
     /// An exact action name within a protocol.
     OperationName, Ord, PartialOrd;
-    /// The signed identifier of a delegation grant.
-    GrantId, Ord, PartialOrd;
+}
+
+/// Why text could not be parsed as one canonical KERI identifier.
+#[derive(Debug, Eq, PartialEq)]
+pub enum IdentifierError {
+    /// The input exceeds Bombay's identifier byte limit.
+    TooLong,
+    /// A complete frame must occupy the entire input.
+    Length { expected: usize, actual: usize },
+    /// CESR rejected the encoding, code or material.
+    Cesr(MatterBuildError),
+}
+
+impl fmt::Display for IdentifierError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong => formatter.write_str("identifier exceeds its byte limit"),
+            Self::Length { expected, actual } => {
+                write!(
+                    formatter,
+                    "identifier frame needs {expected} bytes, got {actual}"
+                )
+            }
+            Self::Cesr(_) => formatter.write_str("identifier contains invalid CESR material"),
+        }
+    }
+}
+
+impl std::error::Error for IdentifierError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cesr(error) => Some(error),
+            Self::TooLong | Self::Length { .. } => None,
+        }
+    }
+}
+
+fn parse_matter(text: &str) -> Result<Matter<'_, MatterCode>, IdentifierError> {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_IDENTITY_BYTES {
+        return Err(IdentifierError::TooLong);
+    }
+    let expected = MatterCode::frame_size(bytes).map_err(IdentifierError::Cesr)?;
+    if bytes.len() != expected {
+        return Err(IdentifierError::Length {
+            expected,
+            actual: bytes.len(),
+        });
+    }
+
+    MatterBuilder::new()
+        .from_qualified_base64(bytes)
+        .map_err(IdentifierError::Cesr)
+}
+
+fn validate_material<Code: CesrCode>(matter: &Matter<'_, Code>) -> Result<(), ValidationError> {
+    let code = matter.code();
+    let expected = code.raw_size()?;
+    // A padded stream may decode successfully with fewer bytes than the code requires.
+    if matter.raw().len() != expected {
+        return Err(ValidationError::IncorrectRawSize {
+            code: code.as_str().into(),
+            expected,
+            found: matter.raw().len(),
+        });
+    }
+
+    let sizage = code.get_sizage();
+    let expected = sizage.ss().saturating_sub(sizage.xs());
+    if matter.soft().len() != expected {
+        return Err(ValidationError::IncorrectSoftLength {
+            code: code.as_str().into(),
+            expected,
+            found: matter.soft().len(),
+        });
+    }
+    Ok(())
+}
+
+fn cesr_validation(error: ValidationError) -> IdentifierError {
+    IdentifierError::Cesr(error.into())
+}
+
+fn parse_identifier(text: &str) -> Result<Identifier<'static>, IdentifierError> {
+    let matter = parse_matter(text)?;
+    if matter.code().is_prefix_non_digestive() {
+        let basic = matter.narrow().map_err(cesr_validation)?;
+        Ok(Identifier::Basic(BasicPrefix::from_matter(
+            basic.into_static(),
+        )))
+    } else {
+        let digest = matter.narrow().map_err(cesr_validation)?;
+        Ok(Identifier::SelfAddressing(Said::from_matter(
+            digest.into_static(),
+        )))
+    }
+}
+
+fn validate_identifier(identifier: &Identifier<'_>) -> Result<(), ValidationError> {
+    match identifier {
+        Identifier::Basic(basic) => validate_material(basic.as_matter()),
+        Identifier::SelfAddressing(digest) => validate_material(digest.as_matter()),
+    }
+}
+
+fn identifier_qb64(identifier: &Identifier<'_>) -> String {
+    match identifier {
+        Identifier::Basic(basic) => basic.to_qb64(),
+        Identifier::SelfAddressing(digest) => digest.to_qb64(),
+    }
+}
+
+fn matter_order<'a, Code: CesrCode>(
+    matter: &'a Matter<'_, Code>,
+) -> (&'static str, &'a [u8], &'a str) {
+    (matter.code().as_str(), matter.raw(), matter.soft())
+}
+
+fn identifier_order<'a>(identifier: &'a Identifier<'_>) -> (&'static str, &'a [u8], &'a str) {
+    match identifier {
+        Identifier::Basic(basic) => matter_order(basic.as_matter()),
+        Identifier::SelfAddressing(digest) => matter_order(digest.as_matter()),
+    }
+}
+
+/// A principal identified by a canonical KERI identifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PrincipalAid(Identifier<'static>);
+
+impl TryFrom<Identifier<'static>> for PrincipalAid {
+    type Error = ValidationError;
+
+    fn try_from(identifier: Identifier<'static>) -> Result<Self, Self::Error> {
+        validate_identifier(&identifier)?;
+        Ok(Self(identifier))
+    }
+}
+
+impl AsRef<Identifier<'static>> for PrincipalAid {
+    fn as_ref(&self) -> &Identifier<'static> {
+        &self.0
+    }
+}
+
+impl FromStr for PrincipalAid {
+    type Err = IdentifierError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::try_from(parse_identifier(text)?).map_err(cesr_validation)
+    }
+}
+
+impl PrincipalAid {
+    /// Encode the identifier as canonical CESR qualified Base64.
+    #[must_use]
+    pub fn to_qb64(&self) -> String {
+        identifier_qb64(&self.0)
+    }
+}
+
+impl Ord for PrincipalAid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        identifier_order(&self.0).cmp(&identifier_order(&other.0))
+    }
+}
+
+impl PartialOrd for PrincipalAid {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A hosting node identified by a canonical KERI identifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeAid(Identifier<'static>);
+
+impl TryFrom<Identifier<'static>> for NodeAid {
+    type Error = ValidationError;
+
+    fn try_from(identifier: Identifier<'static>) -> Result<Self, Self::Error> {
+        validate_identifier(&identifier)?;
+        Ok(Self(identifier))
+    }
+}
+
+impl AsRef<Identifier<'static>> for NodeAid {
+    fn as_ref(&self) -> &Identifier<'static> {
+        &self.0
+    }
+}
+
+impl FromStr for NodeAid {
+    type Err = IdentifierError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::try_from(parse_identifier(text)?).map_err(cesr_validation)
+    }
+}
+
+impl NodeAid {
+    /// Encode the identifier as canonical CESR qualified Base64.
+    #[must_use]
+    pub fn to_qb64(&self) -> String {
+        identifier_qb64(&self.0)
+    }
+}
+
+/// The self-addressing identifier of a delegation grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrantId(Said<'static>);
+
+impl TryFrom<Said<'static>> for GrantId {
+    type Error = ValidationError;
+
+    fn try_from(digest: Said<'static>) -> Result<Self, Self::Error> {
+        validate_material(digest.as_matter())?;
+        Ok(Self(digest))
+    }
+}
+
+impl AsRef<Said<'static>> for GrantId {
+    fn as_ref(&self) -> &Said<'static> {
+        &self.0
+    }
+}
+
+impl FromStr for GrantId {
+    type Err = IdentifierError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let digest = parse_matter(text)?.narrow().map_err(cesr_validation)?;
+        Self::try_from(Said::from_matter(digest.into_static())).map_err(cesr_validation)
+    }
+}
+
+impl GrantId {
+    /// Encode the grant identifier as canonical CESR qualified Base64.
+    #[must_use]
+    pub fn to_qb64(&self) -> String {
+        self.0.to_qb64()
+    }
+}
+
+impl Ord for GrantId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        matter_order(self.0.as_matter()).cmp(&matter_order(other.0.as_matter()))
+    }
+}
+
+impl PartialOrd for GrantId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// An actor identified by its name and controller.

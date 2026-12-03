@@ -66,9 +66,14 @@ proptest! {
     }
 }
 
+const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const OTHER_CALLER: &str = "DG90aGVyLWNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 fn caller(principal: &str, runtime: &str) -> CallerSession {
     CallerSession {
-        principal: PrincipalAid::try_from(Box::from(principal)).expect("valid caller identity"),
+        principal: principal
+            .parse::<PrincipalAid>()
+            .expect("valid caller identity"),
         runtime: RuntimeSessionId::try_from(Box::from(runtime)).expect("valid caller identity"),
     }
 }
@@ -76,10 +81,10 @@ fn caller(principal: &str, runtime: &str) -> CallerSession {
 #[test]
 fn a_session_stays_tracked_when_capacity_is_exhausted() {
     let mut window = ReplayWindow::new(NonZeroUsize::new(3).unwrap());
-    let first = caller("caller", "old-runtime");
-    let second = caller("caller", "new-runtime");
-    let third = caller("other-caller", "old-runtime");
-    let fourth = caller("other-caller", "new-runtime");
+    let first = caller(CALLER, "old-runtime");
+    let second = caller(CALLER, "new-runtime");
+    let third = caller(OTHER_CALLER, "old-runtime");
+    let fourth = caller(OTHER_CALLER, "new-runtime");
     let mut sequence = RequestSequence::default();
     let zero = sequence.issue();
     let one = sequence.issue();
@@ -111,7 +116,7 @@ fn a_session_stays_tracked_when_capacity_is_exhausted() {
 #[test]
 fn the_window_keeps_63_older_positions_and_handles_large_jumps() {
     let mut window = ReplayWindow::new(NonZeroUsize::MIN);
-    let session = caller("caller", "runtime");
+    let session = caller(CALLER, "runtime");
     let original = window.reserve(&session, 2);
     let high = window.reserve(&session, 65);
     let duplicate = window.reserve(&session, 2);
@@ -146,7 +151,7 @@ proptest! {
             (0..3_usize, prop_oneof![0..130_u64, u64::MAX - 130..=u64::MAX]), 1..100,
         ),
     ) {
-        let callers = [caller("caller", "first"), caller("caller", "second"), caller("other", "first")];
+        let callers = [caller(CALLER, "first"), caller(CALLER, "second"), caller(OTHER_CALLER, "first")];
         let mut reference = callers.each_ref().map(|_| BTreeSet::new());
         let mut window = ReplayWindow::new(NonZeroUsize::new(callers.len()).unwrap());
         for (index, sequence) in observations {

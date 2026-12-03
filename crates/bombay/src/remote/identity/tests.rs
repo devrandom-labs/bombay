@@ -49,7 +49,8 @@ fn node(mode: DeploymentMode, runtime: &str) -> NodeIdentity {
             mode,
             deployment: DeploymentId::try_from(Box::<str>::from("deployment"))
                 .expect("the fixture deployment name is valid"),
-            host: NodeAid::try_from(Box::<str>::from("host"))
+            host: "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<NodeAid>()
                 .expect("the fixture host name is valid"),
             replay_sessions: NonZeroUsize::MIN,
         },
@@ -100,8 +101,12 @@ fn authenticated_preflight_enforces_the_nodes_assurance_and_endpoint_mode() {
 fn repeated_principals_share_sequences_until_the_native_runtime_changes() {
     let first_node = node(DeploymentMode::ExplicitTest, "first");
     let second_node = node(DeploymentMode::ExplicitTest, "second");
-    let principal = PrincipalAid::try_from(Box::<str>::from("caller")).unwrap();
-    let other = PrincipalAid::try_from(Box::<str>::from("other")).unwrap();
+    let principal = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
+    let other = "DG90aGVyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<PrincipalAid>()
+        .unwrap();
     let first = first_node.sequence(&principal);
     let second = first_node.sequence(&principal);
     let independent = first_node.sequence(&other);
@@ -121,7 +126,9 @@ fn repeated_exports_share_replay_until_the_native_runtime_changes() {
     let first = node(DeploymentMode::ExplicitTest, "first");
     let second = node(DeploymentMode::ExplicitTest, "second");
     let caller = CallerSession {
-        principal: PrincipalAid::try_from(Box::<str>::from("caller")).unwrap(),
+        principal: "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .unwrap(),
         runtime: RuntimeSessionId::try_from(Box::<str>::from("caller-runtime")).unwrap(),
     };
     let reservation = first.replay().lock().unwrap().reserve(&caller, 0);

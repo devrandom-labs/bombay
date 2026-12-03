@@ -12,6 +12,10 @@ use bombay::testing::{
     ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkError, LinkState, PacketAction,
     PacketId, ScenarioError, ScenarioEvent, ScenarioInput, SimHost,
 };
+use cesr::core::matter::builder::MatterBuilder;
+use cesr::core::matter::code::{CesrCode, DigestCode, VerKeyCode};
+use cesr::core::matter::matter::Matter;
+use keri_events::{BasicPrefix, Identifier, Said};
 use proptest::prelude::*;
 
 const LEFT: HostId = HostId::new(0);
@@ -407,12 +411,35 @@ fn pending_packets_distinguish_offline_from_replacement_sessions() {
     receive(&mut pair, packet, &original);
 }
 
+fn node_material<Code: CesrCode>(code: Code, raw: &[u8]) -> Matter<'static, Code> {
+    MatterBuilder::new()
+        .with_code(code)
+        .with_raw(raw.to_vec())
+        .expect("synthetic node payload is nonempty")
+        .build()
+        .expect("synthetic node payload has the size required by its code")
+}
+
 #[test]
 fn unknown_nodes_refuse_exact_originals_without_consuming_a_packet_slot() {
     let mut pair = Pair::new(NonZeroUsize::MIN);
     let original = payload(8);
-    for name in ["outside-the-topology", "sim-+1", "sim-01", "sim-8"] {
-        let node = NodeAid::try_from(Box::<str>::from(name)).expect("valid identity name");
+    let in_topology = pair.right.node().as_ref().as_saider().unwrap();
+    let raw = in_topology.raw();
+    let digest_alias = Said::from_matter(node_material(DigestCode::SHA2_256, raw));
+    let key_alias = BasicPrefix::from_matter(node_material(VerKeyCode::Ed25519, raw));
+    let mut out_of_topology: [u8; 32] = raw.try_into().unwrap();
+    out_of_topology[28..].copy_from_slice(&8_u32.to_be_bytes());
+    let unconfigured = Said::from_matter(node_material(*in_topology.code(), &out_of_topology));
+    let unrelated = "EG91dHNpZGUtdGhlLXRvcG9sb2d5AAAAAAAAAAAAAAAA"
+        .parse::<NodeAid>()
+        .unwrap();
+    for node in [
+        NodeAid::try_from(Identifier::SelfAddressing(digest_alias)).unwrap(),
+        NodeAid::try_from(Identifier::Basic(key_alias)).unwrap(),
+        NodeAid::try_from(Identifier::SelfAddressing(unconfigured)).unwrap(),
+        unrelated,
+    ] {
         let unknown = Endpoint::new(node, pair.right.session().clone());
         let events = submit(&mut pair.sim, LEFT, &unknown, original.clone());
         let [

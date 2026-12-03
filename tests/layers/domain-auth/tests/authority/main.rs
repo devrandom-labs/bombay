@@ -16,7 +16,9 @@ const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("valid fixture value");
 fn request() -> RequestBinding {
     RequestBinding {
         caller: CallerSession {
-            principal: PrincipalAid::try_from(Box::from("caller")).expect("valid fixture value"),
+            principal: "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<PrincipalAid>()
+                .expect("valid fixture value"),
             runtime: RuntimeSessionId::try_from(Box::from("sender-runtime"))
                 .expect("valid fixture value"),
         },
@@ -24,7 +26,8 @@ fn request() -> RequestBinding {
         scope: RequestScope {
             tenant: TenantId::try_from(Box::from("tenant")).expect("valid fixture value"),
             actor: ScopedActorId {
-                controller: PrincipalAid::try_from(Box::from("controller"))
+                controller: "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .parse::<PrincipalAid>()
                     .expect("valid fixture value"),
                 name: ActorName::try_from(Box::from("counter")).expect("valid fixture value"),
             },
@@ -35,19 +38,25 @@ fn request() -> RequestBinding {
             },
         },
         target: ActorHost {
-            node: NodeAid::try_from(Box::from("host")).expect("valid fixture value"),
+            node: "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<NodeAid>()
+                .expect("valid fixture value"),
             runtime: RuntimeSessionId::try_from(Box::from("host-runtime"))
                 .expect("valid fixture value"),
             generation: 82,
         },
         sequence: 13,
-        grant_issuer: PrincipalAid::try_from(Box::from("broker")).expect("valid fixture value"),
+        grant_issuer: "DGJyb2tlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse::<PrincipalAid>()
+            .expect("valid fixture value"),
         authority_revision: 7,
     }
 }
 
 fn grants(request: &RequestBinding) -> Vec<DelegationGrant> {
-    let parent = GrantId::try_from(Box::from("parent")).expect("valid fixture value");
+    let parent = "EHBhcmVudAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse::<GrantId>()
+        .expect("valid fixture value");
     let mut increment = request.scope.clone();
     increment.operation.name =
         OperationName::try_from(Box::from("Increment")).expect("valid fixture value");
@@ -63,7 +72,9 @@ fn grants(request: &RequestBinding) -> Vec<DelegationGrant> {
             scopes: BTreeSet::from([request.scope.clone(), increment]),
         },
         DelegationGrant {
-            id: GrantId::try_from(Box::from("leaf")).expect("valid fixture value"),
+            id: "EGxlYWYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                .parse::<GrantId>()
+                .expect("valid fixture value"),
             deployment: request.deployment.clone(),
             parent: GrantParent::Delegated(parent),
             issuer: request.grant_issuer.clone(),
