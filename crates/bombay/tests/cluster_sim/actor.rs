@@ -8,6 +8,7 @@ use behavior::{
     OwnedItem, SendLayer, User,
 };
 use communication::TrySendError;
+use serde::{Deserialize, Serialize};
 use timers::Expired;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -19,7 +20,8 @@ use crate::ports::identity::CallerSession;
 use crate::testing::{CapabilityHost, PendingCapability, capability_host};
 use crate::{ApplicationScope, ApplicationSender, ExternalActor, MailAddr, MailboxCapacity};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
 pub(super) struct AttemptId(pub(super) u8);
 
 #[derive(Clone, Debug, Eq, PartialEq)]

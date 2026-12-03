@@ -1,0 +1,318 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::num::NonZeroU32;
+
+use proptest::strategy::ValueTree;
+
+use super::actor::AttemptId;
+use super::campaign::{
+    Ending, Group, ReplayError, Schedule, Seed, SeededRun, expand, generate, replay_json,
+    run_seeded, run_twice, sequence,
+};
+use super::oracle::{Assessment, Cut, Law, Milestone, Mismatch, Subject, check};
+use super::runner::Fixture;
+use super::script::{Action, NetworkAction, PacketLabel, Scenario};
+use super::trace::{ControlRow, Observation};
+
+const SEED: Seed = Seed {
+    value: 0x0b0b_ba11_5eed_0473,
+    cases: NonZeroU32::new(32).expect("routine case count"),
+};
+const RETAINED: &[u8] = include_bytes!("replay-retention.json");
+
+fn assess(fixture: Fixture, scenario: &Scenario) -> Assessment {
+    let trace = run_twice(fixture, scenario).expect("deterministic fresh topologies");
+    check(scenario, &trace)
+}
+
+fn passed(scenario: &Scenario) -> BTreeSet<Cut> {
+    match assess(Fixture::Healthy, scenario) {
+        Assessment::Passed { exercised } => exercised,
+        other => panic!("healthy witness must pass, got {other:?}"),
+    }
+}
+
+fn one(group: Group) -> Scenario {
+    expand(&[Some(group)], Ending::Open)
+}
+
+#[test]
+fn each_cut_has_a_fixed_witness_with_its_exact_cut_set() {
+    let witnesses = [
+        (one(Group::Request), vec![]),
+        (one(Group::Lost), vec![Cut::Loss]),
+        (one(Group::Delayed(1)), vec![Cut::Delay]),
+        (one(Group::Reordered), vec![Cut::Reorder]),
+        (one(Group::Duplicated), vec![Cut::Duplicate]),
+        (one(Group::Partitioned), vec![Cut::Partition]),
+        (one(Group::ReceiptLost), vec![Cut::ReceiptLoss]),
+        (one(Group::CrashBeforeAdmission), vec![Cut::BeforeAdmission]),
+        (
+            one(Group::CrashAfterEffect),
+            vec![Cut::EffectBeforeReply, Cut::Restart],
+        ),
+        (one(Group::CrashAfterReply), vec![Cut::AfterReply]),
+        (one(Group::StaleRoute), vec![Cut::Route]),
+        (one(Group::Rotated), vec![Cut::Key]),
+        (one(Group::Tick(5)), vec![Cut::Timer]),
+        (expand(&[], Ending::Revoked), vec![Cut::Grant]),
+        (expand(&[], Ending::Expired), vec![Cut::AuthorityExpiry]),
+    ];
+    let mut union = BTreeSet::new();
+    for (scenario, expected) in witnesses {
+        let expected: BTreeSet<Cut> = expected.into_iter().collect();
+        assert_eq!(passed(&scenario), expected, "{scenario:?}");
+        union.extend(expected);
+    }
+    assert_eq!(union, BTreeSet::from(Cut::ALL));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Hop {
+    Deliver,
+    Drop,
+    Delay,
+    Copy,
+}
+
+impl Hop {
+    const ALL: [Self; 4] = [Self::Deliver, Self::Drop, Self::Delay, Self::Copy];
+
+    fn cut(self) -> Option<Cut> {
+        match self {
+            Self::Deliver => None,
+            Self::Drop => Some(Cut::Loss),
+            Self::Delay => Some(Cut::Delay),
+            Self::Copy => Some(Cut::Duplicate),
+        }
+    }
+
+    /// Apply this hop and return how many copies reached the destination.
+    fn carry(self, schedule: &mut Schedule, packet: PacketLabel) -> Option<u8> {
+        match self {
+            Self::Deliver => schedule.deliver(packet),
+            Self::Drop => {
+                schedule.network(packet, NetworkAction::Drop);
+                return None;
+            }
+            Self::Delay => {
+                schedule.delay(packet, 1);
+                schedule.deliver(packet);
+            }
+            Self::Copy => {
+                let copy = schedule.copy(packet);
+                schedule.deliver(packet);
+                schedule.deliver(copy);
+                return Some(2);
+            }
+        }
+        Some(1)
+    }
+}
+
+fn exhaustive(request: Hop, reply: Hop) -> (Scenario, BTreeSet<Cut>) {
+    let mut cuts: BTreeSet<Cut> = request.cut().into_iter().collect();
+    let mut schedule = Schedule::new();
+    schedule.try_group(1, |schedule| {
+        let attempt = schedule.attempt(0);
+        let sent = schedule.submit(attempt, sequence(attempt));
+        let Some(copies) = request.carry(schedule, sent) else {
+            schedule.push(Action::Expire(attempt));
+            return;
+        };
+        for _ in 0..copies {
+            schedule.push(Action::Admit(attempt));
+        }
+        cuts.extend(reply.cut());
+        let response = schedule.publish(attempt);
+        match reply.carry(schedule, response) {
+            Some(_) => schedule.push(Action::AcceptReply(attempt)),
+            None => schedule.push(Action::Expire(attempt)),
+        };
+    });
+    (schedule.scenario(), cuts)
+}
+
+#[test]
+fn every_small_request_and_reply_hop_combination_has_its_exact_cut_set() {
+    let mut cases = 0;
+    for request in Hop::ALL {
+        for reply in Hop::ALL {
+            if matches!(request, Hop::Drop) && !matches!(reply, Hop::Deliver) {
+                continue;
+            }
+            let (scenario, expected) = exhaustive(request, reply);
+            assert_eq!(passed(&scenario), expected, "{request:?} then {reply:?}");
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 13);
+}
+
+#[test]
+fn a_second_actual_actor_effect_violates_no_double_effect() {
+    let scenario = one(Group::Request);
+    assert_eq!(passed(&scenario), BTreeSet::new());
+    let Assessment::Violated(violation) = assess(Fixture::DoubleEffect, &scenario) else {
+        panic!("the injected second effect must violate a law");
+    };
+    let failure = violation.failure;
+    assert_eq!(failure.law, Law::NoDoubleEffect);
+    assert_eq!(failure.cut, Cut::Duplicate);
+    assert_eq!(failure.subject, Subject::Attempt(AttemptId(4)));
+    assert_eq!(failure.mismatch, Mismatch::Repeated(Milestone::Effect));
+    assert!(
+        !failure.action.authored(),
+        "the horizon drain observes the extra effect"
+    );
+    assert!(
+        violation
+            .rows
+            .iter()
+            .any(|row| matches!(&row.observation, Observation::Effect(effect) if effect.attempt == AttemptId(4))),
+        "{violation:?}"
+    );
+}
+
+#[test]
+fn an_omitted_drop_row_violates_packet_accounting_at_the_authored_drop() {
+    let scenario = one(Group::Lost);
+    assert_eq!(passed(&scenario), BTreeSet::from([Cut::Loss]));
+    let Assessment::Violated(violation) = assess(Fixture::OmitDropRow, &scenario) else {
+        panic!("the omitted drop row must violate a law");
+    };
+    let drop = scenario
+        .actions
+        .iter()
+        .find(|action| {
+            matches!(
+                action.action,
+                Action::Network {
+                    operation: NetworkAction::Drop,
+                    ..
+                }
+            )
+        })
+        .expect("authored drop");
+    let Action::Network { packet, .. } = drop.action else {
+        panic!("authored drop names a packet");
+    };
+    assert_eq!(violation.failure.law, Law::PacketAccounting);
+    assert_eq!(violation.failure.cut, Cut::Loss);
+    assert_eq!(violation.failure.action, drop.id);
+    assert_eq!(violation.failure.subject, Subject::Packet(packet));
+    assert_eq!(
+        violation.failure.mismatch,
+        Mismatch::Missing(Milestone::Terminal)
+    );
+    assert_eq!(violation.rows, []);
+}
+
+#[test]
+fn generated_cases_are_legal_deterministic_and_cover_every_cut() {
+    for tree in generate(SEED).expect("seeded generation") {
+        let scenario = tree.current();
+        scenario.validate().expect("generated schedules are valid");
+        let trace = run_twice(Fixture::Healthy, &scenario).expect("deterministic case");
+        let inapplicable = trace.rows.iter().find(|row| {
+            row.action.authored()
+                && matches!(
+                    row.observation,
+                    Observation::Control(ControlRow::Inapplicable(_))
+                )
+        });
+        assert_eq!(inapplicable, None, "{scenario:?}");
+    }
+    match run_seeded(Fixture::Healthy, SEED).expect("seeded campaign") {
+        SeededRun::Passed { exercised } => assert_eq!(exercised, BTreeSet::from(Cut::ALL)),
+        other => panic!("healthy seeded campaign failed: {other:?}"),
+    }
+}
+
+#[test]
+fn retained_replay_window_shrinks_to_a_minimal_replayable_restart() {
+    let SeededRun::Failed(replay) =
+        run_seeded(Fixture::RetainReplay, SEED).expect("seeded inversion")
+    else {
+        panic!("replay-window retention must fail the seeded campaign");
+    };
+    assert_eq!(replay.failure.law, Law::ReplayLifetime);
+    assert_eq!(replay.failure.cut, Cut::Restart);
+    assert_eq!(
+        replay.failure.mismatch,
+        Mismatch::Missing(Milestone::Reservation)
+    );
+    let groups = replay.scenario.groups();
+    let [0, failing] = groups.as_slice() else {
+        panic!("only the boot prologue and the failing restart remain: {groups:?}");
+    };
+    let restart = replay.scenario.without_group(0).actions;
+    let crashes = restart
+        .iter()
+        .filter(|action| matches!(action.action, Action::Crash(_)))
+        .count();
+    assert_eq!(crashes, 1, "group {failing} keeps exactly one crash");
+    for group in groups.iter().copied() {
+        let smaller = replay.scenario.without_group(group);
+        let still = smaller.validate().is_ok()
+            && matches!(assess(replay.fixture, &smaller), Assessment::Violated(violation) if violation.failure == replay.failure);
+        assert!(!still, "deleting group {group} still reproduces");
+    }
+    let json = serde_json::to_vec_pretty(&replay).expect("replay serializes");
+    assert_eq!(replay_json(&json).expect("fresh replay"), *replay);
+    let retained = replay_json(RETAINED);
+    assert!(
+        matches!(&retained, Ok(retained) if *retained == *replay),
+        "retained artifact {retained:?} differs from:\n{}",
+        String::from_utf8_lossy(&json)
+    );
+}
+
+#[test]
+fn a_replay_with_a_different_trace_is_refused() {
+    let mut replay = replay_json(RETAINED).expect("retained artifact reproduces");
+    replay.trace.pending.push(PacketLabel {
+        send: replay.failure.action,
+        copy: 9,
+    });
+    let json = serde_json::to_vec(&replay).expect("replay serializes");
+    assert!(matches!(
+        replay_json(&json),
+        Err(ReplayError::NotReproduced)
+    ));
+}
+
+/// Explicit modes: `BOMBAY_SIM_REPLAY=<json>` or `BOMBAY_SIM_SEED=<u64>`.
+#[test]
+fn campaign_replays_an_explicit_json_artifact_or_seed() {
+    if let Ok(path) = env::var("BOMBAY_SIM_REPLAY") {
+        let bytes = fs::read(&path).expect("readable replay artifact");
+        let replay = replay_json(&bytes).expect("replay reproduces its failure and trace");
+        assert_eq!(replay.version, super::campaign::VERSION);
+        return;
+    }
+    let value = env::var("BOMBAY_SIM_SEED").map_or(SEED.value, |seed| {
+        seed.parse().expect("BOMBAY_SIM_SEED is a u64")
+    });
+    let seed = Seed { value, ..SEED };
+    match run_seeded(Fixture::Healthy, seed) {
+        Ok(SeededRun::Passed { exercised }) => {
+            assert!(exercised.is_subset(&BTreeSet::from(Cut::ALL)));
+        }
+        Ok(SeededRun::Failed(replay)) | Err(ReplayError::Exhausted(replay)) => panic!(
+            "campaign failure; replay with BOMBAY_SIM_REPLAY:\n{}",
+            serde_json::to_string_pretty(&replay).expect("replay serializes")
+        ),
+        Ok(SeededRun::Incomplete {
+            scenario,
+            trace,
+            missing,
+        }) => panic!(
+            "incomplete case missing {missing:?}:\n{}\n{}",
+            serde_json::to_string_pretty(&scenario).expect("scenario serializes"),
+            serde_json::to_string_pretty(&trace).expect("trace serializes")
+        ),
+        Err(error) => panic!("campaign infrastructure failed: {error}"),
+    }
+}

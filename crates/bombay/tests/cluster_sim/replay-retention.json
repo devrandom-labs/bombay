@@ -1,0 +1,646 @@
+{
+  "version": 1,
+  "generator": 1,
+  "fixture": "RetainReplay",
+  "seed": {
+    "value": 795934342930826355,
+    "cases": 32
+  },
+  "scenario": {
+    "host_count": 2,
+    "actions": [
+      {
+        "id": 0,
+        "action": {
+          "Start": 0
+        }
+      },
+      {
+        "id": 1,
+        "action": {
+          "Rehost": 0
+        }
+      },
+      {
+        "id": 2,
+        "action": {
+          "Start": 1
+        }
+      },
+      {
+        "id": 3,
+        "action": {
+          "Rehost": 1
+        }
+      },
+      {
+        "id": 96,
+        "action": {
+          "Submit": {
+            "id": 12,
+            "from": {
+              "host": 0,
+              "started_by": 0
+            },
+            "route": {
+              "host": 1,
+              "started_by": 2
+            },
+            "target": {
+              "host": 1,
+              "started_by": 2
+            },
+            "sequence": 12
+          }
+        }
+      },
+      {
+        "id": 97,
+        "action": {
+          "Network": {
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "operation": "Deliver"
+          }
+        }
+      },
+      {
+        "id": 98,
+        "action": {
+          "Admit": 12
+        }
+      },
+      {
+        "id": 99,
+        "action": {
+          "ObserveEffect": 12
+        }
+      },
+      {
+        "id": 100,
+        "action": {
+          "Crash": 1
+        }
+      },
+      {
+        "id": 101,
+        "action": {
+          "Expire": 12
+        }
+      },
+      {
+        "id": 102,
+        "action": {
+          "Start": 1
+        }
+      },
+      {
+        "id": 103,
+        "action": {
+          "Rehost": 1
+        }
+      },
+      {
+        "id": 104,
+        "action": {
+          "Submit": {
+            "id": 13,
+            "from": {
+              "host": 0,
+              "started_by": 0
+            },
+            "route": {
+              "host": 1,
+              "started_by": 102
+            },
+            "target": {
+              "host": 1,
+              "started_by": 102
+            },
+            "sequence": 12
+          }
+        }
+      },
+      {
+        "id": 105,
+        "action": {
+          "Network": {
+            "packet": {
+              "send": 104,
+              "copy": 0
+            },
+            "operation": "Deliver"
+          }
+        }
+      },
+      {
+        "id": 106,
+        "action": {
+          "Admit": 13
+        }
+      },
+      {
+        "id": 107,
+        "action": {
+          "ObserveEffect": 13
+        }
+      },
+      {
+        "id": 108,
+        "action": {
+          "Publish": 13
+        }
+      },
+      {
+        "id": 109,
+        "action": {
+          "Network": {
+            "packet": {
+              "send": 108,
+              "copy": 0
+            },
+            "operation": "Deliver"
+          }
+        }
+      },
+      {
+        "id": 110,
+        "action": {
+          "AcceptReply": 13
+        }
+      }
+    ]
+  },
+  "failure": {
+    "law": "ReplayLifetime",
+    "cut": "Restart",
+    "action": 106,
+    "subject": {
+      "Attempt": 13
+    },
+    "mismatch": {
+      "Missing": "Reservation"
+    }
+  },
+  "trace": {
+    "rows": [
+      {
+        "action": 0,
+        "observation": {
+          "Started": {
+            "host": 0,
+            "session": "sim-0-1"
+          }
+        }
+      },
+      {
+        "action": 1,
+        "observation": {
+          "Control": {
+            "Hosted": {
+              "boot": {
+                "host": 0,
+                "session": "sim-0-1"
+              },
+              "generation": 0,
+              "booted_at": {
+                "secs": 0,
+                "nanos": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 2,
+        "observation": {
+          "Started": {
+            "host": 1,
+            "session": "sim-1-1"
+          }
+        }
+      },
+      {
+        "action": 3,
+        "observation": {
+          "Control": {
+            "Hosted": {
+              "boot": {
+                "host": 1,
+                "session": "sim-1-1"
+              },
+              "generation": 0,
+              "booted_at": {
+                "secs": 0,
+                "nanos": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 96,
+        "observation": {
+          "Packet": {
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "from": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "to": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "event": "Enqueued"
+          }
+        }
+      },
+      {
+        "action": 96,
+        "observation": {
+          "Submission": {
+            "attempt": 12,
+            "boot": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "role": "Request",
+            "disposition": "Enqueued",
+            "packet": {
+              "send": 96,
+              "copy": 0
+            }
+          }
+        }
+      },
+      {
+        "action": 97,
+        "observation": {
+          "Packet": {
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "from": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "to": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "event": {
+              "Delivered": {
+                "host": 1,
+                "session": "sim-1-1"
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 97,
+        "observation": {
+          "Packet": {
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "from": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "to": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "event": "Staged"
+          }
+        }
+      },
+      {
+        "action": 98,
+        "observation": {
+          "Admission": {
+            "attempt": 12,
+            "boot": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "stage": {
+              "Verified": {
+                "caller": "sim-0-1",
+                "target": "sim-1-1",
+                "generation": 0,
+                "sequence": 12
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 98,
+        "observation": {
+          "Admission": {
+            "attempt": 12,
+            "boot": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "stage": "Reserved"
+          }
+        }
+      },
+      {
+        "action": 98,
+        "observation": {
+          "Admission": {
+            "attempt": 12,
+            "boot": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "packet": {
+              "send": 96,
+              "copy": 0
+            },
+            "stage": {
+              "Mailbox": "Admitted"
+            }
+          }
+        }
+      },
+      {
+        "action": 99,
+        "observation": {
+          "Effect": {
+            "attempt": 12,
+            "boot": {
+              "host": 1,
+              "session": "sim-1-1"
+            },
+            "generation": 0,
+            "caller": "sim-0-1",
+            "sequence": 12
+          }
+        }
+      },
+      {
+        "action": 100,
+        "observation": {
+          "Crashed": {
+            "host": 1,
+            "session": "sim-1-1"
+          }
+        }
+      },
+      {
+        "action": 101,
+        "observation": {
+          "Outcome": {
+            "attempt": 12,
+            "boot": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "outcome": "Uncertain"
+          }
+        }
+      },
+      {
+        "action": 102,
+        "observation": {
+          "Started": {
+            "host": 1,
+            "session": "sim-1-2"
+          }
+        }
+      },
+      {
+        "action": 103,
+        "observation": {
+          "Control": {
+            "Hosted": {
+              "boot": {
+                "host": 1,
+                "session": "sim-1-2"
+              },
+              "generation": 0,
+              "booted_at": {
+                "secs": 0,
+                "nanos": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 104,
+        "observation": {
+          "Packet": {
+            "packet": {
+              "send": 104,
+              "copy": 0
+            },
+            "from": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "to": {
+              "host": 1,
+              "session": "sim-1-2"
+            },
+            "event": "Enqueued"
+          }
+        }
+      },
+      {
+        "action": 104,
+        "observation": {
+          "Submission": {
+            "attempt": 13,
+            "boot": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "role": "Request",
+            "disposition": "Enqueued",
+            "packet": {
+              "send": 104,
+              "copy": 0
+            }
+          }
+        }
+      },
+      {
+        "action": 105,
+        "observation": {
+          "Packet": {
+            "packet": {
+              "send": 104,
+              "copy": 0
+            },
+            "from": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "to": {
+              "host": 1,
+              "session": "sim-1-2"
+            },
+            "event": {
+              "Delivered": {
+                "host": 1,
+                "session": "sim-1-2"
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 105,
+        "observation": {
+          "Packet": {
+            "packet": {
+              "send": 104,
+              "copy": 0
+            },
+            "from": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "to": {
+              "host": 1,
+              "session": "sim-1-2"
+            },
+            "event": "Staged"
+          }
+        }
+      },
+      {
+        "action": 106,
+        "observation": {
+          "Admission": {
+            "attempt": 13,
+            "boot": {
+              "host": 1,
+              "session": "sim-1-2"
+            },
+            "packet": {
+              "send": 104,
+              "copy": 0
+            },
+            "stage": {
+              "Verified": {
+                "caller": "sim-0-1",
+                "target": "sim-1-2",
+                "generation": 0,
+                "sequence": 12
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 106,
+        "observation": {
+          "Admission": {
+            "attempt": 13,
+            "boot": {
+              "host": 1,
+              "session": "sim-1-2"
+            },
+            "packet": {
+              "send": 104,
+              "copy": 0
+            },
+            "stage": {
+              "Refused": "Replayed"
+            }
+          }
+        }
+      },
+      {
+        "action": 107,
+        "observation": {
+          "Control": {
+            "Inapplicable": "NoEffect"
+          }
+        }
+      },
+      {
+        "action": 108,
+        "observation": {
+          "Control": {
+            "Inapplicable": {
+              "NoPublication": 13
+            }
+          }
+        }
+      },
+      {
+        "action": 109,
+        "observation": {
+          "Control": {
+            "Inapplicable": {
+              "UnknownCopy": {
+                "send": 108,
+                "copy": 0
+              }
+            }
+          }
+        }
+      },
+      {
+        "action": 110,
+        "observation": {
+          "Control": {
+            "Inapplicable": {
+              "NoReply": 13
+            }
+          }
+        }
+      },
+      {
+        "action": 1048576,
+        "observation": {
+          "Readback": {
+            "boot": {
+              "host": 0,
+              "session": "sim-0-1"
+            },
+            "generation": 0,
+            "ledger": []
+          }
+        }
+      },
+      {
+        "action": 1048577,
+        "observation": {
+          "Readback": {
+            "boot": {
+              "host": 1,
+              "session": "sim-1-2"
+            },
+            "generation": 0,
+            "ledger": []
+          }
+        }
+      }
+    ],
+    "pending": []
+  }
+}
