@@ -902,12 +902,14 @@
             tree
           ];
           shellHook = ''
-            REPO_NAME=$(basename "$PWD")
-            DISPLAY_NAME=$(printf '%s' "$REPO_NAME" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')
+            if [[ $- == *i* ]]; then
+              REPO_NAME=$(basename "$PWD")
+              DISPLAY_NAME=$(printf '%s' "$REPO_NAME" | awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }')
 
-            figlet -f doom "$DISPLAY_NAME" | lolcat -a -d 2
-            cowsay -f dragon-and-cow "Welcome to $DISPLAY_NAME on ${system}" | lolcat
-            printf '  %s\n' "$(rustc --version)" "$(cargo --version)" "$(nix --version)"
+              figlet -f doom "$DISPLAY_NAME" | lolcat -a -d 2
+              cowsay -f dragon-and-cow "Welcome to $DISPLAY_NAME on ${system}" | lolcat
+              printf '  %s\n' "$(rustc --version)" "$(cargo --version)" "$(nix --version)"
+            fi
           '';
         };
 
