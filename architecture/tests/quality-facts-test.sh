@@ -591,4 +591,27 @@ printf '0\t0\t0\t0\t\tapps/server/tests/properties.rs\n' > "$work/unseen-expecte
 bash "$facts" --oracle HEAD^ HEAD > "$work/unseen"
 diff -u "$work/unseen-expected" "$work/unseen" || fail 'a deleted property test is still unseen'
 
+# Every reference in this test shares a large body and source line. Repeating
+# either in the stored matches exceeds the file budget on this small fixture.
+mkdir -p dense/tests
+awk 'BEGIN {
+  print "fn leaf(value: usize) { assert_eq!(value, 3); }"
+  print "#[test]"
+  printf "fn dense() {"
+  for (i = 0; i < 1500; i++) printf " leaf(3);"
+  print "}"
+  print "#[test]"
+  print "fn weak() {"
+  for (i = 0; i < 900; i++) print "  assert!(value.is_ok());"
+  print "}"
+}' > dense/tests/checks.rs
+commit '2026-11-13T05:00:00+00:00' 'Add a densely matched test'
+(ulimit -f 16384 && bash "$facts" --commits HEAD..HEAD dense) > "$work/dense" ||
+  fail 'dense matches exceeded the scratch file budget'
+grep -Fxq $'helper-assertion\tdense\t1\tdense/tests/checks.rs:3' "$work/dense" ||
+  fail 'dense test lost its helper'
+awk -F '\t' '$1 == "weak-assertion" && $2 == "dense is_ok" && $3 == 900 { found = 1 }
+  END { exit !found }' "$work/dense" ||
+  fail 'dense test lost weak conditions'
+
 echo 'quality-facts-test: all signals, dates, reproducibility, range and input errors pass'

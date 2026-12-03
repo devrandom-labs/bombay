@@ -199,6 +199,28 @@ $(for ((i = 1; i <= 25; i++)); do printf '    gone  wide  %02d  (was 1)\n' "$i";
 quality-facts: not in this tree (architecture/quality/facts.sh)
 EXPECTED
 
+# Terminate both the snapshot shell and the command moving the first output.
+# The related outputs must all reach the same revision.
+export REAL_MV
+REAL_MV=$(command -v mv)
+export PUBLISH_PID_FILE="$work/publish-pid"
+printf '#!%s\n' "$BASH" > "$work/bin/mv"
+cat >> "$work/bin/mv" <<'STUB'
+"$REAL_MV" "$@" || exit $?
+case "${!#}" in
+  */design-facts-latest.tsv)
+    kill -TERM "$(cat "$PUBLISH_PID_FILE")" "$$" ;;
+esac
+STUB
+chmod +x "$work/bin/mv"
+expect_error 143 '' env SNAPSHOT=second bash -c \
+  'printf "%s\n" "$$" > "$PUBLISH_PID_FILE"; exec "$BASH" "$@"' _ "$snapshot" "$work/publication"
+diff -u "$work/second.tsv" "$work/publication/facts/design-facts-latest.tsv"
+diff -u <(printf '%s\n' "$third") "$work/publication/facts/design-facts-latest.commit"
+[ -s "$work/publication/design-facts.nq" ]
+[ -z "$(ls -A "$TMPDIR")" ]
+rm -- "$work/bin/mv"
+
 # Each check records the arguments so the registry's routing and order are visible.
 printf '#!%s\n' "$BASH" > "$work/check"
 cat >> "$work/check" <<'STUB'
@@ -232,7 +254,19 @@ case "${0##*/}" in
     echo 'gate-times is stopped' ;;
   facts-snapshot.sh)
     if [ "${REGISTRY_HANG:-0}" = 1 ]; then
-      (sleep 3; : > "$CHILD") &
+      scratch=$(mktemp -d)
+      : > "$scratch/partial"
+      parent=$BASHPID
+      (
+        sleep 3 &
+        sleeper=$!
+        if [ -n "${TERM_TREE:-}" ]; then
+          printf '%s %s\n' "$parent" "$BASHPID" "$BASHPID" "$sleeper" >> "$TERM_TREE"
+        fi
+        printf '%s\n' "$scratch" > "$INPUT"
+        wait "$sleeper" || true
+        : > "$CHILD"
+      ) &
       wait
     else
       cat > "$INPUT"
@@ -424,9 +458,54 @@ sed -e 's/  fixture facts/  timeout/' \
   -e 's/== tools run:.*/== tools run: 12 of 12; passed: 11; failed: 1 (facts); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
+[ -s "$INPUT" ]
+[ ! -e "$(cat "$INPUT")" ]
 sleep 1.2
 if [ -e "$CHILD" ]; then
   echo 'owner-tools-test: the timed-out tool left its child running' >&2
   exit 1
 fi
+
+check_interruption() {
+  local registry_pid i status=0
+  : > "$INPUT"
+  env "$@" REGISTRY_HANG=1 \
+    bash "$registry" check "$state" "$worktrees" > "$work/interrupted" 2>&1 &
+  registry_pid=$!
+  for ((i = 0; i < 500; i++)); do
+    [ ! -s "$INPUT" ] || break
+    sleep 0.02
+  done
+  kill -TERM "$registry_pid"
+  wait "$registry_pid" || status=$?
+  [ "$status" = 143 ]
+  [ -s "$INPUT" ]
+  [ ! -e "$(cat "$INPUT")" ]
+  sleep 3.1
+  [ ! -e "$CHILD" ]
+}
+
+# Record the Bash children and use the fixture's own list for the deeper
+# subshell and sleep. The Nix sandbox may lack pgrep and ps.
+cat > "$work/signals" <<'STUB'
+printf '%s %s\n' "$PPID" "$BASHPID" >> "$TERM_TREE"
+pgrep() {
+  [ "$#" = 2 ] && [ "$1" = -P ] || return 2
+  awk -v parent="$2" '$1 == parent { print $2 }' "$TERM_TREE"
+}
+kill() {
+  if [[ -n ${TERM_FALLBACK:-} && $1 == -TERM && $2 == -- && $3 == -* ]]; then
+    : > "$TERM_FALLBACK"
+    return 1
+  fi
+  builtin kill "$@" || return $?
+  if [[ -n ${TERM_FALLBACK:-} && $1 == -TERM ]]; then sleep 0.1; fi
+}
+STUB
+check_interruption "BASH_ENV=$work/signals" "TERM_TREE=$work/term-tree"
+# Force the fallback and separate TERM deliveries so a child-first traversal
+# gives the interrupted shell time to write CHILD.
+check_interruption "BASH_ENV=$work/signals" \
+  "TERM_TREE=$work/forced-tree" "TERM_FALLBACK=$work/term-fallback"
+[ -e "$work/term-fallback" ]
 echo 'owner-tools-test: registry, snapshot changes and errors pass'
