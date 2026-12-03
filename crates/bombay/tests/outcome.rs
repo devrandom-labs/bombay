@@ -437,7 +437,8 @@ async fn entity_work_selection_keeps_original_family_shutdowns_and_actor_retirem
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(2).expect("two is nonzero"),
         NonZeroUsize::new(4).expect("four is nonzero"),
-    );
+    )
+    .expect("valid entity capacity");
     let outcome = Application::with_topology(
         Root.stop_on_shutdown(),
         counter_application::Topology::new(),
@@ -702,7 +703,8 @@ async fn same_protocol_families_select_both_real_positions_and_preserve_separate
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(2).expect("two is nonzero"),
         NonZeroUsize::new(4).expect("four is nonzero"),
-    );
+    )
+    .expect("valid entity capacity");
     let outcome = Application::with_topology(
         Root.stop_on_shutdown(),
         counter_application::Topology::new(),

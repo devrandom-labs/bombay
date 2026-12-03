@@ -342,7 +342,8 @@ async fn absent_node_run_retains_entity_staging_rejection() {
             .expect("pre-staging external endpoint allocates from scope");
         let initial_address = initial_endpoint.address();
         let capacity =
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap());
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap())
+                .expect("valid entity capacity");
         let application = scope
             .with_topology(
                 Counter::new().stop_on_shutdown(),

@@ -140,7 +140,7 @@ async fn absent_work_drives_root_and_nonempty_family_retirement() {
                 reports: Arc::clone(&reports),
             },
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()).expect("valid entity capacity"),
         );
         let (execution, (receiving, received_families)) = application
             .execute_with_entities_invocation::<

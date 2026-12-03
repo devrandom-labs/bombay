@@ -126,7 +126,8 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
     let capacity = EntityCapacity::new(
         NonZeroUsize::new(1).expect("one resident"),
         NonZeroUsize::new(4).expect("four pending commands"),
-    );
+    )
+    .expect("valid entity capacity");
     let original = Box::<[u64]>::from([79, 83]);
     let allocation = original.as_ptr();
     let ApplicationParts {

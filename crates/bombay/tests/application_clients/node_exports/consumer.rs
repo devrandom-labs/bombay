@@ -760,7 +760,8 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 reports: Arc::clone(&reports),
             },
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
+                .expect("valid entity capacity"),
         );
     let mut network = configuration(&address, &EndpointRole::Receiver);
     network.max_retained_queries = NonZeroUsize::new(16).unwrap();

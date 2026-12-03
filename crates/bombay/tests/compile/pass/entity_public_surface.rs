@@ -31,5 +31,5 @@ fn claim_edge() -> LifecycleEdge {
 fn main() {
     let _ = EntityId::new(7_u64);
     let one = NonZeroUsize::new(1).expect("one is nonzero");
-    let _ = EntityCapacity::new(one, one);
+    let _capacity = EntityCapacity::new(one, one).expect("valid entity capacity");
 }

@@ -25,6 +25,6 @@ fn main() {
         bombay::entity::EntityCapacity::new(
             core::num::NonZeroUsize::new(1).unwrap(),
             core::num::NonZeroUsize::new(1).unwrap(),
-        ),
+        ).expect("valid entity capacity"),
     );
 }

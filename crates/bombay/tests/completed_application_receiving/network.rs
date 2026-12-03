@@ -89,7 +89,8 @@ async fn node_keeps_live_family_receiving_and_caller_local_work() {
                 disposal_cause: None,
             },
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap()),
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap())
+                .expect("valid entity capacity"),
         );
         let mut node = application
             .open_node(listening_network())

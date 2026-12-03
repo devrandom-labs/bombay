@@ -52,7 +52,8 @@ async fn axum_serves_a_live_entity_and_joins_its_family() {
                     EchoRole,
                     Echoes::new(&counts),
                     DirectoryConfig::default(),
-                    EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+                    EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+                        .expect("valid entity capacity"),
                 );
         let (started, observed) = oneshot::channel();
         let router = move |application: ApplicationHandle<_, _, _>| {

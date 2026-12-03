@@ -44,7 +44,8 @@ async fn combined_actor_exports_use_the_exact_family_hosts() {
                 reports: Arc::clone(&reports),
             },
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap()),
+            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
+                .expect("valid entity capacity"),
         );
     let outcome = application
         .run_with(|application| async move {

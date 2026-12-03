@@ -136,7 +136,8 @@ async fn installed_entity_family_carries_actor_limit_into_fresh_descendants_and_
                 reports: Arc::clone(&reports),
             },
             DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+                .expect("valid entity capacity"),
         );
     let outcome = application
         .run_with(|application| async move {
