@@ -65,13 +65,25 @@ struct Admitting {
     attempt: AttemptId,
 }
 
-/// The single admission result of one turn: absent, or staged stages for one copy.
+/// One admission turn follows the receiver's stages in order for one copy:
+/// absent; or verified, then refused, retargeted or reserved, then mailboxed.
 #[derive(Clone, Default)]
 enum AdmissionTurn {
     #[default]
     Open,
     Absent,
-    Staged(Admitting),
+    Verified(Admitting, Addressed),
+    Reserved(Admitting),
+    Done,
+}
+
+/// One acceptance turn verifies at most one consumed response.
+#[derive(Clone, Default)]
+enum ResponseTurn {
+    #[default]
+    Open,
+    Refused,
+    Verified(Verified),
 }
 
 /// What one action's rows have established so far.
@@ -83,9 +95,8 @@ struct Turn {
     delivered: Option<PacketLabel>,
     paired: Taken,
     binding: Option<Sequence>,
-    addressed: Option<Addressed>,
     response: Taken,
-    verified: Option<Verified>,
+    reply: ResponseTurn,
     refused: Option<Disposition>,
 }
 
@@ -153,7 +164,18 @@ impl Contract<'_, '_> {
                 delivery(packet, Mismatch::Missing(Milestone::Delivery)),
             );
         }
-        if let Some(verified) = &self.turn.verified
+        if let AdmissionTurn::Verified(admitting, _) | AdmissionTurn::Reserved(admitting) =
+            &self.turn.admission
+        {
+            let finding = Finding {
+                law: Law::HostOwnership,
+                cut: Cut::BeforeAdmission,
+                subject: Subject::Attempt(admitting.attempt),
+                mismatch: Mismatch::Missing(Milestone::Admission),
+            };
+            self.fail(action, finding);
+        }
+        if let ResponseTurn::Verified(verified) = &self.turn.reply
             && self.turn.finals != 1
         {
             let mismatch = if self.turn.finals == 0 {
@@ -302,28 +324,22 @@ impl Contract<'_, '_> {
             boot: admission.boot.clone(),
             attempt: admission.attempt,
         };
-        let absent = admission.stage == Stage::NotStaged;
-        let consistent = self.selects(action, &admitting)
-            && match &self.turn.admission {
-                AdmissionTurn::Open => true,
-                AdmissionTurn::Staged(first) => !absent && *first == admitting,
-                AdmissionTurn::Absent => false,
-            };
-        if !consistent {
+        let next = if self.selects(action, &admitting) {
+            self.next_admission(admission, admitting)
+        } else {
+            None
+        };
+        let Some(next) = next else {
             self.fail(
                 action,
                 finding(
                     Cut::BeforeAdmission,
-                    Mismatch::Conflicting(Milestone::Delivery),
+                    Mismatch::Conflicting(Milestone::Admission),
                 ),
             );
             return;
-        }
-        self.turn.admission = if absent {
-            AdmissionTurn::Absent
-        } else {
-            AdmissionTurn::Staged(admitting)
         };
+        self.turn.admission = next;
         let Some(receiving) = self.boots.get_mut(&admission.boot) else {
             return;
         };
@@ -332,7 +348,7 @@ impl Contract<'_, '_> {
             .iter()
             .position(|staged| staged.attempt == admission.attempt);
         if admission.stage == Stage::NotStaged {
-            if staged.is_some() {
+            if staged.is_some() || admission.packet.is_some() {
                 self.fail(
                     action,
                     finding(
@@ -371,38 +387,56 @@ impl Contract<'_, '_> {
         self.stage_admission(action, admission);
     }
 
-    fn stage_admission(&mut self, action: ActionId, admission: &AdmissionRow) {
-        let finding = |mismatch| Finding {
-            law: Law::HostOwnership,
-            cut: Cut::Route,
-            subject: Subject::Attempt(admission.attempt),
-            mismatch,
-        };
-        match &admission.stage {
-            Stage::Verified(binding) => {
-                if !self.expected(admission.attempt, binding) {
-                    self.fail(
-                        action,
-                        finding(Mismatch::Conflicting(Milestone::Verification)),
-                    );
-                }
+    /// The next admission state, or `None` when this stage cannot follow the last.
+    fn next_admission(
+        &self,
+        admission: &AdmissionRow,
+        admitting: Admitting,
+    ) -> Option<AdmissionTurn> {
+        let same = |first: &Admitting| *first == admitting;
+        match (&self.turn.admission, &admission.stage) {
+            (AdmissionTurn::Open, Stage::NotStaged) => Some(AdmissionTurn::Absent),
+            (AdmissionTurn::Open, Stage::VerificationRefused(_)) => Some(AdmissionTurn::Done),
+            (AdmissionTurn::Open, Stage::Verified(binding)) => {
                 let here = binding.target == admission.boot.session
                     && self.hosted.get(&admission.boot) == Some(&binding.generation);
-                self.turn.addressed = Some(if here {
+                let addressed = if here {
                     Addressed::Here
                 } else {
                     Addressed::Elsewhere
-                });
+                };
+                Some(AdmissionTurn::Verified(admitting, addressed))
+            }
+            (AdmissionTurn::Verified(first, Addressed::Elsewhere), Stage::Target)
+            | (AdmissionTurn::Verified(first, Addressed::Here), Stage::Refused(_))
+            | (AdmissionTurn::Reserved(first), Stage::Mailbox(_))
+                if same(first) =>
+            {
+                Some(AdmissionTurn::Done)
+            }
+            (AdmissionTurn::Verified(first, Addressed::Here), Stage::Reserved) if same(first) => {
+                Some(AdmissionTurn::Reserved(admitting))
+            }
+            _ => None,
+        }
+    }
+
+    fn stage_admission(&mut self, action: ActionId, admission: &AdmissionRow) {
+        match &admission.stage {
+            Stage::Verified(binding) => {
+                if !self.expected(admission.attempt, binding) {
+                    let finding = Finding {
+                        law: Law::HostOwnership,
+                        cut: Cut::Route,
+                        subject: Subject::Attempt(admission.attempt),
+                        mismatch: Mismatch::Conflicting(Milestone::Verification),
+                    };
+                    self.fail(action, finding);
+                }
                 self.turn.binding = Some(Sequence {
                     caller: binding.caller.clone(),
                     sequence: binding.sequence,
                 });
-            }
-            Stage::Target if self.turn.addressed != Some(Addressed::Elsewhere) => {
-                self.fail(action, finding(Mismatch::Conflicting(Milestone::Admission)));
-            }
-            Stage::Reserved | Stage::Mailbox(_) if self.turn.addressed != Some(Addressed::Here) => {
-                self.fail(action, finding(Mismatch::Conflicting(Milestone::Admission)));
             }
             Stage::Mailbox(Mailbox::Admitted) => {
                 if let Some(binding) = self.turn.binding.clone()
@@ -471,7 +505,7 @@ impl Contract<'_, '_> {
                 self.verified(action, outcome, *role, binding);
             }
             CallerOutcome::VerificationRefused(_) => {
-                if self.consume(&outcome.boot).is_none() {
+                if self.accepting(action, outcome) && self.consume(&outcome.boot).is_none() {
                     self.fail(
                         action,
                         finding(Cut::AfterReply, Mismatch::Missing(Milestone::Delivery)),
@@ -532,11 +566,12 @@ impl Contract<'_, '_> {
             );
             return;
         }
-        let verified = self
-            .turn
-            .verified
-            .clone()
-            .filter(|verified| verified.boot == outcome.boot);
+        let verified = match &self.turn.reply {
+            ResponseTurn::Verified(verified) if verified.boot == outcome.boot => {
+                Some(verified.clone())
+            }
+            _ => None,
+        };
         let Some(verified) = verified else {
             self.fail(
                 action,
@@ -589,6 +624,9 @@ impl Contract<'_, '_> {
             subject: Subject::Attempt(outcome.attempt),
             mismatch,
         };
+        if !self.accepting(action, outcome) {
+            return;
+        }
         let carried = self
             .consume(&outcome.boot)
             .and_then(|packet| self.history.carried.get(&packet).copied());
@@ -613,11 +651,34 @@ impl Contract<'_, '_> {
             );
             return;
         }
-        self.turn.verified = Some(Verified {
+        self.turn.reply = ResponseTurn::Verified(Verified {
             attempt: carried.attempt,
             role,
             boot: outcome.boot.clone(),
         });
+    }
+
+    /// One verification result per acceptance, for the selected attempt while it
+    /// is still outstanding at this caller boot.
+    fn accepting(&mut self, action: ActionId, outcome: &OutcomeRow) -> bool {
+        let selected = matches!(
+            self.history.scripted.get(&action),
+            Some(Action::AcceptReply(attempt)) if *attempt == outcome.attempt
+        );
+        let open = matches!(self.turn.reply, ResponseTurn::Open);
+        let outstanding = self.outstanding.get(&outcome.attempt) == Some(&outcome.boot);
+        self.turn.reply = ResponseTurn::Refused;
+        if selected && open && outstanding {
+            return true;
+        }
+        let finding = Finding {
+            law: Law::OutcomeEvidence,
+            cut: Cut::AfterReply,
+            subject: Subject::Attempt(outcome.attempt),
+            mismatch: Mismatch::Conflicting(Milestone::Verification),
+        };
+        self.fail(action, finding);
+        false
     }
 
     /// A completed reply needs an actor effect in the authored target boot.

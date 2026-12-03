@@ -19,7 +19,7 @@ use super::script::{Action, NetworkAction, PacketLabel, Scenario};
 use super::trace::{BindingRow, Role};
 use super::trace::{
     Boot, CallerOutcome, ControlRow, DropCause, Inapplicable, Mailbox, Observation, OutcomeRow,
-    PacketEvent, PacketRow, Stage, Trace, TraceRow,
+    PacketEvent, PacketRow, Refusal, Stage, Trace, TraceRow, Verification,
 };
 
 const SEED: Seed = Seed {
@@ -678,7 +678,10 @@ fn every_admission_stage_names_the_boot_of_its_turn() {
         }
     }));
     assert_eq!(failure.law, Law::HostOwnership);
-    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Admission)
+    );
 }
 
 fn final_outcome(scenario: &Scenario, edit: impl FnOnce(&mut Vec<TraceRow>, usize)) -> Failure {
@@ -847,16 +850,15 @@ fn an_absent_copy_cannot_share_a_turn_with_its_admission() {
         if let Observation::Admission(admission) = &mut absent.observation {
             admission.stage = Stage::NotStaged;
             admission.packet = None;
-            admission.boot = Boot {
-                host: 0,
-                session: "sim-0-1".to_owned(),
-            };
         }
         trace.rows.insert(index + 1, absent);
     }));
     assert_eq!(failure.law, Law::HostOwnership);
     assert_eq!(failure.subject, Subject::Attempt(attempt));
-    assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Delivery));
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Admission)
+    );
 }
 
 /// Two attempts share one binding; the first reply reaches the second's acceptance.
@@ -1036,6 +1038,131 @@ fn a_denial_for_another_binding_cannot_settle_the_selected_attempt() {
     }));
     assert_eq!(failure.law, Law::OutcomeEvidence);
     assert_eq!(failure.subject, Subject::Attempt(other));
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Verification)
+    );
+}
+
+fn admission_stages(scenario: &Scenario, edit: impl FnOnce(&mut Vec<TraceRow>, usize)) -> Failure {
+    violated(mutated(scenario, |trace| {
+        let verified = trace
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(&row.observation, Observation::Admission(admission)
+                    if matches!(admission.stage, Stage::Verified(_)))
+            })
+            .expect("the receiver verifies the request");
+        edit(&mut trace.rows, verified);
+    }))
+}
+
+#[test]
+fn admission_stages_follow_one_linear_order_to_a_final_stage() {
+    let scenario = one(Group::Request);
+    let refused_and_reserved = admission_stages(&scenario, |rows, verified| {
+        let mut refused = rows[verified].clone();
+        if let Observation::Admission(admission) = &mut refused.observation {
+            admission.stage = Stage::Refused(Refusal::GrantRevoked);
+        }
+        rows.insert(verified + 1, refused);
+    });
+    assert_eq!(refused_and_reserved.law, Law::HostOwnership);
+    assert_eq!(
+        refused_and_reserved.mismatch,
+        Mismatch::Conflicting(Milestone::Admission)
+    );
+    let unfinished = admission_stages(&scenario, |rows, verified| {
+        let action = rows[verified].action;
+        let mut index = 0;
+        rows.retain(|row| {
+            index += 1;
+            index <= verified + 1
+                || row.action != action
+                || !matches!(row.observation, Observation::Admission(_))
+        });
+    });
+    assert_eq!(unfinished.law, Law::HostOwnership);
+    assert_eq!(unfinished.mismatch, Mismatch::Missing(Milestone::Admission));
+}
+
+#[test]
+fn an_acceptance_verifies_one_response_for_its_outstanding_attempt() {
+    let scenario = one(Group::Request);
+    let failure = final_outcome(&scenario, |rows, completed| {
+        let mut refused = rows[completed - 1].clone();
+        if let Observation::Outcome(outcome) = &mut refused.observation {
+            outcome.outcome = CallerOutcome::VerificationRefused(Verification::Binding);
+        }
+        rows.insert(completed - 1, refused);
+    });
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(
+        failure.mismatch,
+        Mismatch::Conflicting(Milestone::Verification)
+    );
+}
+
+#[cfg(feature = "conformance")]
+#[test]
+fn a_verification_for_another_attempt_cannot_answer_the_selected_acceptance() {
+    let scenario = grouped(|schedule| {
+        let (denied, other) = (schedule.attempt(0), schedule.attempt(1));
+        let sent = schedule.submit(denied, sequence(denied));
+        schedule.submit(other, sequence(other));
+        schedule.deliver(sent);
+        schedule.push(Action::Revoke(1));
+        schedule.push(Action::Admit(denied));
+        let publication = schedule.push(Action::Publish(denied));
+        schedule.deliver(PacketLabel {
+            send: publication,
+            copy: 0,
+        });
+        schedule.push(Action::AcceptReply(other));
+    });
+    let (denied, other) = (AttemptId(4), AttemptId(5));
+    let failure = violated(mutated(&scenario, |trace| {
+        let received = trace
+            .rows
+            .iter()
+            .find_map(|row| match &row.observation {
+                Observation::Admission(admission) => match &admission.stage {
+                    Stage::Verified(binding) => Some(binding.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the receiver verified the denied request");
+        let index = trace
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(&row.observation, Observation::Outcome(outcome) if outcome.attempt == other)
+            })
+            .expect("the other attempt's acceptance is refused");
+        let Observation::Outcome(refused) = trace.rows[index].observation.clone() else {
+            panic!("an outcome row");
+        };
+        trace.rows[index].observation = Observation::Outcome(OutcomeRow {
+            attempt: denied,
+            outcome: CallerOutcome::Verified {
+                role: Role::Denial,
+                binding: received,
+            },
+            ..refused.clone()
+        });
+        let settled = TraceRow {
+            action: trace.rows[index].action,
+            observation: Observation::Outcome(OutcomeRow {
+                outcome: CallerOutcome::Denied,
+                ..refused
+            }),
+        };
+        trace.rows.insert(index + 1, settled);
+    }));
+    assert_eq!(failure.law, Law::OutcomeEvidence);
+    assert_eq!(failure.subject, Subject::Attempt(denied));
     assert_eq!(
         failure.mismatch,
         Mismatch::Conflicting(Milestone::Verification)
