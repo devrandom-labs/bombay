@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::actor::AttemptId;
-use super::runner::LEASE;
+use super::runner::{LEASE, PACKET_LIMIT};
 use super::script::{
     Action, ActionId, Attempt, HORIZON, Link, NetworkAction, PacketLabel, Scenario, ScheduledAction,
 };
@@ -282,6 +282,26 @@ impl<'a> History<'a> {
             .or_else(|| self.clock.last())
             .copied()
             .unwrap_or_default()
+    }
+
+    /// The physical copies in transport custody just before a row.
+    fn occupied(&self, before: usize) -> usize {
+        let mut pending = BTreeSet::new();
+        for row in self.trace.rows.iter().take(before) {
+            let Observation::Packet(packet) = &row.observation else {
+                continue;
+            };
+            match packet.event {
+                PacketEvent::Enqueued { .. } | PacketEvent::Copied { .. } => {
+                    pending.insert(packet.packet);
+                }
+                PacketEvent::Delivered(_) | PacketEvent::Dropped(_) => {
+                    pending.remove(&packet.packet);
+                }
+                _ => {}
+            }
+        }
+        pending.len()
     }
 
     /// The eligibility time of a copy just before a row, from its enqueue, copy and delays.
@@ -911,7 +931,7 @@ struct Direction {
 
 struct Life {
     enqueued: usize,
-    from: u32,
+    from: Boot,
     to: Boot,
     terminal: Option<usize>,
 }
@@ -966,7 +986,7 @@ impl PacketLedger {
                         packet.packet,
                         Life {
                             enqueued: index,
-                            from: packet.from.host,
+                            from: packet.from.clone(),
                             to: packet.to.clone(),
                             terminal: None,
                         },
@@ -982,6 +1002,22 @@ impl PacketLedger {
                         );
                         continue;
                     };
+                    let staged_from = match event {
+                        PacketEvent::Staged { from } | PacketEvent::InboxFull { from } => {
+                            Some(from)
+                        }
+                        _ => None,
+                    };
+                    if packet.from != life.from
+                        || packet.to != life.to
+                        || staged_from.is_some_and(|from| *from != life.from)
+                    {
+                        fail(
+                            failures,
+                            row.action,
+                            finding(Cut::Route, Mismatch::Conflicting(Milestone::Enqueue)),
+                        );
+                    }
                     if let PacketEvent::Delivered(boot) = event
                         && *boot != life.to
                     {
@@ -1102,12 +1138,16 @@ impl PacketLedger {
                         cut: Cut::Delay,
                         mismatch: Mismatch::Conflicting(Milestone::Delivery),
                     }),
-                Expected::Network(NetworkAction::Delay { until })
-                    if explained && (until < due || until < now) =>
-                {
+                // A backward delay is refused and keeps the earlier eligibility.
+                Expected::Network(NetworkAction::Delay { until }) if until < due || until < now => {
+                    (!explained || !rows.is_empty()).then_some(Breach {
+                        cut: Cut::Delay,
+                        mismatch: Mismatch::Conflicting(Milestone::Delay),
+                    })
+                }
+                Expected::Copy(_) if explained && history.occupied(first) >= PACKET_LIMIT.get() => {
                     None
                 }
-                Expected::Copy(_) if explained => None,
                 _ => judge(&rows, expected, &arrival),
             };
             if let Some(breach) = verdict {
@@ -1161,7 +1201,7 @@ fn arrival(
     first: usize,
 ) -> PacketEvent {
     let partitioned = links.get(&Direction {
-        from: life.from,
+        from: life.from.host,
         to: life.to.host,
     }) == Some(&Link::Partitioned);
     if partitioned {

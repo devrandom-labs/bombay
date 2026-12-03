@@ -31,7 +31,8 @@ struct Receiving {
     requests: VecDeque<Staged>,
     responses: VecDeque<PacketLabel>,
     admitted: BTreeMap<AttemptId, VecDeque<Sequence>>,
-    owed: BTreeSet<AttemptId>,
+    owed: BTreeMap<AttemptId, Role>,
+    admissions: usize,
 }
 
 /// Whether this action has already taken its staged copy, and which one.
@@ -57,10 +58,19 @@ struct Verified {
     boot: Boot,
 }
 
+/// The receiving boot and attempt every admission stage of one turn must name.
+#[derive(Clone, Eq, PartialEq)]
+struct Admitting {
+    boot: Boot,
+    attempt: AttemptId,
+}
+
 /// What one action's rows have established so far.
 #[derive(Default)]
 struct Turn {
     action: Option<ActionId>,
+    admitting: Option<Admitting>,
+    finals: usize,
     delivered: Option<PacketLabel>,
     paired: Taken,
     binding: Option<Sequence>,
@@ -106,6 +116,7 @@ pub(super) fn walk(history: &History<'_>, failures: &mut Vec<Failure>) {
     };
     for row in &history.trace.rows {
         if contract.turn.action != Some(row.action) {
+            contract.end_turn();
             contract.turn = Turn {
                 action: Some(row.action),
                 ..Turn::default()
@@ -113,11 +124,42 @@ pub(super) fn walk(history: &History<'_>, failures: &mut Vec<Failure>) {
         }
         contract.row(row);
     }
+    contract.end_turn();
 }
 
 impl Contract<'_, '_> {
     fn fail(&mut self, action: ActionId, finding: Finding) {
         fail(self.failures, action, finding);
+    }
+
+    /// Each delivery is staged on its own turn, and each verified response
+    /// produces exactly one final caller outcome on that turn.
+    fn end_turn(&mut self) {
+        let Some(action) = self.turn.action else {
+            return;
+        };
+        if let Some(packet) = self.turn.delivered.take() {
+            self.fail(
+                action,
+                delivery(packet, Mismatch::Missing(Milestone::Delivery)),
+            );
+        }
+        if let Some(verified) = &self.turn.verified
+            && self.turn.finals != 1
+        {
+            let mismatch = if self.turn.finals == 0 {
+                Mismatch::Missing(Milestone::Outcome)
+            } else {
+                Mismatch::Repeated(Milestone::Outcome)
+            };
+            let finding = Finding {
+                law: Law::OutcomeEvidence,
+                cut: Cut::AfterReply,
+                subject: Subject::Attempt(verified.attempt),
+                mismatch,
+            };
+            self.fail(action, finding);
+        }
     }
 
     fn row(&mut self, row: &TraceRow) {
@@ -143,11 +185,7 @@ impl Contract<'_, '_> {
             }
             Observation::Packet(packet) => self.packet(row.action, packet),
             Observation::Submission(sent) => self.submitted(sent),
-            Observation::Publication(sent) => {
-                if let Some(receiving) = self.boots.get_mut(&sent.boot) {
-                    receiving.owed.remove(&sent.attempt);
-                }
-            }
+            Observation::Publication(sent) => self.published(row.action, sent),
             Observation::Admission(admission) => self.admission(row.action, admission),
             Observation::Effect(effect) => self.effect(row.action, effect),
             Observation::Outcome(outcome) => self.outcome(row.action, outcome),
@@ -207,6 +245,23 @@ impl Contract<'_, '_> {
         }
     }
 
+    /// Every publication attempt discharges the exact publication the receiver owes.
+    fn published(&mut self, action: ActionId, sent: &SubmissionRow) {
+        let owed = self
+            .boots
+            .get_mut(&sent.boot)
+            .and_then(|receiving| receiving.owed.remove(&sent.attempt));
+        if owed != Some(sent.role) {
+            let finding = Finding {
+                law: Law::OutcomeEvidence,
+                cut: Cut::AfterReply,
+                subject: Subject::Attempt(sent.attempt),
+                mismatch: Mismatch::Missing(Milestone::Publication),
+            };
+            self.fail(action, finding);
+        }
+    }
+
     fn admission(&mut self, action: ActionId, admission: &AdmissionRow) {
         let finding = |cut, mismatch| Finding {
             law: Law::HostOwnership,
@@ -214,6 +269,26 @@ impl Contract<'_, '_> {
             subject: Subject::Attempt(admission.attempt),
             mismatch,
         };
+        if admission.stage != Stage::NotStaged {
+            let admitting = Admitting {
+                boot: admission.boot.clone(),
+                attempt: admission.attempt,
+            };
+            match &self.turn.admitting {
+                None => self.turn.admitting = Some(admitting),
+                Some(first) if *first != admitting => {
+                    self.fail(
+                        action,
+                        finding(
+                            Cut::BeforeAdmission,
+                            Mismatch::Conflicting(Milestone::Delivery),
+                        ),
+                    );
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
         let Some(receiving) = self.boots.get_mut(&admission.boot) else {
             return;
         };
@@ -298,6 +373,10 @@ impl Contract<'_, '_> {
                 if let Some(binding) = self.turn.binding.clone()
                     && let Some(receiving) = self.boots.get_mut(&admission.boot)
                 {
+                    receiving.admissions = receiving
+                        .admissions
+                        .checked_add(1)
+                        .expect("finite admissions");
                     receiving
                         .admitted
                         .entry(admission.attempt)
@@ -311,7 +390,7 @@ impl Contract<'_, '_> {
                 if cfg!(feature = "conformance")
                     && let Some(receiving) = self.boots.get_mut(&admission.boot)
                 {
-                    receiving.owed.insert(admission.attempt);
+                    receiving.owed.insert(admission.attempt, Role::Denial);
                 }
             }
             _ => {}
@@ -343,7 +422,7 @@ impl Contract<'_, '_> {
                     attempt: effect.attempt,
                 });
                 if let Some(receiving) = self.boots.get_mut(&effect.boot) {
-                    receiving.owed.insert(effect.attempt);
+                    receiving.owed.insert(effect.attempt, Role::Reply);
                 }
             }
         }
@@ -368,29 +447,10 @@ impl Contract<'_, '_> {
                     );
                 }
             }
-            CallerOutcome::Completed | CallerOutcome::Denied => {
-                let role = match outcome.outcome {
-                    CallerOutcome::Completed => Role::Reply,
-                    _ => Role::Denial,
-                };
-                let settled = self.turn.verified.as_ref().is_some_and(|verified| {
-                    verified.attempt == outcome.attempt
-                        && verified.role == role
-                        && verified.boot == outcome.boot
-                });
-                if !settled {
-                    self.fail(
-                        action,
-                        finding(Cut::AfterReply, Mismatch::Missing(Milestone::Verification)),
-                    );
-                } else if role == Role::Reply && !self.effected(outcome.attempt) {
-                    self.fail(
-                        action,
-                        finding(Cut::EffectBeforeReply, Mismatch::Missing(Milestone::Effect)),
-                    );
-                }
-                self.close(action, outcome);
-            }
+            CallerOutcome::Completed
+            | CallerOutcome::Denied
+            | CallerOutcome::Authorization(_)
+            | CallerOutcome::Payload => self.settle(action, outcome),
             CallerOutcome::Uncertain => self.close(action, outcome),
             CallerOutcome::Refused(cause) => {
                 if self.turn.refused != Some(Disposition::Refused(*cause)) {
@@ -400,14 +460,68 @@ impl Contract<'_, '_> {
                     );
                 }
             }
-            CallerOutcome::Authorization(_) | CallerOutcome::Payload => {
-                if self.turn.verified.is_none() {
-                    self.fail(
-                        action,
-                        finding(Cut::AfterReply, Mismatch::Missing(Milestone::Verification)),
-                    );
-                }
-            }
+        }
+    }
+
+    /// A final outcome follows the response verified on this turn, for the attempt
+    /// the authored acceptance selected. A completion needs that attempt's own reply
+    /// marker; a denial carries no marker, so the verified binding correlates it.
+    fn settle(&mut self, action: ActionId, outcome: &OutcomeRow) {
+        let finding = |cut, mismatch| Finding {
+            law: Law::OutcomeEvidence,
+            cut,
+            subject: Subject::Attempt(outcome.attempt),
+            mismatch,
+        };
+        self.turn.finals = self.turn.finals.checked_add(1).expect("finite outcomes");
+        let selected = match self.history.scripted.get(&action) {
+            Some(Action::AcceptReply(attempt)) => *attempt == outcome.attempt,
+            _ => false,
+        };
+        if !selected {
+            self.fail(
+                action,
+                finding(Cut::AfterReply, Mismatch::Conflicting(Milestone::Outcome)),
+            );
+            return;
+        }
+        let verified = self
+            .turn
+            .verified
+            .clone()
+            .filter(|verified| verified.boot == outcome.boot);
+        let Some(verified) = verified else {
+            self.fail(
+                action,
+                finding(Cut::AfterReply, Mismatch::Missing(Milestone::Verification)),
+            );
+            return;
+        };
+        let own = verified.attempt == outcome.attempt;
+        let compatible = match outcome.outcome {
+            CallerOutcome::Completed => verified.role == Role::Reply && own,
+            CallerOutcome::Denied => verified.role == Role::Denial,
+            CallerOutcome::Payload => verified.role == Role::Reply && !own,
+            _ => true,
+        };
+        if !compatible {
+            self.fail(
+                action,
+                finding(Cut::AfterReply, Mismatch::Conflicting(Milestone::Outcome)),
+            );
+            return;
+        }
+        if outcome.outcome == CallerOutcome::Completed && !self.effected(outcome.attempt) {
+            self.fail(
+                action,
+                finding(Cut::EffectBeforeReply, Mismatch::Missing(Milestone::Effect)),
+            );
+        }
+        if matches!(
+            outcome.outcome,
+            CallerOutcome::Completed | CallerOutcome::Denied
+        ) {
+            self.close(action, outcome);
         }
     }
 
@@ -549,12 +663,20 @@ impl Contract<'_, '_> {
                 .and_then(|boot| self.boots.get(boot))
                 .is_none_or(|receiving| receiving.responses.is_empty()),
             Inapplicable::NoPublication(attempt) => {
-                receiver.is_none_or(|receiving| !receiving.owed.contains(attempt))
+                receiver.is_none_or(|receiving| !receiving.owed.contains_key(attempt))
             }
             Inapplicable::NoEffect => {
                 receiver.is_none_or(|receiving| receiving.admitted.values().all(VecDeque::is_empty))
             }
-            Inapplicable::EffectPending => true,
+            // Only an admitted effect can still be pending at the selected boot.
+            Inapplicable::EffectPending => match scripted {
+                Action::Read(host) => self
+                    .live
+                    .get(host)
+                    .and_then(|boot| self.boots.get(boot))
+                    .is_some_and(|receiving| receiving.admissions > 0),
+                _ => false,
+            },
             Inapplicable::UnknownCopy(packet) => !self.history.enqueued(*packet),
             Inapplicable::UnknownAttempt(attempt) => !self.submitted.contains(attempt),
             Inapplicable::UnknownBoot(boot) => self.boot_of(*boot).is_none(),

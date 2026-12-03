@@ -607,7 +607,13 @@ fn anchored(scenario: &Scenario, trace: &Trace, failure: Failure) -> bool {
                 Law::ReplayLifetime,
                 Mismatch::Missing(Milestone::Reservation),
                 Subject::Attempt(attempt),
-            ) if failure.cut == Cut::Restart => retained(trace, failure.action, attempt),
+            ) if failure.cut == Cut::Restart => {
+                if refused_replay(trace, failure.action, attempt) {
+                    retained(trace, failure.action, attempt)
+                } else {
+                    admitted_unreserved(trace, failure.action, attempt)
+                }
+            }
             (
                 Law::NoDoubleEffect,
                 Mismatch::Repeated(Milestone::Effect),
@@ -620,6 +626,24 @@ fn anchored(scenario: &Scenario, trace: &Trace, failure: Failure) -> bool {
             ) if failure.cut == Cut::Loss => dropped(scenario, trace, failure.action, packet),
             _ => true,
         }
+}
+
+/// Whether the failing observation is a `Replayed` refusal rather than an unreserved admission.
+fn refused_replay(trace: &Trace, action: ActionId, attempt: AttemptId) -> bool {
+    trace.rows.iter().any(|row| {
+        row.action == action
+            && matches!(&row.observation, Observation::Admission(admission)
+                if admission.attempt == attempt && admission.stage == Stage::Refused(Refusal::Replayed))
+    })
+}
+
+/// A mailbox admission without its reservation is anchored by that admission row.
+fn admitted_unreserved(trace: &Trace, action: ActionId, attempt: AttemptId) -> bool {
+    trace.rows.iter().any(|row| {
+        row.action == action
+            && matches!(&row.observation, Observation::Admission(admission)
+                if admission.attempt == attempt && matches!(admission.stage, Stage::Mailbox(_)))
+    })
 }
 
 /// An omitted drop is anchored by the authored drop of a copy enqueued before it.

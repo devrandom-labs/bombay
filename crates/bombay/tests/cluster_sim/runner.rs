@@ -33,7 +33,8 @@ use super::trace::{
 
 /// Each boot arms one native lease timer at this virtual offset.
 pub(super) const LEASE: Duration = Duration::from_secs(5);
-const PACKET_LIMIT: NonZeroUsize = NonZeroUsize::new(16).expect("finite transport capacity");
+pub(super) const PACKET_LIMIT: NonZeroUsize =
+    NonZeroUsize::new(16).expect("finite transport capacity");
 const HORIZON_TURNS: usize = 16;
 
 type Cluster = ClusterSimulator<Host>;
