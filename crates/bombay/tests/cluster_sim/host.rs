@@ -29,10 +29,11 @@ use crate::testing::{HostInput, HostStep, LinkError, SimHost};
 use super::actor::{AttemptId, Effect, Expiry, Native, Notice, Ticket};
 use super::identity::{Directory, Policy, ProofError, Provider, deployment};
 
-const REQUEST: u8 = 1;
-const REPLY: u8 = 2;
+pub(super) const REQUEST: u8 = 1;
+pub(super) const REPLY: u8 = 2;
 const REPLAY_CAPACITY: NonZeroUsize = NonZeroUsize::new(8).expect("eight fixture callers");
 pub(super) const INBOX_CAPACITY: usize = 8;
+const LEASE: u8 = 0;
 
 pub(super) struct Attempt {
     pub(super) id: AttemptId,
@@ -114,6 +115,17 @@ pub(super) enum Observation {
     Revoked(PrincipalAid),
     Rotated(PrincipalAid),
     TimerExpired(User<MailAddr, Expiry>),
+    Inapplicable(Precondition),
+}
+
+/// The live host could not apply the selected local input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Precondition {
+    NotOutstanding(AttemptId),
+    NoReply(AttemptId),
+    NoPublication(AttemptId),
+    NoEffect,
+    EffectPending,
 }
 
 #[derive(Debug)]
@@ -155,6 +167,7 @@ pub(super) enum Defect {
     None,
     Ledger(Rc<RefCell<Vec<Effect>>>),
     Replay(Rc<RefCell<ReplayWindow>>),
+    DoubleEffect,
 }
 
 impl Defect {
@@ -166,6 +179,7 @@ impl Defect {
 pub(super) struct Config {
     pub(super) directory: Directory,
     pub(super) defect: Defect,
+    pub(super) lease: Option<Duration>,
 }
 
 enum Publication {
@@ -177,6 +191,12 @@ enum Publication {
 struct Response {
     to: Endpoint,
     evidence: VerifiedEvidence,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Effects {
+    Once,
+    Twice,
 }
 
 enum Replay {
@@ -194,10 +214,12 @@ pub(super) struct Host {
     identity: Identity<Provider, Policy>,
     replay: Replay,
     retained_ledger: Option<Rc<RefCell<Vec<Effect>>>>,
+    effects: Effects,
     timers: TimerQueue<Duration, u8, u8>,
     inbox: VecDeque<Datagram>,
     outstanding: BTreeMap<AttemptId, RequestBinding>,
     admitted: BTreeMap<AttemptId, Response>,
+    unobserved: usize,
     publications: BTreeMap<AttemptId, Publication>,
 }
 
@@ -210,7 +232,7 @@ impl SimHost for Host {
     fn boot(config: &Config, endpoint: &Endpoint, now: Duration) -> Result<Self, io::Error> {
         let retained_ledger = match &config.defect {
             Defect::Ledger(ledger) => Some(Rc::clone(ledger)),
-            Defect::None | Defect::Replay(_) => None,
+            Defect::None | Defect::Replay(_) | Defect::DoubleEffect => None,
         };
         let native = Native::start(
             retained_ledger
@@ -233,10 +255,19 @@ impl SimHost for Host {
         .expect("explicit simulator assurance");
         let replay = match &config.defect {
             Defect::Replay(shared) => Replay::Retained(Rc::clone(shared)),
-            Defect::None | Defect::Ledger(_) => {
+            Defect::None | Defect::Ledger(_) | Defect::DoubleEffect => {
                 Replay::Volatile(ReplayWindow::new(REPLAY_CAPACITY))
             }
         };
+        let mut timers = TimerQueue::new();
+        if let Some(lease) = config.lease {
+            let at = now
+                .checked_add(lease)
+                .expect("finite virtual lease deadline");
+            let _token = timers
+                .schedule(LEASE, at, LEASE)
+                .expect("finite virtual timer schedule");
+        }
         Ok(Self {
             native,
             endpoint: endpoint.clone(),
@@ -247,10 +278,15 @@ impl SimHost for Host {
             identity,
             replay,
             retained_ledger,
-            timers: TimerQueue::new(),
+            effects: match config.defect {
+                Defect::DoubleEffect => Effects::Twice,
+                Defect::None | Defect::Ledger(_) | Defect::Replay(_) => Effects::Once,
+            },
+            timers,
             inbox: VecDeque::new(),
             outstanding: BTreeMap::new(),
             admitted: BTreeMap::new(),
+            unobserved: 0,
             publications: BTreeMap::new(),
         })
     }
@@ -306,13 +342,17 @@ impl Host {
             Local::Publish(attempt) => self.publish(attempt, step),
             Local::AcceptReply(attempt) => self.accept_reply(attempt, step),
             Local::Expire(attempt) => {
-                self.outstanding
-                    .remove(&attempt)
-                    .expect("expiring an outstanding request");
-                step.observe(Observation::Outcome {
-                    attempt,
-                    outcome: Outcome::Uncertain,
-                });
+                let observation = match self.outstanding.remove(&attempt) {
+                    Some(_) => Observation::Outcome {
+                        attempt,
+                        outcome: Outcome::Uncertain,
+                    },
+                    None => Observation::Inapplicable(Precondition::NotOutstanding(attempt)),
+                };
+                step.observe(observation);
+            }
+            Local::Read if self.unobserved > 0 => {
+                step.observe(Observation::Inapplicable(Precondition::EffectPending));
             }
             Local::Read => {
                 let User {
@@ -437,6 +477,21 @@ impl Host {
             caller: binding.caller.clone(),
             sequence: binding.sequence,
         });
+        if mailbox.is_ok() {
+            self.unobserved = self.unobserved.checked_add(1).expect("bounded mailbox");
+            if self.effects == Effects::Twice
+                && self
+                    .native
+                    .admit(Effect {
+                        attempt,
+                        caller: binding.caller.clone(),
+                        sequence: binding.sequence,
+                    })
+                    .is_ok()
+            {
+                self.unobserved = self.unobserved.checked_add(1).expect("bounded mailbox");
+            }
+        }
         drop(guard);
         if mailbox.is_ok() {
             self.admitted.insert(attempt, Response { to, evidence });
@@ -445,6 +500,11 @@ impl Host {
     }
 
     fn observe_effect(&mut self, step: &mut HostStep<'_, Observation>) {
+        let Some(unobserved) = self.unobserved.checked_sub(1) else {
+            step.observe(Observation::Inapplicable(Precondition::NoEffect));
+            return;
+        };
+        self.unobserved = unobserved;
         let User {
             from,
             message: Notice::Incremented(effect),
@@ -452,12 +512,15 @@ impl Host {
         else {
             panic!("selected native turn must return an increment");
         };
-        let request = self
-            .admitted
-            .remove(&effect.attempt)
-            .expect("effect belongs to an admitted request");
-        self.publications
-            .insert(effect.attempt, Publication::Reply(request));
+        match self.admitted.remove(&effect.attempt) {
+            Some(request) => {
+                self.publications
+                    .insert(effect.attempt, Publication::Reply(request));
+            }
+            // The injected defect's second effect has no admitted request of its own.
+            None if self.effects == Effects::Twice => {}
+            None => panic!("effect belongs to an admitted request"),
+        }
         if let Some(ledger) = self.retained_ledger.as_ref() {
             ledger.borrow_mut().push(effect.clone());
         }
@@ -465,10 +528,12 @@ impl Host {
     }
 
     fn publish(&mut self, attempt: AttemptId, step: &mut HostStep<'_, Observation>) {
-        let publication = self
-            .publications
-            .remove(&attempt)
-            .expect("request has an actual publication");
+        let Some(publication) = self.publications.remove(&attempt) else {
+            step.observe(Observation::Inapplicable(Precondition::NoPublication(
+                attempt,
+            )));
+            return;
+        };
         let (response, purpose, protected) = match publication {
             Publication::Reply(response) => {
                 (response, ProofPurpose::Reply, Arc::from([REPLY, attempt.0]))
@@ -533,16 +598,21 @@ impl Host {
     }
 
     fn accept_reply(&mut self, attempt: AttemptId, step: &mut HostStep<'_, Observation>) {
-        let index = self
+        let Some(binding) = self.outstanding.get(&attempt) else {
+            step.observe(Observation::Inapplicable(Precondition::NotOutstanding(
+                attempt,
+            )));
+            return;
+        };
+        let Some(datagram) = self
             .inbox
             .iter()
             .position(|datagram| !matches!(datagram.protected(), [REQUEST, _]))
-            .expect("reply delivered before caller acceptance");
-        let datagram = self.inbox.remove(index).expect("arrived reply");
-        let binding = self
-            .outstanding
-            .get(&attempt)
-            .expect("independent outstanding binding");
+            .and_then(|index| self.inbox.remove(index))
+        else {
+            step.observe(Observation::Inapplicable(Precondition::NoReply(attempt)));
+            return;
+        };
         let purpose = match datagram.protected() {
             [REPLY, _] => ProofPurpose::Reply,
             _ => ProofPurpose::Denial,

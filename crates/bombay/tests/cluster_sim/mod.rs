@@ -1,6 +1,12 @@
 mod actor;
+mod campaign;
 mod host;
 mod identity;
+mod oracle;
+mod runner;
+mod script;
+mod trace;
+mod witness;
 
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
@@ -54,8 +60,13 @@ fn topology(defect: Defect) -> Cluster {
             Config {
                 directory: directory.clone(),
                 defect: Defect::None,
+                lease: None,
             },
-            Config { directory, defect },
+            Config {
+                directory,
+                defect,
+                lease: None,
+            },
         ],
         NonZeroUsize::new(16).expect("finite transport capacity"),
     )
