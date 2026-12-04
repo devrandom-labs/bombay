@@ -2368,9 +2368,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb0f66cc6897588bb330a544b09f33594ffa0205206f6780aef2ef86aa619d4"
+checksum = "765df2382e264ca6b36185f5b46643ffeebfd5c2a22a3474004e546322eedec7"
 dependencies = [
  "arrayvec",
  "thiserror",
@@ -2378,9 +2378,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2f91d9f7e08d6e5c8b34455e0d6ad678c05075eadc193c384777db7ae7743da"
+checksum = "82091795e8dbf67d1d2f4586635b25d400c162a70b0d1479ec3a17f0e883bf75"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2392,14 +2392,13 @@ dependencies = [
  "mnesis-wake",
  "thiserror",
  "tokio",
- "workspace-hack",
 ]
 
 [[package]]
 name = "mnesis-inmemory"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c896fac20b8ad2ab1dc5d2d1b872b648b56b117bc43aaf36bcefef450d8fa85f"
+checksum = "dcb8ee8a02d4130827df63d2ac3dc4b0b3ad25701e1593c8de71ead7dc1e0dcc"
 dependencies = [
  "bytes",
  "futures",
@@ -2408,14 +2407,13 @@ dependencies = [
  "mnesis-wake",
  "thiserror",
  "tokio",
- "workspace-hack",
 ]
 
 [[package]]
 name = "mnesis-store"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90f1398a6e961fe1629c87eb9189dd6cda13f72bdb2f88f3c38067ea453609ea"
+checksum = "2434f669e8ff55e53bcd419250256fe3218e55eb0fbc3c354d4a313f586e5e81"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2429,16 +2427,15 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.5.3"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3ca92fd36d72074ee5e84045a5da60042a2bcbb8b4bad11810767312f150588"
+checksum = "249d7f1034e0a838d58372e817a9d9fc41bb88e2e7be15b7418c3202678abdb6"
 dependencies = [
  "foldhash 0.2.0",
  "mnesis-store",
  "parking_lot",
  "thiserror",
  "tokio",
- "workspace-hack",
 ]
 
 [[package]]
@@ -4424,12 +4421,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-
-[[package]]
-name = "workspace-hack"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beffa227304dbaea3ad6a06ac674f9bc83a3dec3b7f63eeb442de37e7cb6bb01"
 
 [[package]]
 name = "x509-parser"
