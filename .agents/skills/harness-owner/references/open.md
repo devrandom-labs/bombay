@@ -11,13 +11,16 @@ changes the state of a piece, and remove a piece when its acceptance holds on
 
 A decision is on the card that it changes. These hold for every card:
 
-- Joel approved routine restarts of eligible ended lanes and cleanup of verified
+- Joel approved routine restarts of eligible ended lanes and removal of verified
   completed Bombay worktrees and unused owned build outputs after checking for
-  consumers. Preserve the canonical lanes, active work, required evidence and
-  Codex session history. If owned cleanup cannot reach the disk floor, report the
-  free space, which supervisors are retrying, the approved cleanup and which
-  paths it protects. The existing approval covers
-  these operations. Older owner questions are history. [Decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852).
+  consumers. Keep the canonical lanes, active work, evidence, Codex session
+  history, other projects and shared caches intact. Older owner questions are
+  history. [Decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852).
+- When approved cleanup cannot reach the disk floor, leave the running
+  supervisors to retry. Finish the check by reporting free space, which
+  supervisors are retrying, the standing approval for eligible restarts and
+  owned cleanup, and the protected Codex history. This wait requires no
+  question for Joel or wider cleanup. Use the completed report for this run.
 - Joel's decision principles: [docs/arch/principles.md](../../../../docs/arch/principles.md).
 - Start the harness owner through `architecture/owner/session.sh`.
   In Claude Code, `claude --agent claude` gives an ordinary session.
