@@ -7,8 +7,8 @@ fixture_session_commands
 fixture_copy architecture/owner/session.sh
 cat > "$checkout/architecture/owner/check.sh" <<'MEASURE'
 printf 'tool: doctor\n'
-if [ "${FIXTURE_PARTIAL_MEASURE:-0}" = 1 ]; then exit 1; fi
-printf 'check: measure ok; tools passed: 11; failed: 1 (doctor); absent: 0\n'
+if [ "${FIXTURE_PARTIAL_MEASURE:-0}" = 1 ]; then echo "check: measure ok; tools unfinished"; exit 1; fi
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 ==\n'
 exit 1
 MEASURE
 fixture_copy architecture/owner/agy-settings.json
@@ -293,7 +293,7 @@ log_files=("$state"/owner-checks/*.log)
 [ "${#log_files[@]}" = 1 ]
 diff -u <(printf 'first output\nlast output\n\n') "${log_files[0]}"
 
-expect 'check: measure ok; tools passed: 11; failed: 1 (doctor); absent: 0' "$(cat "$fixture/agy-measure")"
+expect 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 ==' "$(cat "$fixture/agy-measure")"
 runs_before=$(wc -l < "$fixture/claude-runs")
 FIXTURE_PARTIAL_MEASURE=1 invoke 1 "$BASH" "$session" check
 expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
@@ -816,7 +816,7 @@ loop=$(cat "$state/owner-loop.pid")
 await history_count "$((start_count + 1))"
 await test ! -e "$state/owner.lock"
 expect_history ok 'Claude check output'
-expect 'check: measure ok; tools passed: 11; failed: 1 (doctor); absent: 0' "$(cat "$fixture/claude-measure")"
+expect 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 ==' "$(cat "$fixture/claude-measure")"
 expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"

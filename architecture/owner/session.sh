@@ -397,7 +397,7 @@ check() {
     "$BASH" "$architecture/owner/check.sh" > "$HARNESS_OWNER_REPORT" 2>&1 || measured=$?
     summary=$(last_line < "$HARNESS_OWNER_REPORT") || summary=''
     case "$summary" in
-      'check: measure '*'; tools '*) ;;
+      'check: measure '*'; tools == tools run: '*'; absent: '*' ==') ;;
       *) printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT"; exit 1 ;;
     esac
     if [ "$owner_cli" = agy ]; then
