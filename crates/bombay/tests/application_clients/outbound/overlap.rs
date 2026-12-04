@@ -1071,9 +1071,12 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     );
 
     assert!(incoming_cleanup.is_ok() && outgoing_cleanup.is_ok());
+    let receiver_close_source = receiver_closed.as_ref().err().and_then(Error::source);
+    let caller_close_source = caller_closed.as_ref().err().and_then(Error::source);
     assert!(
         receiver_closed.is_ok() && caller_closed.is_ok(),
-        "receiver native close: {receiver_closed:?}; caller native close: {caller_closed:?}"
+        "receiver native close: {receiver_closed:?}, id: {receiver_id}, source: {receiver_close_source:?}; \
+         caller native close: {caller_closed:?}, id: {caller_id}, source: {caller_close_source:?}"
     );
     assert!(
         receiver_poll.is_none()
