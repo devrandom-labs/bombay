@@ -129,7 +129,7 @@ pub enum CallError<Refusal, Unknown = Infallible> {
     /// The responder explicitly declined to answer.
     #[error("the responder declined the call")]
     Declined,
-    /// Neither admission nor the answer can be established.
+    /// The transport could not establish the call's outcome.
     #[error("the call outcome is uncertain")]
     Uncertain(#[source] Unknown),
 }
