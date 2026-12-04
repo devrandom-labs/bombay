@@ -7,6 +7,15 @@ fixture_session_commands
 fixture_copy architecture/owner/session.sh
 cat > "$checkout/architecture/owner/check.sh" <<'MEASURE'
 printf 'tool: doctor\n'
+if [ "${FIXTURE_HOLD_MEASURE:-0}" = 1 ]; then
+  set -m
+  (exec 7<> "$FIXTURE/hold"; read -r unused <&7) &
+  tool=$!
+  trap 'kill -TERM "$tool"; wait "$tool"; touch "$FIXTURE/measuring-reaped"; exit 143' TERM
+  echo "$tool" > "$FIXTURE/measuring-tool"
+  wait "$tool"
+  exit 1
+fi
 if [ "${FIXTURE_PARTIAL_MEASURE:-0}" = 1 ]; then echo "check: measure ok; tools unfinished"; exit 1; fi
 printf 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 ==\n'
 exit 1
@@ -298,6 +307,11 @@ runs_before=$(wc -l < "$fixture/claude-runs")
 FIXTURE_PARTIAL_MEASURE=1 invoke 1 "$BASH" "$session" check
 expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
 grep -q 'owner: measurement incomplete' "$state/owner.history"
+FIXTURE_HOLD_MEASURE=1 OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" check
+[ -f "$fixture/measuring-reaped" ]
+fixture_dead "$(cat "$fixture/measuring-tool")"
+[ ! -e "$state/owner.lock" ]
+expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
 
 # Simulate a PID taken by an unrelated command, by the tool for another
 # state folder, and by the same tool with a different process start time.

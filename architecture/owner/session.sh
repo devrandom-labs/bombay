@@ -21,7 +21,7 @@ logs=$harness_state/owner-checks
 loop_file=$harness_state/owner-loop.pid
 next_file=$harness_state/owner-loop.next
 reservation=$harness_state/owner-agy.last
-child='' watch='' timeout_note='' active_log='' check_started=''
+child='' child_signal=KILL watch='' timeout_note='' active_log='' check_started=''
 claim_dir=$harness_state/owner.claim
 held_signal=''
 candidate='' claim_token='' claimed=0
@@ -89,7 +89,10 @@ claim_once() {
 }
 
 end_session() {
-  local code=$?
+  local code=$? outcome
+  outcome="failed $code"
+  trap '' ALRM
+  if [ -n "$timeout_note" ] && [ -f "$timeout_note" ]; then outcome=timeout; fi
   if [ -n "$watch" ]; then
     kill -KILL -- "-$watch" 2>/dev/null || true
     wait "$watch" 2>/dev/null || true
@@ -97,13 +100,13 @@ end_session() {
   if [ -n "$child" ]; then
     # A waiting talk has a sleep child. A running check has its own group.
     if [ -n "$active_log" ]; then
-      kill -KILL -- "-$child" 2>/dev/null || true
+      kill -s "$child_signal" -- "-$child" 2>/dev/null || true
     else
       kill_tree "$child"
     fi
     wait "$child" 2>/dev/null || true
   fi
-  if [ -n "$active_log" ]; then record_check "failed $code" "$code" || true; fi
+  if [ -n "$active_log" ]; then record_check "$outcome" "$code" || true; fi
   if [ -n "$timeout_note" ]; then rm -f -- "$timeout_note" || true; fi
   if [ "$claimed" = 1 ]; then
     # Serialize release with the readers that can replace a stale record.
@@ -217,12 +220,14 @@ hold_signals() {
   trap 'held_signal=130' INT
   trap 'held_signal=143' TERM
   trap 'held_signal=129' HUP
+  if [ -n "$active_log" ]; then trap 'held_signal=124' ALRM; fi
 }
 
 release_signals() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
+  if [ -n "$active_log" ]; then trap 'exit 124' ALRM; fi
   if [ -n "$held_signal" ]; then exit "$held_signal"; fi
 }
 
@@ -386,39 +391,52 @@ check() {
   active_log=$log
   timeout_note=$log.timeout
   if [ "$mode" = auto ]; then printf 'owner: runner %s\n' "$owner_cli" >> "$log"; fi
-  # As in tools.sh, job control gives each tree a separate process group.
+  # One watchdog covers measurement and the provider. Each stage owns a
+  # process group. check.sh handles TERM by reaping its registered tools.
+  local measured=0 summary
+  export HARNESS_OWNER_REPORT=${log%.log}.report
   set -m
   hold_signals
-  (
-    set +m
-    export HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main
-    export HARNESS_OWNER_REPORT=${log%.log}.report
-    local measured=0 summary
-    "$BASH" "$architecture/owner/check.sh" > "$HARNESS_OWNER_REPORT" 2>&1 || measured=$?
-    summary=$(last_line < "$HARNESS_OWNER_REPORT") || summary=''
-    case "$summary" in
-      'check: measure '*'; tools == tools run: '*'; absent: '*' ==') ;;
-      *) printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT"; exit 1 ;;
-    esac
-    if [ "$owner_cli" = agy ]; then
-      exec agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-        "${permission[@]}" -p "$prompt"
-    else
-      exec claude -p --model sonnet --agent harness-owner --settings "$settings" \
-        --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.'
-    fi
-  ) </dev/null >> "$log" 2>&1 &
+  child_signal=TERM
+  "$BASH" "$harness_main/architecture/owner/check.sh" </dev/null > "$HARNESS_OWNER_REPORT" 2>&1 &
   child=$!
   (
     sleep "$seconds" || exit 1
     : > "$timeout_note"
-    kill -KILL -- "-$child" 2>/dev/null
+    kill -ALRM "$$"
   ) &
   watch=$!
   release_signals
   set +m
-  wait "$child" 2>/dev/null || code=$?
-  child=
+  wait "$child" 2>/dev/null || measured=$?
+  child=''
+  summary=$(last_line < "$HARNESS_OWNER_REPORT") || summary=''
+  case "$summary" in
+    'check: measure '*'; tools == tools run: '*'; absent: '*' ==')
+      set -m
+      hold_signals
+      child_signal=KILL
+      if [ "$owner_cli" = agy ]; then
+        HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+          agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+          "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
+      else
+        HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+          claude -p --model sonnet --agent harness-owner --settings "$settings" \
+          --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
+          </dev/null >> "$log" 2>&1 &
+      fi
+      child=$!
+      release_signals
+      set +m
+      wait "$child" 2>/dev/null || code=$?
+      child=''
+      ;;
+    *)
+      printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT" >> "$log"
+      code=1
+      ;;
+  esac
   kill -KILL -- "-$watch" 2>/dev/null || true
   wait "$watch" 2>/dev/null || true
   watch=

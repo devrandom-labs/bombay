@@ -200,7 +200,7 @@ while IFS='|' read -r id when purpose command; do
     if [ -s "$work/out" ]; then sed -n '1,40s/^/  /p' "$work/out"; else echo '  none'; fi
     passed=$((passed + 1))
   else
-    tail -n 5 "$work/out" | sed 's/^/  /'
+    if [ "$id" = doctor ]; then sed 's/^/  /' "$work/out"; else tail -n 5 "$work/out" | sed 's/^/  /'; fi
     failed="$failed $id"
     failed_count=$((failed_count + 1))
   fi
