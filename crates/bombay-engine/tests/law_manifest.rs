@@ -5,8 +5,9 @@ use std::{env, fs};
 use serde::Deserialize;
 use serde_json::Value;
 
-const BEHAVIOR_REVISION: &str = "5bb6836af4eded8ce1778a51c6827d616b58e3c0";
-const ACTORS_REVISION: &str = "5bb6836af4eded8ce1778a51c6827d616b58e3c0";
+const BEHAVIOR_REVISION: &str = "51b3042fc858685a84deda7650548526c9cb4ce6";
+const ACTORS_REVISION: &str = "51b3042fc858685a84deda7650548526c9cb4ce6";
+const MACROS_REVISION: &str = "5bb6836af4eded8ce1778a51c6827d616b58e3c0";
 const EVIDENCE_BEHAVIOR_REVISION: &str = "98983b456c4a8f7cd0911982eaf9488455b6d8bc";
 
 #[derive(Deserialize)]
@@ -24,6 +25,7 @@ struct BehaviorSelection {
     actors: String,
     macros: String,
     revision: String,
+    macros_revision: String,
 }
 
 #[derive(Deserialize)]
@@ -484,10 +486,11 @@ fn manifest_exactly_matches_canonical_law_index() {
     let manifest = manifest();
     assert_eq!(manifest.schema, 2);
     assert_eq!(manifest.law_source, "docs/driver-law.md");
-    assert_eq!(manifest.behavior.core, "0.33.0");
-    assert_eq!(manifest.behavior.actors, "0.33.0");
+    assert_eq!(manifest.behavior.core, "0.34.0");
+    assert_eq!(manifest.behavior.actors, "0.34.0");
     assert_eq!(manifest.behavior.macros, "0.16.1");
     assert_eq!(manifest.behavior.revision, BEHAVIOR_REVISION);
+    assert_eq!(manifest.behavior.macros_revision, MACROS_REVISION);
     assert_eq!(
         manifest.gate.command,
         "nix build path:.#driver-law-evidence --no-link"
@@ -737,7 +740,7 @@ fn engine_does_not_mirror_actor_template_laws() {
     }
     for (field, expected) in [
         ("package", "bombay-behavior-actors"),
-        ("version", "0.33.0"),
+        ("version", "0.34.0"),
         ("revision", ACTORS_REVISION),
     ] {
         if manifest["owner"][field] != expected {

@@ -2,10 +2,11 @@
   "schema": 2,
   "law_source": "docs/driver-law.md",
   "behavior": {
-    "core": "0.33.0",
-    "actors": "0.33.0",
+    "core": "0.34.0",
+    "actors": "0.34.0",
     "macros": "0.16.1",
-    "revision": "5bb6836af4eded8ce1778a51c6827d616b58e3c0"
+    "revision": "51b3042fc858685a84deda7650548526c9cb4ce6",
+    "macros_revision": "5bb6836af4eded8ce1778a51c6827d616b58e3c0"
   },
   "gate": {
     "command": "nix build path:.#driver-law-evidence --no-link",

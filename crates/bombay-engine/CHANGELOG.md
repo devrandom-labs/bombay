@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** The public `Driver` contract uses Behavior 0.33. Update direct
-  dependencies on `bombay-behavior` to 0.33 so the driver and actors share the
-  same traits and types.
+- **Breaking:** The public `Driver` contract uses Behavior 0.34.
+  Update direct dependencies on `bombay-behavior` to 0.34 so the driver and
+  actors share the same traits and types.
 
 ## [0.4.1](https://github.com/devrandom-labs/bombay/compare/bombay-engine-v0.4.0...bombay-engine-v0.4.1) - 2026-12-01
 
