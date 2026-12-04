@@ -11,20 +11,18 @@ use crate::counter::{Counter, CounterMessage};
 async fn main() {
     let outcome = Application::new(Counter::new().stop_on_shutdown())
         .run_with(|application| async move {
-            let mut caller = application
-                .client()
-                .expect("the counter customer is established");
-            caller
+            application
+                .sender()
+                .expect("the counter customer is established")
                 .send(CounterMessage::Increment)
                 .await
                 .expect("increment admitted");
-            caller
-                .send(CounterMessage::Read(caller.recipient()))
+            let value = application
+                .call(CounterMessage::ReadLocal)
                 .await
-                .expect("read admitted");
-            let reply = caller.receive().await.expect("counter reply");
+                .expect("the counter answers");
             application.shutdown().expect("shutdown admitted");
-            reply.message
+            value
         })
         .await
         .unwrap_or_else(|_| panic!("the counter application starts"));
@@ -41,7 +39,10 @@ async fn main() {
         retirement.cleanup(),
         retirement.notifications()
     );
-    let (origin, root) = retirement
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the original counter retirement remains available");

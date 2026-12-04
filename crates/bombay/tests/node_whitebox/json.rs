@@ -1,5 +1,6 @@
 //! Actual Node consumers of JSON checks; `SessionLocal` and recorded proof fixtures only.
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::BehaviorBase;
 use bombay::prelude::Exit;
@@ -259,7 +260,7 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
         };
         let closed = node.close().await;
         assert!(connection.is_closed());
-        let (_, retirement) = native.expect("actual root joined");
+        let RootRetirement { retirement, .. } = native.expect("actual root joined");
         let custody = retirement.custody().unwrap();
         let transfer_results = publications.0.lock().unwrap();
         assert!(closed.is_ok() && cleanup.is_ok() && publications.1.is_ok());
@@ -551,7 +552,7 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
         };
         let closed = node.close().await;
         assert!(connection.is_closed());
-        let (_, retirement) = native.expect("actual ledger joined");
+        let RootRetirement { retirement, .. } = native.expect("actual ledger joined");
         let custody = retirement.custody().unwrap();
         let ledger = custody.behavior.base();
         let rejection = rejection.expect_err("closed exact root returns the original command");

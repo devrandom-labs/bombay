@@ -18,6 +18,7 @@ use crate::{
     MailAddr, RetirementAssessment, WorkOutcome,
 };
 use behavior_actors::{Crash, StopOnShutdown};
+use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
@@ -182,7 +183,7 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
             .unwrap_or_else(|_| panic!("independent Work retains its actual completed disposition"));
         let extraction = node.into_parts();
         let (sibling_increment, sibling_read, sibling_value, sibling_shutdown) = sibling_values;
-        let (sibling_origin, sibling_native) = sibling_native.expect("the independent native root remains");
+        let RootRetirement { origin: sibling_origin, retirement: sibling_native } = sibling_native.expect("the independent native root remains");
         let sibling_value = sibling_value.expect("the unrelated Application really progresses while binding is held");
         assert_eq!((sibling_value.from, sibling_value.message), (sibling_origin.address(), 1));
         assert!(sibling_increment.is_ok() && sibling_read.is_ok() && sibling_shutdown.is_ok() && sibling_cleanup.is_ok());
@@ -206,7 +207,7 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
         assert_eq!(report, output.2);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        let (root_origin, root) = native.expect("the complete original root remains");
+        let RootRetirement { origin: root_origin, retirement: root } = native.expect("the complete original root remains");
         assert_eq!(root_origin.address(), origin);
         let _counter = completed_actor(root_origin, root);
         let notifications = notifications.expect("both original notification results remain");
@@ -465,7 +466,7 @@ async fn surrender_binding(retention: NodeRetention) {
         } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("independent Work completes before cleanup"));
-        let (sibling_origin, sibling_native) = native.expect("the independent original native root remains");
+        let RootRetirement { origin: sibling_origin, retirement: sibling_native } = native.expect("the independent original native root remains");
         let value = value.expect("the independent Application makes real progress after surrender");
         assert_eq!((value.from, value.message), (sibling_origin.address(), 1));
         assert!(increment.is_ok() && read.is_ok() && shutdown.is_ok() && sibling_cleanup.is_ok());

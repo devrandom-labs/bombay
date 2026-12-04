@@ -786,7 +786,10 @@ async fn run_counter(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, native)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: native,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -942,7 +945,10 @@ async fn run_arithmetic(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, native)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: native,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

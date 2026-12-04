@@ -4,6 +4,7 @@
 mod counter;
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Actions, BehaviorActed, CreateChild, CreationSequence, Creations, Never};
 use bombay::lifecycle::StopOnShutdown;
@@ -118,7 +119,7 @@ async fn cold_recursive_creation_retains_every_original_descendant() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = native.expect("root joined");
+    let RootRetirement { retirement, .. } = native.expect("root joined");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {
@@ -243,7 +244,7 @@ async fn cold_initialization_refusal_returns_the_original_definition_and_indepen
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = native.expect("joined root");
+    let RootRetirement { retirement, .. } = native.expect("joined root");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {

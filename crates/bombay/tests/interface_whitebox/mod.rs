@@ -3,6 +3,8 @@ use crate::RetirementOutcome;
 use crate::actors::ActorExt;
 use behavior::{AllocationRejection, BehaviorBase, MessageProtocol, Never, User};
 use behavior_actors::StopOnShutdown;
+use bombay::ClientTargetError;
+use bombay::RootRetirement;
 use core::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
@@ -153,7 +155,10 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
         let target = application.entities(AccountsRole).entity(original);
         let allocations = application.allocations.clone();
         application.allocations = ApplicationAddresses::from_next(u64::MAX);
-        let (target, error) = application
+        let ClientTargetError {
+            target,
+            cause: error,
+        } = application
             .sender_to(target)
             .err()
             .expect("exhaustion returns the complete original target");
@@ -163,7 +168,10 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
             error,
             ExternalActorError::Allocation(AllocationRejection::Exhausted)
         ));
-        let (target, error) = application
+        let ClientTargetError {
+            target,
+            cause: error,
+        } = application
             .client_to::<_, MessageProtocol<MailAddr, u64>>(target)
             .err()
             .expect("reply allocation also returns the complete original target");
@@ -201,7 +209,9 @@ async fn rejected_target_construction_returns_the_original_entity_identity_for_r
     notifications
         .retirement
         .expect("actual joined root report notification");
-    let (_, root) = root.expect("independent original root retirement");
+    let RootRetirement {
+        retirement: root, ..
+    } = root.expect("independent original root retirement");
     assert_eq!(root.completion(), Some(&Completion::Stopped));
     assert_eq!(root.behavior().expect("root retained").base().entries, [73]);
     let (family, ()) = families;
@@ -315,7 +325,8 @@ async fn failed_root_client_allocation_preserves_live_application_authority() {
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (_, retirement) = root.expect("the original root retirement remains available");
+    let RootRetirement { retirement, .. } =
+        root.expect("the original root retirement remains available");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement
         .custody()

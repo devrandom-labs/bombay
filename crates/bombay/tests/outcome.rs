@@ -113,7 +113,7 @@ async fn completed_counter_inspects_work_retirement_and_notifications_without_po
     let work = outcome
         .work_output()
         .expect("completed local work is inspectable");
-    let (origin, retirement) = outcome
+    let RootRetirement { origin, retirement } = outcome
         .retirement()
         .as_ref()
         .expect("native retirement is inspectable");
@@ -161,7 +161,9 @@ async fn completed_counter_inspects_work_retirement_and_notifications_without_po
         families: (),
     } = retirement.into_parts();
     cleanup.expect("the original cleanup result remains available");
-    let (_, native) = native.expect("the entire native result remains available");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the entire native result remains available");
     assert_eq!(
         native
             .behavior()
@@ -190,7 +192,7 @@ async fn rejected_work_selection_returns_the_whole_application_result() {
         panic!("startup refusal cannot fabricate completed work")
     };
     assert!(outcome.work_output().is_none());
-    let (_, retirement) = outcome
+    let RootRetirement { retirement, .. } = outcome
         .retirement()
         .as_ref()
         .expect("the original actor is retained");
@@ -226,7 +228,9 @@ async fn rejected_work_selection_returns_the_whole_application_result() {
         panic!("the complete original uninvoked work phase survives selection rejection");
     };
     cleanup.expect("the original cleanup result remains available");
-    let (_, native) = native.expect("the original actor remains owned");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the original actor remains owned");
     assert_eq!(
         native
             .behavior()
@@ -308,7 +312,7 @@ async fn cancelled_cold_execution_returns_all_originals_for_real_retry() {
             .retirement()
             .as_ref()
             .expect("native retirement survives")
-            .1
+            .retirement
             .behavior()
             .expect("the original counter survives retry")
             .base()
@@ -567,7 +571,9 @@ async fn failed_counter_keeps_business_observation_and_original_native_error() {
         .unwrap_or_else(|_| panic!("failed actor execution does not erase completed work"));
     assert!(observed.is_err());
     assert!(retirement.cleanup().is_ok());
-    let (_, native) = retirement
+    let RootRetirement {
+        retirement: native, ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the actual failed actor remains owned");
@@ -792,7 +798,9 @@ async fn same_protocol_families_select_both_real_positions_and_preserve_separate
         families: (visits, (counters, ())),
     } = retirement.into_parts();
     cleanup.expect("the original cleanup result survives");
-    let (_, native) = native.expect("the original native root survives");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the original native root survives");
     assert_eq!(native.completion(), Some(&Completion::Stopped));
     let notifications = notifications.expect("the original notification results survive");
     assert!(notifications.termination.is_ok());
@@ -938,7 +946,7 @@ async fn http_binding_refusal_returns_whole_inputs_for_real_retry_and_joined_ret
             .retirement()
             .as_ref()
             .expect("the original HTTP root remains owned")
-            .1
+            .retirement
             .completion(),
         Some(&Completion::Stopped)
     );
@@ -977,7 +985,7 @@ async fn natural_root_expiry_returns_http_serving_beside_complete_timer_retireme
             .retirement()
             .as_ref()
             .expect("the exact timed root is retained")
-            .1
+            .retirement
             .completion(),
         Some(&Completion::Stopped)
     );

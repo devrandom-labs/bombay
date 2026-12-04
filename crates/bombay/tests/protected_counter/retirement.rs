@@ -285,7 +285,10 @@ fn supervisor_retirement_keeps_held_counter_activation_and_independent_progress(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, native)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: native,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -312,7 +315,11 @@ fn supervisor_retirement_keeps_held_counter_activation_and_independent_progress(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((sibling_origin, sibling_native)),
+        root:
+            Ok(RootRetirement {
+                origin: sibling_origin,
+                retirement: sibling_native,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

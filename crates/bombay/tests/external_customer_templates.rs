@@ -83,7 +83,11 @@ fn cache_preserves_an_exact_external_customer() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -94,15 +98,15 @@ fn cache_preserves_an_exact_external_customer() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }
 
@@ -186,7 +190,11 @@ fn barrier_releases_two_exact_external_participants() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -197,15 +205,15 @@ fn barrier_releases_two_exact_external_participants() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }
 
@@ -264,7 +272,11 @@ fn latch_releases_exact_external_participants() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -275,14 +287,14 @@ fn latch_releases_exact_external_participants() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }

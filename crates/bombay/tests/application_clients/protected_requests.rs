@@ -6,6 +6,7 @@
 )]
 
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, EstablishedRecipient};
 use bombay::remote::verify;
@@ -546,8 +547,14 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
             retirement: Ok(())
         })
     ));
-    let (counter_origin, counter_retirement) = counter_native.expect("original Counter native");
-    let (ledger_origin, ledger_retirement) = ledger_native.expect("original Ledger native");
+    let RootRetirement {
+        origin: counter_origin,
+        retirement: counter_retirement,
+    } = counter_native.expect("original Counter native");
+    let RootRetirement {
+        origin: ledger_origin,
+        retirement: ledger_retirement,
+    } = ledger_native.expect("original Ledger native");
     if let Some(read) = &counter_read {
         assert_eq!(read.from, counter_origin.address());
     }
@@ -577,7 +584,7 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
                 retirement: Ok(())
             })
         ));
-        let (_, retirement) = native.expect("original spare native");
+        let RootRetirement { retirement, .. } = native.expect("original spare native");
         assert_eq!(retirement.completion(), Some(&Completion::Stopped));
         let custody = retirement.custody().expect("complete spare custody");
         assert_eq!(custody.descendants, []);

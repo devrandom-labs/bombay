@@ -1,5 +1,6 @@
 //! Independent interpreter owners must not unwind through one another.
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::behavior::{
     ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement, Never,
     SettledItem, Step,
@@ -178,7 +179,8 @@ async fn service_and_constructor_retirement_child() {
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (_, retirement) = native.expect("the original actor is independently received");
+    let RootRetirement { retirement, .. } =
+        native.expect("the original actor is independently received");
     let ActorRetirement::Retained {
         custody,
         outcome:

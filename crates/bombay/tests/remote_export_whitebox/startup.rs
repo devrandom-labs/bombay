@@ -21,6 +21,7 @@ use crate::{
     RetirementAssessment,
 };
 use behavior::{EstablishedRecipient, Never, User};
+use bombay::RootRetirement;
 use futures_util::future::Either;
 use std::error::Error;
 use std::num::NonZeroUsize;
@@ -482,7 +483,10 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
             inspections.push(querier.undeclare().await);
         }
         let closed = session.close().await;
-        let (root_origin, root) = native.expect("the actual Counter retirement remains");
+        let RootRetirement {
+            origin: root_origin,
+            retirement: root,
+        } = native.expect("the actual Counter retirement remains");
         let root_address = root_origin.address();
         let _counter = completed_actor(root_origin, root);
         let report = report.expect("the actual independent retirement report remains");

@@ -131,7 +131,11 @@ async fn early_parent_stop_retains_the_original_refused_child_report() {
         notifications,
         families: (),
     } = receiving.await.into_parts();
-    let Ok((root_origin, root_retirement)) = &native else {
+    let Ok(RootRetirement {
+        origin: root_origin,
+        retirement: root_retirement,
+    }) = &native
+    else {
         panic!("the parent retains its original native result")
     };
     let ActorRetirement::Retained {

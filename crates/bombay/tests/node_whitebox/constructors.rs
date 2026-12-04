@@ -17,6 +17,8 @@ use crate::{
     Completion, RetirementAssessment, TrySendError, WorkOutcome,
 };
 use behavior::{AllocationRejection, BehaviorBase, ClassifySettlement, SettlementStatus};
+use bombay::ClientTargetError;
+use bombay::RootRetirement;
 use futures_util::future::Either;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -316,7 +318,10 @@ async fn constructor_refusal() {
         None => {}
         Some(never) => match never {},
     }
-    let (origin, native) = native.expect("original terminal Ledger");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("original terminal Ledger");
     let notifications = notifications.expect("both independent notification results");
     let (_inputs, _declarations, declared, withdrawn, diagnostics, retained_requests) =
         export.into_parts();
@@ -471,10 +476,10 @@ async fn constructor_refusal() {
                 keys.push(key.expect("only accepted constructor installs a replay key"));
             }
             1 => {
-                let Attempt::Returned(Err((
-                    original_target,
-                    ExternalActorError::Allocation(AllocationRejection::Exhausted),
-                ))) = constructor
+                let Attempt::Returned(Err(ClientTargetError {
+                    target: original_target,
+                    cause: ExternalActorError::Allocation(AllocationRejection::Exhausted),
+                })) = constructor
                 else {
                     panic!("actual address exhaustion cause");
                 };
@@ -730,7 +735,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 .expect("the actual target binding ran")
                 .expect("the owned Ledger binding succeeds");
             let report = report.expect("the actual root report remains independent");
-            let (origin, native) = native.expect("the complete native Ledger remains");
+            let RootRetirement { origin, retirement: native } = native.expect("the complete native Ledger remains");
             let notifications = notifications.expect("both actual notifications remain");
             assert!(!initially_closed && connection.is_closed() && closed.is_ok());
             assert_eq!(inputs.key, key);

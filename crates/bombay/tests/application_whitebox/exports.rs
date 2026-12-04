@@ -7,6 +7,7 @@ use crate::{
     ShutdownLedger,
 };
 use behavior::{AllocationRejection, BehaviorBase, MessageProtocol};
+use bombay::RootRetirement;
 use std::error::Error as StdError;
 use std::ptr;
 
@@ -67,7 +68,7 @@ async fn export_client_refusals_keep_originals_and_native_allocation_cause() {
     } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the original Work results are retained"));
-    let (_, retirement) = native.expect("the original root joins");
+    let RootRetirement { retirement, .. } = native.expect("the original root joins");
     let notifications = notifications.expect("both notification results are acquired");
     let (unowned, available, construction, expected_root, shutdown, report, external) = originals;
     assert!(cleanup.is_ok());

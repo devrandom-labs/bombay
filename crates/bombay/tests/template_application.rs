@@ -1,4 +1,5 @@
 use bombay::ActorNotificationReceipts;
+use bombay::RootRetirement;
 use core::time::Duration;
 use std::time::Instant;
 
@@ -87,7 +88,11 @@ async fn one_shot_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -106,7 +111,7 @@ async fn one_shot_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -118,7 +123,7 @@ async fn one_shot_template_runs_as_an_ordinary_application_root() {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     };
-    let terminal: RootTerminal<_> = (origin, retirement);
+    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
     assert_completed(terminal, None);
 }
 
@@ -141,7 +146,11 @@ async fn receive_timeout_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -160,7 +169,7 @@ async fn receive_timeout_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -172,7 +181,7 @@ async fn receive_timeout_template_runs_as_an_ordinary_application_root() {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     };
-    let terminal: RootTerminal<_> = (origin, retirement);
+    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
     assert_completed(terminal, None);
 }
 
@@ -195,7 +204,11 @@ async fn periodic_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -214,7 +227,7 @@ async fn periodic_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -226,7 +239,7 @@ async fn periodic_template_runs_as_an_ordinary_application_root() {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     };
-    let terminal: RootTerminal<_> = (origin, retirement);
+    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
     assert_completed(terminal, None);
 }
 
@@ -253,7 +266,11 @@ async fn deadline_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -272,7 +289,7 @@ async fn deadline_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -284,7 +301,7 @@ async fn deadline_template_runs_as_an_ordinary_application_root() {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     };
-    let terminal: RootTerminal<_> = (origin, retirement);
+    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
     assert_completed(terminal, None);
 }
 
@@ -332,7 +349,11 @@ async fn machine_template_runs_as_an_ordinary_application_root() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -366,15 +387,15 @@ async fn machine_template_runs_as_an_ordinary_application_root() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }
 
@@ -479,7 +500,11 @@ async fn fluent_template_composition_is_the_exact_existing_wrapper_stack() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -498,7 +523,7 @@ async fn fluent_template_composition_is_the_exact_existing_wrapper_stack() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -510,6 +535,6 @@ async fn fluent_template_composition_is_the_exact_existing_wrapper_stack() {
         drop(application_outcome);
         panic!("the original startup phase and complete joined root remain exact");
     };
-    let terminal: RootTerminal<_> = (origin, retirement);
+    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
     assert_completed(terminal, None);
 }

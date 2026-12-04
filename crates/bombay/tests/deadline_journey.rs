@@ -93,7 +93,7 @@ async fn deadline_and_inactivity_keep_their_order_original_actor_and_complete_re
     };
     let terminal = native.expect("the original native retirement remains owned");
     let retained = terminal
-        .1
+        .retirement
         .behavior()
         .expect("the original booking survives")
         .base();
@@ -104,7 +104,7 @@ async fn deadline_and_inactivity_keep_their_order_original_actor_and_complete_re
     let ActorRetirement::Retained {
         outcome: RetirementOutcome::Completed { settlements, .. },
         ..
-    } = &terminal.1
+    } = &terminal.retirement
     else {
         panic!("the original successful timer retirement keeps its complete last settlement");
     };
@@ -141,8 +141,8 @@ async fn deadline_and_inactivity_keep_their_order_original_actor_and_complete_re
         .await
         .expect("inactivity receives the state changed by the earlier deadline");
     let exhausted = observer.receive().await;
-    assert_eq!(first.from, terminal.0.address());
-    assert_eq!(second.from, terminal.0.address());
+    assert_eq!(first.from, terminal.origin.address());
+    assert_eq!(second.from, terminal.origin.address());
     assert_eq!((first.message, second.message), (1, 11));
     assert!(exhausted.is_none());
     application_support::assert_completed(terminal, None);

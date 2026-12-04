@@ -1,3 +1,4 @@
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::actors::external::{AsyncRequest, Outcome, Service};
 use bombay::behavior::{
@@ -256,8 +257,10 @@ async fn the_reader_uses_a_real_async_service() {
             .unwrap_or_else(|_| panic!("the real test work finishes"));
         cleanup.expect("the real reader retires");
         expect_no_more_notices(replies).await;
-        let (_, ActorRetirement::Retained { custody, outcome }) =
-            native.expect("the real reader joins")
+        let RootRetirement {
+            retirement: ActorRetirement::Retained { custody, outcome },
+            ..
+        } = native.expect("the real reader joins")
         else {
             panic!("the real reader retains its outcomes");
         };
@@ -358,8 +361,10 @@ async fn the_test_host_settles_reads_in_the_tests_chosen_order() {
             .unwrap_or_else(|_| panic!("the test work finishes"));
         cleanup.expect("the original reader retires");
         expect_no_more_notices(replies).await;
-        let (_, ActorRetirement::Retained { custody, outcome }) =
-            native.expect("the original reader joins")
+        let RootRetirement {
+            retirement: ActorRetirement::Retained { custody, outcome },
+            ..
+        } = native.expect("the original reader joins")
         else {
             panic!("the original reader retains its outcomes");
         };
@@ -518,16 +523,17 @@ async fn abandoning_the_host_or_a_pending_read_fails_the_provider_task() {
             families: (),
             ..
         } = application.into_parts();
-        let (
-            _,
-            ActorRetirement::Retained {
-                custody,
-                outcome:
-                    RetirementOutcome::CapabilityFailed {
-                        error: abandoned, ..
-                    },
-            },
-        ) = native.expect("the original provider panic remains in retirement")
+        let RootRetirement {
+            retirement:
+                ActorRetirement::Retained {
+                    custody,
+                    outcome:
+                        RetirementOutcome::CapabilityFailed {
+                            error: abandoned, ..
+                        },
+                },
+            ..
+        } = native.expect("the original provider panic remains in retirement")
         else {
             panic!("an unanswered ticket fails the provider and the actor");
         };

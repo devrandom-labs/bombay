@@ -7,7 +7,7 @@ use actor_runtime::behavior::{
     Actions, BehaviorActed, BehaviorBase, CreateChild, CreationSequence, Creations,
     EstablishedDelivery, EstablishedRecipient, Never, NoBirths, NoSends, Step, Stopped,
 };
-use actor_runtime::prelude::{ActorRetirement, Protocol, RootOrigin};
+use actor_runtime::prelude::{ActorRetirement, Protocol, RootOrigin, RootRetirement};
 use actor_runtime::{ActorNotificationReceipts, ApplicationParts, CompletedWork, Hosts};
 
 // These caller-owned names must not capture paths emitted by the macros.
@@ -188,7 +188,7 @@ mod tests {
                     ..
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -284,7 +284,8 @@ mod tests {
         else {
             panic!("both original tally notifications succeed");
         };
-        let (_, retirement) = native.expect("the exact original tally is acquired");
+        let RootRetirement { retirement, .. } =
+            native.expect("the exact original tally is acquired");
         assert_eq!(
             retirement.completion(),
             Some(&actor_runtime::prelude::Completion::Stopped)

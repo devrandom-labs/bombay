@@ -202,7 +202,7 @@ async fn actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("joined root and exact child custody");
+    let bombay::RootRetirement { retirement, .. } = native.expect("joined root and exact child custody");
     let ActorRetirement::Retained { custody:
             ActorCustody {
                 behavior,

@@ -1,4 +1,5 @@
 use behavior_actors::TimerGeneration;
+use bombay::RootRetirement;
 use bombay::behavior::{
     BehaviorBase as _, ExactDeliveryReason, ItemSettlement, Recipient, SettledItem,
 };
@@ -170,7 +171,8 @@ async fn pub_sub_removes_a_closed_subscriber_without_disturbing_other_subscripti
         assert_eq!(shutdown, Ok(()));
         (live, other, closed_route)
     });
-    let ((mut live, mut other, closed_route), (_, retirement)) = joined(run).await;
+    let ((mut live, mut other, closed_route), RootRetirement { retirement, .. }) =
+        joined(run).await;
 
     let ActorRetirement::Retained {
         custody,
@@ -263,7 +265,7 @@ async fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
         assert_eq!(termination, Err(Crash::Failed));
         (recipient, stale)
     });
-    let ((recipient, stale), (_, retirement)) = joined(run).await;
+    let ((recipient, stale), RootRetirement { retirement, .. }) = joined(run).await;
 
     let ActorRetirement::Retained {
         custody,

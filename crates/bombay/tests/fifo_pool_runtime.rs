@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use bombay::composition::replies::ExactReplies;
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
@@ -179,7 +180,7 @@ fn fifo_pool_admits_queued_job_before_activation_and_drains_worker() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -190,8 +191,7 @@ fn fifo_pool_admits_queued_job_before_activation_and_drains_worker() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let origin = root_origin;
-    let terminal = match joined_actor {
+    let terminal = match retirement {
         ActorRetirement::ActorTaskFailed(failure) => {
             panic!("the actual application actor task failed: {failure}")
         }
@@ -310,7 +310,11 @@ fn fifo_pool_returns_the_exact_payload_when_backlog_is_full() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -476,7 +480,11 @@ fn fifo_search_completes_and_drains_its_worker() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

@@ -33,12 +33,14 @@ mod counter {
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
         } = initialized.actions;
         assert_eq!(values.as_slice(), []);
         assert_eq!(processed_increments.as_slice(), []);
+        assert!(replies.is_empty());
         assert!(creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         let mut counter = initialized.behavior;
@@ -57,6 +59,7 @@ mod counter {
                     CounterSends {
                         values,
                         processed_increments,
+                        replies,
                     },
                 creates,
                 become_,
@@ -65,6 +68,7 @@ mod counter {
             assert!(creates.is_empty());
             assert_eq!(values.as_slice(), []);
             assert_eq!(processed_increments.len(), 1);
+            assert!(replies.is_empty());
             assert_eq!(
                 processed_increments[0].message,
                 CounterIncremented { request_sequence },
@@ -80,12 +84,14 @@ mod counter {
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
         } = increment;
         assert_eq!(values.as_slice(), []);
         assert_eq!(processed_increments.as_slice(), []);
+        assert!(replies.is_empty());
         assert!(creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         let read = counter
@@ -96,6 +102,7 @@ mod counter {
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
@@ -103,6 +110,7 @@ mod counter {
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].message, 3);
         assert_eq!(processed_increments.as_slice(), []);
+        assert!(replies.is_empty());
         assert!(creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         let mut exhausted = Counter::at_maximum().initialize().unwrap().behavior;
@@ -159,12 +167,15 @@ use counter::{Counter, CounterMessage};
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn assert_application_stopped<R>(terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>))
+fn assert_application_stopped<R>(terminal: RootRetirement<R, ActorRetirement<R, Never, Vec<Never>>>)
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     R::Settlements: ClassifySettlement,
 {
-    let (origin, terminal) = terminal;
+    let RootRetirement {
+        origin,
+        retirement: terminal,
+    } = terminal;
     let ActorRetirement::Retained {
         custody,
         outcome:
@@ -317,10 +328,10 @@ mod tests {
         else {
             panic!("both original notification receipts must succeed");
         };
-        let Ok((origin, retirement)) = native else {
+        let Ok(RootRetirement { origin, retirement }) = native else {
             panic!("the native actor result must be independently received");
         };
-        assert_application_stopped((origin, retirement));
+        assert_application_stopped(RootRetirement { origin, retirement });
         let WorkOutcome::Completed {
             output:
                 (
@@ -448,7 +459,7 @@ mod tests {
         drop(host);
 
         // No semantic oracle runs until all original owner products have been acquired.
-        let Ok((origin, retirement)) = &native else {
+        let Ok(RootRetirement { origin, retirement }) = &native else {
             panic!("the native actor result must be independently received");
         };
         let ActorRetirement::Retained {
@@ -602,13 +613,14 @@ mod tests {
         });
         drop(host);
         // All original owners are acquired before any semantic assertion.
-        let Ok((
+        let Ok(RootRetirement {
             origin,
-            ActorRetirement::Retained {
-                outcome: RetirementOutcome::Completed { settlements, .. },
-                ..
-            },
-        )) = &native
+            retirement:
+                ActorRetirement::Retained {
+                    outcome: RetirementOutcome::Completed { settlements, .. },
+                    ..
+                },
+        }) = &native
         else {
             panic!("the active Counter must retain its joined outcome");
         };
@@ -688,6 +700,7 @@ mod tests {
                         CounterSettlements {
                             values,
                             processed_increments,
+                            replies,
                         },
                 },
             become_,
@@ -696,6 +709,7 @@ mod tests {
             assert!(creations.is_empty());
             assert_eq!(owned.settlement_status(), SettlementStatus::Accepted);
             assert_eq!(processed_increments.as_slice(), []);
+            assert!(replies.is_empty());
             assert!(matches!(become_, Step::Continue | Step::Stop(_)));
             for original in values {
                 let SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) = original

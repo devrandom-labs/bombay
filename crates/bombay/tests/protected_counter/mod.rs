@@ -652,7 +652,9 @@ impl<R> CounterAuthorization<R> {
                         CounterMessage::Increment | CounterMessage::IncrementAndReply { .. } => {
                             CounterDelivery::IncrementAdmitted
                         }
-                        CounterMessage::Read(_) => CounterDelivery::ReadAdmitted,
+                        CounterMessage::Read(_) | CounterMessage::ReadLocal(_) => {
+                            CounterDelivery::ReadAdmitted
+                        }
                     };
                     match service.try_send(&self.target, command) {
                         Ok(()) => admitted,
@@ -1940,7 +1942,7 @@ async fn run_counter_profile<R>(
             let ApplicationParts {
                 disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -1961,7 +1963,7 @@ async fn run_counter_profile<R>(
                             output: (publication, permission),
                         },
                     root_report: _root_report,
-                    root: Ok((origin, retirement)),
+                    root: Ok(RootRetirement { origin, retirement }),
                     notifications:
                         Ok(ActorNotificationReceipts {
                             termination: Ok(()),
@@ -2028,7 +2030,7 @@ async fn run_counter_profile<R>(
             let ApplicationParts {
                 disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -2061,7 +2063,7 @@ async fn run_counter_profile<R>(
                         output: counter_work_receipts,
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -2107,7 +2109,7 @@ async fn run_counter_profile<R>(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -2152,7 +2154,7 @@ async fn run_counter_profile<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -2391,7 +2393,9 @@ async fn run_counter_profile<R>(
                         CounterCommand::Message(
                             CounterMessage::Increment | CounterMessage::IncrementAndReply { .. },
                         ) => CounterOperation::Increment,
-                        CounterCommand::Message(CounterMessage::Read(_)) => CounterOperation::Read,
+                        CounterCommand::Message(
+                            CounterMessage::Read(_) | CounterMessage::ReadLocal(_),
+                        ) => CounterOperation::Read,
                         CounterCommand::Stop => CounterOperation::Stop,
                     };
                     panic!("Counter {operation:?} admission refused: {refusal:?}");
@@ -3008,7 +3012,7 @@ async fn run_protected_counter_profile<R>(
         let ApplicationParts {
             disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3027,7 +3031,7 @@ async fn run_protected_counter_profile<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3073,7 +3077,7 @@ async fn run_protected_counter_profile<R>(
         let ApplicationParts {
             disposition: WorkOutcome::Interrupted { cleanup: Ok(()) },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3126,7 +3130,11 @@ async fn run_protected_counter_profile<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((requester_origin, requester_retirement)),
+            root:
+                Ok(RootRetirement {
+                    origin: requester_origin,
+                    retirement: requester_retirement,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3144,7 +3152,11 @@ async fn run_protected_counter_profile<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((sibling_origin, sibling_retirement)),
+            root:
+                Ok(RootRetirement {
+                    origin: sibling_origin,
+                    retirement: sibling_retirement,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3306,7 +3318,7 @@ async fn run_protected_counter_profile<R>(
         let ApplicationParts {
             disposition: outcome,
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3399,7 +3411,7 @@ async fn run_protected_counter_profile<R>(
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -3427,6 +3439,7 @@ async fn run_protected_counter_profile<R>(
                         CounterSends {
                             values,
                             processed_increments,
+                            replies,
                         },
                     creates,
                     become_,
@@ -3436,7 +3449,9 @@ async fn run_protected_counter_profile<R>(
                     values[0].message, 1,
                     "original Counter and sibling native values"
                 );
-                assert!(processed_increments.is_empty() && creates.is_empty());
+                assert!(
+                    processed_increments.is_empty() && replies.is_empty() && creates.is_empty()
+                );
                 assert!(matches!(become_, Step::Continue));
             }
         }
@@ -3690,7 +3705,7 @@ async fn run_protected_counter_profile<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3735,7 +3750,7 @@ async fn run_protected_counter_profile<R>(
                             cleanup: Ok(()),
                         },
                     root_report: _root_report,
-                    root: Ok((origin, retirement)),
+                    root: Ok(RootRetirement { origin, retirement }),
                     notifications:
                         Ok(ActorNotificationReceipts {
                             termination: Ok(()),
@@ -3782,13 +3797,14 @@ async fn run_protected_counter_profile<R>(
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
         } = read;
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].message, 1);
-        assert!(processed_increments.is_empty() && creates.is_empty());
+        assert!(processed_increments.is_empty() && replies.is_empty() && creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         assert!(publication.is_ok() && permission.is_ok());
     }
@@ -3917,7 +3933,9 @@ async fn run_protected_counter_profile<R>(
                     CounterCommand::Message(
                         CounterMessage::Increment | CounterMessage::IncrementAndReply { .. },
                     ) => CounterOperation::Increment,
-                    CounterCommand::Message(CounterMessage::Read(_)) => CounterOperation::Read,
+                    CounterCommand::Message(
+                        CounterMessage::Read(_) | CounterMessage::ReadLocal(_),
+                    ) => CounterOperation::Read,
                     CounterCommand::Stop => CounterOperation::Stop,
                 };
                 panic!("native {operation:?} remained refused: {refusal:?}");
@@ -4411,7 +4429,7 @@ mod pending_verification {
                             cleanup: Ok(()),
                         },
                     root_report: _root_report,
-                    root: Ok((origin, retirement)),
+                    root: Ok(RootRetirement { origin, retirement }),
                     notifications:
                         Ok(ActorNotificationReceipts {
                             termination: Ok(()),
@@ -4716,7 +4734,7 @@ mod full_retry {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -5850,7 +5868,7 @@ mod allocation_profile {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -6799,7 +6817,7 @@ mod proof_rotation {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -7067,7 +7085,11 @@ mod closed_counter {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, native_retirement)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: native_retirement,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -7441,7 +7463,7 @@ mod stop_admission {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -7840,7 +7862,11 @@ mod stop_admission {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, native)),
+            root:
+                Ok(RootRetirement {
+                    origin,
+                    retirement: native,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -8312,7 +8338,11 @@ mod protected_application {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, native)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: native,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -8954,7 +8984,11 @@ mod protected_application {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, native)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: native,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),

@@ -288,7 +288,11 @@ fn authorized_assignments_survive_application_replacement() {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, terminal)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: terminal,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -328,7 +332,13 @@ fn authorized_assignments_survive_application_replacement() {
             assert_eq!(behavior.base().prefix, 1_024);
             assert_snapshot(snapshot, origin.address(), 1_024, 1);
             assert_eq!(shutdown, Ok(()));
-            assert_completed((origin, terminal), None);
+            assert_completed(
+                RootRetirement {
+                    origin,
+                    retirement: terminal,
+                },
+                None,
+            );
 
             // This same trusted issuer survives; all old native ownership retired before replacement.
             let next = authority
@@ -384,7 +394,11 @@ fn authorized_assignments_survive_application_replacement() {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, terminal)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: terminal,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -428,7 +442,13 @@ fn authorized_assignments_survive_application_replacement() {
             assert!(barrier.is_ok());
             assert_snapshot(snapshot, origin.address(), 0, 1);
             assert_eq!(shutdown, Ok(()));
-            assert_completed((origin, terminal), None);
+            assert_completed(
+                RootRetirement {
+                    origin,
+                    retirement: terminal,
+                },
+                None,
+            );
         }
         let cold = assignment_authority::select(Deployment::ExplicitTest, None).and_then(
             |mut authority| {
@@ -526,7 +546,10 @@ fn cached_deadlines_and_full_retries_sample_current_time() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, terminal)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: terminal,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -582,7 +605,13 @@ fn cached_deadlines_and_full_retries_sample_current_time() {
     assert_snapshot(drained, origin.address(), 1_024, 0);
     assert_snapshot(snapshot, origin.address(), 1_024, 0);
     assert_eq!(shutdown, Ok(()));
-    assert_completed((origin, terminal), None);
+    assert_completed(
+        RootRetirement {
+            origin,
+            retirement: terminal,
+        },
+        None,
+    );
 }
 
 async fn export_assignment(
@@ -632,7 +661,10 @@ async fn export_assignment(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, terminal)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: terminal,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -656,7 +688,13 @@ async fn export_assignment(
     assert!(barrier.is_ok());
     assert_snapshot(snapshot, origin.address(), 0, 1);
     assert_eq!(shutdown, Ok(()));
-    assert_completed((origin, terminal), None);
+    assert_completed(
+        RootRetirement {
+            origin,
+            retirement: terminal,
+        },
+        None,
+    );
     Ok(serial)
 }
 

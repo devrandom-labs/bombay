@@ -1,0 +1,16 @@
+error: unused `ReplyToCaller` that must be used
+ --> tests/compile/fail/reply_decline_discarded.rs:4:5
+  |
+4 |     reply.decline();
+  |     ^^^^^^^^^^^^^^^
+  |
+  = note: emit this reply in the actor's actions to complete the call
+note: the lint level is defined here
+ --> tests/compile/fail/reply_decline_discarded.rs:1:9
+  |
+1 | #![deny(unused_must_use)]
+  |         ^^^^^^^^^^^^^^^
+help: use `let _ = ...` to ignore the resulting value
+  |
+4 |     let _ = reply.decline();
+  |     +++++++

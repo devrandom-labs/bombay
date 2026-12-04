@@ -145,7 +145,11 @@ fn external_actor_sends_with_its_allocated_origin_and_receives_exact_reply() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -156,15 +160,15 @@ fn external_actor_sends_with_its_allocated_origin_and_receives_exact_reply() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }
 
@@ -238,7 +242,11 @@ fn external_actor_close_drains_the_prefix_and_stale_exact_recipient_never_retarg
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -249,15 +257,15 @@ fn external_actor_close_drains_the_prefix_and_stale_exact_recipient_never_retarg
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }
 
@@ -441,7 +449,11 @@ fn external_actor_try_send_keeps_full_and_closed_originals_and_truthful_origin()
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -452,15 +464,15 @@ fn external_actor_try_send_keeps_full_and_closed_originals_and_truthful_origin()
     else {
         panic!("the Work, native actor and two actual notifications remain independent");
     };
-    let terminal: RootTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: RootTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_completed(terminal, None);
 }
 
@@ -600,7 +612,10 @@ fn fixed_target_client_try_send_preserves_originals_and_origin() {
     let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("Work retains each actual result"));
-    let (root_origin, retirement) = native.expect("the original root joins");
+    let RootRetirement {
+        origin: root_origin,
+        retirement,
+    } = native.expect("the original root joins");
     let notifications = notifications.expect("the independent notification pair is acquired");
     let (
         client,
@@ -621,7 +636,13 @@ fn fixed_target_client_try_send_preserves_originals_and_origin() {
         mut delivered,
         stopped,
     ) = output;
-    assert_completed((root_origin, retirement), None);
+    assert_completed(
+        RootRetirement {
+            origin: root_origin,
+            retirement,
+        },
+        None,
+    );
     assert!(cleanup.is_ok());
     assert!(matches!(&notifications.termination, Ok(())));
     assert!(matches!(&notifications.retirement, Ok(())));

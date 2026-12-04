@@ -1,4 +1,4 @@
-use bombay::behavior::MessageProtocol;
+use bombay::behavior::{InterpreterRequests, MessageProtocol};
 use bombay::prelude::*;
 
 pub(crate) struct CounterValue;
@@ -23,7 +23,12 @@ pub(crate) enum CounterMessage {
         request_sequence: u64,
         reply_to: EstablishedRecipient<CounterProcessed>,
     },
+    // The remote counter reads through its exported endpoint.
+    #[allow(dead_code)]
     Read(EstablishedRecipient<CounterValue>),
+    // The local counter reads through a correlated call.
+    #[allow(dead_code)]
+    ReadLocal(Reply<u64>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +55,7 @@ impl Counter {
     sends = pub(crate) {
         values: Vec<EstablishedDelivery<CounterValue>>,
         processed_increments: Vec<EstablishedDelivery<CounterProcessed>>,
+        replies: InterpreterRequests<ReplyToCaller<u64>>,
     },
     error = CounterError,
 )]
@@ -74,6 +80,9 @@ impl Counter {
             }
             CounterMessage::Read(reply_to) => {
                 Ok(Actions::cont().send_values(EstablishedDelivery::new(reply_to, self.value)))
+            }
+            CounterMessage::ReadLocal(reply) => {
+                Ok(Actions::cont().send_replies(reply.respond(self.value)))
             }
         }
     }

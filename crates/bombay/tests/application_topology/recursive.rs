@@ -6,6 +6,7 @@ use behavior::{
     MessageProtocol, Never, NoBirths, NoSends, ReportToParent, RetirementBirths, SettledItem,
     SettlementStatus, Step, Stopped, User, UserEvent,
 };
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::lifecycle::StopOnShutdown;
 use bombay::{
@@ -431,7 +432,7 @@ async fn recursive_reports_return_full_native_retirement() {
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("native root joined");
+    let RootRetirement { retirement, .. } = native.expect("native root joined");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {
@@ -520,7 +521,7 @@ async fn recursive_reports_keep_custody_with_outer_timer() {
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("native root joined");
+    let RootRetirement { retirement, .. } = native.expect("native root joined");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {
@@ -618,7 +619,7 @@ async fn recursive_scope_returns_original_initialization_refusal() {
     notifications
         .retirement
         .expect("actual joined startup retirement notification");
-    let (_, retirement) = native.expect("exact original startup root retirement");
+    let RootRetirement { retirement, .. } = native.expect("exact original startup root retirement");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {

@@ -2,6 +2,7 @@
 //! The supervisor owns recovery policy; Bombay interprets its typed actions.
 
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::time::Duration;
@@ -137,7 +138,11 @@ fn supervisor_replaces_worker_and_preserves_complete_retirement() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

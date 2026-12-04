@@ -1,3 +1,4 @@
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorActed, Never};
 use bombay::{ActorNotificationReceipts, ApplicationParts, RetirementOutcome};
@@ -93,22 +94,22 @@ async fn matching_incoming_births_preserve_declaration_order_independence() {
     assert!(matches!(right, Some(Ok(()))));
     assert!(matches!(
         left_native,
-        Ok((
-            _,
-            bombay::ActorRetirement::Retained {
+        Ok(RootRetirement {
+            retirement: bombay::ActorRetirement::Retained {
                 outcome: RetirementOutcome::Completed { .. },
                 ..
-            }
-        ))
+            },
+            ..
+        })
     ));
     assert!(matches!(
         right_native,
-        Ok((
-            _,
-            bombay::ActorRetirement::Retained {
+        Ok(RootRetirement {
+            retirement: bombay::ActorRetirement::Retained {
                 outcome: RetirementOutcome::Completed { .. },
                 ..
-            }
-        ))
+            },
+            ..
+        })
     ));
 }

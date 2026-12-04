@@ -151,7 +151,7 @@ async fn shutdown_outside_timer_keeps_business_and_complete_retirement() {
         panic!("business work completes");
     });
     cleanup.expect("actual application cleanup completes");
-    let (origin, retirement) = native.expect("independent complete cleanup");
+    let RootRetirement { origin, retirement } = native.expect("independent complete cleanup");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_counter_retirement(retirement);
 }
@@ -202,7 +202,7 @@ async fn timer_outside_shutdown_infers_the_actual_lifecycle_lane() {
         panic!("business work completes");
     });
     cleanup.expect("actual application cleanup completes");
-    let (origin, retirement) = native.expect("independent complete cleanup");
+    let RootRetirement { origin, retirement } = native.expect("independent complete cleanup");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_counter_retirement(retirement);
 }
@@ -259,7 +259,7 @@ async fn natural_completion_needs_no_unused_shutdown_capability() {
         panic!("business work completes");
     });
     cleanup.expect("actual application cleanup completes");
-    let (origin, retirement) = native.expect("independent complete cleanup");
+    let RootRetirement { origin, retirement } = native.expect("independent complete cleanup");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.behavior().expect("original session").value, 1);
     assert_counter_retirement(retirement);
@@ -337,7 +337,7 @@ async fn http_ends_with_the_domain_session_without_a_shutdown_lane() {
     });
     serving.expect("original serving result");
     cleanup.expect("actual application cleanup completes");
-    let (origin, retirement) = native.expect("independent complete root cleanup");
+    let RootRetirement { origin, retirement } = native.expect("independent complete root cleanup");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.behavior().expect("original session").value, 1);
     assert_counter_retirement(retirement);

@@ -1,5 +1,6 @@
 //! One-way producer sharing does not duplicate reply or lifecycle authority.
 
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{ClassifySettlement, SettlementStatus};
 use bombay::prelude::{ActorRetirement, Application, Completion, MailAddr};
@@ -58,7 +59,10 @@ async fn two_threads_borrow_one_sender_and_the_actor_processes_both_commands() {
         .expect("both notifications");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (origin, root) = retirement
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = retirement
         .retirement()
         .as_ref()
         .expect("native root returns");

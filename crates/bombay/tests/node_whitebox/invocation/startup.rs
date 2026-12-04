@@ -19,6 +19,7 @@ use crate::{
     ApplicationScope, MailAddr, RetirementAssessment, WorkOutcome,
 };
 use behavior_actors::StopOnShutdown;
+use bombay::RootRetirement;
 use core::future::{Future, Ready, poll_fn, ready};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
@@ -469,7 +470,7 @@ async fn public_binding_refusal(disposal: Option<Arc<Vec<u8>>>) {
         let application = application.borrow_mut().take()
             .expect("the actual binder acquired its root handle");
         let retired = application.retirement().await;
-        let (origin, native) = native.expect("the original native root is independently received");
+        let RootRetirement { origin, retirement: native } = native.expect("the original native root is independently received");
         let notifications = notifications.expect("both original notifications are received");
         let closed = node.closed.as_ref().expect("Node acquires native close before returning");
         assert!(!initially_closed && connection.is_closed() && closed.is_ok());
@@ -639,7 +640,7 @@ async fn public_binding_target_survives_disposal_with_genuine_work_absence() {
         let application = application.borrow_mut().take()
             .expect("the actual binder acquired its root handle before Ready");
         let retired = application.retirement().await;
-        let (origin, native) = native.expect("the original native root remains independent");
+        let RootRetirement { origin, retirement: native } = native.expect("the original native root remains independent");
         let notifications = notifications.expect("both original notifications are acquired");
         let closed = node.closed.as_ref().expect("actual Node acquired native close");
         let panic = node.poll_panic.as_ref()

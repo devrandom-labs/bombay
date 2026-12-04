@@ -396,35 +396,36 @@ where
                 },
             root_report: _root_report,
             root:
-                Ok((
+                Ok(RootRetirement {
                     origin,
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures,
-                                capability_failures,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                                terminal_report,
-                            },
-                        outcome:
-                            RetirementOutcome::Completed {
-                                settlements,
-                                completion,
-                                interpretation,
-                                source,
-                            },
-                    },
-                )),
+                    retirement:
+                        ActorRetirement::Retained {
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    control,
+                                    user,
+                                    descendants,
+                                    child_failures,
+                                    capability_failures,
+                                    unread_owner_cancellation,
+                                    additional_failures,
+                                    received_interpretation,
+                                    received_source,
+                                    source_index,
+                                    acquired_ingress,
+                                    retirement_failures,
+                                    terminal_report,
+                                },
+                            outcome:
+                                RetirementOutcome::Completed {
+                                    settlements,
+                                    completion,
+                                    interpretation,
+                                    source,
+                                },
+                        },
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),

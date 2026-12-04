@@ -52,7 +52,7 @@ mod documents {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),

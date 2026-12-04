@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BirthMode, ChildReport,
@@ -248,7 +249,9 @@ async fn inferred_cold_parent_preserves_its_original_actor_and_nested_timer_cust
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, root) = native.expect("independent original root custody");
+    let RootRetirement {
+        retirement: root, ..
+    } = native.expect("independent original root custody");
     let ActorRetirement::Retained {
         custody,
         outcome: RetirementOutcome::Completed { .. },

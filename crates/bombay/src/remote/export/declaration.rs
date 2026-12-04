@@ -4,7 +4,7 @@ use crate::TrySendError;
 use crate::address::MailAddr;
 use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
-    ExternalActorError,
+    ClientTargetError, ExternalActorError,
 };
 use crate::local::endpoint::{ExtractLocalEndpoint, InstalledActor};
 use crate::ports::identity::{Operation, OperationName, OperationPermission, VerifiedEvidence};
@@ -75,7 +75,7 @@ type ReplyOriginal<Target, Replies, Constructor> = (
     Attempt<
         Result<
             ApplicationClient<EstablishedRecipient<Target>, Replies>,
-            (EstablishedRecipient<Target>, ExternalActorError),
+            ClientTargetError<EstablishedRecipient<Target>>,
         >,
     >,
     Attempt<Result<(), TrySendError<<Target as Protocol>::Msg>>>,
@@ -87,7 +87,7 @@ type SubmissionOriginal<Target, Constructor> = (
     Attempt<
         Result<
             ApplicationSender<EstablishedRecipient<Target>>,
-            (EstablishedRecipient<Target>, ExternalActorError),
+            ClientTargetError<EstablishedRecipient<Target>>,
         >,
     >,
     Attempt<Result<(), TrySendError<<Target as Protocol>::Msg>>>,
@@ -199,7 +199,7 @@ where
         native.1 = Attempt::Returned(interface.client_to(interface.api().clone()));
         match &native.1 {
             Attempt::Returned(Ok(_)) => Some(Ok(())),
-            Attempt::Returned(Err((_, cause))) => Some(Err(cause)),
+            Attempt::Returned(Err(ClientTargetError { cause, .. })) => Some(Err(cause)),
             Attempt::Unattempted | Attempt::Uncertain => None,
         }
     }
@@ -351,7 +351,7 @@ where
         native.1 = Attempt::Returned(interface.sender_to(interface.api().clone()));
         match &native.1 {
             Attempt::Returned(Ok(_)) => Some(Ok(())),
-            Attempt::Returned(Err((_, cause))) => Some(Err(cause)),
+            Attempt::Returned(Err(ClientTargetError { cause, .. })) => Some(Err(cause)),
             Attempt::Unattempted | Attempt::Uncertain => None,
         }
     }

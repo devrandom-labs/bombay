@@ -12,6 +12,7 @@ use super::super::actors::{ActorExports, Counters, CountersRole, Creator, Export
 use super::super::{assert_exports, assert_retirement};
 use super::{peer, protocol, wire};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
@@ -773,7 +774,9 @@ async fn refused(stage: RefusalStage) {
     );
     assert!(polling.is_none() && kernel_disposal.is_none());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
-    let (_, native) = native.expect("actual root with every descendant original");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("actual root with every descendant original");
     let notifications = notifications.expect("both actual original notifications");
     let (_, family) = family.expect("actual nonempty family cleanup result");
     let (shutdown, metrics, disposal) = family.into_parts();

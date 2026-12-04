@@ -4,7 +4,8 @@ use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::composition::ComposeApplication;
 use crate::application::{
-    Application, ApplicationHandle, ApplicationOutcome, EntityStagingRejection, WorkOutcome,
+    Application, ApplicationHandle, ApplicationOutcome, EntityStagingRejection, RootRetirement,
+    WorkOutcome,
 };
 use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
@@ -44,6 +45,27 @@ use tokio::runtime::{Builder, Handle, TryCurrentError};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 use tokio::task::{JoinError, JoinHandle};
+
+type JoinedRoot<Owner, Actor, Terminal> = RootRetirement<
+    Owner,
+    ActorRetirement<Actor, Terminal, Vec<<Terminal as RetirementSchema>::Failure>>,
+>;
+type IdleOutcome<App, Root, Spaces, Members, StagingFailure, Actor> = ApplicationOutcome<
+    WorkOutcome<
+        App,
+        Option<Never>,
+        Option<Never>,
+        (),
+        (Root, Spaces, StagingFailure, ApplicationScope),
+        (Actor, Spaces, ApplicationScope),
+    >,
+    JoinedRoot<Root, Actor, <Spaces as ApplicationTopology<Root, Members>>::Descendants>,
+    (),
+>;
+type IdleRun<App, Root, Spaces, Members, StagingFailure, Actor> =
+    Result<IdleOutcome<App, Root, Spaces, Members, StagingFailure, Actor>, (App, TryCurrentError)>;
+type BlockingRun<App, Root, Spaces, Members, StagingFailure, Actor> =
+    Result<IdleRun<App, Root, Spaces, Members, StagingFailure, Actor>, (App, Builder, RunError)>;
 
 impl fmt::Debug for RunError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -361,14 +383,14 @@ where
                         >,
                         (Actor, Arc<Spaces>, ApplicationScope),
                     >,
-                    (
-                        RootOrigin<Root>,
+                    RootRetirement<
+                        Root,
                         ActorRetirement<
                             Actor,
                             Spaces::Descendants,
                             Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                         >,
-                    ),
+                    >,
                     <(Role, Definition, DirectoryConfig, EntityCapacity, Tail) as EntityApplicationFamilies<Spaces>>::Shutdowns,
                 >,
             >,
@@ -437,7 +459,7 @@ where
                 let (work, root_report, root, notifications) = receiving.await;
                 let work = work.into_supplied_with_entities();
                 let families = received_families.await;
-                ApplicationOutcome::new(work, root_report, root, notifications, families)
+                ApplicationOutcome::from_native(work, root_report, root, notifications, families)
             })),
             Err((application, work, cause)) => {
                 let (work, _invoke) = work.into_supplied();
@@ -474,14 +496,14 @@ where
                 >,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
-            (
-                RootOrigin<Root>,
+            RootRetirement<
+                Root,
                 ActorRetirement<
                     Actor,
                     <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                 >,
-            ),
+            >,
             <(Role, Definition, DirectoryConfig, EntityCapacity, Tail) as EntityApplicationFamilies<Spaces>>::Shutdowns,
         >,
         (Self, Work, TryCurrentError),
@@ -588,14 +610,14 @@ where
                         (Root, Spaces, Work, StagingFailure, ApplicationScope),
                         (Actor, Spaces, ApplicationScope),
                     >,
-                    (
-                        RootOrigin<Root>,
+                    RootRetirement<
+                        Root,
                         ActorRetirement<
                             Actor,
                             <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                             Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                         >,
-                    ),
+                    >,
                     (),
                 >,
             >,
@@ -737,7 +759,7 @@ where
         );
         let receiving = async move {
             let (work, root_report, root, termination_notification) = receiving.await;
-            ApplicationOutcome::new(
+            ApplicationOutcome::from_native(
                 work.into_supplied(),
                 root_report,
                 root,
@@ -761,33 +783,15 @@ where
     /// Execution propagates staging panics; receiving preserves the actual cleanup publication result.
     #[expect(
         clippy::type_complexity,
-        reason = "the existing concrete pair preserves original inputs and independent exact root custody without a new wrapper"
+        reason = "the paired futures retain independent execution and receiving"
     )]
     pub fn execute(
         self,
-    ) -> Result<
+    ) -> ::core::result::Result<
         (
-            impl Future<Output = ()>,
-            impl Future<
-                Output = ApplicationOutcome<
-                    WorkOutcome<
-                        Self,
-                        Option<Never>,
-                        Option<Never>,
-                        (),
-                        (Root, Spaces, StagingFailure, ApplicationScope),
-                        (Actor, Spaces, ApplicationScope),
-                    >,
-                    (
-                        RootOrigin<Root>,
-                        ActorRetirement<
-                            Actor,
-                            <Spaces as ApplicationTopology<Root, Members>>::Descendants,
-                            Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                        >,
-                    ),
-                    (),
-                >,
+            impl ::core::future::Future<Output = ()>,
+            impl ::core::future::Future<
+                Output = IdleOutcome<Self, Root, Spaces, Members, StagingFailure, Actor>,
             >,
         ),
         (Self, TryCurrentError),
@@ -927,7 +931,7 @@ where
         );
         let receiving = async move {
             let (work, root_report, root, termination_notification) = receiving.await;
-            ApplicationOutcome::new(
+            ApplicationOutcome::from_native(
                 work.into_absent(),
                 root_report,
                 root,
@@ -948,30 +952,11 @@ where
     ///
     /// # Panics
     /// Execution propagates staging panics; receiving preserves the actual cleanup publication result.
+    // Keep `pub async fn run(` on its own line: compile-fail oracles quote it.
+    #[rustfmt::skip]
     pub async fn run(
         self,
-    ) -> Result<
-        ApplicationOutcome<
-            WorkOutcome<
-                Self,
-                Option<Never>,
-                Option<Never>,
-                (),
-                (Root, Spaces, StagingFailure, ApplicationScope),
-                (Actor, Spaces, ApplicationScope),
-            >,
-            (
-                RootOrigin<Root>,
-                ActorRetirement<
-                    Actor,
-                    <Spaces as ApplicationTopology<Root, Members>>::Descendants,
-                    Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                >,
-            ),
-            (),
-        >,
-        (Self, TryCurrentError),
-    >
+    ) -> IdleRun<Self, Root, Spaces, Members, StagingFailure, Actor>
     where
         Spaces: ApplicationTopology<Root, Members> + NativeHost,
         Spaces::Runtime: NativeConstruction,
@@ -1045,41 +1030,13 @@ where
     /// declaration/setup panics propagate as for run; receiver surrender and host
     /// destruction are not a promise that async cleanup completed.
     #[expect(
-        clippy::type_complexity,
-        reason = "the existing async result and exact cold Builder/input refusal remain independent"
-    )]
-    #[expect(
         clippy::result_large_err,
         reason = "return the actual configured Builder and declaration without boxing originals"
     )]
     pub fn run_blocking(
         self,
         mut builder: Builder,
-    ) -> Result<
-        Result<
-            ApplicationOutcome<
-                WorkOutcome<
-                    Self,
-                    Option<Never>,
-                    Option<Never>,
-                    (),
-                    (Root, Spaces, StagingFailure, ApplicationScope),
-                    (Actor, Spaces, ApplicationScope),
-                >,
-                (
-                    RootOrigin<Root>,
-                    ActorRetirement<
-                        Actor,
-                        <Spaces as ApplicationTopology<Root, Members>>::Descendants,
-                        Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                    >,
-                ),
-                (),
-            >,
-            (Self, TryCurrentError),
-        >,
-        (Self, Builder, RunError),
-    >
+    ) -> BlockingRun<Self, Root, Spaces, Members, StagingFailure, Actor>
     where
         Spaces: ApplicationTopology<Root, Members> + NativeHost,
         Spaces::Runtime: NativeConstruction,
@@ -1164,14 +1121,14 @@ where
                 (Root, Spaces, Work, StagingFailure, ApplicationScope),
                 (Actor, Spaces, ApplicationScope),
             >,
-            (
-                RootOrigin<Root>,
+            RootRetirement<
+                Root,
                 ActorRetirement<
                     Actor,
                     <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                 >,
-            ),
+            >,
             (),
         >,
         (Self, Work, TryCurrentError),

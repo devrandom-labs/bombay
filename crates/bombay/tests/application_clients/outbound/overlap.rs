@@ -9,6 +9,7 @@ use super::super::counter::CounterIncremented;
 use super::custody::completed_actor;
 use super::requester::{CounterProofPurpose, CounterRequests, CounterServiceInput};
 use super::{Counter, CounterMessage, CounterValue};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Step, User};
 use bombay::composition::MessageAdapter;
@@ -1047,10 +1048,10 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         caller_drop.is_none(),
         incoming_native
             .as_ref()
-            .is_ok_and(|(_, retirement)| retirement.completion().is_some()),
+            .is_ok_and(|RootRetirement { retirement, .. }| retirement.completion().is_some()),
         outgoing_native
             .as_ref()
-            .is_ok_and(|(_, retirement)| retirement.completion().is_some()),
+            .is_ok_and(|RootRetirement { retirement, .. }| retirement.completion().is_some()),
         incoming_report
             .as_ref()
             .map(|report| (report.retirement(), report.failures())),
@@ -1132,8 +1133,14 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         let notes = notes.expect("both original notification receipts remain");
         assert!(notes.termination.is_ok() && notes.retirement.is_ok());
     }
-    let (counter_origin, counter) = incoming_native.expect("the complete native Counter remains");
-    let (adapter_origin, adapter) = outgoing_native.expect("the complete native caller remains");
+    let RootRetirement {
+        origin: counter_origin,
+        retirement: counter,
+    } = incoming_native.expect("the complete native Counter remains");
+    let RootRetirement {
+        origin: adapter_origin,
+        retirement: adapter,
+    } = outgoing_native.expect("the complete native caller remains");
     let _counter = completed_actor(counter_origin, counter);
     let _adapter = completed_actor(adapter_origin, adapter);
     assert_eq!(value.from, counter_origin.address());

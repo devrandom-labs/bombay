@@ -17,7 +17,10 @@ use crate::local::timers::LocalTimers;
 use crate::testing::{CapabilityHost, capability_host};
 use crate::{ActorExecutionOutcome, MailboxCapacity};
 #[cfg(not(bombay_layer_check))]
-use crate::{ActorRetirement, Application, ApplicationParts, CompletedWork, RetirementOutcome};
+use crate::{
+    ActorRetirement, Application, ApplicationParts, CompletedWork, RetirementOutcome,
+    RootRetirement,
+};
 #[cfg(not(bombay_layer_check))]
 use behavior::SettledItem;
 use behavior::{
@@ -1015,7 +1018,7 @@ async fn external_admission_retains_full_requests_and_reuses_reaped_slots() {
             .termination
             .expect("root termination published");
         notifications.retirement.expect("root retirement published");
-        let (_, retirement) = root.expect("root retirement arrived");
+        let RootRetirement { retirement, .. } = root.expect("root retirement arrived");
         let ActorRetirement::Retained {
             custody,
             outcome:

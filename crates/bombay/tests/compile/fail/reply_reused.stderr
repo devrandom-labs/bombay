@@ -1,0 +1,16 @@
+error[E0382]: use of moved value: `reply`
+ --> tests/compile/fail/reply_reused.rs:4:5
+  |
+1 | fn answer_twice(reply: bombay::Reply<u64>) -> bombay::ReplyToCaller<u64> {
+  |                 ----- move occurs because `reply` has type `bombay::Reply<u64>`, which does not implement the `Copy` trait
+2 |     let first = reply.respond(1);
+  |                       ---------- `reply` moved due to this method call
+3 |     drop(first);
+4 |     reply.decline()
+  |     ^^^^^ value used here after move
+  |
+note: `bombay::Reply::<Value>::respond` takes ownership of the receiver `self`, which moves `reply`
+ --> src/local/reply.rs
+  |
+  |     pub fn respond(self, value: Value) -> ReplyToCaller<Value> {
+  |                    ^^^^

@@ -78,7 +78,7 @@ fn main() {
     let bombay::CompletedWork { output: (), cleanup } = outcome.try_into_completed().unwrap_or_else(|original| { drop(original); panic!("complete original outcome"); });
     cleanup.expect("the cleanup producer completes");
     let bombay::ActorNotificationReceipts { termination: Ok(()), retirement: Ok(()) } = notifications.expect("both notification receipts are acquired") else { panic!("both notifications succeed"); };
-    let (root_origin, retirement) = native.expect("independent root custody");
+    let bombay::RootRetirement { origin: root_origin, retirement } = native.expect("independent root custody");
     assert_eq!(root_origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let ActorRetirement::Retained { custody, outcome: RetirementOutcome::Completed { .. } } = retirement else { panic!("root completes") };

@@ -94,7 +94,7 @@ async fn nominal_recursive_creations() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("actual cleanup acquired");
+    let bombay::RootRetirement { retirement, .. } = native.expect("actual cleanup acquired");
     let ActorRetirement::Retained { custody: ActorCustody { descendants, .. }, outcome: RetirementOutcome::Completed { .. } } = retirement
     else {
         panic!("root completed");
@@ -198,7 +198,7 @@ async fn initialization_rejection_returns_the_original_child_and_work() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("joined root");
+    let bombay::RootRetirement { retirement, .. } = native.expect("joined root");
     let ActorRetirement::Retained { custody:
             ActorCustody {
                 descendants,
@@ -285,7 +285,7 @@ async fn different_parent_keeps_its_role_and_recursive_descendants() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("joined root");
+    let bombay::RootRetirement { retirement, .. } = native.expect("joined root");
     let ActorRetirement::Retained { custody: ActorCustody {
             mut descendants, ..
         }, outcome: RetirementOutcome::Completed { .. } } = retirement
@@ -361,7 +361,7 @@ async fn born_roles_select_the_original_parent_and_recursive_retirement() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("complete parent retirement");
+    let bombay::RootRetirement { retirement, .. } = native.expect("complete parent retirement");
     let ActorRetirement::Retained { custody: ActorCustody {
             mut descendants, ..
         }, outcome: RetirementOutcome::Completed { .. } } = retirement
@@ -487,7 +487,7 @@ async fn born_roles_preserve_the_unmatched_sibling_with_the_same_actor_type() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("complete sibling retirement");
+    let bombay::RootRetirement { retirement, .. } = native.expect("complete sibling retirement");
     let ActorRetirement::Retained { custody: ActorCustody { descendants, .. }, outcome: RetirementOutcome::Completed { .. } } = retirement
     else {
         panic!("parent completed");

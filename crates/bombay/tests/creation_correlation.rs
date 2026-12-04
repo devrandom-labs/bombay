@@ -1,6 +1,7 @@
 #![cfg(test)]
 use bombay::ActorNotificationReceipts;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, BehaviorActed, ClassifySettlement, CreateChild, CreationKind, CreationRejection,
@@ -114,7 +115,11 @@ async fn recorded_creation_correlation_rejects_the_original_child_and_keeps_late
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((root_origin, retirement)),
+            root:
+                Ok(RootRetirement {
+                    origin: root_origin,
+                    retirement,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),

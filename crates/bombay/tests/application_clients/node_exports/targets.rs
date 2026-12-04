@@ -7,6 +7,7 @@
 use super::super::super::counter::{Counter, CounterMessage, CounterValue};
 use super::super::assert_retirement;
 use super::{protocol, same_counter, wire};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::EstablishedRecipient;
 use bombay::prelude::{Application, Completion};
@@ -260,8 +261,14 @@ async fn refused(selection: Selection) {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the other Work completes after either original disposition"));
-    let (origin, native) = native.expect("actual refused Node root retirement");
-    let (_, other_native) = other_native.expect("actual other Application root retirement");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("actual refused Node root retirement");
+    let RootRetirement {
+        retirement: other_native,
+        ..
+    } = other_native.expect("actual other Application root retirement");
     let notifications = notifications.expect("actual Node notification originals");
     let other_notifications = other_notifications.expect("actual other notification originals");
     let (

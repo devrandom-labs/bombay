@@ -1,5 +1,6 @@
 //! Guarded service construction preserves the actor, original actions and callable.
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase, ClassifySettlement, EstablishedDelivery,
@@ -177,7 +178,8 @@ async fn constructor_unwind_preserves_actor_original_actions_cause_and_uninvoked
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (origin, retirement) = native.expect("the failed native actor is independently received");
+    let RootRetirement { origin, retirement } =
+        native.expect("the failed native actor is independently received");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody,
@@ -271,7 +273,8 @@ async fn constructor_unwind_preserves_actor_original_actions_cause_and_uninvoked
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (_, retirement) = native.expect("the recovered actor remains independently owned");
+    let RootRetirement { retirement, .. } =
+        native.expect("the recovered actor remains independently owned");
     let ActorRetirement::Retained {
         custody,
         outcome:
@@ -380,7 +383,8 @@ async fn pure_initialization_refusal_never_constructs_services_even_during_retir
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (_, retirement) = native.expect("the original refused actor is independently received");
+    let RootRetirement { retirement, .. } =
+        native.expect("the original refused actor is independently received");
     let ActorRetirement::Retained {
         custody,
         outcome: RetirementOutcome::InitializationRejected { error },
@@ -479,7 +483,8 @@ async fn pure_initialization_panic_retains_the_original_actor_request_and_cause_
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (_, retirement) = native.expect("the original actor is independently received");
+    let RootRetirement { retirement, .. } =
+        native.expect("the original actor is independently received");
     let ActorRetirement::Retained {
         custody,
         outcome: RetirementOutcome::InitializationPanicked { payload },
@@ -615,7 +620,8 @@ fn missing_host_returns_the_original_application_constructor_and_work_for_retry(
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (origin, retirement) = native.expect("the original actor remains independently owned");
+    let RootRetirement { origin, retirement } =
+        native.expect("the original actor remains independently owned");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody,

@@ -22,7 +22,7 @@ pub use scope::ApplicationScope;
 
 pub use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
-    ExternalActor, ExternalActorError, ExternalTarget,
+    ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
 };
 pub use composition::{ApplicationBehavior, ApplicationDefinitionError, ApplicationStagingError};
 pub use execution::{ApplicationCleanupError, RunError};
@@ -30,14 +30,17 @@ pub use execution::{ApplicationCleanupError, RunError};
 pub use http::{HttpInputs, HttpOpenError, HttpOutcome, HttpStagingRejection, HttpWork};
 pub use outcome::{
     ApplicationOutcome, ApplicationParts, ApplicationRetirement, CompletedApplicationWork,
+    RootRetirement,
 };
 pub use work::{CompletedWork, EntityStagingRejection, WorkOutcome};
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::entity::EntityDefinition;
+use crate::entity::{DirectoryConfig, EntityCapacity, EntityDefinition};
 use crate::local::endpoint::ActorSpace;
+use crate::topology::hosted::{Hosted, HostedRoot};
 use crate::{InterpreterFactory, Runtime};
 use behavior::{Behavior, Never, Protocol};
+use behavior_actors::StopOnShutdown;
 
 impl<Root> Application<Root, ActorSpace<Root::Protocol>>
 where
@@ -65,6 +68,19 @@ where
     #[must_use]
     pub fn new(root: Root) -> Self {
         Self::with_topology(root, ActorSpace::new())
+    }
+}
+
+impl<Spaces: Default> Application<StopOnShutdown<HostedRoot>, Hosted<Spaces>> {
+    /// Declare a rootless application over default authored spaces.
+    ///
+    /// A library-owned zero-message root stops on explicit application shutdown
+    /// and keeps the ordinary root publication, work result and family cleanup
+    /// order. Its registration adds no candidate for Entity or logical routing.
+    /// `Spaces` is usually inferred from the declared Entity families.
+    #[must_use]
+    pub fn hosted() -> Self {
+        Self::with_topology(StopOnShutdown::new(HostedRoot), Hosted::default())
     }
 }
 
@@ -202,7 +218,31 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
             families: (role, definition, directory, capacity, self.families),
         }
     }
+
+    /// Declare one Entity family with the default directory and standard capacity.
+    ///
+    /// Equivalent to [`Self::entity_family`] with `DirectoryConfig::default()`
+    /// and `EntityCapacity::standard()`.
+    #[must_use]
+    pub fn entities<Role, Definition>(
+        self,
+        role: Role,
+        definition: Definition,
+    ) -> Application<Root, Spaces, Members, EntityFamilies<Role, Definition, Families>>
+    where
+        Definition: EntityDefinition<Hosts = Spaces>,
+    {
+        self.entity_family(
+            role,
+            definition,
+            DirectoryConfig::default(),
+            EntityCapacity::standard(),
+        )
+    }
 }
+
+type EntityFamilies<Role, Definition, Tail> =
+    (Role, Definition, DirectoryConfig, EntityCapacity, Tail);
 
 /// One statically typed local application declaration.
 ///

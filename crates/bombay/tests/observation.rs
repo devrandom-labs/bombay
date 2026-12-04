@@ -85,7 +85,7 @@ async fn exact_observation_survives_outer_shutdown_and_transfers_the_original_te
     assert!(remaining.is_none());
     assert_eq!(
         terminal
-            .1
+            .retirement
             .behavior()
             .expect("the exact leaf survives")
             .base()
@@ -93,7 +93,7 @@ async fn exact_observation_survives_outer_shutdown_and_transfers_the_original_te
         recipient
     );
     let report = report.expect("the real terminal report was delivered");
-    assert_eq!(report.from, terminal.0.address());
+    assert_eq!(report.from, terminal.origin.address());
     let EstablishedObservation::Stopped {
         relationship,
         outcome,
@@ -164,7 +164,7 @@ async fn exact_observation_survives_inner_shutdown_and_transfers_the_original_te
     assert!(remaining.is_none());
     assert_eq!(
         terminal
-            .1
+            .retirement
             .behavior()
             .expect("the exact leaf survives")
             .base()
@@ -172,7 +172,7 @@ async fn exact_observation_survives_inner_shutdown_and_transfers_the_original_te
         recipient
     );
     let report = report.expect("the complete terminal report survives the inner shutdown layer");
-    assert_eq!(report.from, terminal.0.address());
+    assert_eq!(report.from, terminal.origin.address());
     let EstablishedObservation::Stopped {
         relationship,
         outcome,
@@ -245,7 +245,7 @@ async fn shutdown_while_observing_preserves_the_live_target_and_complete_retirem
     assert!(fabricated.is_none());
     assert_eq!(
         terminal
-            .1
+            .retirement
             .behavior()
             .expect("the exact leaf is retained")
             .base()
@@ -320,7 +320,8 @@ async fn rejected_report_delivery_retains_the_whole_original_report_and_normal_a
         .unwrap_or_else(|_| panic!("failed report delivery preserves the independent work result"));
     assert_eq!(termination, Ok(Exit::Normal));
     cleanup.expect("the failed effect retains complete joined custody");
-    let (origin, retirement) = native.expect("the original native retirement remains available");
+    let RootRetirement { origin, retirement } =
+        native.expect("the original native retirement remains available");
     let Ok(ActorNotificationReceipts {
         termination: Ok(()),
         retirement: Ok(()),

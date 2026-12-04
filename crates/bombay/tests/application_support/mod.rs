@@ -2,9 +2,9 @@ use bombay::ActorCustody;
 use bombay::RetirementOutcome;
 
 use bombay::behavior::{BehaviorSettlements, Never, Protocol};
-use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootOrigin};
+use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootRetirement};
 
-pub(crate) type RootTerminal<R> = (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>);
+pub(crate) type RootTerminal<R> = RootRetirement<R, ActorRetirement<R, Never, Vec<Never>>>;
 
 #[allow(
     dead_code,
@@ -18,35 +18,36 @@ pub(crate) fn assert_completed<R>(terminal: RootTerminal<R>, expected_terminal_r
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
-    let (
+    let RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    capability_failures,
-                    unread_owner_cancellation,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                    additional_failures: retirement_additional_failures,
-                    received_interpretation: retirement_received_interpretation,
-                    received_source: retirement_received_source,
-                    source_index: retirement_source_index,
-                    acquired_ingress: retirement_acquired_ingress,
-                    retirement_failures: retirement_native_failures,
-                    terminal_report: retirement_terminal_report,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    settlements,
-                    completion,
-                    interpretation: retirement_interpretation,
-                    source: retirement_source,
-                },
-        },
-    ) = terminal
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        capability_failures,
+                        unread_owner_cancellation,
+                        behavior,
+                        control,
+                        user,
+                        descendants,
+                        child_failures,
+                        additional_failures: retirement_additional_failures,
+                        received_interpretation: retirement_received_interpretation,
+                        received_source: retirement_received_source,
+                        source_index: retirement_source_index,
+                        acquired_ingress: retirement_acquired_ingress,
+                        retirement_failures: retirement_native_failures,
+                        terminal_report: retirement_terminal_report,
+                    },
+                outcome:
+                    RetirementOutcome::Completed {
+                        settlements,
+                        completion,
+                        interpretation: retirement_interpretation,
+                        source: retirement_source,
+                    },
+            },
+    } = terminal
     else {
         panic!("the application root must retain its completed terminal state")
     };

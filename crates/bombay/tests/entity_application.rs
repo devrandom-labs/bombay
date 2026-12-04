@@ -1,5 +1,6 @@
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use core::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -477,17 +478,19 @@ fn application_runs_two_native_entity_families() {
     else {
         panic!("the original application work completes beside its joined cleanup");
     };
-    let (root_origin, joined_actor) =
-        root_receiving.expect("the independent original root retirement is acquired");
-    let terminal = (
-        root_origin,
-        match joined_actor {
+    let RootRetirement {
+        origin: root_origin,
+        retirement: joined_actor,
+    } = root_receiving.expect("the independent original root retirement is acquired");
+    let terminal = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     let (profile_receiving, tail) = shutdowns;
     let (ProfilesRole, family_retirement) =

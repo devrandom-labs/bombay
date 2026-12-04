@@ -4,6 +4,7 @@ use super::{
     file_request, inspect_file,
 };
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Behavior, BehaviorBase, ChildCreationOutcome, ChildHead, CreationId, CreationKind,
@@ -262,7 +263,8 @@ async fn manual_namespace_keeps_configured_services_through_generic_root_and_rec
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (origin, retirement) = native.expect("the original root is independently received");
+    let RootRetirement { origin, retirement } =
+        native.expect("the original root is independently received");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(reports[&3], origin.address());
     let ActorRetirement::Retained {
@@ -413,7 +415,8 @@ async fn manual_namespace_preserves_bare_creator_services_and_owner_cancellation
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (origin, retirement) = native.expect("the original root is independently received");
+    let RootRetirement { origin, retirement } =
+        native.expect("the original root is independently received");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(reports[&3], origin.address());
     let ActorRetirement::Retained {

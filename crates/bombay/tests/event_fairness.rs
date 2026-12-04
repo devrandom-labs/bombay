@@ -1,6 +1,7 @@
 //! Public Application trace: preload ingress before arming already-due timers.
 use behavior_actors::{Exit, ScheduleAt, TimerElapsed, TimerGeneration, TimerId};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, ClassifySettlement, Here,
     InjectEvent, InterpreterRequests, MessageProtocol, Never, NoBirths, SettlementStatus, User,
@@ -160,7 +161,7 @@ async fn actual_actor_bounds_both_sources_and_returns_every_original_payload() {
         let notifications = notifications.unwrap();
         notifications.termination.unwrap();
         notifications.retirement.unwrap();
-        let (_, retirement) = native.unwrap();
+        let RootRetirement { retirement, .. } = native.unwrap();
         let termination = termination.unwrap();
         assert_eq!(&termination, &Ok(Exit::Normal));
         let ActorRetirement::Retained {

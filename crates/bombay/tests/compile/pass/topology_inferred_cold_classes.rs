@@ -34,7 +34,7 @@ async fn main() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("root acquired");
+    let bombay::RootRetirement { retirement, .. } = native.expect("root acquired");
     let bombay::ActorRetirement::Retained { custody: bombay::ActorCustody { descendants, child_failures, .. }, outcome: RetirementOutcome::Completed { .. } } = retirement else { panic!("root completed"); };
     assert!(child_failures.is_empty());
     let [application::RootRetirements { retirement, .. }] = <[_; 1]>::try_from(descendants).unwrap_or_else(|original| { drop(original); panic!("original child"); });

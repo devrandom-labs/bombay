@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, BehaviorActed, ClassifySettlement, CreateChild, CreationKind, CreationSequence,
@@ -100,7 +101,10 @@ async fn leaf_retirement_keeps_its_empty_descendants_inside_a_nonempty_report_fa
         drop(outcome);
         panic!("the creator stops after its complete initialization effects");
     };
-    let (root_origin, retirement) = native.expect("independent original root retirement");
+    let RootRetirement {
+        origin: root_origin,
+        retirement,
+    } = native.expect("independent original root retirement");
     let ActorNotificationReceipts {
         termination,
         retirement: retirement_notification,

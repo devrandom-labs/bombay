@@ -6,6 +6,7 @@
 //! explicit `StableProxy` worker-replacement policy.
 
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::behavior::{Behavior, ChildCons, ChildHead, NoChildren};
 use bombay::{
     ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport,
@@ -300,8 +301,10 @@ fn run_cold_account_family<Spaces, Descendants>(
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (root_origin, joined_actor) =
-        root_receiving.expect("the independent original root retirement is acquired");
+    let RootRetirement {
+        origin: root_origin,
+        retirement: joined_actor,
+    } = root_receiving.expect("the independent original root retirement is acquired");
     let terminal = (
         root_origin,
         match joined_actor {
@@ -729,7 +732,7 @@ fn combined_staging_rejection_returns_original_family_and_work() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = root.expect("real root retirement after rerun");
+    let RootRetirement { retirement, .. } = root.expect("real root retirement after rerun");
     assert_eq!(
         retirement
             .custody()
@@ -857,7 +860,7 @@ fn unstarted_combined_execution_returns_original_application_and_work() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = root.expect("actual root retirement");
+    let RootRetirement { retirement, .. } = root.expect("actual root retirement");
     let custody = retirement.custody().expect("actual root custody");
     let [
         topology::RootRetirements {
@@ -986,7 +989,8 @@ fn root_refusal_keeps_original_cold_actor_and_family_shutdown() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (origin, retirement) = root.expect("actual complete refused root retirement");
+    let RootRetirement { origin, retirement } =
+        root.expect("actual complete refused root retirement");
     let ActorRetirement::Retained {
         custody,
         outcome: RetirementOutcome::InitializationRejected { error },

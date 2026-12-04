@@ -62,7 +62,7 @@ fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -73,15 +73,15 @@ fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal = (
+    let terminal = RootRetirement {
         origin,
-        match retirement {
+        retirement: match retirement {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual actor returned its joined retirement: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_application_stopped(terminal);
 }
 
@@ -117,7 +117,7 @@ fn shutdown_preserves_the_complete_processor_retirement() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -128,15 +128,15 @@ fn shutdown_preserves_the_complete_processor_retirement() {
     else {
         panic!("the original completed Work and joined root remain independently owned");
     };
-    let terminal = (
+    let terminal = RootRetirement {
         origin,
-        match retirement {
+        retirement: match retirement {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual actor returned its joined retirement: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_application_stopped(terminal);
 }
 
@@ -144,40 +144,41 @@ fn shutdown_preserves_the_complete_processor_retirement() {
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn assert_application_stopped<R>(terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>))
+fn assert_application_stopped<R>(terminal: RootRetirement<R, ActorRetirement<R, Never, Vec<Never>>>)
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     R::Settlements: ClassifySettlement,
 {
-    let (
+    let RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    settlements,
-                    completion,
-                    interpretation,
-                    source,
-                },
-        },
-    ) = terminal
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        child_failures,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        behavior,
+                        control,
+                        user,
+                        descendants,
+                        additional_failures,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        retirement_failures,
+                        terminal_report,
+                    },
+                outcome:
+                    RetirementOutcome::Completed {
+                        settlements,
+                        completion,
+                        interpretation,
+                        source,
+                    },
+            },
+    } = terminal
     else {
         panic!("the application must preserve the root's completed terminal state")
     };

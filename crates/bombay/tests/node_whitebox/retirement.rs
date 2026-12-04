@@ -33,6 +33,7 @@ use behavior::{
     User, UserEvent,
 };
 use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested, StopOnShutdown};
+use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
@@ -310,7 +311,10 @@ async fn saturated_counter_shutdown() {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete Work observations survive cleanup"));
-    let (origin, native) = native.expect("the original joined root returns");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the original joined root returns");
     let notifications = notifications.expect("both original notification receipts return");
     let ActorRetirement::Retained {
         custody,
@@ -660,8 +664,10 @@ async fn startup_exports(initializations: u64) {
     while let Some(original) = startups.receive().await {
         notices.push(original);
     }
-    let (origin, native) =
-        native.expect("the original root is joined even after initialization rejection");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the original root is joined even after initialization rejection");
     let custody = native
         .custody()
         .expect("actual original state and runtime custody survive");
@@ -1332,7 +1338,10 @@ async fn reconnect_counter() {
     while let Some(original) = startups.receive().await {
         notices.push(original);
     }
-    let (origin, native) = native.expect("the original native root remains acquired");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the original native root remains acquired");
     let (
         initial,
         deleted,
@@ -2333,7 +2342,10 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         .unwrap_or_else(|_| panic!("the complete Work observations survive cleanup"));
     cleanup.expect("the actual target Application cleanup joins");
     closed.expect("the actual target Node Session closes");
-    let (origin, mut native) = native.expect("the original joined parent and both children remain");
+    let RootRetirement {
+        origin,
+        retirement: mut native,
+    } = native.expect("the original joined parent and both children remain");
     let report = report.expect("the parent root report remains independent");
     let notifications = notifications.expect("both actual parent notification receipts remain");
     let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
@@ -2794,7 +2806,10 @@ async fn replay_after_retirement() {
         .unwrap_or_else(|_| panic!("Work completes after both real query streams"));
     cleanup.expect("actual Application cleanup joins");
     close.expect("actual Node Session close succeeds");
-    let (origin, native) = native.expect("the complete original Counter remains acquired");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete original Counter remains acquired");
     let notifications = notifications.expect("both actual notifications are acquired");
     let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
     assert!(polling.is_none() && disposal.is_none());
@@ -2926,6 +2941,7 @@ mod campaign {
         ReadRequestRef, ReconnectOperation, StartupCompletion, VerificationError, current_scope,
         limits, metadata, reconnect_router, recorded, router_client,
     };
+    use crate::RootRetirement;
     use crate::actors::ActorExt;
     use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
     use crate::diagnostic::DiagnosticDisposition;
@@ -3616,8 +3632,9 @@ mod campaign {
             .try_into_completed()
             .unwrap_or_else(|_| panic!("all combined observations survive the actual cleanup"));
         let replacement_closed = replacement.close().await;
-        let (_, native) =
-            native.expect("the original supervisor and both initial children remain acquired");
+        let RootRetirement {
+            retirement: native, ..
+        } = native.expect("the original supervisor and both initial children remain acquired");
         let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
         let reply_records = reply_records.into_inner();
         lifecycle.close_admission();

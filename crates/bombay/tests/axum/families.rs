@@ -127,7 +127,7 @@ async fn axum_serves_a_live_entity_and_joins_its_family() {
                 cleanup: Ok(())
             }
         ));
-        let (_, retirement) = root.expect("the original root retires");
+        let RootRetirement { retirement, .. } = root.expect("the original root retires");
         assert_eq!(retirement.completion(), Some(&Completion::Stopped));
         assert!(matches!(
             notifications,

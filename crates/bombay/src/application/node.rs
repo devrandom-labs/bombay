@@ -5,7 +5,7 @@ use super::execution::{ApplicationWorkPresence, RootInterpreter};
 use super::work::{EntityWorkOutcome, invoke};
 use super::{
     Application, ApplicationHandle, ApplicationOutcome, ApplicationScope, EntityStagingRejection,
-    WorkOutcome,
+    RootRetirement, WorkOutcome,
 };
 use crate::NativeHost;
 use crate::address::MailAddr;
@@ -69,14 +69,14 @@ where
             StagingFailure,
             (Actor, Arc<Spaces>, ApplicationScope),
         >,
-        (
-            RootOrigin<Root>,
+        RootRetirement<
+            Root,
             ActorRetirement<
                 Actor,
                 Spaces::Descendants,
                 Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
             >,
-        ),
+        >,
         Families::Shutdowns,
     >;
 }
@@ -521,14 +521,14 @@ where
                 EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
-            (
-                RootOrigin<Root>,
+            RootRetirement<
+                Root,
                 ActorRetirement<
                     Actor,
                     <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                 >,
-            ),
+            >,
             Families::Shutdowns,
         >,
         NodeExecutionRefusal<Work>,
@@ -684,7 +684,7 @@ where
                 let (work, root_report, root, notifications) = receiving.await;
                 let work = work.into_supplied_with_entities();
                 let families = received_families.await;
-                ApplicationOutcome::new(work, root_report, root, notifications, families)
+                ApplicationOutcome::from_native(work, root_report, root, notifications, families)
             })),
             Err((application, work, cause)) => {
                 self.application = Some(application);
@@ -863,14 +863,14 @@ where
                 EntityStagingRejection<Root, Spaces, Families, Work, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
-            (
-                RootOrigin<Root>,
+            RootRetirement<
+                Root,
                 ActorRetirement<
                     Actor,
                     <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                 >,
-            ),
+            >,
             Families::Shutdowns,
         >,
         NodeExecutionRefusal<Work>,
@@ -962,7 +962,7 @@ where
                 let (work, root_report, native, notes) = receiving.await;
                 let work = work.into_supplied_with_entities();
                 let families = families.await;
-                Ok(ApplicationOutcome::new(
+                Ok(ApplicationOutcome::from_native(
                     work,
                     root_report,
                     native,
@@ -1010,14 +1010,14 @@ where
                 EntityStagingRejection<Root, Spaces, Families, Option<Never>, StagingFailure>,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
-            (
-                RootOrigin<Root>,
+            RootRetirement<
+                Root,
                 ActorRetirement<
                     Actor,
                     <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
                 >,
-            ),
+            >,
             Families::Shutdowns,
         >,
         NodeExecutionRefusal<Option<Never>>,
@@ -1108,7 +1108,7 @@ where
                 let (work, root_report, native, notes) = receiving.await;
                 let work = work.into_absent_with_entities();
                 let families = families.await;
-                Ok(ApplicationOutcome::new(
+                Ok(ApplicationOutcome::from_native(
                     work,
                     root_report,
                     native,

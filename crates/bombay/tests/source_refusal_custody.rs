@@ -1,3 +1,4 @@
+use bombay::RootRetirement;
 use bombay::composition::replies::ExactReplies;
 use bombay::{ActorNotificationReceipts, ApplicationParts, RetirementOutcome, WorkOutcome};
 use core::convert::Infallible;
@@ -227,7 +228,7 @@ async fn closed_replacement_source_preserves_original_request_actor_work_and_cle
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

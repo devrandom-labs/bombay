@@ -3,6 +3,7 @@
 
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use bombay::behavior::{Behavior, BirthMode, ChildHead, CreationKind};
 use bombay::composition::replies::ExactReplies;
@@ -263,8 +264,10 @@ fn run_supervision<Spaces, RootDescendants, ProxyDescendants>(
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (root_origin, joined_actor) =
-        native.expect("the exact root retirement remains independent");
+    let RootRetirement {
+        origin: root_origin,
+        retirement: joined_actor,
+    } = native.expect("the exact root retirement remains independent");
     assert_eq!(termination, Ok(Exit::Normal));
     let origin = root_origin;
     let terminal = joined_actor;

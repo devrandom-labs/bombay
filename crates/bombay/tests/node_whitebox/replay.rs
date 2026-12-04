@@ -1,6 +1,7 @@
 //! Cold Node replay preserves real Task requests, protected replies and native custody.
 //! Recorded/Scheduled are finite test providers, not shipping authentication.
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::lifecycle::{TaskResult, TaskState};
@@ -12,7 +13,7 @@ use bombay::remote::{
 };
 use bombay::{
     ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, ApplicationCleanupError,
-    ApplicationParts, CompletedWork, RootOrigin, SendError,
+    ApplicationParts, CompletedWork, SendError,
 };
 use core::ops::AsyncFn;
 use serde::{Serialize, de::DeserializeOwned};
@@ -65,10 +66,7 @@ struct ReadExchange<Operation, Receipt, Value> {
         reason = "retain the original typed root identity, native retirement and receiving error together"
     )]
     native: Result<
-        (
-            RootOrigin<SenderRoot>,
-            ActorRetirement<SenderRoot, Never, Vec<Never>>,
-        ),
+        RootRetirement<SenderRoot, ActorRetirement<SenderRoot, Never, Vec<Never>>>,
         oneshot::error::RecvError,
     >,
     notifications: Result<ActorNotificationReceipts, oneshot::error::RecvError>,
@@ -334,7 +332,9 @@ fn assert_exchange<Operation, Receipt, Value>(
     assert_notifications(&exchange.notifications);
     let report = exchange.report.expect("the actual Task report is retained");
     assert_report(report);
-    let (_, native) = exchange
+    let RootRetirement {
+        retirement: native, ..
+    } = exchange
         .native
         .as_ref()
         .expect("the original Task root is retained");
@@ -602,7 +602,10 @@ async fn read_counter<Receipt>(
     assert!(matches!(bound, Some(Ok(_))));
     assert_exchange(&exchange, &1, CounterOperation::Read, identity, proof);
     assert!(exchange.first_retirement.is_none());
-    let (origin, native) = native.expect("the complete Counter root remains owned");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete Counter root remains owned");
     let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
     assert!(diagnostics.is_empty());
@@ -740,7 +743,13 @@ async fn read_counter<Receipt>(
             }
         }
     ));
-    assert_completed((origin, native), None);
+    assert_completed(
+        RootRetirement {
+            origin,
+            retirement: native,
+        },
+        None,
+    );
     assert_completed(exchange.native.unwrap(), None);
 }
 
@@ -953,7 +962,10 @@ async fn read_ledger<Receipt>(
         identity,
         proof,
     );
-    let (origin, native) = native.expect("the complete Ledger root remains owned");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete Ledger root remains owned");
     let ledger = native.custody().unwrap().behavior.base();
     let [(sender, original)] = ledger.entries.as_slice() else {
         panic!("the original append remains in the Ledger");
@@ -1099,7 +1111,13 @@ async fn read_ledger<Receipt>(
             }
         }
     ));
-    assert_completed((origin, native), None);
+    assert_completed(
+        RootRetirement {
+            origin,
+            retirement: native,
+        },
+        None,
+    );
     assert_completed(exchange.native.unwrap(), None);
 }
 #[test]

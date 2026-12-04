@@ -8,6 +8,7 @@ use super::super::super::ledger::{LedgerCommand, MailLedger, Receipts};
 use super::super::assert_retirement;
 use super::{peer, protocol, same_ledger, wire};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::prelude::Application;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
@@ -297,9 +298,10 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
     let received = received.expect("the actual local terminal Read returns its origins");
     if expected.is_err() {
         let entries = match &native {
-            Ok((_, ActorRetirement::Retained { custody, .. })) => {
-                Some(custody.behavior.entries.len())
-            }
+            Ok(RootRetirement {
+                retirement: ActorRetirement::Retained { custody, .. },
+                ..
+            }) => Some(custody.behavior.entries.len()),
             _ => None,
         };
         assert_eq!(
@@ -315,7 +317,10 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
         assert!(refused.is_none());
     }
     assert!(ingress.is_empty());
-    let (origin, native) = native.expect("the actual native Ledger root remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the actual native Ledger root remains");
     assert_retirement(&native);
     let ActorRetirement::Retained {
         custody,

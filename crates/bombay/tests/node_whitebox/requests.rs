@@ -13,6 +13,7 @@ use super::{
     CounterValue, Permission, Scope, completed_actor,
 };
 use bombay::ApplicationScope;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
@@ -379,9 +380,9 @@ async fn live_read<Receipt>(
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     }
-    let (origin, retirement) = caller_native.unwrap();
+    let RootRetirement { origin, retirement } = caller_native.unwrap();
     let requester = completed_actor(origin, retirement).into_inner();
-    let (origin, retirement) = receiver_native.unwrap();
+    let RootRetirement { origin, retirement } = receiver_native.unwrap();
     let receiver_actor = completed_actor(origin, retirement);
     // This delivery oracle remains finite when the obsolete constant proof is
     // substituted: peer refusal sends a native error, and no ACK is awaited.
@@ -1024,7 +1025,7 @@ async fn cold_pending_protection<Receipt>(
                 .unwrap_or_else(|_| panic!("actual producer custody leases end"))
         })
         .collect::<Vec<_>>();
-    let (origin, retirement) = native.expect("actual Counter root remains");
+    let RootRetirement { origin, retirement } = native.expect("actual Counter root remains");
     let root_address = origin.address();
     let _counter = completed_actor(origin, retirement);
     let report = report.expect("independent root report remains");
@@ -1279,7 +1280,7 @@ fn recorded_cold_protection_preserves_requests_and_replay() {
         .block_on(async {
             timeout(
                 Duration::from_secs(40),
-                cold_pending_protection(
+                Box::pin(cold_pending_protection(
                     ProviderProfile::Recorded,
                     recorded::verify,
                     recorded::protect,
@@ -1290,7 +1291,7 @@ fn recorded_cold_protection_preserves_requests_and_replay() {
                         recorded::projection(left).1.identity
                             == recorded::projection(right).1.identity
                     },
-                ),
+                )),
             )
             .await
             .expect("finite pending provider trace completes before native expiry");
@@ -1307,7 +1308,7 @@ fn scheduled_cold_protection_preserves_requests_and_replay() {
         .block_on(async {
             timeout(
                 Duration::from_secs(40),
-                cold_pending_protection(
+                Box::pin(cold_pending_protection(
                     ProviderProfile::Scheduled,
                     scheduled::verify,
                     scheduled::protect,
@@ -1318,7 +1319,7 @@ fn scheduled_cold_protection_preserves_requests_and_replay() {
                         scheduled::projection(left).1.identity
                             == scheduled::projection(right).1.identity
                     },
-                ),
+                )),
             )
             .await
             .expect("finite pending provider trace completes before native expiry");

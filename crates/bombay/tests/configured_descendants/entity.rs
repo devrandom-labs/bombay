@@ -5,6 +5,7 @@ use super::{
 };
 use behavior_actors::ShutdownRequested;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase, ChildCreationOutcome, ClassifySettlement, CreateChild,
@@ -378,7 +379,10 @@ async fn entity_hydration_keeps_configured_services_and_original_constructor_fai
         notifications
             .retirement
             .expect("root retirement publication");
-        let (origin, root) = root.expect("independent native root retirement");
+        let RootRetirement {
+            origin,
+            retirement: root,
+        } = root.expect("independent native root retirement");
         assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
         let ActorRetirement::Retained {
             custody,
@@ -893,7 +897,10 @@ async fn child_constructor_failure_retains_its_original_cause() {
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    let (origin, root) = root.expect("the independent application root retirement");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = root.expect("the independent application root retirement");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(root.completion(), Some(&Completion::Stopped));
     let notifications = notifications.expect("the original root notification results");

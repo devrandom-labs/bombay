@@ -12,6 +12,7 @@ use crate::remote::{
 use crate::{
     Application, ApplicationParts, CompletedWork, RetirementAssessment, TrySendError, WorkOutcome,
 };
+use bombay::RootRetirement;
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -122,8 +123,14 @@ async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("second actual Work completes"));
-    let (first_origin, first_native) = first_native.expect("first original root retirement");
-    let (second_origin, second_native) = second_native.expect("second original root retirement");
+    let RootRetirement {
+        origin: first_origin,
+        retirement: first_native,
+    } = first_native.expect("first original root retirement");
+    let RootRetirement {
+        origin: second_origin,
+        retirement: second_native,
+    } = second_native.expect("second original root retirement");
     let first_notifications = first_notifications.expect("first notification originals");
     let second_notifications = second_notifications.expect("second notification originals");
     first_cleanup.expect("first ordinary cleanup");

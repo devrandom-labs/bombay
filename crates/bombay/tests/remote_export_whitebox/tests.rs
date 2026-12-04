@@ -20,6 +20,7 @@ use crate::{
 };
 use behavior::{Behavior, EstablishedRecipient, Never, User};
 use behavior_actors::StopOnShutdown;
+use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -452,7 +453,10 @@ async fn redeclared_counter() {
     let closed = session.close().await;
     cleanup.expect("actual Application cleanup joins");
     closed.expect("the actual native Session closes");
-    let (root_origin, root) = native.expect("the complete original Counter remains acquired");
+    let RootRetirement {
+        origin: root_origin,
+        retirement: root,
+    } = native.expect("the complete original Counter remains acquired");
     let root_address = root_origin.address();
     let _counter = completed_actor(root_origin, root);
     let report = report.expect("the actual root report remains independent");
@@ -840,7 +844,10 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                     .try_into_completed()
                     .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
                 cleanup.expect("the actual Application cleanup joins");
-                let (origin, root) = root.expect("the original Counter retirement survives");
+                let RootRetirement {
+                    origin,
+                    retirement: root,
+                } = root.expect("the original Counter retirement survives");
                 let notifications = notifications.expect("both native notifications survive");
                 let root_report = root_report.expect("the runtime retains its actual root report");
                 assert_eq!(root_report.retirement(), RetirementAssessment::Established);
@@ -980,8 +987,10 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the finite owning observation survives actual cleanup"));
     cleanup.expect("the Application cleanup task joins");
-    let (origin, root) =
-        native_root.expect("the actual root retirement remains independently owned");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = native_root.expect("the actual root retirement remains independently owned");
     let root_report = root_report.expect("the runtime retains its actual root report");
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
@@ -1132,7 +1141,10 @@ async fn cancelled_native_wait_keeps_its_original_reply_client() {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete cancellation trace survives cleanup"));
-    let (origin, root) = root.expect("the actual Counter retirement remains owned");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = root.expect("the actual Counter retirement remains owned");
     let report = report.expect("the actual independent root report remains");
     let notifications = notifications.expect("both actual native notification receipts remain");
     assert!(cleanup.is_ok());
@@ -1339,7 +1351,10 @@ async fn first_attempt_expiry(expiry: Expiry) {
     while let Some(original) = ordinary.receive().await {
         ordinary_tail.push(original);
     }
-    let (origin, root) = native.expect("the complete original Counter retirement remains");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = native.expect("the complete original Counter retirement remains");
     let address = origin.address();
     let report = report.expect("the independent root report remains");
     let notifications = notifications.expect("both original notification receipts remain");
@@ -1578,7 +1593,10 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                 let CompletedWork { output, cleanup } = work
                     .try_into_completed()
                     .unwrap_or_else(|_| panic!("the original Ledger output survives cleanup"));
-                let (origin, native) = native.expect("the actual Ledger retirement survives");
+                let RootRetirement {
+                    origin,
+                    retirement: native,
+                } = native.expect("the actual Ledger retirement survives");
                 let notifications = notifications.expect("both actual notifications survive");
                 let root_report = root_report.expect("the root report remains independent");
                 let (
@@ -1948,7 +1966,10 @@ async fn fragmented_ingress(refusal: Option<json::Error>) {
     while let Some(original) = ordinary.receive().await {
         ordinary_tail.push(original);
     }
-    let (root_origin, root) = native.expect("the original native Counter retirement remains");
+    let RootRetirement {
+        origin: root_origin,
+        retirement: root,
+    } = native.expect("the original native Counter retirement remains");
     let root_address = root_origin.address();
     let _counter = completed_actor(root_origin, root);
     let report = report.expect("the actual root report remains independent");

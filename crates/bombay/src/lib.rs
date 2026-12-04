@@ -31,8 +31,8 @@ pub use crate::application::{
     ActorInterface, ApplicationBehavior, ApplicationCleanupError, ApplicationClient,
     ApplicationDefinitionError, ApplicationHandle, ApplicationLifecycle, ApplicationOutcome,
     ApplicationParts, ApplicationRetirement, ApplicationSender, ApplicationStagingError,
-    CompletedApplicationWork, CompletedWork, EntityStagingRejection, ExternalActor,
-    ExternalActorError, ExternalTarget, RunError, WorkOutcome,
+    ClientTargetError, CompletedApplicationWork, CompletedWork, EntityStagingRejection,
+    ExternalActor, ExternalActorError, ExternalTarget, RootRetirement, RunError, WorkOutcome,
 };
 pub use crate::application::{
     Application, ApplicationScope, MailboxCapacity, MailboxCapacityError,
@@ -78,6 +78,7 @@ pub(crate) use crate::actor_outcome::ActorExecutionOutcome;
 pub use crate::launch::ActorSpace;
 pub use crate::local::endpoint::{ActorRef, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
+pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use crate::retirement::Retirement;
 pub use crate::terminal::{
     ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
@@ -85,6 +86,7 @@ pub use crate::terminal::{
     RetirementSchema, RootOrigin,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
+pub use crate::topology::hosted::{Hosted, HostedRoot};
 pub use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
 pub use crate::worker_preparation::{
     WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
@@ -104,9 +106,10 @@ pub mod prelude {
     };
     pub use crate::{
         ActorInterface, ActorRef, ActorRetirement, Application, ApplicationBehavior,
-        ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
-        ApplicationStagingError, ChildFailure, ChildOrigin, Completion, ExternalActor,
-        ExternalActorError, ExternalTarget, MailAddr, RootOrigin, RunError, SettlementFailure,
+        ApplicationCallRefusal, ApplicationClient, ApplicationHandle, ApplicationLifecycle,
+        ApplicationSender, ApplicationStagingError, CallError, ChildFailure, ChildOrigin,
+        ClientTargetError, Completion, ExternalActor, ExternalActorError, ExternalTarget, Hosted,
+        MailAddr, Reply, ReplyToCaller, RootOrigin, RootRetirement, RunError, SettlementFailure,
         TerminalProjection,
     };
     pub use behavior_actors::{

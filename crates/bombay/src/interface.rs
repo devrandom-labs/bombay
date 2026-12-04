@@ -6,6 +6,9 @@ use crate::entity::{
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, SendError, request_actor_shutdown};
 use crate::local::ingress::{Admission, AdmissionClosure};
 use crate::local::mailbox::MailboxCapacity;
+use crate::local::reply::{
+    ApplicationCallRefusal, ApplicationCallResult, CallError, Reply, correlate,
+};
 use crate::observe::{Observation, Publisher, pair};
 use crate::termination::{ActorRetirementReport, Termination};
 use behavior::{
@@ -111,7 +114,7 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     pub fn client_to<Target, Replies>(
         &self,
         target: Target,
-    ) -> Result<ApplicationClient<Target, Replies>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationClient<Target, Replies>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
         Replies: Protocol<Addr = MailAddr>,
@@ -150,11 +153,38 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     pub fn sender_to<Target>(
         &self,
         target: Target,
-    ) -> Result<ApplicationSender<Target>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationSender<Target>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
     {
         ApplicationSender::establish(target, &self.allocations)
+    }
+
+    /// Call one exact actor recipient or stable Entity reference and wait for
+    /// its correlated answer.
+    ///
+    /// Polling allocates one fresh caller identity before `build` receives the
+    /// attempt's [`Reply`]; dropping the future before its first poll allocates
+    /// nothing. The target keeps its own admission and cancellation contract.
+    /// See [`Self::call`] for deadlines and termination-aware waits.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationCallRefusal::Allocation`] with the uninvoked builder,
+    /// [`ApplicationCallRefusal::Admission`] with the target's native refusal and
+    /// complete original command, or [`CallError::Declined`].
+    pub fn call_to<'call, Target, Value, Build>(
+        &'call self,
+        target: &'call Target,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, Target::Error>>
+    + Send
+    + use<'call, P, Event, Families, Target, Value, Build>
+    where
+        Target: ExternalTarget + Sync,
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> Target::Message + Send,
+    {
+        call_target(&self.allocations, target, build)
     }
 
     /// Project lifecycle authority without exposing topology ownership.
@@ -284,7 +314,7 @@ where
             &self.allocations,
             self.client_capacity,
         )
-        .map_err(|(_, error)| error)
+        .map_err(|ClientTargetError { cause, .. }| cause)
     }
 
     /// Allocate one root-bound sender with no reply or lifecycle authority.
@@ -295,8 +325,77 @@ where
     /// Returns the existing allocation rejection, leaving this handle untouched.
     pub fn sender(&self) -> Result<ApplicationSender<EstablishedRecipient<P>>, ExternalActorError> {
         ApplicationSender::establish(self.root.established_recipient(), &self.allocations)
-            .map_err(|(_, error)| error)
+            .map_err(|ClientTargetError { cause, .. }| cause)
     }
+}
+
+impl<P, Event, Families> ApplicationHandle<P, Event, Families>
+where
+    P: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+{
+    /// Call the exact live root and wait for its correlated answer.
+    ///
+    /// Polling allocates one fresh caller identity, then `build` receives the
+    /// attempt's [`Reply`] and forms the root command. Dropping the future
+    /// before its first poll allocates nothing; dropping it after admission
+    /// surrenders only reply observation and cannot recall the command or its
+    /// effects. No retry, deadline or retargeting is applied.
+    ///
+    /// The call stays pending while the responder retains or forwards the
+    /// token, even after the root terminates with unread input or state still
+    /// holding it. A caller selects a deadline with `tokio::time::timeout`, or
+    /// ends the wait on the root's observed termination with `select!`. Both
+    /// end the wait only: neither proves non-execution, and termination proves
+    /// nothing about a delegated reply. The application result still holds
+    /// complete unread custody.
+    ///
+    /// The crate guide's *Correlated calls* section compiles a deadline and a
+    /// termination-aware `select!` over this call.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationCallRefusal::Allocation`] with the uninvoked builder,
+    /// [`ApplicationCallRefusal::Admission`] with the root's native
+    /// [`SendError`] and complete original command, or [`CallError::Declined`].
+    pub fn call<Value, Build>(
+        &self,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, SendError<P::Msg>>>
+    + Send
+    + use<'_, P, Event, Families, Value, Build>
+    where
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> P::Msg + Send,
+    {
+        let allocations = &self.allocations;
+        let root = self.root.established_recipient();
+        async move { call_target(allocations, &root, build).await }
+    }
+}
+
+async fn call_target<Target, Value, Build>(
+    allocations: &ApplicationAddresses,
+    target: &Target,
+    build: Build,
+) -> ApplicationCallResult<Value, Build, Target::Error>
+where
+    Target: ExternalTarget,
+    Build: FnOnce(Reply<Value>) -> Target::Message,
+{
+    let origin = match allocations.allocate() {
+        Ok(origin) => origin,
+        Err(rejection) => {
+            return Err(CallError::Refused(ApplicationCallRefusal::Allocation {
+                build,
+                cause: ExternalActorError::Allocation(rejection),
+            }));
+        }
+    };
+    let (reply, awaited) = correlate();
+    target
+        .send_from(origin, build(reply))
+        .await
+        .map_err(|refusal| CallError::Refused(ApplicationCallRefusal::Admission(refusal)))?;
+    awaited.answer().await
 }
 
 /// One affine reply endpoint bound to an explicitly selected typed target.
@@ -319,10 +418,10 @@ where
         target: Target,
         allocations: &ApplicationAddresses,
         capacity: MailboxCapacity,
-    ) -> Result<Self, (Target, ExternalActorError)> {
+    ) -> Result<Self, ClientTargetError<Target>> {
         match ExternalActor::establish(allocations, capacity) {
             Ok(caller) => Ok(Self { target, caller }),
-            Err(error) => Err((target, error)),
+            Err(cause) => Err(ClientTargetError { target, cause }),
         }
     }
 
@@ -401,10 +500,13 @@ impl<Target> ApplicationSender<Target> {
     fn establish(
         target: Target,
         allocations: &ApplicationAddresses,
-    ) -> Result<Self, (Target, ExternalActorError)> {
+    ) -> Result<Self, ClientTargetError<Target>> {
         match allocations.allocate() {
             Ok(address) => Ok(Self { target, address }),
-            Err(error) => Err((target, ExternalActorError::Allocation(error))),
+            Err(error) => Err(ClientTargetError {
+                target,
+                cause: ExternalActorError::Allocation(error),
+            }),
         }
     }
 
@@ -625,7 +727,7 @@ impl<Api> ActorInterface<Api> {
     pub fn client_to<Target, Replies>(
         &self,
         target: Target,
-    ) -> Result<ApplicationClient<Target, Replies>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationClient<Target, Replies>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
         Replies: Protocol<Addr = MailAddr>,
@@ -641,7 +743,7 @@ impl<Api> ActorInterface<Api> {
     pub fn sender_to<Target>(
         &self,
         target: Target,
-    ) -> Result<ApplicationSender<Target>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationSender<Target>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
     {
@@ -847,6 +949,27 @@ pub enum ExternalActorError {
     Allocation(#[source] AllocationRejection),
 }
 
+/// Failure to bind an explicitly selected target to an external endpoint.
+///
+/// Returns the complete original target beside the exact allocation cause.
+/// `Debug` omits the target, so the target needs no `Debug` bound.
+#[derive(thiserror::Error)]
+#[error("binding the selected target to an external endpoint failed")]
+pub struct ClientTargetError<Target> {
+    pub target: Target,
+    #[source]
+    pub cause: ExternalActorError,
+}
+
+impl<Target> fmt::Debug for ClientTargetError<Target> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClientTargetError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One allocated external actor with affine receive authority.
 ///
 /// This value intentionally does not implement `Clone`. Cloneable producer
@@ -872,3 +995,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "../tests/interface_whitebox/endpoints.rs"]
 mod installed_shutdown_contract;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../tests/interface_whitebox/calls.rs"]
+mod correlated_calls;

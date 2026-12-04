@@ -1,3 +1,4 @@
+use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
     Actions, AllocationRejection, BehaviorActed, ClassifySettlement as _, Never, SettlementStatus,
@@ -86,7 +87,9 @@ async fn overflow_returns_the_original_counter_command_and_completed_work() {
     let notifications = notifications.expect("both original notification results are received");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (_origin, root) = root.expect("the exact native retirement is received");
+    let RootRetirement {
+        retirement: root, ..
+    } = root.expect("the exact native retirement is received");
     let Some(RetirementOutcome::BehaviorFailed {
         error: CounterError::Overflow(borrowed_command),
         ..
@@ -200,7 +203,9 @@ async fn overflow_returns_the_unread_command_with_its_original_sender() {
     let notifications = notifications.expect("both notification results remain");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (_origin, root) = root.expect("the original native retirement remains");
+    let RootRetirement {
+        retirement: root, ..
+    } = root.expect("the original native retirement remains");
     let RetainedActor {
         mut custody,
         outcome,
@@ -296,7 +301,9 @@ async fn actual_shutdown_returns_the_whole_nondefault_wrapped_counter() {
     let notifications = notifications.expect("both notification results remain received");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (_origin, root) = root.expect("the complete native retirement is received");
+    let RootRetirement {
+        retirement: root, ..
+    } = root.expect("the complete native retirement is received");
     let Some(RetirementOutcome::Completed { completion, .. }) = root.outcome() else {
         panic!("the wrapped actor's normal outcome remains available to borrow");
     };

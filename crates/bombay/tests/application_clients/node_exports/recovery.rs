@@ -7,6 +7,7 @@
 use super::super::super::counter::{Counter, CounterIncremented, CounterMessage, CounterValue};
 use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
@@ -333,7 +334,10 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual Work observations remain"));
     let (target, admitted, value, tail, shutdown_publication, _local) = observed;
-    let (origin, native) = native.expect("actual root has joined");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("actual root has joined");
     let report = report.expect("actual independent root report remains");
     let notifications = notifications.expect("both actual notifications remain");
     let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
@@ -858,7 +862,10 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
             .try_into_completed()
             .unwrap_or_else(|_| panic!("actual Work completes after all four streams"));
         let (target, admitted, value, tail, shutdown_publication, _local) = observed;
-        let (origin, native) = native.expect("the actual root joined");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the actual root joined");
         let report = report.expect("the independent root report remains");
         let notifications = notifications.expect("both actual notifications remain");
         let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();

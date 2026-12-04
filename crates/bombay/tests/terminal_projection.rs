@@ -1,3 +1,4 @@
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Actions, BehaviorActed, ChildRole, Never};
 use bombay::prelude::{
@@ -109,7 +110,11 @@ async fn derive_preserves_the_exact_runtime_origin_and_retirement() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -129,7 +134,7 @@ async fn derive_preserves_the_exact_runtime_origin_and_retirement() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

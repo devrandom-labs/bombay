@@ -30,8 +30,10 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::launch::SpawnError;
 use crate::local::endpoint::ActorRef;
 use crate::local::mailbox::MailboxCapacity;
+use crate::local::reply::{ApplicationCallResult, Reply};
 use crate::topology::Hosts as LocalHosts;
 use crate::{ActorRetirement, ActorRetirementReport, RetirementNotificationError};
+use crate::{ApplicationHandle, ExternalTarget};
 
 use super::bombay::{
     BombayEntityRuntime, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
@@ -94,29 +96,41 @@ pub trait EntityDefinition: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send;
 
     /// Consume one exact activation failure.
+    ///
+    /// The default drops the identity, activation and failure without storing
+    /// them. The family metrics and any error returned to the caller remain.
     fn activation_failed(
         &self,
-        id: EntityId<Self::Id>,
-        activation: ActivationId,
-        failure: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
-    );
+        _id: EntityId<Self::Id>,
+        _activation: ActivationId,
+        _failure: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
+    ) {
+    }
 
     /// Consume one exact actor-originated admission refusal.
+    ///
+    /// The default drops the identity and the refusal, including its original
+    /// message, without storing them.
     fn admission_refused(
         &self,
-        id: EntityId<Self::Id>,
-        failure: AdmissionFailure<BehaviorMessage<Self::Behavior>>,
-    );
+        _id: EntityId<Self::Id>,
+        _failure: AdmissionFailure<BehaviorMessage<Self::Behavior>>,
+    ) {
+    }
 
     /// Observe the original identity and consume the exact forced-drain reason.
     /// Invoked before shutdown conversion and actor join, with the original lease
     /// held outside the user call. Any key clone performed here is application policy.
+    ///
+    /// The default drops the drain reason without storing it; the family
+    /// metrics still count the forced retirement.
     fn forced_retirement(
         &self,
-        id: &EntityId<Self::Id>,
-        activation: ActivationId,
-        failure: DrainFailure,
-    );
+        _id: &EntityId<Self::Id>,
+        _activation: ActivationId,
+        _failure: DrainFailure,
+    ) {
+    }
 
     /// Consume the original acquired actor result and its runtime assessment while borrowing identity.
     /// The assessment covers the actor-owned subtree before this application conversion.
@@ -124,13 +138,17 @@ pub trait EntityDefinition: Send + Sync + 'static {
     /// Normal live retirement invokes this notification before later reactivation.
     /// Values consumed and destroyed inside a panicking callback are unavailable;
     /// outside keys, modes, prior results and original callback panics survive.
+    ///
+    /// The default drops the acquired actor result and its assessment without
+    /// storing them; family shutdown and metrics are unaffected.
     fn retired(
         &self,
-        id: &EntityId<Self::Id>,
-        activation: ActivationId,
-        retirement: EntityRetirement<Self>,
-        retirement_report: ActorRetirementReport,
-    );
+        _id: &EntityId<Self::Id>,
+        _activation: ActivationId,
+        _retirement: EntityRetirement<Self>,
+        _retirement_report: ActorRetirementReport,
+    ) {
+    }
 }
 
 /// Available failures after a native actor task has finished and its original
@@ -566,6 +584,38 @@ where
             .receptionist
             .admit(origin, self.id.clone(), command)
             .await
+    }
+
+    /// Call this Entity from outside the application's actors and wait for its
+    /// correlated answer.
+    ///
+    /// The handle's allocator supplies one fresh caller identity through the
+    /// normal family admission path, following the external caller provenance
+    /// contract of [`ApplicationHandle::call_to`]. Dropping the future while
+    /// activation is pending may remove its still-linked waiter; after mailbox
+    /// admission it surrenders only reply observation. The call stays pending
+    /// while the incarnation retains, forwards or discards its token, including
+    /// across retirement; select a deadline with `tokio::time::timeout`, whose
+    /// expiry proves nothing about execution. Actor-originated one-way commands
+    /// use [`Self::request`].
+    ///
+    /// # Errors
+    /// Returns the uninvoked builder on allocation exhaustion, the native
+    /// admission refusal with the complete original command, or
+    /// [`crate::CallError::Declined`].
+    pub fn call<'call, Root: Protocol, Event, Families, Value, Build>(
+        &'call self,
+        application: &'call ApplicationHandle<Root, Event, Families>,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, <Self as ExternalTarget>::Error>>
+    + Send
+    + use<'call, D, Root, Event, Families, Value, Build>
+    where
+        Self: ExternalTarget + Sync,
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> <Self as ExternalTarget>::Message + Send,
+    {
+        application.call_to(self, build)
     }
 
     /// Form one typed request for the emitting actor's interpreter.

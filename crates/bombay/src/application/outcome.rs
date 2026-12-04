@@ -1,7 +1,26 @@
 use super::{CompletedWork, WorkOutcome};
 use crate::entity::{FamilyAt, FamilyRetirement};
-use crate::{ActorNotificationReceipts, ActorRetirementReport, ApplicationCleanupError};
+use crate::{
+    ActorNotificationReceipts, ActorRetirementReport, ApplicationCleanupError, RootOrigin,
+};
+use core::fmt;
 use tokio::sync::oneshot::error::RecvError;
+
+/// The exact root origin beside its complete joined native retirement.
+pub struct RootRetirement<Owner, Native> {
+    pub origin: RootOrigin<Owner>,
+    pub retirement: Native,
+}
+
+impl<Owner, Native: fmt::Debug> fmt::Debug for RootRetirement<Owner, Native> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RootRetirement")
+            .field("origin", &self.origin)
+            .field("retirement", &self.retirement)
+            .finish()
+    }
+}
 
 /// Completed application work output paired with its independent retirement custody.
 #[must_use]
@@ -100,6 +119,26 @@ impl<Work, Root, Families> ApplicationOutcome<Work, Root, Families> {
             notifications: self.notifications,
             families: self.families,
         }
+    }
+}
+
+impl<Work, Owner, Native, Families>
+    ApplicationOutcome<Work, RootRetirement<Owner, Native>, Families>
+{
+    pub(crate) fn from_native(
+        work: Work,
+        root_report: Option<ActorRetirementReport>,
+        root: Result<(RootOrigin<Owner>, Native), RecvError>,
+        notifications: Result<ActorNotificationReceipts, RecvError>,
+        families: Families,
+    ) -> Self {
+        Self::new(
+            work,
+            root_report,
+            root.map(|(origin, retirement)| RootRetirement { origin, retirement }),
+            notifications,
+            families,
+        )
     }
 }
 
