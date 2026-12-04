@@ -91,12 +91,12 @@
     "crates/bombay/tests/compile/fail/topology_duplicate_roles.stderr": {
       "canonical_sha256": "1e4ddfa14baaabc0f3a9e476492d3f9e8c2dd1cc3d0a60f47a69f2ea0a5dbc38",
       "minimum_sha256": "8be255bdd266b4e52e0f589721ea841d465eacf362b7289d72551cd3f3369aff",
-      "fixture_sha256": "9e1c8d3b6a183cc89017f54e7a5ab1a10b56685442ce30dee850e89f3a518061"
+      "fixture_sha256": "73b8643565c5de76bf3c50120e96478f08bd4302a654830ff46846adbfa38fa7"
     },
     "crates/bombay/tests/compile/fail/topology_erased_cold_origin.stderr": {
       "canonical_sha256": "ee16fae68a914f9b1d7cc5b09f40a6286de95d0a005caaa5cb3b77964f40dea8",
       "minimum_sha256": "162ffe14e0d24b481db0df1552396f7fe00f579e5fde7607abd53bd7241ae3e7",
-      "fixture_sha256": "b29265f391c8c6c00ebd140989da19d2da2aec2aad1d8532b476be200b68cd46"
+      "fixture_sha256": "32eae2746f758334e0623a65b5cdfb774ff3d50f76f5c1b7527bfaffc6e03726"
     },
     "crates/bombay/tests/compile/fail/topology_inferred_extra_birth.stderr": {
       "canonical_sha256": "7b8bd19e8ef129aabe0f15b5cf9c3bdf3e40f9ae1510471b809b98ece77863f5",
@@ -126,7 +126,7 @@
     "crates/bombay/tests/compile/fail/topology_swapped_roles.stderr": {
       "canonical_sha256": "82bbcd0eefa75e363b2b8cf4833e830afb583b5d006a9b35e7a12c359c234a16",
       "minimum_sha256": "6a664ce9a82fb7f4aefef778075d1b414735902371a89521d27a9154131e0a18",
-      "fixture_sha256": "2f51dc5ecd42a214b4550002cfa950e73fbeccec318a30fcd9aa6b0244f7cbd9"
+      "fixture_sha256": "b8586227472d7d32f1b926ea716753c3171f295b05d71007f134d62e917525e1"
     },
     "crates/bombay/tests/compile/fail/worker_factory_not_callable.stderr": {
       "canonical_sha256": "df0f015bb3e2c67168334356bab6488d7cdc9f0a6daddbf4f112c62d4f7b0109",
