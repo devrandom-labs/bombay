@@ -1294,13 +1294,11 @@ exact variant does not remove the logical host bound. Exact-only external
 customer seams should instantiate templates with
 `EstablishedRecipient<P>`.
 
-The exact directory replies below belong to the repository's unreleased
-Core/Actors0.31 adoption. Published Runtime0.5.0 selects Core/Actors0.30.
-Dynamic service directories select exact management replies automatically with
-Actors0.31: keep `directory::new(config)` and pass `client.recipient()` directly.
-The application topology lists the actual root/proxy/worker only; it does not
-need five unused reply hosts. Select `.logical_replies()` only when commands
-actually use logical reply names. Their existing host requirements remain.
+Dynamic service directories use exact management replies by default. Pass
+`client.recipient()` to the directory created with `directory::new(config)`.
+The topology needs only the root, proxy and worker. Select
+`.replies_by_address()` when commands use logical reply names and provide the
+corresponding reply hosts.
 Explicit advanced `DynamicSupervisor`, `DynamicCommand` and
 `DynamicSupervisorEvent` annotations name the existing `ExactReplies` or
 `MixedReplies` family; ordinary construction infers it. Lifecycle and diagnostics

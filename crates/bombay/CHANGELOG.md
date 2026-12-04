@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Bombay now exposes Behavior and Actors 0.33. Update direct
+  dependencies to 0.33. Use `replies_by_address()`, `status_by_address()` and
+  `capabilities_by_address()` for address-based replies. Owners of a proxy
+  receive its initial settlement when shutdown interrupts startup. Handle the
+  `shutdown` field in `ProxyDrain::StartupCompleted`. FIFO job IDs are scoped
+  to their issuing pool. Borrow or clone shared IDs and handle queued
+  cancellation in exhaustive matches. [Actors migration notes](https://github.com/devrandom-labs/bombay-behavior/blob/bombay-behavior-actors-v0.33.0/crates/actors/CHANGELOG.md)
+
 ## [0.7.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.3...bombay-rs-v0.7.0) - 2026-12-02
 
 ### Other
