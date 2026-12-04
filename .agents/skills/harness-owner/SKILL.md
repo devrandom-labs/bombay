@@ -52,7 +52,8 @@ order, a quality or what a decision releases, run the tool that measures it and
 give its numbers. When no tool measures it, say so and build the tool.
 
 1. **Read the state.** The owner's record of this machine, the open harness
-   steps and the decisions that are still open.
+   steps and the decisions linked from [open.md](references/open.md). Read the
+   decision on its card before treating a question in an old log as open.
 2. **Measure the outcome first, then the activity.** Outcome: cards merged and
    closed, the cards that block the most cards, the state of the last Checks
    run of `main`, cards that no run can select, the facts of the design and of
@@ -64,7 +65,9 @@ give its numbers. When no tool measures it, say so and build the tool.
    tool. Its last line says how many tools passed, failed and are absent;
    repair a tool that failed or is absent in the same check.
    Use a GitHub CLI login with access to the project board and repository,
-   or set `GH_TOKEN` for that account.
+   or set `GH_TOKEN` for that account. A disk-only doctor failure identifies a host
+   capacity limit. Read the measure and the results of the other tools. The
+   supervisor enforces the disk threshold before a work session.
 3. **Find the largest stall.** Use this order:
    1. the machine (memory, disk, a host that slows every gate);
    2. a lane that does not run, or that runs and only waits;
@@ -78,6 +81,21 @@ give its numbers. When no tool measures it, say so and build the tool.
    line each. Close each card that the tool `merged-open` lists
    (`bash architecture/cards/close-merged.sh close`): the progress graph of
    the project counts closed issues.
+   For an ended lane, read `bash architecture/lane.sh status` in the owning
+   checkout. For board eligibility, run the selector with the lane name:
+
+   ```bash
+   bash architecture/board.sh |
+     jq -er --arg lane runtime --arg mode report --arg skip '' -f architecture/backlog.jq
+   ```
+
+   If the board read fails, report the error and retry at the next check.
+   If no cards qualify, record the prerequisite and leave the lane idle.
+   Board eligibility excludes run-local information. Check each candidate’s
+   owner and its recorded park or deferral before deciding it can run. For
+   available work, run `bash architecture/lane.sh start <lane> --unless-stopped </dev/null`
+   in the owning checkout. Noninteractive input keeps the administrative
+   build-directory sweep out of a routine restart.
 5. **Report**, shortest first: the quality numbers and what changed in them,
    what moved (count plan cards, the cards with a Task ID), what you changed
    and what it should change in the next numbers, what waits for Joel. Merged
@@ -195,9 +213,10 @@ owner needs on another machine belongs on a card or in the repository.
 every tool of the owner and what it is for. Keep no second list. The commands
 that start things:
 
-- `bash architecture/harness.sh up` starts what does not run on this machine:
-  each lane that has a worktree, the two recorders and the owner's check loop.
-  `bash architecture/harness.sh status` shows all of them.
+- At initial setup, `bash architecture/harness.sh up` starts the lanes,
+  recorders and owner loop. It starts eligible supervisors before checking
+  their queues. For routine checks, use the lane procedure above.
+  `bash architecture/harness.sh status` shows the state of each process.
 - `bash architecture/lane.sh start <lane>`, `stop <lane>` and `status`. A stop
   of a lane is Joel's.
 - `bash architecture/owner/session.sh talk` starts the owner's session with a

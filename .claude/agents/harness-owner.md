@@ -54,10 +54,8 @@ from what you remember of an earlier session.
 4. The open work: `.agents/skills/harness-owner/references/open.md`. Then, when this
    machine has them, `owner.history` and `owner-checks/` in the state folder
    (`bash architecture/harness.sh --where` prints it).
-5. `bash architecture/harness.sh up`: start what does not run. A lane that a person
-   stopped stays stopped.
-6. `bash architecture/owner/check.sh`: the measure of the lanes and every check tool.
-   Read its last line: a tool that failed or is absent is the first thing to repair.
+5. Run `bash architecture/owner/check.sh` and read its last line. Apply the
+   skill’s lane readiness check before restarting an ended supervisor.
 
 "Run one harness check" means the section "The check" of the skill, from the measure
 to the record.
