@@ -593,8 +593,11 @@ where
     /// normal family admission path, following the external caller provenance
     /// contract of [`ApplicationHandle::call_to`]. Dropping the future while
     /// activation is pending may remove its still-linked waiter; after mailbox
-    /// admission it surrenders only reply observation. Actor-originated
-    /// one-way commands use [`Self::request`].
+    /// admission it surrenders only reply observation. The call stays pending
+    /// while the incarnation retains, forwards or discards its token, including
+    /// across retirement; select a deadline with `tokio::time::timeout`, whose
+    /// expiry proves nothing about execution. Actor-originated one-way commands
+    /// use [`Self::request`].
     ///
     /// # Errors
     /// Returns the uninvoked builder on allocation exhaustion, the native

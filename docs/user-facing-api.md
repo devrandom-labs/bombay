@@ -506,6 +506,53 @@ pending; select a deadline with `tokio::time::timeout` or end the wait on
 `application.termination()`. Neither proves non-execution. Dropping a call after
 admission surrenders only the answer; it cannot recall the command or its effects.
 
+A root call with a caller-selected deadline, then a wait that also ends on the
+root's observed termination, giving a ready answer priority:
+
+```rust
+use bombay::prelude::*;
+use core::time::Duration;
+
+enum Command {
+    Double { value: u64, reply: Reply<u64> },
+}
+
+struct Doubler;
+
+#[bombay::actor(sends = { replies: bombay::behavior::InterpreterRequests<ReplyToCaller<u64>> })]
+#[allow(clippy::unnecessary_wraps, reason = "the fold returns typed actions")]
+impl Doubler {
+    fn receive(&mut self, command: Command) -> BehaviorActed<Self> {
+        let Command::Double { value, reply } = command;
+        Ok(Actions::cont().send_replies(reply.respond(value * 2)))
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let outcome = Application::new(Doubler.stop_on_shutdown())
+    .run_with(|application| async move {
+        let deadline = tokio::time::timeout(
+            Duration::from_secs(5),
+            application.call(|reply| Command::Double { value: 4, reply }),
+        );
+        let doubled = deadline.await.expect("answered before the deadline");
+        assert_eq!(doubled.ok(), Some(8));
+
+        let call = application.call(|reply| Command::Double { value: 5, reply });
+        let answer = tokio::select! {
+            biased;
+            answer = call => answer.ok(),
+            _terminated = application.termination() => None,
+        };
+        assert_eq!(answer, Some(10));
+        application.shutdown().expect("shutdown admitted");
+    })
+    .await;
+assert!(outcome.is_ok());
+# }
+```
+
 A rootless application hosts Entity families without an authored root.
 `Application::hosted().entities(role, definition)` uses `DirectoryConfig::default()`
 and `EntityCapacity::standard()`, and the [Entity example](../examples/entity/src/main.rs)

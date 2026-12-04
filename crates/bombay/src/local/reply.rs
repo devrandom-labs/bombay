@@ -115,19 +115,21 @@ where
 
 /// Failure of a correlated call.
 ///
-/// `Refused` preserves the target's native refusal, including the complete
-/// original command. `Declined` is the responder's explicit terminal answer.
-/// `Uncertain` reports a transport whose outcome cannot be established; it is
+/// `Refused` preserves the refusal that stopped the call before admission: a
+/// target's native refusal keeps the complete original command, and an
+/// application allocation refusal keeps the uninvoked builder. `Declined` is
+/// the responder's explicit terminal answer. `Uncertain` reports a transport
+/// that cannot establish whether the command was admitted or answered; it is
 /// uninhabited for local calls.
 #[derive(thiserror::Error)]
 pub enum CallError<Refusal, Unknown = Infallible> {
-    /// The target refused the call before admitting its command.
+    /// The call was refused before its command was admitted.
     #[error("the call was refused before admission")]
     Refused(#[source] Refusal),
     /// The responder explicitly declined to answer.
     #[error("the responder declined the call")]
     Declined,
-    /// The outcome of an admitted call cannot be established.
+    /// Neither admission nor the answer can be established.
     #[error("the call outcome is uncertain")]
     Uncertain(#[source] Unknown),
 }

@@ -171,10 +171,3 @@ async fn hosted_application_without_spaces_stops_on_shutdown() {
     } = root.expect("the hosted root retirement is acquired");
     assert_root_stopped(origin, &root_retirement);
 }
-
-#[test]
-fn hosted_root_stays_private_and_unroutable() {
-    let cases = trybuild::TestCases::new();
-    cases.compile_fail("tests/compile/fail/hosted_root_is_not_logically_hosted.rs");
-    cases.compile_fail("tests/compile/fail/hosted_root_has_private_construction.rs");
-}

@@ -68,4 +68,6 @@ fn actor_spaces_compile_contract() {
     cases.compile_fail("tests/compile/fail/actor_spaces_wrong_field.rs");
     cases.compile_fail("tests/compile/fail/actor_spaces_tuple.rs");
     cases.compile_fail("tests/compile/fail/actor_spaces_missing_host.rs");
+    cases.compile_fail("tests/compile/fail/hosted_root_is_not_logically_hosted.rs");
+    cases.compile_fail("tests/compile/fail/hosted_root_has_private_construction.rs");
 }

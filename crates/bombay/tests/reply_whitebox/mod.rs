@@ -64,7 +64,7 @@ impl Responder {
 
 type Answer = Result<Box<u64>, CallError<Infallible>>;
 
-fn fold(command: Command) -> (Vec<ReplyToCaller<Box<u64>>>, usize) {
+fn receive_once(command: Command) -> (Vec<ReplyToCaller<Box<u64>>>, usize) {
     let mut responder = Responder { forgotten: 0 }
         .initialize()
         .expect("the responder initializes")
@@ -87,17 +87,19 @@ fn response_is_published_only_by_interpretation() {
     let mut context = Context::from_waker(&task);
     let (reply, awaited) = correlate::<Box<u64>>();
     let mut answer = pin!(awaited.answer::<Infallible>());
-    assert!(answer.as_mut().poll(&mut context).is_pending());
+    let polled = answer.as_mut().poll(&mut context);
+    assert!(polled.is_pending());
     let original = Box::new(41);
     let allocation: *const u64 = &raw const *original;
-    let (replies, forgotten) = fold(Command::Answer {
+    let (replies, forgotten) = receive_once(Command::Answer {
         value: original,
         reply,
     });
     assert_eq!(forgotten, 0);
     assert_eq!(replies.len(), 1);
     assert_eq!(waker.wakes(), 0);
-    assert!(answer.as_mut().poll(&mut context).is_pending());
+    let polled = answer.as_mut().poll(&mut context);
+    assert!(polled.is_pending());
     for action in replies {
         action.publish();
     }
@@ -118,12 +120,14 @@ fn decline_is_published_only_by_interpretation() {
     let mut context = Context::from_waker(&task);
     let (reply, awaited) = correlate::<Box<u64>>();
     let mut answer = pin!(awaited.answer::<Infallible>());
-    assert!(answer.as_mut().poll(&mut context).is_pending());
-    let (replies, forgotten) = fold(Command::Refuse(reply));
+    let polled = answer.as_mut().poll(&mut context);
+    assert!(polled.is_pending());
+    let (replies, forgotten) = receive_once(Command::Refuse(reply));
     assert_eq!(forgotten, 0);
     assert_eq!(replies.len(), 1);
     assert_eq!(waker.wakes(), 0);
-    assert!(answer.as_mut().poll(&mut context).is_pending());
+    let polled = answer.as_mut().poll(&mut context);
+    assert!(polled.is_pending());
     for action in replies {
         action.publish();
     }
@@ -141,12 +145,14 @@ fn discarded_token_never_wakes_or_completes_the_call() {
     let mut context = Context::from_waker(&task);
     let (reply, awaited) = correlate::<Box<u64>>();
     let mut answer = pin!(awaited.answer::<Infallible>());
-    assert!(answer.as_mut().poll(&mut context).is_pending());
-    let (replies, forgotten) = fold(Command::Forget(reply));
+    let polled = answer.as_mut().poll(&mut context);
+    assert!(polled.is_pending());
+    let (replies, forgotten) = receive_once(Command::Forget(reply));
     assert_eq!(forgotten, 1);
     assert_eq!(replies.len(), 0);
     assert_eq!(waker.wakes(), 0);
-    assert!(answer.as_mut().poll(&mut context).is_pending());
+    let polled = answer.as_mut().poll(&mut context);
+    assert!(polled.is_pending());
     assert_eq!(waker.wakes(), 0);
 }
 

@@ -1,6 +1,6 @@
+#[cfg(feature = "remote")]
 use bombay::CompletedWork;
 use bombay::RetirementOutcome;
-#[cfg(feature = "remote")]
 use bombay::RootRetirement;
 #[cfg(feature = "remote")]
 use bombay::SendError;

@@ -349,49 +349,8 @@ where
     /// nothing about a delegated reply. The application result still holds
     /// complete unread custody.
     ///
-    /// ```
-    /// use bombay::prelude::*;
-    /// use core::time::Duration;
-    ///
-    /// enum Command {
-    ///     Double { value: u64, reply: Reply<u64> },
-    /// }
-    ///
-    /// struct Doubler;
-    ///
-    /// #[bombay::actor(sends = { replies: bombay::behavior::InterpreterRequests<ReplyToCaller<u64>> })]
-    /// #[allow(clippy::unnecessary_wraps, clippy::unused_self, reason = "the fold returns typed actions")]
-    /// impl Doubler {
-    ///     fn receive(&mut self, command: Command) -> BehaviorActed<Self> {
-    ///         let Command::Double { value, reply } = command;
-    ///         Ok(Actions::cont().send_replies(reply.respond(value * 2)))
-    ///     }
-    /// }
-    ///
-    /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() {
-    /// let outcome = Application::new(Doubler.stop_on_shutdown())
-    ///     .run_with(|application| async move {
-    ///         let deadline = tokio::time::timeout(
-    ///             Duration::from_secs(5),
-    ///             application.call(|reply| Command::Double { value: 4, reply }),
-    ///         );
-    ///         let doubled = deadline.await.expect("answered before the deadline");
-    ///         assert_eq!(doubled.ok(), Some(8));
-    ///
-    ///         let call = application.call(|reply| Command::Double { value: 5, reply });
-    ///         let answer = tokio::select! {
-    ///             biased;
-    ///             answer = call => answer.ok(),
-    ///             _terminated = application.termination() => None,
-    ///         };
-    ///         assert_eq!(answer, Some(10));
-    ///         application.shutdown().expect("shutdown admitted");
-    ///     })
-    ///     .await;
-    /// assert!(outcome.is_ok());
-    /// # }
-    /// ```
+    /// The crate guide's *Correlated calls* section compiles a deadline and a
+    /// termination-aware `select!` over this call.
     ///
     /// # Errors
     /// Returns [`ApplicationCallRefusal::Allocation`] with the uninvoked builder,

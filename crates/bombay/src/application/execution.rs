@@ -383,12 +383,14 @@ where
                         >,
                         (Actor, Arc<Spaces>, ApplicationScope),
                     >,
-                    RootRetirement<Root,
+                    RootRetirement<
+                        Root,
                         ActorRetirement<
                             Actor,
                             Spaces::Descendants,
                             Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                        >,>,
+                        >,
+                    >,
                     <(Role, Definition, DirectoryConfig, EntityCapacity, Tail) as EntityApplicationFamilies<Spaces>>::Shutdowns,
                 >,
             >,
@@ -494,12 +496,14 @@ where
                 >,
                 (Actor, Arc<Spaces>, ApplicationScope),
             >,
-            RootRetirement<Root,
+            RootRetirement<
+                Root,
                 ActorRetirement<
                     Actor,
                     <Spaces as ApplicationTopology<Root, Members>>::Descendants,
                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-                >,>,
+                >,
+            >,
             <(Role, Definition, DirectoryConfig, EntityCapacity, Tail) as EntityApplicationFamilies<Spaces>>::Shutdowns,
         >,
         (Self, Work, TryCurrentError),
@@ -948,6 +952,7 @@ where
     ///
     /// # Panics
     /// Execution propagates staging panics; receiving preserves the actual cleanup publication result.
+    // Keep `pub async fn run(` on its own line: compile-fail oracles quote it.
     #[rustfmt::skip]
     pub async fn run(
         self,

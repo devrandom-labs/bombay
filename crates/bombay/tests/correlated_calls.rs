@@ -359,7 +359,8 @@ async fn cancelled_wait_disposes_its_response_while_the_actor_lives() {
                 .unwrap_or_else(|_| panic!("the release is answered"));
             assert_eq!(released.value(), 1);
             assert_eq!(observed.load(Ordering::Acquire), 1);
-            assert!(application.termination().now_or_never().is_none());
+            let polled = application.termination().now_or_never();
+            assert!(polled.is_none());
             let independent = application
                 .call(|reply| Command::Echo {
                     payload: Payload::new(17),
@@ -424,7 +425,8 @@ async fn cancelled_entity_hydration_wait_never_reaches_the_mailbox() {
                 payload: cancelled,
                 reply,
             }));
-            assert!(waiting.as_mut().now_or_never().is_none());
+            let polled = waiting.as_mut().now_or_never();
+            assert!(polled.is_none());
             entered
                 .acquire()
                 .await
@@ -511,7 +513,8 @@ async fn termination_ends_the_wait_and_joined_retirement_keeps_the_unread_call()
             let address = payload.address() as usize;
             let mut waiting =
                 Box::pin(application.call(move |reply| Command::Echo { payload, reply }));
-            assert!(waiting.as_mut().now_or_never().is_none());
+            let polled = waiting.as_mut().now_or_never();
+            assert!(polled.is_none());
             application.shutdown().expect("shutdown admitted");
             let answered = tokio::select! {
                 biased;
@@ -544,12 +547,4 @@ async fn termination_ends_the_wait_and_joined_retirement_keeps_the_unread_call()
     assert_eq!(payload.address() as usize, address);
     assert_eq!(format!("{reply:?}"), "Reply { .. }");
     assert_eq!(custody.behavior.base().received, 0);
-}
-
-#[test]
-fn reply_capability_is_affine_and_its_answers_must_be_emitted() {
-    let cases = trybuild::TestCases::new();
-    cases.compile_fail("tests/compile/fail/reply_reused.rs");
-    cases.compile_fail("tests/compile/fail/reply_respond_discarded.rs");
-    cases.compile_fail("tests/compile/fail/reply_decline_discarded.rs");
 }
