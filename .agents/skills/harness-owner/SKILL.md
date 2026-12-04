@@ -100,6 +100,10 @@ give its numbers. When no tool measures it, say so and build the tool.
    available work, run `bash architecture/lane.sh start <lane> --unless-stopped </dev/null`
    in the owning checkout. Noninteractive input keeps the administrative
    build-directory sweep out of a routine restart.
+   If the `recorders` check fails, identify which recorder stopped. A stopped
+   status can follow either the 24-hour limit or a person's stop. Leave it
+   stopped unless another recording window is authorized. For that window,
+   use the [individual recorder controls](#recorders) in the owning checkout.
 5. **Report**, shortest first: the quality numbers and what changed in them,
    what moved (count plan cards, the cards with a Task ID), what you changed
    and what it should change in the next numbers, what waits for Joel. Merged
@@ -236,15 +240,22 @@ Also in the repository: `architecture/board.sh` (the board in one cheap read),
 command under the merge turn; it refuses a terminal on any of its three
 streams), `just gate` (the full gate).
 
-From the Nix shell on macOS, run
-`bash architecture/host-series.sh start <directory> <disk path>`
-to take the first sample and record up to 24 hours of host state. Use a private
-local directory for the logs. Pass the worktree parent as the disk path to
-compare the recorded range with the current value from `measure.sh`.
-Use `bash architecture/host-series.sh status <directory>` to check the recorder
-and `bash architecture/host-series.sh stop <directory>` to stop it. The recorder
-appends to `host-series.tsv`, `host-top.tsv` and `host-disk.tsv`. New series and
-disk rows use UTC. The kernel stream writes events
+### Recorders
+
+Use the Nix shell and the private state folder and worktree parent printed by
+`bash architecture/harness.sh --where`. Each start opens one window of up to
+24 hours.
+
+- On macOS, `bash architecture/host-series.sh start <state folder> <worktree parent>`
+  starts host sampling. Check `bash architecture/host-series.sh status <state folder>`
+  and verify that the timestamp in `host-series.tsv` advances after one minute.
+  Stop it with `bash architecture/host-series.sh stop <state folder>`.
+- `bash architecture/gate-times.sh start <state folder> <worktree parent>`
+  starts gate timing. Use `status` or `stop` in place of `start` with the
+  same two paths. New rows appear when matching gate output occurs.
+
+The host recorder appends to `host-series.tsv`, `host-top.tsv` and `host-disk.tsv`.
+New series and disk rows use UTC. The kernel stream writes events
 and any stream errors to `host-kernel.log`.
 
 From the Nix shell on macOS, run
