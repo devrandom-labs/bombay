@@ -104,7 +104,8 @@ give its numbers. When no tool measures it, say so and build the tool.
    check (`HARNESS_OWNER_REPORT` when unattended). Distinguish a confirmed stop,
    a status error and host sampling being unavailable outside macOS. A stop
    alone gives no cause.
-   The unattended check reports the [individual start command](#recorders).
+   For a confirmed stop on a supported platform, the unattended check reports
+   the [individual start command](#recorders).
    The standing approval on #636 covers lane supervisors.
 5. **Report**, shortest first: the quality numbers and what changed in them,
    what moved (count plan cards, the cards with a Task ID), what you changed
