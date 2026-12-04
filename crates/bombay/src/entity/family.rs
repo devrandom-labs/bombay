@@ -94,29 +94,41 @@ pub trait EntityDefinition: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send;
 
     /// Consume one exact activation failure.
+    ///
+    /// The default drops the identity, activation and failure without storing
+    /// them. The family metrics and any error returned to the caller remain.
     fn activation_failed(
         &self,
-        id: EntityId<Self::Id>,
-        activation: ActivationId,
-        failure: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
-    );
+        _id: EntityId<Self::Id>,
+        _activation: ActivationId,
+        _failure: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
+    ) {
+    }
 
     /// Consume one exact actor-originated admission refusal.
+    ///
+    /// The default drops the identity and the refusal, including its original
+    /// message, without storing them.
     fn admission_refused(
         &self,
-        id: EntityId<Self::Id>,
-        failure: AdmissionFailure<BehaviorMessage<Self::Behavior>>,
-    );
+        _id: EntityId<Self::Id>,
+        _failure: AdmissionFailure<BehaviorMessage<Self::Behavior>>,
+    ) {
+    }
 
     /// Observe the original identity and consume the exact forced-drain reason.
     /// Invoked before shutdown conversion and actor join, with the original lease
     /// held outside the user call. Any key clone performed here is application policy.
+    ///
+    /// The default drops the drain reason without storing it; the family
+    /// metrics still count the forced retirement.
     fn forced_retirement(
         &self,
-        id: &EntityId<Self::Id>,
-        activation: ActivationId,
-        failure: DrainFailure,
-    );
+        _id: &EntityId<Self::Id>,
+        _activation: ActivationId,
+        _failure: DrainFailure,
+    ) {
+    }
 
     /// Consume the original acquired actor result and its runtime assessment while borrowing identity.
     /// The assessment covers the actor-owned subtree before this application conversion.
@@ -124,13 +136,17 @@ pub trait EntityDefinition: Send + Sync + 'static {
     /// Normal live retirement invokes this notification before later reactivation.
     /// Values consumed and destroyed inside a panicking callback are unavailable;
     /// outside keys, modes, prior results and original callback panics survive.
+    ///
+    /// The default drops the acquired actor result and its assessment without
+    /// storing them; family shutdown and metrics are unaffected.
     fn retired(
         &self,
-        id: &EntityId<Self::Id>,
-        activation: ActivationId,
-        retirement: EntityRetirement<Self>,
-        retirement_report: ActorRetirementReport,
-    );
+        _id: &EntityId<Self::Id>,
+        _activation: ActivationId,
+        _retirement: EntityRetirement<Self>,
+        _retirement_report: ActorRetirementReport,
+    ) {
+    }
 }
 
 /// Available failures after a native actor task has finished and its original

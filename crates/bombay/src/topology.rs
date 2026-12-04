@@ -10,6 +10,9 @@ use behavior::Protocol;
 
 use crate::local::endpoint::ActorSpace;
 
+#[path = "topology/hosted.rs"]
+pub(crate) mod hosted;
+
 /// Static proof that a local actor system hosts protocol `P`.
 #[diagnostic::on_unimplemented(
     message = "the actor system does not host actor protocol `{P}` locally",

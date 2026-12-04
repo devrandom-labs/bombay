@@ -85,6 +85,7 @@ pub use crate::terminal::{
     RetirementSchema, RootOrigin,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
+pub use crate::topology::hosted::{Hosted, HostedRoot};
 pub use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
 pub use crate::worker_preparation::{
     WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
@@ -106,8 +107,8 @@ pub mod prelude {
         ActorInterface, ActorRef, ActorRetirement, Application, ApplicationBehavior,
         ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
         ApplicationStagingError, ChildFailure, ChildOrigin, Completion, ExternalActor,
-        ExternalActorError, ExternalTarget, MailAddr, RootOrigin, RunError, SettlementFailure,
-        TerminalProjection,
+        ExternalActorError, ExternalTarget, Hosted, MailAddr, RootOrigin, RunError,
+        SettlementFailure, TerminalProjection,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,
