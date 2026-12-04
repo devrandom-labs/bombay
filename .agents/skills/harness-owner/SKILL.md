@@ -100,10 +100,12 @@ give its numbers. When no tool measures it, say so and build the tool.
    available work, run `bash architecture/lane.sh start <lane> --unless-stopped </dev/null`
    in the owning checkout. Noninteractive input keeps the administrative
    build-directory sweep out of a routine restart.
-   If the `recorders` check fails, identify which recorder stopped. A stopped
-   status can follow either the 24-hour limit or a person's stop. Leave it
-   stopped unless another recording window is authorized. For that window,
-   use the [individual recorder controls](#recorders) in the owning checkout.
+   If `recorders` fails, report each recorder's output from the completed
+   check (`HARNESS_OWNER_REPORT` when unattended). Distinguish a confirmed stop,
+   a status error and host sampling being unavailable outside macOS. A stop
+   alone gives no cause.
+   The unattended check reports the [individual start command](#recorders).
+   The standing approval on #636 covers lane supervisors.
 5. **Report**, shortest first: the quality numbers and what changed in them,
    what moved (count plan cards, the cards with a Task ID), what you changed
    and what it should change in the next numbers, what waits for Joel. Merged
@@ -242,9 +244,10 @@ streams), `just gate` (the full gate).
 
 ### Recorders
 
-Use the Nix shell and the private state folder and worktree parent printed by
-`bash architecture/harness.sh --where`. Each start opens one window of up to
-24 hours.
+For an authorized recording window, the operator uses the Nix shell in the
+owning checkout. `bash architecture/harness.sh --where` prints the private
+state folder and worktree parent. A fresh recording runs for up to 24 hours.
+Starting an already running recorder preserves its deadline.
 
 - On macOS, `bash architecture/host-series.sh start <state folder> <worktree parent>`
   starts host sampling. Check `bash architecture/host-series.sh status <state folder>`
@@ -252,7 +255,8 @@ Use the Nix shell and the private state folder and worktree parent printed by
   Stop it with `bash architecture/host-series.sh stop <state folder>`.
 - `bash architecture/gate-times.sh start <state folder> <worktree parent>`
   starts gate timing. Use `status` or `stop` in place of `start` with the
-  same two paths. New rows appear when matching gate output occurs.
+  same two paths. Verify a fresh `gate-times.tsv` row after the next matching
+  gate log line. Until then, report only the observed running status.
 
 The host recorder appends to `host-series.tsv`, `host-top.tsv` and `host-disk.tsv`.
 New series and disk rows use UTC. The kernel stream writes events
