@@ -11,7 +11,7 @@
       "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)"
     }
   },
-  "patch_sha256": "dca67b90854a139651bc0719c590c81dc536a6bcd77ba873a9429e323d4d3600",
+  "patch_sha256": "cbae5a4c3288a5fa8392f02a1f5b5f529d3725fe835f9b14492474741acc59d3",
   "snapshots": {
     "crates/bombay-engine/tests/compile/fail/no_lifecycle_controls.stderr": {
       "canonical_sha256": "5d145eae289ac35d7f1b4eeb9739cfcfc8b263ebdc13222ba8365ea59f591afc",
@@ -52,6 +52,11 @@
       "canonical_sha256": "5bbcf40359567a7f76fd41dd62cab12ef55de853a905efd3c0035a3e8e63f2b6",
       "minimum_sha256": "fe1a489d3a19b4f1c51a811bf02c82c8a2c45e5b60213278d37981f258e0651a",
       "fixture_sha256": "d01e2a73da8f8ee2d86b6483aed12903e266e02a28a7709a094888fc18c2a689"
+    },
+    "crates/bombay/tests/compile/fail/hosted_root_has_private_construction.stderr": {
+      "canonical_sha256": "ddb39565866f9f7421c3104add1a391557e94d40101c4d4363292093c81288f0",
+      "minimum_sha256": "88cf165dfc384558eb9be5ea49497e998667d8e53f7fbe93a4a2e8bb18b308ef",
+      "fixture_sha256": "e52e37dc15f4e4ccc16aa5992083ed19e733dbcb7088253a8447a661cdcd1764"
     },
     "crates/bombay/tests/compile/fail/remote_export_withdrawal_reuse.stderr": {
       "canonical_sha256": "c7e6d14f312f0cbe6514fa7d5aa0191561eea0402a819e8dab0b1c9e44c13ea7",
@@ -182,6 +187,8 @@
     "tests/compile/fail/entity_retirement_error_has_no_success.rs",
     "tests/compile/fail/external_actor_receiver_is_affine.rs",
     "tests/compile/fail/fluent_template_order_is_static.rs",
+    "tests/compile/fail/hosted_root_has_private_construction.rs",
+    "tests/compile/fail/hosted_root_is_not_logically_hosted.rs",
     "tests/compile/fail/inhabited_result_is_not_infallible.rs",
     "tests/compile/fail/installed_actor_wrong_behavior.rs",
     "tests/compile/fail/interpreter_missing.rs",
@@ -195,6 +202,9 @@
     "tests/compile/fail/prelude_hides_send_input.rs",
     "tests/compile/fail/prelude_hides_unsettled_observation.rs",
     "tests/compile/fail/removed_parallel_application.rs",
+    "tests/compile/fail/reply_decline_discarded.rs",
+    "tests/compile/fail/reply_respond_discarded.rs",
+    "tests/compile/fail/reply_reused.rs",
     "tests/compile/fail/retirement_report_constructor_is_private.rs",
     "tests/compile/fail/retirement_report_is_runtime_issued.rs",
     "tests/compile/fail/root_not_send.rs",
