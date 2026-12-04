@@ -18,8 +18,8 @@ See [Models](../../../project.md#models) for the Gemini budget and Claude covera
 - See [Models](../../../project.md#models) for the runner and
   `architecture/owner/session.sh` for startup.
 - Run `bash architecture/harness.sh doctor` to check what the runner needs.
-  In the checkout whose lanes run, `bash architecture/harness.sh up` reports
-  the running lanes and starts the recorders and the check loop.
+  Use `bash architecture/harness.sh up` for initial setup in the owning
+  checkout. The shared skill gives the procedure for a routine check.
 - Next acts, in order:
   1. One harness for one board. Nothing stops a second clone, or a second
      machine, from starting the same lanes on the same board: `up` makes the

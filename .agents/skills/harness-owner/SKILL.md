@@ -90,8 +90,8 @@ give its numbers. When no tool measures it, say so and build the tool.
      jq -er --arg lane runtime --arg mode report --arg skip '' -f architecture/backlog.jq
    ```
 
-   A failed board read leaves readiness unknown. With zero ready cards, record
-   the prerequisite and leave the lane idle. When a card is ready, check its
+   If the board read fails, report the error and retry at the next check.
+   With zero ready cards, record the prerequisite and leave the lane idle. When a card is ready, check its
    ownership and the lane's park or set-aside reason. For available work, run
    `bash architecture/lane.sh start <lane> --unless-stopped` in the owning
    checkout. The supervisor enforces the disk limit and retries there.
@@ -212,9 +212,10 @@ owner needs on another machine belongs on a card or in the repository.
 every tool of the owner and what it is for. Keep no second list. The commands
 that start things:
 
-- `bash architecture/harness.sh up` starts what does not run on this machine:
-  each lane that has a worktree, the two recorders and the owner's check loop.
-  `bash architecture/harness.sh status` shows all of them.
+- At initial setup, `bash architecture/harness.sh up` starts the lanes,
+  recorders and owner loop. It starts eligible supervisors before checking
+  their queues. For routine checks, use the lane procedure above.
+  `bash architecture/harness.sh status` shows the state of each process.
 - `bash architecture/lane.sh start <lane>`, `stop <lane>` and `status`. A stop
   of a lane is Joel's.
 - `bash architecture/owner/session.sh talk` starts the owner's session with a
