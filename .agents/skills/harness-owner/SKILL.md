@@ -65,9 +65,9 @@ give its numbers. When no tool measures it, say so and build the tool.
    tool. Its last line says how many tools passed, failed and are absent;
    repair a tool that failed or is absent in the same check.
    Use a GitHub CLI login with access to the project board and repository,
-   or set `GH_TOKEN` for that account. If doctor reports low disk, run the
-   measure and report which tools actually failed. The disk threshold applies
-   when a lane starts a work session.
+   or set `GH_TOKEN` for that account. A disk-only doctor failure identifies a host
+   capacity limit. Read the measure and the results of the other tools. The
+   supervisor enforces the disk threshold before a work session.
 3. **Find the largest stall.** Use this order:
    1. the machine (memory, disk, a host that slows every gate);
    2. a lane that does not run, or that runs and only waits;
@@ -82,8 +82,7 @@ give its numbers. When no tool measures it, say so and build the tool.
    (`bash architecture/cards/close-merged.sh close`): the progress graph of
    the project counts closed issues.
    For an ended lane, read `bash architecture/lane.sh status` in the owning
-   checkout. Check the current board with the lane's own selector (replace
-   `runtime` with the lane name):
+   checkout. For board eligibility, run the selector with the lane name:
 
    ```bash
    bash architecture/board.sh |
@@ -91,10 +90,12 @@ give its numbers. When no tool measures it, say so and build the tool.
    ```
 
    If the board read fails, report the error and retry at the next check.
-   With zero ready cards, record the prerequisite and leave the lane idle. When a card is ready, check its
-   ownership and the lane's park or set-aside reason. For available work, run
-   `bash architecture/lane.sh start <lane> --unless-stopped` in the owning
-   checkout. The supervisor enforces the disk limit and retries there.
+   If no cards qualify, record the prerequisite and leave the lane idle.
+   Board eligibility excludes run-local information. Check each candidate’s
+   owner and its recorded park or deferral before deciding it can run. For
+   available work, run `bash architecture/lane.sh start <lane> --unless-stopped </dev/null`
+   in the owning checkout. Noninteractive input keeps the administrative
+   build-directory sweep out of a routine restart.
 5. **Report**, shortest first: the quality numbers and what changed in them,
    what moved (count plan cards, the cards with a Task ID), what you changed
    and what it should change in the next numbers, what waits for Joel. Merged

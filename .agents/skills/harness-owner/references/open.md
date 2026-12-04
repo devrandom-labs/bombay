@@ -83,7 +83,7 @@ and step, in the OpenTelemetry form.
 
 A decision is on the card that it changes. These hold for every card:
 
-- For disk cleanup, read [Joel’s standing decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7400352384). It covers verified completed Bombay work and preserves Codex session history. The shared skill gives the restart procedure.
+- For disk cleanup, read [Joel’s decision and the scope recorded on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852). Preserve the canonical lanes, active work, required evidence and Codex history. The shared skill gives the restart procedure.
 - Joel's decision principles: [docs/arch/principles.md](../../../../docs/arch/principles.md).
 - Start the harness owner through `architecture/owner/session.sh`.
   In Claude Code, `claude --agent claude` gives an ordinary session.
