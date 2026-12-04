@@ -217,9 +217,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior"
-version = "0.33.0"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61576d79b7110f2ab2110df05402fae29227751e9b70710024f1b333c69353a4"
+checksum = "698dac07b8dd8e827316a151732bdc0c272cce6ea43bef98489f47cec3f35936"
 dependencies = [
  "bombay-behavior-macros",
  "thiserror",
@@ -227,9 +227,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-behavior-actors"
-version = "0.33.0"
+version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7b59ec755fd02d08f587315065f9b4b84dae0ae618eef03a43888961b875474"
+checksum = "e0c5e7547fc0dbf859e26a4b5ff1e4afbcebc74bca1a77f467eaefb62a07f81e"
 dependencies = [
  "bombay-behavior",
  "bombay-behavior-macros",

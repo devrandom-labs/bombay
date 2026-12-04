@@ -9,13 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** Bombay now exposes Behavior and Actors 0.33. Update direct
-  dependencies to 0.33. Use `replies_by_address()`, `status_by_address()` and
-  `capabilities_by_address()` for address-based replies. Owners of a proxy
-  receive its initial settlement when shutdown interrupts startup. Handle the
-  `shutdown` field in `ProxyDrain::StartupCompleted`. FIFO job IDs are scoped
-  to their issuing pool. Borrow or clone shared IDs and handle queued
+- **Breaking:** Bombay now exposes Behavior and Actors 0.34. Update direct
+  dependencies to 0.34. Add an arm for
+  `bombay::proxy::InitialWorkerOutcome::RetainedByProxy { .. }` to exhaustive
+  matches. This outcome means the stopped proxy retains the original startup
+  request. It can also appear in the initial outcome returned by dynamic
+  cancellation or an interrupted worker change. [Actors 0.34 migration notes](https://github.com/devrandom-labs/bombay-behavior/blob/bombay-behavior-actors-v0.34.0/crates/actors/CHANGELOG.md)
+- The Actors 0.33 migration still applies. Use `replies_by_address()`,
+  `status_by_address()` and `capabilities_by_address()` for address-based
+  replies. Owners of a proxy receive its initial settlement when shutdown
+  interrupts startup. Handle the `shutdown` field in
+  `ProxyDrain::StartupCompleted`. FIFO job IDs are scoped to their issuing
+  pool. Borrow or clone shared IDs and handle queued
   cancellation in exhaustive matches. [Actors migration notes](https://github.com/devrandom-labs/bombay-behavior/blob/bombay-behavior-actors-v0.33.0/crates/actors/CHANGELOG.md)
+
+### Fixed
+
+- Fixed and dynamic supervisors accept the original proxy startup receipt and
+  the matching worker startup report in either order. They publish readiness
+  once both have settled successfully. ([#597](https://github.com/devrandom-labs/bombay/issues/597))
 
 ## [0.7.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.6.3...bombay-rs-v0.7.0) - 2026-12-02
 
