@@ -7,6 +7,7 @@ use super::super::protocol::{
     recorded,
 };
 use super::super::{Counter, CounterMessage};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{EstablishedRecipient, Never, User};
 use bombay::remote::{
@@ -346,7 +347,10 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
                 break;
             }
         }
-        let (origin, native) = native.expect("the complete native root is acquired");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the complete native root is acquired");
         let _counter = completed_actor(origin, native);
         let report = report.expect("the independent root report is acquired");
         let notifications = notifications.expect("both notification receipts are acquired");

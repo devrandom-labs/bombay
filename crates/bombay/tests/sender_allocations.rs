@@ -1,5 +1,6 @@
 //! One-way senders own identities and targets without allocating reply storage.
 
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{ClassifySettlement, MessageProtocol, SettlementStatus};
 use bombay::prelude::{ActorRetirement, Application, Completion, MailAddr};
@@ -142,7 +143,10 @@ async fn one_way_senders_need_no_reply_storage_and_keep_complete_delivery() {
         .expect("both notifications");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (origin, root) = retirement
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = retirement
         .retirement()
         .as_ref()
         .expect("native root returns");

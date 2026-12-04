@@ -22,7 +22,7 @@ pub use scope::ApplicationScope;
 
 pub use crate::interface::{
     ActorInterface, ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
-    ExternalActor, ExternalActorError, ExternalTarget,
+    ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
 };
 pub use composition::{ApplicationBehavior, ApplicationDefinitionError, ApplicationStagingError};
 pub use execution::{ApplicationCleanupError, RunError};
@@ -30,6 +30,7 @@ pub use execution::{ApplicationCleanupError, RunError};
 pub use http::{HttpInputs, HttpOpenError, HttpOutcome, HttpStagingRejection, HttpWork};
 pub use outcome::{
     ApplicationOutcome, ApplicationParts, ApplicationRetirement, CompletedApplicationWork,
+    RootRetirement,
 };
 pub use work::{CompletedWork, EntityStagingRejection, WorkOutcome};
 

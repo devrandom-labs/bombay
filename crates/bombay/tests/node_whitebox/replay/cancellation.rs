@@ -7,6 +7,7 @@ use super::{
     configuration, current_scope, limits, metadata, recorded, same_recorded_ledger,
     same_scheduled_ledger, scheduled,
 };
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::composition::{StashRoute, StashStatus, UnlimitedStash};
@@ -423,7 +424,10 @@ async fn stashed_ledger_reads<Receipt>(
     if let Some(proof) = proof(verified) {
         assert_eq!(proof, [13, 17]);
     }
-    let (origin, native) = native.expect("the complete original Stash root remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete original Stash root remains");
     let behavior = &native.custody().unwrap().behavior;
     assert_eq!(
         behavior.stashed_messages(),
@@ -548,7 +552,13 @@ async fn stashed_ledger_reads<Receipt>(
             && rows[1].publications.is_empty()
             && rows[2].publications.is_empty()
     );
-    assert_completed((origin, native), None);
+    assert_completed(
+        RootRetirement {
+            origin,
+            retirement: native,
+        },
+        None,
+    );
 }
 
 #[test]

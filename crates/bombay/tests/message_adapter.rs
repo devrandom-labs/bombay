@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
     BehaviorBase, ExactDeliveryReason, ItemSettlement, MessageProtocol, NoSends, SendLayer,
@@ -78,7 +79,10 @@ async fn one_adapter_name_maps_an_invoice_to_its_established_recipient() {
     assert!(admitted.is_ok());
     assert!(stopped.is_ok());
     assert!(retirement.cleanup().is_ok());
-    let (origin, actor) = retirement
+    let RootRetirement {
+        origin,
+        retirement: actor,
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the original actor retirement was acquired");
@@ -255,7 +259,10 @@ async fn closed_payment_recipient_preserves_mapped_rejections_and_unread_invoice
     else {
         panic!("both original notifications are acquired");
     };
-    let (origin, native) = native.expect("the exact native retirement survives");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the exact native retirement survives");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody:

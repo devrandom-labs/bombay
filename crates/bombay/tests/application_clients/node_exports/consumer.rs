@@ -8,6 +8,7 @@ use super::super::counter::{CounterMessage, CounterProcessed, CounterValue};
 use super::actors::{ActorExports, Counters, CountersRole, Creator, Exports, topology};
 use super::{assert_exports, assert_retirement};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
@@ -494,7 +495,10 @@ async fn stop_permissions() {
     );
     let notifications = notifications.expect("both original notification receipts remain");
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-    let (origin, native) = native.expect("the entire original Creator and descendants remain");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the entire original Creator and descendants remain");
     assert_eq!(origin.address(), exported.from);
     assert_retirement(&native);
     let custody = native.custody().expect("complete Creator custody remains");
@@ -1192,7 +1196,10 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     });
     let (work, supplied_shutdown, cleanup, root_report, native, notifications, (family, ())) =
         execution;
-    let (origin, native) = native.expect("original joined root and descendant reports");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("original joined root and descendant reports");
     let notifications = notifications.expect("both original notification results");
     let (_, family) = family.expect("the original nonempty family report");
     let (family_shutdown, family_metrics, family_disposal) = family.into_parts();

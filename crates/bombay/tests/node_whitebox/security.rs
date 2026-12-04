@@ -11,6 +11,7 @@ use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,
 };
+use bombay::RootRetirement;
 use futures_util::future::Either;
 use std::cell::RefCell;
 use std::fs;
@@ -350,7 +351,10 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the actual Work output is retained"));
-        let (origin, native) = native.expect("the actual native root joined");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the actual native root joined");
         let notes = notes.expect("both actual notifications are acquired");
         let report = report.expect("the independent runtime report is retained");
         let NodeParts {

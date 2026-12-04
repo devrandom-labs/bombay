@@ -171,17 +171,18 @@ async fn axum_shutdown_refuses_new_work_while_the_admitted_prefix_drains() {
             },
         root_report: _report,
         root:
-            Ok((
-                _,
-                ActorRetirement::Retained {
-                    custody,
-                    outcome:
-                        RetirementOutcome::Completed {
-                            completion: Completion::Stopped,
-                            ..
-                        },
-                },
-            )),
+            Ok(RootRetirement {
+                retirement:
+                    ActorRetirement::Retained {
+                        custody,
+                        outcome:
+                            RetirementOutcome::Completed {
+                                completion: Completion::Stopped,
+                                ..
+                            },
+                    },
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -257,7 +258,7 @@ fn axum_router_receives_the_live_root_reference_exactly_once() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -631,7 +632,7 @@ fn declared_http_preserves_cold_bind_retry_and_distinct_owner_actor_custody() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -907,7 +908,8 @@ fn http_staging_rejection_retains_bound_listener_and_namespace() {
             panic!("HTTP work and original cleanup return together");
         });
         serving.expect("real HTTP serving ends after root shutdown");
-        let (origin, retirement) = native.expect("retry preserves its original root");
+        let RootRetirement { origin, retirement } =
+            native.expect("retry preserves its original root");
         assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
         let notifications = notifications.expect("retry preserves both notifications");
         assert!(notifications.termination.is_ok());
@@ -1021,7 +1023,11 @@ fn failed_work_owned_retirement_preserves_completed_serving_result() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, root_retirement)),
+            root:
+                Ok(RootRetirement {
+                    origin,
+                    retirement: root_retirement,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -1097,7 +1103,11 @@ fn joined_work_owned_retirement_preserves_original_outcome() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, root_retirement)),
+        root:
+            Ok(RootRetirement {
+                origin,
+                retirement: root_retirement,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

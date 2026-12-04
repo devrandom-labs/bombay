@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase, Interpretation, InterpretationProgress,
@@ -144,7 +145,8 @@ async fn file_and_environment_services_compose_beside_native_timers() {
     } = notifications.expect("both independent notification results remain available");
     termination.expect("termination publication succeeds");
     retirement.expect("retirement publication succeeds");
-    let (_, retirement) = native.expect("the complete native retirement remains available");
+    let RootRetirement { retirement, .. } =
+        native.expect("the complete native retirement remains available");
     let ActorRetirement::Retained {
         custody,
         outcome:
@@ -317,7 +319,8 @@ async fn native_interpreter_panic_retains_acquired_file_pending_request_and_both
     notifications
         .retirement
         .expect("retirement publication succeeds");
-    let (_, retirement) = native.expect("the failed actor is independently acquired");
+    let RootRetirement { retirement, .. } =
+        native.expect("the failed actor is independently acquired");
     let RetainedActor { custody, outcome } = retirement
         .try_into_custody()
         .unwrap_or_else(|_| panic!("the failed interpreter retains complete original custody"));
@@ -498,7 +501,8 @@ async fn owner_cancellation_waits_for_the_inflight_effect_and_keeps_its_complete
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (_, retirement) = native.expect("the joined actor is independently acquired");
+    let RootRetirement { retirement, .. } =
+        native.expect("the joined actor is independently acquired");
     let ActorRetirement::Retained {
         custody,
         outcome:
@@ -613,7 +617,8 @@ async fn timer_outside_shutdown_keeps_io_receipts_and_unemitted_requests() {
     } = notifications.expect("both independent notification results remain available");
     termination.expect("termination publication succeeds");
     retirement.expect("retirement publication succeeds");
-    let (_, retirement) = native.expect("the complete native retirement remains available");
+    let RootRetirement { retirement, .. } =
+        native.expect("the complete native retirement remains available");
     let ActorRetirement::Retained {
         custody,
         outcome:

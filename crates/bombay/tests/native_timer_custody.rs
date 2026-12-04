@@ -4,6 +4,7 @@ use behavior_actors::{
     ScheduleAfter, ScheduleAt, TimerElapsed, TimerGeneration, TimerId, TimerScheduled,
 };
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Here, InjectEvent, Interpretation,
     InterpretationProgress, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
@@ -161,7 +162,8 @@ async fn conversion_panic_returns_timer_custody(clock: ReminderClock) {
     let notifications = notifications.expect("both native notification receipts survive");
     notifications.termination.expect("termination is published");
     notifications.retirement.expect("retirement is published");
-    let (_, retirement) = native.expect("the complete native retirement survives");
+    let RootRetirement { retirement, .. } =
+        native.expect("the complete native retirement survives");
     let ActorRetirement::Retained {
         custody,
         outcome:

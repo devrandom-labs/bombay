@@ -13,6 +13,7 @@ use crate::{
     ApplicationParts, RetirementAssessment, WorkOutcome,
 };
 use behavior_actors::StopOnShutdown;
+use bombay::RootRetirement;
 use core::future::{Future, Ready, poll_fn, ready};
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -257,7 +258,10 @@ fn missing_host_returns_original_work_before_handoff() {
                     assert_eq!(handoffs.get(), 0);
                     assert!(transferred.is_none());
                     assert_eq!(calls.get(), 1);
-                    let (origin, native) = native.expect("the recovered root really retires");
+                    let RootRetirement {
+                        origin,
+                        retirement: native,
+                    } = native.expect("the recovered root really retires");
                     let _counter = completed_actor(origin, native);
                     let Ok(ActorNotificationReceipts {
                         termination: Ok(()),

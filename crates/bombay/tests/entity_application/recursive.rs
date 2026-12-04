@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase, ClassifySettlement, CreateChild, CreationSequence,
@@ -277,7 +278,10 @@ fn recursive_hydration_preserves_each_actor_and_original_launch_refusal() {
         panic!("complete work");
     });
     assert!(cleanup.is_ok());
-    let (origin, root) = root.expect("independent root receiving");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = root.expect("independent root receiving");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(root.completion(), Some(&Completion::Stopped));
     let notifications = notifications.expect("independent original root notifications");

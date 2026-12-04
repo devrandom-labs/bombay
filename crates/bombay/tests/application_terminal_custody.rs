@@ -113,7 +113,11 @@ async fn root_returns_only_after_owning_ordered_direct_child_terminals() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -133,7 +137,7 @@ async fn root_returns_only_after_owning_ordered_direct_child_terminals() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -275,7 +279,11 @@ async fn heterogeneous_application_children_are_owned_by_their_declared_roles() 
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -295,7 +303,7 @@ async fn heterogeneous_application_children_are_owned_by_their_declared_roles() 
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -594,7 +602,11 @@ async fn privately_bound_child_reports_its_nested_creation_before_parent_retirem
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -928,7 +940,11 @@ async fn panicking_child_returns_exact_uncommitted_creation() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+        root:
+            Ok(RootRetirement {
+                retirement: ActorRetirement::ActorTaskFailed(_),
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -948,7 +964,7 @@ async fn panicking_child_returns_exact_uncommitted_creation() {
                 cleanup: Ok(()),
             },
         root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

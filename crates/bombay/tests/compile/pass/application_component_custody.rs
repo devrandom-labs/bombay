@@ -113,7 +113,7 @@ async fn main() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (_, retirement) = native.expect("the complete component custody is joined");
+    let bombay::RootRetirement { retirement, .. } = native.expect("the complete component custody is joined");
     let ActorRetirement::Retained { custody: ActorCustody { descendants, .. }, outcome: RetirementOutcome::Completed { .. } } = retirement
     else {
         panic!("the actual root retires");

@@ -100,7 +100,8 @@ let report = retirement.root_report().expect("the joined root published its repo
 assert_eq!(report.retirement(), bombay::RetirementAssessment::Established);
 assert_eq!(report.failures(), bombay::ActorFailureAssessment::NoFailuresFound);
 retirement.cleanup().as_ref().expect("independent work cleanup");
-let (_origin, root) = retirement.retirement().as_ref().expect("actual joined native root");
+let bombay::RootRetirement { retirement: root, .. } =
+    retirement.retirement().as_ref().expect("actual joined native root");
 let notifications = retirement.notifications().as_ref().expect("actual notification transfer");
 assert!(notifications.termination.is_ok());
 assert!(notifications.retirement.is_ok());
@@ -152,7 +153,8 @@ let bombay::CompletedApplicationWork {
     panic!("complete original outcome");
 });
 retirement.cleanup().as_ref().expect("independent work cleanup");
-let (_, root) = retirement.retirement().as_ref().expect("actual joined native root");
+let bombay::RootRetirement { retirement: root, .. } =
+    retirement.retirement().as_ref().expect("actual joined native root");
 let notifications = retirement.notifications().as_ref().expect("actual notification transfer");
 assert!(notifications.termination.is_ok());
 assert!(notifications.retirement.is_ok());
@@ -277,7 +279,9 @@ Work-phase cleanup is `Result<(), ApplicationCleanupError>`.
 `PublicationClosed(RecvError)` retains the original cleanup-publication receiving
 error; `TaskFailed(JoinError)` retains the actual cleanup task error. Alongside
 the work outcome, `root_receiving` is
-`Result<(RootOrigin<Owner>, ActorRetirement<Actor, Terminal, ChildFailures>), RecvError>`
+`Result<RootRetirement<Owner, ActorRetirement<Actor, Terminal, ChildFailures>>, RecvError>`,
+whose named `origin` field keeps the exact `RootOrigin<Owner>` beside the complete joined
+native `retirement`,
 and `notification_receiving` is `Result<ActorNotificationReceipts, RecvError>`.
 The two named notification fields, `termination` and `retirement`, each retain
 success or their own original `RetirementNotificationError`. Acquired native and
@@ -285,8 +289,8 @@ notification receipts survive a later cleanup-task failure. A closed receipt
 retains its actual receiving error; it cannot establish an absent actor or
 invent a `JoinError`. The native root's `ActorTaskFailed(JoinError)` separately
 owns actor-task failure. `Terminal` is the descendant destination.
-The root stays raw. A derived application sum receives its exact owned pair
-with `(origin, retirement).into()`. `ProjectTerminal<Origin, Actor>`
+The root stays raw. A derived application sum receives its exact owned pair:
+destructure `RootRetirement { origin, retirement }` and call `(origin, retirement).into()`. `ProjectTerminal<Origin, Actor>`
 is the native interpreter port: its associated `Descendants` selects the child
 retirement tree before launch, independently of the projected report. Explicit
 native policies retain their original task context and failure causes.
@@ -464,8 +468,8 @@ The root is the default target. Select another exact actor recipient or stable
 Entity reference once with `application.client_to(target)` or
 `application.sender_to(target)`. The same client methods apply; a selected
 target keeps its own exact-incarnation or Entity admission contract. If endpoint
-allocation fails, both constructors return `(original_target, error)` for
-recovery or retry. The [Entity example](../examples/entity/src/main.rs) uses:
+allocation fails, both constructors return `ClientTargetError { target, cause }`,
+retaining the original target beside the allocation cause for recovery or retry. The [Entity example](../examples/entity/src/main.rs) uses:
 
 ```text
 let account = application.entities(AccountsRole).entity(account_id);

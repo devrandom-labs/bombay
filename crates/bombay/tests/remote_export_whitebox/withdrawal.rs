@@ -18,6 +18,7 @@ use crate::{
     RetirementAssessment,
 };
 use behavior::{EstablishedRecipient, Never, User};
+use bombay::RootRetirement;
 use core::future::{Future, IntoFuture, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -623,7 +624,7 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
         let report = report.expect("the actual root report remains");
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        let (root_origin, root) = native.expect("the exact native Counter remains");
+        let RootRetirement { origin: root_origin, retirement: root } = native.expect("the exact native Counter remains");
         assert_eq!(root_origin.address(), origin);
         let _counter = completed_actor(root_origin, root);
         let notifications = notifications.expect("both real notification results remain");

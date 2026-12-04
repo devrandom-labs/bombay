@@ -118,7 +118,9 @@ mod order_book {
                 .unwrap_or_else(|_| panic!("HTTP capability work completes"));
             assert_eq!(shutdowns.load(Ordering::SeqCst), 2);
             assert!(retirement.cleanup().is_ok());
-            let (_, root) = retirement
+            let RootRetirement {
+                retirement: root, ..
+            } = retirement
                 .retirement()
                 .as_ref()
                 .expect("the original root is acquired");
@@ -194,7 +196,9 @@ mod order_book {
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("HTTP admission completes"));
             assert!(retirement.cleanup().is_ok());
-            let (_, root) = retirement
+            let RootRetirement {
+                retirement: root, ..
+            } = retirement
                 .retirement()
                 .as_ref()
                 .expect("the original root is acquired");
@@ -455,7 +459,11 @@ mod http {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((_, ActorRetirement::ActorTaskFailed(_))),
+                root:
+                    Ok(RootRetirement {
+                        retirement: ActorRetirement::ActorTaskFailed(_),
+                        ..
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -473,7 +481,7 @@ mod http {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -484,7 +492,7 @@ mod http {
             else {
                 panic!("the original serving result and joined root must both remain acquired");
             };
-            let terminal = (origin, retirement);
+            let terminal = RootRetirement { origin, retirement };
             assert_application_stopped(terminal);
         }
 
@@ -521,40 +529,41 @@ mod http {
     reason = "keep the complete test scenario and its assertions together"
 )]
 pub(crate) fn assert_application_stopped<R>(
-    terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>),
+    terminal: RootRetirement<R, ActorRetirement<R, Never, Vec<Never>>>,
 ) where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     R::Settlements: ClassifySettlement,
 {
-    let (
+    let RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    settlements,
-                    completion,
-                    interpretation,
-                    source,
-                },
-        },
-    ) = terminal
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        child_failures,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        behavior,
+                        control,
+                        user,
+                        descendants,
+                        additional_failures,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        retirement_failures,
+                        terminal_report,
+                    },
+                outcome:
+                    RetirementOutcome::Completed {
+                        settlements,
+                        completion,
+                        interpretation,
+                        source,
+                    },
+            },
+    } = terminal
     else {
         panic!("the application must preserve the root's completed terminal state")
     };

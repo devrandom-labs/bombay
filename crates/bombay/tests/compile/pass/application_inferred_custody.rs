@@ -87,7 +87,7 @@ async fn main() {
     let notifications = notifications.expect("both original notification receipts survive");
     notifications.termination.expect("actual ordinary termination notification");
     notifications.retirement.expect("actual joined retirement notification");
-    let (origin, retirement) = native.expect("joined cleanup");
+    let bombay::RootRetirement { origin, retirement } = native.expect("joined cleanup");
     assert_eq!(origin.address(), bombay::MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained { custody: ActorCustody { descendants, .. }, outcome: RetirementOutcome::Completed { .. } } = retirement
     else {

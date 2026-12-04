@@ -375,7 +375,10 @@ fn service_requests_exact_child_stop_and_waits_for_joined_report() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, native)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: native,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

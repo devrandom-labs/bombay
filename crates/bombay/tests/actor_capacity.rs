@@ -188,7 +188,10 @@ async fn root_limit_preserves_rejection_retry_prefix_and_complete_retirement() {
         .unwrap_or_else(|_| panic!("work and retirement complete"));
     assert_eq!(count, 5);
     assert!(retirement.cleanup().is_ok());
-    let (_, archive) = retirement
+    let RootRetirement {
+        retirement: archive,
+        ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the actual actor remains owned");
@@ -316,7 +319,10 @@ fn missing_host_returns_actor_configuration_and_original_work_for_retry() {
         .unwrap_or_else(|_| panic!("original work and joined retirement complete"));
     assert!(ptr::eq(identity, original.as_ptr()));
     assert!(retirement.cleanup().is_ok());
-    let (_, archive) = retirement
+    let RootRetirement {
+        retirement: archive,
+        ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the complete retried actor remains owned");
@@ -423,7 +429,9 @@ async fn fresh_child_inherits_the_limit_and_returns_original_documents_at_retire
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the creator joins its complete child retirement"));
     assert!(retirement.cleanup().is_ok());
-    let (_, root) = retirement
+    let RootRetirement {
+        retirement: root, ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the creator remains owned");

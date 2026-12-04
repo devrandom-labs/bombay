@@ -7,7 +7,8 @@ use crate::application::execution::{
     execute_application_with,
 };
 use crate::application::{
-    Application, ApplicationHandle, ApplicationOutcome, EntityStagingRejection, WorkOutcome,
+    Application, ApplicationHandle, ApplicationOutcome, EntityStagingRejection, RootRetirement,
+    WorkOutcome,
 };
 use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
@@ -100,10 +101,10 @@ pub type HttpOutcome<App, Root, Spaces, Families, Router, Failure, Actor, Descen
             ),
             (),
         >,
-        (
-            RootOrigin<Root>,
+        RootRetirement<
+            Root,
             ActorRetirement<Actor, Descendants, Vec<<Descendants as RetirementSchema>::Failure>>,
-        ),
+        >,
         <Families as EntityApplicationFamilies<Spaces>>::Shutdowns,
     >;
 
@@ -368,7 +369,7 @@ where
         );
         let receiving = async move {
             let (work, root_report, root, termination_notification) = receiving.await;
-            ApplicationOutcome::new(
+            ApplicationOutcome::from_native(
                 work.into_http(),
                 root_report,
                 root,

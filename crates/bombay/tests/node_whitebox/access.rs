@@ -17,6 +17,7 @@ use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,
 };
+use bombay::RootRetirement;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -476,7 +477,10 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 .unwrap_or_else(|_| panic!("actual Node finalization is acquired"));
             let caller_closed = caller.close().await;
             let router_closed = router.close().await;
-            let (origin, native) = native.expect("the independent native root is acquired");
+            let RootRetirement {
+                origin,
+                retirement: native,
+            } = native.expect("the independent native root is acquired");
             let report = report.expect("the independent report is acquired");
             let notes = notes.expect("both independent notifications are acquired");
             let (_, _, startup, withdrawal, ingress, rows) = export.into_parts();

@@ -6,6 +6,7 @@
 )]
 
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::behavior::{
     Actions, ExactDeliveryReason, ItemSettlement, MessageProtocol, Never, NoBirths, Recipient,
     SettledItem, Step, Stopped, User, delegate_transition, initialize,
@@ -155,7 +156,10 @@ fn native_refusal_preserves_progress_and_each_original_input() {
     else {
         panic!("the completed Work and its original observations survive");
     };
-    let (origin, native) = native.expect("the joined native root is received");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the joined native root is received");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {
@@ -358,7 +362,10 @@ async fn deposits(customer: Customer) {
     else {
         panic!("completed Work returns the real external receiver");
     };
-    let (origin, native) = native.expect("the exact joined Machine survives");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the exact joined Machine survives");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {

@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase as _, ExactDeliveryReason, ItemSettlement,
@@ -186,7 +187,10 @@ async fn invoices(mode: Customer) {
     else {
         panic!("both independent notification results survive");
     };
-    let (origin, native) = native.expect("native retirement survives");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("native retirement survives");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody:
@@ -448,7 +452,10 @@ async fn a_replay_selector_panic_preserves_every_previously_held_invoice() {
     else {
         panic!("both independent notification results survive the panic");
     };
-    let (origin, native) = native.expect("native panic retirement survives");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("native panic retirement survives");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody:

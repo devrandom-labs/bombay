@@ -229,7 +229,7 @@ async fn runner_waits_for_client_capacity_and_closes_admission_before_draining_t
             cleanup: Ok(())
         }
     ));
-    let (_, retirement) = parts.root.expect("root retirement is joined");
+    let RootRetirement { retirement, .. } = parts.root.expect("root retirement is joined");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement.custody().expect("the exact root remains");
     assert!(custody.behavior.base().shutdown.is_some());
@@ -298,7 +298,7 @@ async fn runner_returns_the_exact_pending_delivery_when_the_client_is_dropped() 
     else {
         panic!("caller output and joined cleanup remain independent");
     };
-    let (_, retirement) = native.expect("root retirement is joined");
+    let RootRetirement { retirement, .. } = native.expect("root retirement is joined");
     let ActorRetirement::Retained {
         outcome:
             RetirementOutcome::Completed {

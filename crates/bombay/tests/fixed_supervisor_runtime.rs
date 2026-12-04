@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
@@ -189,7 +190,11 @@ fn fixed_supervisor_executes_activation_and_retires_its_proxy_tree() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

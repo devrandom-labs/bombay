@@ -7,7 +7,9 @@ pub(crate) use query::Exports;
 mod request;
 
 use crate::address::MailAddr;
-use crate::interface::{ApplicationClient, ApplicationHandle, ExternalActorError};
+use crate::interface::{
+    ApplicationClient, ApplicationHandle, ClientTargetError, ExternalActorError,
+};
 use crate::observe::{self, Observation, Publisher};
 use crate::remote::ingress::Charged;
 use crate::remote::json;
@@ -152,7 +154,7 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
             return Err(ExportClientError { target, cause });
         }
         self.client_to(target)
-            .map_err(|(target, cause)| ExportClientError {
+            .map_err(|ClientTargetError { target, cause }| ExportClientError {
                 target,
                 cause: ExportError::Endpoint { cause },
             })

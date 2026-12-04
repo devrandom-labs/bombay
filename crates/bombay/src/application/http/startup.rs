@@ -23,6 +23,7 @@ use behavior::{
     Never, SettledItem,
 };
 use behavior_actors::StopOnShutdown;
+use bombay::RootRetirement;
 use futures_util::FutureExt;
 use std::cell::Cell;
 use std::io::ErrorKind;
@@ -180,13 +181,14 @@ async fn root_init_refusal_returns_the_bound_listener_and_native_error() {
             },
         root_report: _report,
         root:
-            Ok((
+            Ok(RootRetirement {
                 origin,
-                ActorRetirement::Retained {
-                    custody,
-                    outcome: RetirementOutcome::InitializationRejected { error },
-                },
-            )),
+                retirement:
+                    ActorRetirement::Retained {
+                        custody,
+                        outcome: RetirementOutcome::InitializationRejected { error },
+                    },
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -252,18 +254,19 @@ async fn exhausted_cold_child_allocation_returns_the_bound_listener_and_creation
             },
         root_report: _report,
         root:
-            Ok((
+            Ok(RootRetirement {
                 origin,
-                ActorRetirement::Retained {
-                    custody,
-                    outcome:
-                        RetirementOutcome::EffectsFailed {
-                            settlements,
-                            error: SettlementFailure::Rejected,
-                            ..
-                        },
-                },
-            )),
+                retirement:
+                    ActorRetirement::Retained {
+                        custody,
+                        outcome:
+                            RetirementOutcome::EffectsFailed {
+                                settlements,
+                                error: SettlementFailure::Rejected,
+                                ..
+                            },
+                    },
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -359,7 +362,7 @@ async fn cold_child_init_refusal_stays_at_its_position_and_axum_serves() {
         .termination
         .expect("root termination published");
     notifications.retirement.expect("root retirement published");
-    let (_, retirement) = native.expect("the published root joins");
+    let RootRetirement { retirement, .. } = native.expect("the published root joins");
     let ActorRetirement::Retained {
         custody,
         outcome:
@@ -637,7 +640,7 @@ fn cold_http_cuts_return_the_same_family_router_and_scope_for_retry() {
                     .retirement()
                     .as_ref()
                     .expect("the root retires")
-                    .1
+                    .retirement
                     .behavior()
                     .expect("the root is retained")
                     .base()
@@ -783,13 +786,14 @@ async fn root_init_refusal_retires_the_installed_http_family() {
     else {
         panic!("the original bound work survives root initiation refusal");
     };
-    let (
-        _,
-        ActorRetirement::Retained {
-            outcome: RetirementOutcome::InitializationRejected { error },
-            ..
-        },
-    ) = root.expect("the refusing root joins")
+    let RootRetirement {
+        retirement:
+            ActorRetirement::Retained {
+                outcome: RetirementOutcome::InitializationRejected { error },
+                ..
+            },
+        ..
+    } = root.expect("the refusing root joins")
     else {
         panic!("the native root refuses initialization");
     };

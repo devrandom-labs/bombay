@@ -18,6 +18,7 @@ use crate::{
     ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
     RetirementOutcome,
 };
+use bombay::RootRetirement;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -325,7 +326,7 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
             sibling_admission, sibling_value, session_open, cleanup_pending, shutdown,
             first_matching, sibling_matching, first_inspection, sibling_inspection,
         ) = observations;
-        let (origin, native) = native.expect("the complete original Creator and child retirements remain");
+        let RootRetirement { origin, retirement: native } = native.expect("the complete original Creator and child retirements remain");
         let notifications = notifications.expect("both original notification results remain");
         let (_, _, first_started, first_withdrawal, first_diagnostics, first_requests) = first.into_parts();
         let (_, _, sibling_started, sibling_withdrawal, sibling_diagnostics, sibling_requests) = second.into_parts();

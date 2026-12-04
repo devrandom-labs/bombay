@@ -16,6 +16,7 @@ use crate::{
     RetirementAssessment, TrySendError,
 };
 use behavior::{EstablishedRecipient, Never};
+use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
@@ -352,7 +353,10 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
     cleanup.expect("the actual Application cleanup joins");
     closed.expect("the independent native Session closes");
     let retained_allocation = allocation.upgrade().map(|owner| owner.available_permits());
-    let (origin, root) = native.expect("original native root remains acquired");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = native.expect("original native root remains acquired");
     let root_report = root_report.expect("the runtime retains its actual root report");
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(

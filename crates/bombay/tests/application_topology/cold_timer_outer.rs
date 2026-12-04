@@ -144,7 +144,10 @@ fn cold_children_keep_original_root_through_timer_outer() {
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (root_origin, retirement) = native.expect("independent root custody");
+    let RootRetirement {
+        origin: root_origin,
+        retirement,
+    } = native.expect("independent root custody");
     assert_eq!(root_origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let ActorRetirement::Retained {

@@ -11,6 +11,7 @@ use crate::{
     ApplicationScope, CompletedWork, Completion, MailAddr, RetirementOutcome, SettlementFailure,
     WorkOutcome,
 };
+use bombay::RootRetirement;
 use std::time::Duration;
 use tokio::runtime::Builder;
 use tokio::sync::oneshot::error::RecvError;
@@ -106,7 +107,7 @@ async fn refused_initialization_preserves_original_child_work_identity_and_prove
     assert_eq!(work.as_ptr(), work_allocation);
     assert_eq!(&*work, "caller work survived");
     cleanup.expect("parent cleanup completed");
-    let (_, retirement) = native.expect("parent retirement joined");
+    let RootRetirement { retirement, .. } = native.expect("parent retirement joined");
     let notifications = notifications.expect("parent original notifications transferred");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
@@ -178,7 +179,7 @@ fn blocking_runner_keeps_root_initialization_refusal() {
     else {
         panic!("root initialization refusal must withhold startup and join cleanup");
     };
-    let (origin, retirement) = retirement.expect("the original root is joined");
+    let RootRetirement { origin, retirement } = retirement.expect("the original root is joined");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody,
@@ -233,7 +234,7 @@ fn blocking_runner_keeps_child_allocation_refusal() {
     else {
         panic!("child allocation exhaustion must withhold startup and join cleanup");
     };
-    let (origin, retirement) = retirement.expect("the original root is joined");
+    let RootRetirement { origin, retirement } = retirement.expect("the original root is joined");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody,
@@ -311,7 +312,7 @@ fn blocking_runner_starts_after_accepted_child_initialization_refusal() {
     else {
         panic!("the accepted child refusal must grant root startup");
     };
-    let (origin, retirement) = retirement.expect("the original root is joined");
+    let RootRetirement { origin, retirement } = retirement.expect("the original root is joined");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody,

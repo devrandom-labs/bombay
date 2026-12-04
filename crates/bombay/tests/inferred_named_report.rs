@@ -1,5 +1,6 @@
 use bombay::MailAddr;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, ChildReport, CreateChild,
@@ -137,7 +138,7 @@ async fn named_birth_delivers_both_reports_and_preserves_retirement() {
         panic!("the complete original outcome is retained");
     });
     cleanup.expect("actual application cleanup completes");
-    let (origin, retirement) = native.expect("original root retirement");
+    let RootRetirement { origin, retirement } = native.expect("original root retirement");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let bombay::ActorRetirement::Retained {
         custody,

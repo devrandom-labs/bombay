@@ -1,5 +1,6 @@
 //! A configured native host must survive cold and recursive child startup.
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     ActionItem, Actions, BehaviorActed, BehaviorBase, ChildChoice, ChildCreationOutcome,
@@ -439,7 +440,8 @@ async fn configured_services_reach_fresh_grandchildren_and_cold_members() {
         let notifications = notifications.expect("independent root notification custody");
         notifications.termination.expect("termination publication");
         notifications.retirement.expect("retirement publication");
-        let (origin, retirement) = native.expect("independent root retirement custody");
+        let RootRetirement { origin, retirement } =
+            native.expect("independent root retirement custody");
         assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
         assert_eq!(reports[&3], origin.address());
         let ActorRetirement::Retained {

@@ -1,6 +1,7 @@
 //! A work queue admits affine payloads through pre-root exact endpoints.
 
 use bombay::ApplicationScope;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{BehaviorBase, EstablishedRecipient, MessageProtocol, Never};
 use bombay::composition::{StashRoute, UnlimitedStash};
@@ -227,7 +228,7 @@ fn work_queue_preserves_exact_dispatch_and_full_rejection_through_shutdown() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (origin, retirement) = native.expect("joined queue cleanup");
+    let RootRetirement { origin, retirement } = native.expect("joined queue cleanup");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let state = retirement
@@ -364,7 +365,7 @@ fn prepared_setup_rejection_keeps_early_endpoints_and_namespace_for_retry() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = native.expect("retried root custody");
+    let RootRetirement { retirement, .. } = native.expect("retried root custody");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     assert_eq!(
         retirement
@@ -456,7 +457,7 @@ async fn shutdown_outside_stash_preserves_early_dispatch_and_retirement() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = native.expect("joined wrapped root");
+    let RootRetirement { retirement, .. } = native.expect("joined wrapped root");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let state = retirement
         .behavior()
@@ -551,7 +552,7 @@ async fn stash_outside_shutdown_preserves_early_dispatch_and_retirement() {
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = native.expect("joined wrapped root");
+    let RootRetirement { retirement, .. } = native.expect("joined wrapped root");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let state = retirement
         .behavior()

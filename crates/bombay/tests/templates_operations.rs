@@ -1,3 +1,4 @@
+use bombay::RootRetirement;
 use bombay::behavior::BehaviorBase as _;
 use bombay::operations::{
     ComponentHealth, Configuration, ConfigurationError, ConfigurationMessage, ConfigurationState,
@@ -61,7 +62,7 @@ async fn stale_configuration_returns_the_candidate_and_retains_the_committed_ver
         let termination = application.termination().await;
         assert_eq!(termination, Err(Crash::Failed));
     });
-    let ((), (_, retirement)) = joined(run).await;
+    let ((), RootRetirement { retirement, .. }) = joined(run).await;
 
     let ActorRetirement::Retained {
         custody,

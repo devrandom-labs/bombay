@@ -1,6 +1,7 @@
 //! Root-bound communication preserves affine receiving and truthful sender identity.
 
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, ClassifySettlement, SettlementStatus};
 use bombay::prelude::{Actions, ActorRetirement, Application, Completion, Exit, MailAddr};
@@ -136,7 +137,7 @@ async fn explicit_targets_and_one_shared_caller_preserve_protocols_origins_and_r
     assert_eq!(original.as_ptr(), original_allocation);
     assert_eq!(&*original, &[59, 61]);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("complete counter cleanup is acquired");
+    let RootRetirement { retirement, .. } = native.expect("complete counter cleanup is acquired");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement.custody().expect("the actual counter survives");
     assert_eq!(custody.descendants, []);
@@ -199,7 +200,7 @@ async fn exported_targets_use_the_same_client_and_sender_authority() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the independent caller completes"));
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("the original root is received");
+    let RootRetirement { retirement, .. } = native.expect("the original root is received");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement.custody().expect("all root custody remains");
     assert_eq!(custody.descendants, []);
@@ -254,7 +255,8 @@ async fn inferred_root_client_reads_counter_without_an_interface_product() {
         .unwrap_or_else(|_| panic!("counter work completes independently of cleanup"));
     assert_eq!(value, 1);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("the complete actual root retirement is acquired");
+    let RootRetirement { retirement, .. } =
+        native.expect("the complete actual root retirement is acquired");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement
         .custody()
@@ -357,13 +359,14 @@ async fn sender_and_client_keep_distinct_origins_and_exact_closed_root_rejection
         .try_into_completed()
         .unwrap_or_else(|_| panic!("business work and original cleanup remain independent"));
     cleanup.expect("actual application cleanup completes");
-    let (
-        _,
-        ActorRetirement::Retained {
-            custody,
-            outcome: RetirementOutcome::Completed { .. },
-        },
-    ) = native.expect("the actual root result")
+    let RootRetirement {
+        retirement:
+            ActorRetirement::Retained {
+                custody,
+                outcome: RetirementOutcome::Completed { .. },
+            },
+        ..
+    } = native.expect("the actual root result")
     else {
         panic!("the exact ledger completes after its accepted reply");
     };
@@ -425,7 +428,7 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
         .unwrap_or_else(|_| panic!("work completed"));
     assert_eq!(value, 1);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("timer and shutdown retirement retained");
+    let RootRetirement { retirement, .. } = native.expect("timer and shutdown retirement retained");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let actor = Counter::new()
         .stop_on_shutdown()
@@ -473,7 +476,7 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
         .unwrap_or_else(|_| panic!("work completed"));
     assert_eq!(value, 1);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("shutdown and timer retirement retained");
+    let RootRetirement { retirement, .. } = native.expect("shutdown and timer retirement retained");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
 }
 
@@ -553,7 +556,8 @@ async fn closing_root_client_preserves_accepted_reply_and_then_exhausts() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work completed"));
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("complete actor retirement remains independently owned");
+    let RootRetirement { retirement, .. } =
+        native.expect("complete actor retirement remains independently owned");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
 }
 
@@ -655,7 +659,10 @@ async fn bound_sender_preserves_nonwaiting_full_retry_prefix_and_closed_commands
         .expect("both notification results return");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (origin, root) = retirement
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the native root returns");
@@ -795,7 +802,7 @@ async fn certified_client_try_send_preserves_full_retry_and_exact_root_closure()
     let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the independent Work results are retained"));
-    let (origin, retirement) = native.expect("the exact root joins");
+    let RootRetirement { origin, retirement } = native.expect("the exact root joins");
     let notifications = notifications.expect("both independent notification results are acquired");
     let (
         client,
@@ -947,7 +954,9 @@ async fn certified_reply_client_uses_the_application_capacity() {
         .as_ref()
         .expect("original notifications");
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-    let (_, root) = retirement
+    let RootRetirement {
+        retirement: root, ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the original root retirement");

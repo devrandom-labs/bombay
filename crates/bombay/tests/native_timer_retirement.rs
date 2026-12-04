@@ -2,6 +2,7 @@
 
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BirthMode, ChildReport,
@@ -214,7 +215,7 @@ async fn actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (_, retirement) = native.expect("joined root and exact child custody");
+    let RootRetirement { retirement, .. } = native.expect("joined root and exact child custody");
     let ActorRetirement::Retained {
         custody:
             ActorCustody {

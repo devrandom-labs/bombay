@@ -86,7 +86,8 @@ fn inferred_counter_returns_reply_and_complete_retirement() {
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (origin, retirement) = native.expect("the counter's independent cleanup must be received");
+    let RootRetirement { origin, retirement } =
+        native.expect("the counter's independent cleanup must be received");
     let retirement = match retirement {
         ActorRetirement::ActorTaskFailed(failure) => {
             panic!("the counter root returns its actual retirement: {failure}")

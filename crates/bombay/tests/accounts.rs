@@ -28,7 +28,7 @@ use bombay::entity::{
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement, EntityRetirementError,
     EntityRetirementFailure, EntityShutdown, RetirementMode,
 };
-use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootOrigin, StopOnShutdown};
+use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootRetirement, StopOnShutdown};
 use bombay::{
     ActorFailureAssessment, ActorRetirementReport, Application, ApplicationParts,
     CompletedApplicationWork, RetirementAssessment,
@@ -231,17 +231,19 @@ fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
     notifications
         .retirement
         .expect("joined root report notification succeeded");
-    let (root_origin, joined_actor) =
-        root_receiving.expect("the independent original root retirement is acquired");
-    let terminal = (
-        root_origin,
-        match joined_actor {
+    let RootRetirement {
+        origin: root_origin,
+        retirement: joined_actor,
+    } = root_receiving.expect("the independent original root retirement is acquired");
+    let terminal = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     let (head_receiving, ()) = shutdowns;
     let (AccountsRole, family_retirement) =
         head_receiving.expect("the complete original account family retirement is acquired");
@@ -269,40 +271,41 @@ fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn assert_application_stopped<R>(terminal: (RootOrigin<R>, ActorRetirement<R, Never, Vec<Never>>))
+fn assert_application_stopped<R>(terminal: RootRetirement<R, ActorRetirement<R, Never, Vec<Never>>>)
 where
     R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     R::Settlements: ClassifySettlement,
 {
-    let (
+    let RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    control,
-                    user,
-                    descendants,
-                    behavior,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    settlements,
-                    completion,
-                    interpretation,
-                    source,
-                },
-        },
-    ) = terminal
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        child_failures,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        control,
+                        user,
+                        descendants,
+                        behavior,
+                        additional_failures,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        retirement_failures,
+                        terminal_report,
+                    },
+                outcome:
+                    RetirementOutcome::Completed {
+                        settlements,
+                        completion,
+                        interpretation,
+                        source,
+                    },
+            },
+    } = terminal
     else {
         panic!("the application root must stop normally")
     };

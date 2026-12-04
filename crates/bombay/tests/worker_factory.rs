@@ -4,6 +4,7 @@
 use bombay::ActorCustody;
 use bombay::ActorNotificationReceipts;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use core::time::Duration;
 use tokio::runtime::Builder;
@@ -273,7 +274,11 @@ fn fixed_factory_preserves_prepared_prefix_and_exact_refusal() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -536,7 +541,11 @@ fn fixed_factory_replaces_workers_with_stash_inside_shutdown() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -779,7 +788,11 @@ fn fixed_factory_replaces_workers_with_shutdown_inside_stash() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

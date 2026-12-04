@@ -1,4 +1,5 @@
 use behavior_actors::TimerGeneration;
+use bombay::RootRetirement;
 use bombay::behavior::BehaviorBase as _;
 use bombay::prelude::{
     ActorExt as _, Application, Crash, EstablishedRecipient, ExternalActor, MailAddr, TimerId,
@@ -343,7 +344,7 @@ async fn correlator_does_not_resolve_a_pending_customer_with_an_unmatched_reply(
         assert_eq!(termination, Err(Crash::Failed));
         caller
     });
-    let (mut caller, (_, retirement)) = joined(run).await;
+    let (mut caller, RootRetirement { retirement, .. }) = joined(run).await;
 
     let caller_route = caller.recipient();
     let ActorRetirement::Retained {

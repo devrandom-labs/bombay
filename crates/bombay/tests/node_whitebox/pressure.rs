@@ -16,6 +16,7 @@ use crate::{
     TrySendError,
 };
 use behavior::Never;
+use bombay::RootRetirement;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
@@ -464,7 +465,10 @@ async fn verifier_capacity() {
         .unwrap_or_else(|_| panic!("Work retains its complete native observations"));
     cleanup.expect("the Application cleanup task joins");
     closed.expect("the real Node Session closes");
-    let (origin, native) = native.expect("the original Ledger retirement remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the original Ledger retirement remains");
     let report = report.expect("the original root report remains");
     let notifications = notifications.expect("both notification receipts remain");
     let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
@@ -1006,7 +1010,10 @@ async fn append_after_full(next_permission: Permission) {
         .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
     cleanup.expect("the Application cleanup task joins");
     closed.expect("the actual Node connection closes");
-    let (_origin, native) = native.expect("the original Ledger retirement survives");
+    let RootRetirement {
+        origin: _origin,
+        retirement: native,
+    } = native.expect("the original Ledger retirement survives");
     let (_inputs, _declarations, startup, withdrawal, diagnostics, rows) = export.into_parts();
     bound.expect("actual actor binding acquired").unwrap();
     startup.expect("actual declaration attempted").unwrap();

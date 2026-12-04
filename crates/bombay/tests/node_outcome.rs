@@ -210,7 +210,10 @@ fn node_work_uses_only_actor_capabilities_and_returns_original_work_for_retry() 
                 .expect("both original notifications return");
             assert!(notifications.termination.is_ok());
             assert!(notifications.retirement.is_ok());
-            let (origin, root) = retirement
+            let RootRetirement {
+                origin,
+                retirement: root,
+            } = retirement
                 .retirement()
                 .as_ref()
                 .expect("the independent native root returns");
@@ -344,7 +347,10 @@ fn native_join_resumes_after_a_borrowed_wait_and_retains_caller_local_work() {
             .expect("both notifications return");
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
-        let (origin, root) = retirement
+        let RootRetirement {
+            origin,
+            retirement: root,
+        } = retirement
             .retirement()
             .as_ref()
             .expect("native root returns");
@@ -434,7 +440,10 @@ fn node_execution_uses_actor_capabilities_and_returns_original_work_for_retry() 
                 .expect("both original notifications return");
             assert!(notifications.termination.is_ok());
             assert!(notifications.retirement.is_ok());
-            let (origin, root) = retirement
+            let RootRetirement {
+                origin,
+                retirement: root,
+            } = retirement
                 .retirement()
                 .as_ref()
                 .expect("the independent native root returns");
@@ -524,7 +533,10 @@ fn node_execution_resumes_original_futures_with_borrowed_caller_local_work() {
             .expect("both original notifications return");
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
-        let (origin, root) = retirement
+        let RootRetirement {
+            origin,
+            retirement: root,
+        } = retirement
             .retirement()
             .as_ref()
             .expect("the independent native root returns");
@@ -593,7 +605,11 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
         assert_counter_retirement(
-            &retirement.retirement().as_ref().expect("root returns").1,
+            &retirement
+                .retirement()
+                .as_ref()
+                .expect("root returns")
+                .retirement,
             0,
         );
         let closed = node.close().await;
@@ -639,7 +655,11 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
         assert_counter_retirement(
-            &retirement.retirement().as_ref().expect("root returns").1,
+            &retirement
+                .retirement()
+                .as_ref()
+                .expect("root returns")
+                .retirement,
             0,
         );
         let closed = replacement.close().await;

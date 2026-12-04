@@ -16,6 +16,7 @@ use crate::remote::{
 };
 use crate::{ActorRetirement, MailAddr, TrySendError, WorkOutcome};
 use behavior::{EstablishedRecipient, Never, User};
+use bombay::RootRetirement;
 use core::future::{IntoFuture, pending, poll_fn, ready};
 use core::task::Poll;
 use futures_util::{FutureExt, future};
@@ -645,7 +646,7 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
             let original = original.expect("the actual original Counter reply returns");
             assert_eq!((original.from, original.message), (origin, 1));
             assert_eq!(report, Some(joined));
-            let (root, native) = native.expect("the complete native root remains");
+            let RootRetirement { origin: root, retirement: native } = native.expect("the complete native root remains");
             assert_eq!(root.address(), origin);
             let _counter = completed_actor(root, native);
             let notifications = notifications.expect("both original notification results remain");
@@ -943,7 +944,7 @@ fn session_close_native_timeout_preserves_acquired_application_outcome() {
                     let original = original.expect("the actual original Counter reply returns");
                     assert_eq!((original.from, original.message), (origin, 1));
                     assert_eq!(report, Some(joined));
-                    let (root, native) = native.expect("the complete native root remains");
+                    let RootRetirement { origin: root, retirement: native } = native.expect("the complete native root remains");
                     assert_eq!(root.address(), origin);
                     let _counter = completed_actor(root, native);
                     let notifications = notifications.expect("both original notification results remain");
@@ -1228,8 +1229,10 @@ async fn decoder_unwind_preserves_joined_node_finalization() {
             notifications,
             families: (),
         } = outcome.into_parts();
-        let (origin, native) =
-            native.expect("actual root cancellation remains independently owned");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("actual root cancellation remains independently owned");
         let notifications = notifications.expect("both actual root notifications remain owned");
         let (_, _, startup, withdrawal, diagnostics, requests_retained) = export.into_parts();
         let rows = requests_retained
@@ -1687,7 +1690,10 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                     notifications,
                     families: (),
                 } = outcome.into_parts();
-                let (origin, native) = native.expect("actual original actor retirement survives");
+                let RootRetirement {
+                    origin,
+                    retirement: native,
+                } = native.expect("actual original actor retirement survives");
                 let notifications = notifications.expect("both actual notifications survive");
                 let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
                 let [request] = <[_; 1]>::try_from(rows)
@@ -2108,7 +2114,10 @@ async fn discharged_refusal_panic_preserves_joined_node_finalization() {
             notifications,
             families: (),
         } = outcome.into_parts();
-        let (origin, native) = native.expect("original root joined");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("original root joined");
         let notifications = notifications.expect("both original notifications");
         let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
         let polling = polling.expect("original refusal disposal panic remains Node-owned");

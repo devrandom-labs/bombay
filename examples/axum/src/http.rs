@@ -34,7 +34,7 @@ where
 async fn place(orders: &OrderInterface, order: PlaceOrder) -> Result<(), PlaceOrder> {
     let sender = match orders.sender_to(orders.api().clone()) {
         Ok(sender) => sender,
-        Err((_target, _allocation)) => return Err(order),
+        Err(ClientTargetError { .. }) => return Err(order),
     };
     sender
         .send(OrderMessage::Place(order))

@@ -21,6 +21,7 @@ use crate::{
     Completion, MailAddr, RetirementAssessment, TrySendError,
 };
 use behavior::{ClassifySettlement, SettlementStatus, User};
+use bombay::RootRetirement;
 use core::future::poll_fn;
 use core::pin::pin;
 use core::task::Poll;
@@ -871,7 +872,10 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the complete fixed schedule and local Read remain owned"));
-    let (origin, native) = native.expect("the actual native Counter result remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the actual native Counter result remains");
     let report = report.expect("the original joined Counter assessment remains");
     let notifications = notifications.expect("both original notification results remain");
     cleanup.expect("the ordinary Application cleanup joins before the oracle");

@@ -4,6 +4,7 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
@@ -506,7 +507,10 @@ async fn read(fault: ProviderFault) {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the receiver has genuine Work absence"));
-    let (origin, native) = native.expect("actual original receiving Counter");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("actual original receiving Counter");
     let report = report.expect("actual receiver retirement report");
     let notifications = notifications.expect("both actual receiver publications");
     let (_inputs, declarations, declared, withdrawn, diagnostics, rows) = export.into_parts();
@@ -559,7 +563,10 @@ async fn read(fault: ProviderFault) {
             .try_into_completed()
             .unwrap_or_else(|_| panic!("the Reader runs with genuine Work absence"));
         let report = report.expect("actual Reader retirement report");
-        let (origin, native) = native.expect("actual original Reader");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("actual original Reader");
         let notifications = notifications.expect("both original Reader publications");
         let retained_reader = completed_actor(origin, native);
         let reader = retained_reader.base();

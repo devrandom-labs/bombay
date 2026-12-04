@@ -1,5 +1,6 @@
 use bombay::RetirementNotificationError;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     AllocationRejection, BehaviorActed, BehaviorBase, ClassifySettlement, Never, SettlementStatus,
@@ -273,7 +274,7 @@ async fn counter_work_and_joined_retirement_remain_independently_owned() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("counter work completed"));
     cleanup.expect("actual application cleanup completes");
-    let (origin, retirement) = native.expect("joined root was received");
+    let RootRetirement { origin, retirement } = native.expect("joined root was received");
     assert_eq!(snapshot.value, 1);
     assert_eq!(origin.address(), bombay::MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.completion(), Some(&bombay::Completion::Stopped));
@@ -353,22 +354,22 @@ async fn startup_rejection_returns_uninvoked_local_work_and_original_actor() {
     assert!(outcome.work_output().is_none());
     assert!(matches!(
         &native,
-        Ok((
-            _,
-            ActorRetirement::Retained {
+        Ok(RootRetirement {
+            retirement: ActorRetirement::Retained {
                 outcome: RetirementOutcome::InitializationRejected {
                     error: CounterRefusal::Initialization,
                     ..
                 },
                 ..
-            }
-        ))
+            },
+            ..
+        })
     ));
     assert!(matches!(outcome.cleanup(), Some(Ok(()))));
     let custody = native
         .as_ref()
         .expect("startup refusal joined")
-        .1
+        .retirement
         .custody()
         .expect("refusal retains full custody");
     assert_eq!(
@@ -376,7 +377,7 @@ async fn startup_rejection_returns_uninvoked_local_work_and_original_actor() {
         original_audit
     );
     assert_eq!(custody.user, []);
-    let (_, retirement) = native.as_ref().expect("startup rejection was joined");
+    let RootRetirement { retirement, .. } = native.as_ref().expect("startup rejection was joined");
     assert!(retirement.completion().is_none());
     let original = &retirement
         .behavior()
@@ -401,7 +402,7 @@ async fn startup_rejection_returns_uninvoked_local_work_and_original_actor() {
     assert!(startup_error.is_some());
     assert_eq!(invoked.get(), 0);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("startup rejection was joined");
+    let RootRetirement { retirement, .. } = native.expect("startup rejection was joined");
     let ActorRetirement::Retained {
         custody: ActorCustody { behavior, .. },
         outcome:
@@ -514,7 +515,7 @@ async fn independent_counter_execution_infers_custody_and_keeps_local_work() {
     assert!(Rc::ptr_eq(&original, &returned));
     assert_eq!(returned.audit.as_ptr(), allocation);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("the independent retirement is acquired");
+    let RootRetirement { retirement, .. } = native.expect("the independent retirement is acquired");
     assert_eq!(retirement.completion(), Some(&bombay::Completion::Stopped));
     let custody = retirement.custody().expect("complete actor custody");
     assert_eq!(custody.descendants, []);
@@ -541,17 +542,18 @@ async fn independent_absent_work_infers_original_initialization_rejection() {
             },
         root_report: _root_report,
         root:
-            Ok((
-                _,
-                ActorRetirement::Retained {
-                    custody,
-                    outcome:
-                        RetirementOutcome::InitializationRejected {
-                            error: CounterRefusal::Initialization,
-                            ..
-                        },
-                },
-            )),
+            Ok(RootRetirement {
+                retirement:
+                    ActorRetirement::Retained {
+                        custody,
+                        outcome:
+                            RetirementOutcome::InitializationRejected {
+                                error: CounterRefusal::Initialization,
+                                ..
+                            },
+                    },
+                ..
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -622,7 +624,7 @@ async fn independent_execution_cancellation_returns_original_cold_callable() {
     assert!(Rc::ptr_eq(&original, &returned));
     assert_eq!(returned.get(), 1);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("retry retains its original retirement");
+    let RootRetirement { retirement, .. } = native.expect("retry retains its original retirement");
     assert!(retirement.behavior().is_some());
 }
 
@@ -660,7 +662,7 @@ async fn independent_entity_execution_infers_root_custody_without_families() {
         .unwrap_or_else(|_| panic!("local work completed independently of receiving"));
     cleanup.expect("producer cleanup completes independently");
     assert!(Rc::ptr_eq(&original, &returned));
-    let (_, retirement) = root.expect("the actual root retirement is acquired");
+    let RootRetirement { retirement, .. } = root.expect("the actual root retirement is acquired");
     assert_eq!(retirement.completion(), Some(&bombay::Completion::Stopped));
     assert_eq!(retirement.custody().expect("root custody").descendants, []);
 }
@@ -703,17 +705,18 @@ async fn entity_runner_infers_rejected_root_and_preserves_uninvoked_work() {
         panic!("initialization refusal returns the original uninvoked work");
     };
     assert_eq!(invoked.get(), 0);
-    let (
-        _,
-        ActorRetirement::Retained {
-            custody,
-            outcome:
-                RetirementOutcome::InitializationRejected {
-                    error: CounterRefusal::Initialization,
-                    ..
-                },
-        },
-    ) = root.expect("the actual root refusal remains independently acquired")
+    let RootRetirement {
+        retirement:
+            ActorRetirement::Retained {
+                custody,
+                outcome:
+                    RetirementOutcome::InitializationRejected {
+                        error: CounterRefusal::Initialization,
+                        ..
+                    },
+            },
+        ..
+    } = root.expect("the actual root refusal remains independently acquired")
     else {
         panic!("root receiving preserves the original failure phase");
     };
@@ -802,7 +805,8 @@ async fn http_pair_infers_custody_and_returns_router_on_bind_refusal() {
     assert_eq!(called.get(), 1);
     assert_eq!(original.audit.as_ptr(), allocation);
     cleanup.expect("actual application cleanup completes");
-    let (_, retirement) = native.expect("the real root retirement is independently acquired");
+    let RootRetirement { retirement, .. } =
+        native.expect("the real root retirement is independently acquired");
     assert_eq!(retirement.completion(), Some(&bombay::Completion::Stopped));
 }
 
@@ -846,7 +850,10 @@ async fn completed_root_report_survives_owned_selection() {
     } = retirement.into_parts();
     cleanup.expect("actual cleanup joins");
     assert_eq!(retained_report, Some(report));
-    let (origin, native) = native.expect("the original actor result remains owned");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the original actor result remains owned");
     assert_eq!(origin.address(), bombay::MailAddr::APPLICATION_ROOT);
     assert_eq!(native.completion(), Some(&bombay::Completion::Stopped));
     let notifications = notifications.expect("both original notification receipts remain owned");
@@ -902,7 +909,9 @@ async fn rejected_startup_retains_root_report_and_original_inputs() {
         panic!("startup refusal retains the original callable and cleanup");
     };
     assert_eq!(Rc::strong_count(&invoked), 2);
-    let (_, native) = native.expect("the rejected original root remains owned");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the rejected original root remains owned");
     let ActorRetirement::Retained {
         custody,
         outcome:
@@ -1074,7 +1083,9 @@ async fn dropped_running_execution_keeps_root_report() {
         families: (),
     } = returned.into_parts();
     assert_eq!(retained_report, Some(report));
-    let (_, native) = native.expect("the original cancelled actor remains owned");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the original cancelled actor remains owned");
     assert!(native.behavior().is_some());
     let notifications =
         notifications.expect("both cancellation notification receipts remain owned");
@@ -1159,7 +1170,9 @@ async fn final_root_report_survives_notification_panic_without_reclassifying_act
     } = retirement.into_parts();
     cleanup.expect("the original cleanup task joins");
     assert_eq!(retained_report, Some(report));
-    let (_, native) = native.expect("the complete actor remains independently owned");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the complete actor remains independently owned");
     assert_eq!(native.completion(), Some(&bombay::Completion::Stopped));
     let notifications = notifications.expect("both original notification results remain owned");
     notifications

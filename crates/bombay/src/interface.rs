@@ -111,7 +111,7 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     pub fn client_to<Target, Replies>(
         &self,
         target: Target,
-    ) -> Result<ApplicationClient<Target, Replies>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationClient<Target, Replies>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
         Replies: Protocol<Addr = MailAddr>,
@@ -150,7 +150,7 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     pub fn sender_to<Target>(
         &self,
         target: Target,
-    ) -> Result<ApplicationSender<Target>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationSender<Target>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
     {
@@ -284,7 +284,7 @@ where
             &self.allocations,
             self.client_capacity,
         )
-        .map_err(|(_, error)| error)
+        .map_err(|ClientTargetError { cause, .. }| cause)
     }
 
     /// Allocate one root-bound sender with no reply or lifecycle authority.
@@ -295,7 +295,7 @@ where
     /// Returns the existing allocation rejection, leaving this handle untouched.
     pub fn sender(&self) -> Result<ApplicationSender<EstablishedRecipient<P>>, ExternalActorError> {
         ApplicationSender::establish(self.root.established_recipient(), &self.allocations)
-            .map_err(|(_, error)| error)
+            .map_err(|ClientTargetError { cause, .. }| cause)
     }
 }
 
@@ -319,10 +319,10 @@ where
         target: Target,
         allocations: &ApplicationAddresses,
         capacity: MailboxCapacity,
-    ) -> Result<Self, (Target, ExternalActorError)> {
+    ) -> Result<Self, ClientTargetError<Target>> {
         match ExternalActor::establish(allocations, capacity) {
             Ok(caller) => Ok(Self { target, caller }),
-            Err(error) => Err((target, error)),
+            Err(cause) => Err(ClientTargetError { target, cause }),
         }
     }
 
@@ -401,10 +401,13 @@ impl<Target> ApplicationSender<Target> {
     fn establish(
         target: Target,
         allocations: &ApplicationAddresses,
-    ) -> Result<Self, (Target, ExternalActorError)> {
+    ) -> Result<Self, ClientTargetError<Target>> {
         match allocations.allocate() {
             Ok(address) => Ok(Self { target, address }),
-            Err(error) => Err((target, ExternalActorError::Allocation(error))),
+            Err(error) => Err(ClientTargetError {
+                target,
+                cause: ExternalActorError::Allocation(error),
+            }),
         }
     }
 
@@ -625,7 +628,7 @@ impl<Api> ActorInterface<Api> {
     pub fn client_to<Target, Replies>(
         &self,
         target: Target,
-    ) -> Result<ApplicationClient<Target, Replies>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationClient<Target, Replies>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
         Replies: Protocol<Addr = MailAddr>,
@@ -641,7 +644,7 @@ impl<Api> ActorInterface<Api> {
     pub fn sender_to<Target>(
         &self,
         target: Target,
-    ) -> Result<ApplicationSender<Target>, (Target, ExternalActorError)>
+    ) -> Result<ApplicationSender<Target>, ClientTargetError<Target>>
     where
         Target: ExternalTarget,
     {
@@ -845,6 +848,27 @@ pub enum ExternalActorError {
     /// Bombay's one never-wrapping application address source is exhausted.
     #[error("the Bombay application has exhausted its local address space")]
     Allocation(#[source] AllocationRejection),
+}
+
+/// Failure to bind an explicitly selected target to an external endpoint.
+///
+/// Returns the complete original target beside the exact allocation cause.
+/// `Debug` omits the target, so the target needs no `Debug` bound.
+#[derive(thiserror::Error)]
+#[error("binding the selected target to an external endpoint failed")]
+pub struct ClientTargetError<Target> {
+    pub target: Target,
+    #[source]
+    pub cause: ExternalActorError,
+}
+
+impl<Target> fmt::Debug for ClientTargetError<Target> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClientTargetError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One allocated external actor with affine receive authority.

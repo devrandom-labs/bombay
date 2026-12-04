@@ -1,6 +1,7 @@
 //! Early external endpoints and one root share one affine application scope.
 
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
     Actions, BehaviorActed, BehaviorBase, EstablishedDelivery, EstablishedRecipient,
@@ -333,7 +334,7 @@ fn dynamic_service_retains_early_lifecycle_and_exact_rejection_and_retirement() 
     } = notifications.expect("independent original notification receipts");
     assert!(termination.is_ok());
     assert!(retirement_notification.is_ok());
-    let (origin, retirement) = native.expect("joined root cleanup");
+    let RootRetirement { origin, retirement } = native.expect("joined root cleanup");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let ActorRetirement::Retained {

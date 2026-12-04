@@ -1,6 +1,7 @@
 use crate::RetirementOutcome;
 use behavior::{BehaviorBase, Never, NoSends, Step, Stopped};
 use behavior_actors::StopOnShutdown;
+use bombay::RootRetirement;
 use bombay_engine::Completion;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
@@ -178,8 +179,10 @@ async fn root_retirement_report_is_available_before_application_work_finishes() 
         notifications
             .retirement
             .expect("joined-report publication succeeded");
-        let (origin, native) =
-            native.expect("the native root result remains independently retained");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the native root result remains independently retained");
         assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
         let ActorRetirement::Retained {
             custody:
@@ -336,7 +339,9 @@ async fn root_report_notification_fault_retains_native_result_and_committed_repo
         panic!("the original report observer panic has its own receipt");
     };
     assert_eq!(retained_failure.strong_count(), 1);
-    let (_, native) = native.expect("the complete native root survives report notification");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("the complete native root survives report notification");
     let ActorRetirement::Retained {
         custody: ActorCustody { behavior, .. },
         outcome:

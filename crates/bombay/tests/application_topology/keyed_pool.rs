@@ -1,5 +1,6 @@
 //! Key affinity, complete admission rejection, and joined worker custody.
 
+use bombay::RootRetirement;
 use bombay::behavior::{ClassifySettlement, MessageProtocol, SettlementStatus};
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
@@ -219,7 +220,8 @@ fn keyed_search_preserves_affinity_rejected_payload_and_joined_worker() {
     notifications
         .retirement
         .expect("actual joined retirement notification");
-    let (origin, retirement) = native.expect("the exact root retirement is received");
+    let RootRetirement { origin, retirement } =
+        native.expect("the exact root retirement is received");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let ActorRetirement::Retained {

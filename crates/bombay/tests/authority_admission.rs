@@ -991,7 +991,11 @@ fn record_provider_consumer_uses_exclusive_admission() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, terminal)),
+            root:
+                Ok(RootRetirement {
+                    origin,
+                    retirement: terminal,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -1053,7 +1057,13 @@ fn record_provider_consumer_uses_exclusive_admission() {
             );
         }
         assert_disposition(case, disposition, allocation);
-        assert_completed((origin, terminal), None);
+        assert_completed(
+            RootRetirement {
+                origin,
+                retirement: terminal,
+            },
+            None,
+        );
     }
 }
 #[test]
@@ -1122,7 +1132,11 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, terminal)),
+            root:
+                Ok(RootRetirement {
+                    origin,
+                    retirement: terminal,
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -1187,7 +1201,13 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
             );
         }
         assert_disposition(case, disposition, allocation);
-        assert_completed((origin, terminal), None);
+        assert_completed(
+            RootRetirement {
+                origin,
+                retirement: terminal,
+            },
+            None,
+        );
     }
 }
 #[allow(
@@ -3003,7 +3023,11 @@ mod replay {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, terminal)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: terminal,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -3059,7 +3083,13 @@ mod replay {
                 );
             }
             assert_prefix(&behavior.base().prefix, &observations.senders, case);
-            assert_completed((origin, terminal), None);
+            assert_completed(
+                RootRetirement {
+                    origin,
+                    retirement: terminal,
+                },
+                None,
+            );
             drop(observations); // The volatile ledger is destroyed before the replacement Application exists.
             retired = Some(target);
         }
@@ -3147,7 +3177,11 @@ mod replay {
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, terminal)),
+                root:
+                    Ok(RootRetirement {
+                        origin,
+                        retirement: terminal,
+                    }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -3208,7 +3242,13 @@ mod replay {
                 );
             }
             assert_prefix(&behavior.base().prefix, &observations.senders, case);
-            assert_completed((origin, terminal), None);
+            assert_completed(
+                RootRetirement {
+                    origin,
+                    retirement: terminal,
+                },
+                None,
+            );
             drop(observations);
             retired = Some(target);
         }

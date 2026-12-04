@@ -1,6 +1,7 @@
 use bombay::ActorCustody;
 use bombay::ActorNotificationReceipts;
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::mem;
 use core::num::NonZeroUsize;
@@ -266,7 +267,10 @@ async fn completed_output_survives_actual_root_terminal_conversion_failure() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, joined)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: joined,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -419,7 +423,7 @@ fn actual_family_shutdown_survives_pure_root_startup_refusal() {
     else {
         panic!("actual root startup refuses with its original uninvoked work and joined cleanup");
     };
-    let (origin, retirement) =
+    let RootRetirement { origin, retirement } =
         root_receiving.expect("the actual rejected root retirement is independently acquired");
     let retirement = match retirement {
         ActorRetirement::ActorTaskFailed(failure) => {
@@ -499,7 +503,7 @@ async fn application_startup_refusal_returns_whole_unprojected_root() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -565,7 +569,7 @@ async fn declared_application_refusal_retains_unstarted_original_child() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -679,42 +683,43 @@ fn paired_account(
 )]
 fn assert_completed_account(
     root_receipt: &Result<
-        (
-            RootOrigin<StopOnShutdown<ReceivingAccount>>,
+        RootRetirement<
+            StopOnShutdown<ReceivingAccount>,
             ActorRetirement<StopOnShutdown<ReceivingAccount>, Never, Vec<Never>>,
-        ),
+        >,
         RecvError,
     >,
 ) {
-    let Ok((
+    let Ok(RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    settlements,
-                    completion,
-                    interpretation,
-                    source,
-                },
-        },
-    )) = root_receipt
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        behavior,
+                        control,
+                        user,
+                        descendants,
+                        child_failures,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        additional_failures,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        retirement_failures,
+                        terminal_report,
+                    },
+                outcome:
+                    RetirementOutcome::Completed {
+                        settlements,
+                        completion,
+                        interpretation,
+                        source,
+                    },
+            },
+    }) = root_receipt
     else {
         panic!("the standard account and root_receipt join normally");
     };
@@ -759,41 +764,42 @@ fn assert_completed_account(
 )]
 fn assert_cancelled_account(
     root_receipt: &Result<
-        (
-            RootOrigin<StopOnShutdown<ReceivingAccount>>,
+        RootRetirement<
+            StopOnShutdown<ReceivingAccount>,
             ActorRetirement<StopOnShutdown<ReceivingAccount>, Never, Vec<Never>>,
-        ),
+        >,
         RecvError,
     >,
 ) {
-    let Ok((
+    let Ok(RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                },
-            outcome:
-                RetirementOutcome::OwnerCancelled {
-                    settlements,
-                    interpretation,
-                    source,
-                },
-        },
-    )) = root_receipt
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        behavior,
+                        control,
+                        user,
+                        descendants,
+                        child_failures,
+                        capability_failures,
+                        unread_owner_cancellation,
+                        additional_failures,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        retirement_failures,
+                        terminal_report,
+                    },
+                outcome:
+                    RetirementOutcome::OwnerCancelled {
+                        settlements,
+                        interpretation,
+                        source,
+                    },
+            },
+    }) = root_receipt
     else {
         panic!("the original authority cancels the still-live account");
     };
@@ -932,13 +938,14 @@ fn unpolled_execution_returns_original_application_and_callable_for_real_retry()
             panic!("the recovered original callable runs on the recovered original application");
         };
         assert_completed_account(&root_receipt);
-        let Ok((
-            _,
-            ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::Completed { .. },
-            },
-        )) = &root_receipt
+        let Ok(RootRetirement {
+            retirement:
+                ActorRetirement::Retained {
+                    custody: ActorCustody { behavior, .. },
+                    outcome: RetirementOutcome::Completed { .. },
+                },
+            ..
+        }) = &root_receipt
         else {
             panic!("the recovered application owns its original root");
         };
@@ -1316,29 +1323,30 @@ fn startup_refusal_returns_exact_uninvoked_callable_and_full_rejected_root() {
         else {
             panic!("actual initialization refusal preserves the uninvoked callable");
         };
-        let Ok((
+        let Ok(RootRetirement {
             origin,
-            ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                    },
-                outcome: RetirementOutcome::InitializationRejected { error },
-            },
-        )) = &root_receipt
+            retirement:
+                ActorRetirement::Retained {
+                    custody:
+                        ActorCustody {
+                            behavior,
+                            control,
+                            user,
+                            descendants,
+                            child_failures,
+                            capability_failures,
+                            unread_owner_cancellation,
+                            additional_failures,
+                            received_interpretation,
+                            received_source,
+                            source_index,
+                            acquired_ingress,
+                            retirement_failures,
+                            terminal_report,
+                        },
+                    outcome: RetirementOutcome::InitializationRejected { error },
+                },
+        }) = &root_receipt
         else {
             panic!("the complete original initialization refusal remains available");
         };
@@ -1730,35 +1738,36 @@ fn family_report_disposal_preserves_acquired_products(panic_payload: Option<Arc<
                 },
             root_report: _root_report,
             root:
-                Ok((
+                Ok(RootRetirement {
                     origin,
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures,
-                                capability_failures,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                                terminal_report,
-                            },
-                        outcome:
-                            RetirementOutcome::Completed {
-                                settlements,
-                                completion,
-                                interpretation,
-                                source,
-                            },
-                    },
-                )),
+                    retirement:
+                        ActorRetirement::Retained {
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    control,
+                                    user,
+                                    descendants,
+                                    child_failures,
+                                    capability_failures,
+                                    unread_owner_cancellation,
+                                    additional_failures,
+                                    received_interpretation,
+                                    received_source,
+                                    source_index,
+                                    acquired_ingress,
+                                    retirement_failures,
+                                    terminal_report,
+                                },
+                            outcome:
+                                RetirementOutcome::Completed {
+                                    settlements,
+                                    completion,
+                                    interpretation,
+                                    source,
+                                },
+                        },
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -1894,7 +1903,7 @@ fn family_report_disposal_preserves_acquired_products(panic_payload: Option<Arc<
              notifications,
              families,
          }| {
-            let root = root.map(|(origin, retirement)| {
+            let root = root.map(|RootRetirement { origin, retirement }| {
                 let RetainedActor { custody, outcome } = retirement
                     .try_into_custody()
                     .unwrap_or_else(|_| panic!("the acquired root transfers complete custody"));
@@ -2180,7 +2189,10 @@ fn root_and_family_disposal_preserve_original_results(
     notifications
         .retirement
         .expect("root retirement publication succeeds");
-    let (origin, root) = root.expect("the joined root result is independently received");
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = root.expect("the joined root result is independently received");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let RetainedActor { custody, outcome } = root
         .try_into_custody()
@@ -2469,7 +2481,7 @@ fn declaration_role_disposal_preserves_original_actors(original_fault: Option<Ar
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -2783,29 +2795,30 @@ fn declared_startup_refusal_returns_borrowed_non_send_callable() {
         else {
             panic!("the actual refused root never invokes the original callable");
         };
-        let Ok((
+        let Ok(RootRetirement {
             origin,
-            ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                    },
-                outcome: RetirementOutcome::InitializationRejected { error },
-            },
-        )) = &root_receipt
+            retirement:
+                ActorRetirement::Retained {
+                    custody:
+                        ActorCustody {
+                            behavior,
+                            control,
+                            user,
+                            descendants,
+                            child_failures,
+                            capability_failures,
+                            unread_owner_cancellation,
+                            additional_failures,
+                            received_interpretation,
+                            received_source,
+                            source_index,
+                            acquired_ingress,
+                            retirement_failures,
+                            terminal_report,
+                        },
+                    outcome: RetirementOutcome::InitializationRejected { error },
+                },
+        }) = &root_receipt
         else {
             panic!("both real joins return the complete declared initialization refusal");
         };
@@ -3456,35 +3469,36 @@ fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<A
                 },
             root_report: _root_report,
             root:
-                Ok((
+                Ok(RootRetirement {
                     origin,
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures,
-                                capability_failures,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                                terminal_report,
-                            },
-                        outcome:
-                            RetirementOutcome::Completed {
-                                settlements,
-                                completion,
-                                interpretation,
-                                source,
-                            },
-                    },
-                )),
+                    retirement:
+                        ActorRetirement::Retained {
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    control,
+                                    user,
+                                    descendants,
+                                    child_failures,
+                                    capability_failures,
+                                    unread_owner_cancellation,
+                                    additional_failures,
+                                    received_interpretation,
+                                    received_source,
+                                    source_index,
+                                    acquired_ingress,
+                                    retirement_failures,
+                                    terminal_report,
+                                },
+                            outcome:
+                                RetirementOutcome::Completed {
+                                    settlements,
+                                    completion,
+                                    interpretation,
+                                    source,
+                                },
+                        },
+                }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -3587,7 +3601,7 @@ fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<A
              notifications,
              families,
          }| {
-            let root = root.map(|(origin, retirement)| {
+            let root = root.map(|RootRetirement { origin, retirement }| {
                 let RetainedActor { custody, outcome } = retirement
                     .try_into_custody()
                     .unwrap_or_else(|_| panic!("the admitted root transfers complete custody"));
@@ -3892,7 +3906,7 @@ fn selected_actor_host_survives_distinct_caller_polling_host() {
             else {
                 panic!("the distinct caller receives its original complete work output");
             };
-            let Ok((origin, retirement)) = root_receipt else {
+            let Ok(RootRetirement { origin, retirement }) = root_receipt else {
                 panic!("both actual actor and root_receipt joins complete");
             };
             // The pair never projects root retirement; this is explicit caller policy on K.
@@ -4349,13 +4363,14 @@ fn owned_blocking_retains_ready_output_native_fault_and_joined_root() {
         panic!("Ready was acquired before disposal of the work future");
     };
     assert_cancelled_account(&root_receipt);
-    let Ok((
-        _,
-        ActorRetirement::Retained {
-            custody: ActorCustody { behavior, .. },
-            outcome: RetirementOutcome::OwnerCancelled { .. },
-        },
-    )) = &root_receipt
+    let Ok(RootRetirement {
+        retirement:
+            ActorRetirement::Retained {
+                custody: ActorCustody { behavior, .. },
+                outcome: RetirementOutcome::OwnerCancelled { .. },
+            },
+        ..
+    }) = &root_receipt
     else {
         panic!("the complete retirement oracle already established owner cancellation");
     };
@@ -4440,13 +4455,14 @@ fn owned_blocking_retains_unfinished_work_native_fault_and_joined_root() {
         panic!("no output or recoverable uninvoked callable was acquired");
     };
     assert_cancelled_account(&root_receipt);
-    let Ok((
-        _,
-        ActorRetirement::Retained {
-            custody: ActorCustody { behavior, .. },
-            outcome: RetirementOutcome::OwnerCancelled { .. },
-        },
-    )) = &root_receipt
+    let Ok(RootRetirement {
+        retirement:
+            ActorRetirement::Retained {
+                custody: ActorCustody { behavior, .. },
+                outcome: RetirementOutcome::OwnerCancelled { .. },
+            },
+        ..
+    }) = &root_receipt
     else {
         panic!("the complete retirement oracle already established owner cancellation");
     };
@@ -4709,13 +4725,14 @@ fn host_setup_unwind_returns_original_uninvoked_work_for_real_retry() {
             panic!("the exact recovered callable completes once on the new App");
         };
         assert_completed_account(&root_receipt);
-        let Ok((
-            _,
-            ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::Completed { .. },
-            },
-        )) = &root_receipt
+        let Ok(RootRetirement {
+            retirement:
+                ActorRetirement::Retained {
+                    custody: ActorCustody { behavior, .. },
+                    outcome: RetirementOutcome::Completed { .. },
+                },
+            ..
+        }) = &root_receipt
         else {
             panic!("the complete retry retirement retains its original root");
         };
@@ -4874,13 +4891,14 @@ fn host_setup_unwind_preserves_prepared_inputs_for_same_actor_retry() {
             panic!("the exact acquired actor and original Work complete on retry");
         };
         assert_completed_account(&root_receipt);
-        let Ok((
-            _,
-            ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::Completed { .. },
-            },
-        )) = &root_receipt
+        let Ok(RootRetirement {
+            retirement:
+                ActorRetirement::Retained {
+                    custody: ActorCustody { behavior, .. },
+                    outcome: RetirementOutcome::Completed { .. },
+                },
+            ..
+        }) = &root_receipt
         else {
             panic!("the full joined retry result retains the original actor");
         };
@@ -4929,6 +4947,7 @@ fn host_setup_unwind_preserves_prepared_inputs_for_same_actor_retry() {
 mod family_cleanup {
     use bombay::ActorCustody;
     use bombay::RetirementOutcome;
+    use bombay::RootRetirement;
 
     use core::future::{Future, poll_fn};
     use core::num::NonZeroUsize;
@@ -5464,7 +5483,10 @@ mod family_cleanup {
             (1, 1),
             "already acquired original root and complete head shutdown custody must survive unfinished tail cancellation",
         );
-        let (root_origin, root_report) = root_receiving.unwrap_or_else(|failure| {
+        let RootRetirement {
+            origin: root_origin,
+            retirement: root_report,
+        } = root_receiving.unwrap_or_else(|failure| {
             panic!("the original acquired root reply must survive: {failure}")
         });
         let root_report = match root_report {

@@ -19,6 +19,7 @@ use crate::{
     ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment, RetirementOutcome,
     TrySendError, WorkOutcome,
 };
+use bombay::RootRetirement;
 use core::future::{Future, pending, poll_fn};
 use core::task::{Context, Poll};
 use std::cell::RefCell;
@@ -333,7 +334,10 @@ async fn joined_node_extraction_transfers_each_original_panic() {
         assert_eq!(target, expected);
         assert_eq!(report, Some(retired));
         assert!(closed.is_ok() && cleanup.is_ok() && stopped.is_ok());
-        let (origin, native) = native.expect("the original healthy native root remains");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the original healthy native root remains");
         let _counter = completed_actor(origin, native);
         let notifications = notifications.expect("both healthy notification receipts remain");
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
@@ -574,7 +578,7 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);
         let notifications = notifications.expect("both actual root notification receipts transfer");
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-        let (origin, native) = native.expect("the original Creator and all child retirements transfer");
+        let RootRetirement { origin, retirement: native } = native.expect("the original Creator and all child retirements transfer");
         assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
         let ActorRetirement::Retained {
             custody, outcome: RetirementOutcome::OwnerCancelled { .. },

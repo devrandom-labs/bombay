@@ -7,6 +7,7 @@
 use super::super::super::counter::Counter;
 use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::prelude::{Application, MailAddr};
 use bombay::remote::{
@@ -285,7 +286,9 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the quota execution retains genuine Work absence"));
-    let (_, native) = native.expect("actual quota root retirement");
+    let RootRetirement {
+        retirement: native, ..
+    } = native.expect("actual quota root retirement");
     let notifications = notifications.expect("actual quota notification originals");
     let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
     let rows = rows

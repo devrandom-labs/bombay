@@ -121,7 +121,7 @@ async fn generated_leaf_matches_manual_counter_custody() {
     ] {
         let (increment, read, reply, shutdown, termination) = originals;
         let notifications = notifications.unwrap();
-        let (origin, retirement) = native.unwrap();
+        let RootRetirement { origin, retirement } = native.unwrap();
         assert!(cleanup.is_ok());
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());

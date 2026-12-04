@@ -1,4 +1,5 @@
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{BehaviorBase as _, MessageProtocol, NoSends, SendLayer, Step, Stopped};
 use bombay::composition::{MessageAdapter, StashRoute, UnlimitedStash};
@@ -124,7 +125,10 @@ async fn retirement_recovers_original_stashed_invoices_and_the_unread_mailbox_su
     else {
         panic!("both independent notification results survive");
     };
-    let (origin, native) = native.expect("the native retirement survives");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the native retirement survives");
     assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     let ActorRetirement::Retained {
         custody:

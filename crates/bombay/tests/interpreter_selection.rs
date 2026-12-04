@@ -1,5 +1,6 @@
 //! Native absence and a supplied unit interpreter are distinct capabilities.
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::behavior::{
     ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement, Never,
     SettledItem, Step,
@@ -112,7 +113,8 @@ async fn explicit_unit_interpreter_performs_real_io_and_retains_complete_rejecti
     notifications
         .retirement
         .expect("actual retirement publication");
-    let (_, retirement) = native.expect("the original actor remains independently owned");
+    let RootRetirement { retirement, .. } =
+        native.expect("the original actor remains independently owned");
     let Some(RetirementOutcome::EffectsFailed {
         error: SettlementFailure::Rejected,
         settlements,

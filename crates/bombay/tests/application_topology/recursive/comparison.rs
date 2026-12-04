@@ -8,6 +8,7 @@ use super::{
     root_deadline_reached, stopped_root_deadline_reached,
 };
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Behavior, BehaviorBase, BehaviorSettlements, ChildCreationOutcome, ChildHead, ChildTail,
@@ -523,8 +524,14 @@ async fn generated_recursive_garden_matches_manual_native_custody() {
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
     }
-    let (generated_origin, generated_native) = generated_native.unwrap();
-    let (manual_origin, manual_native) = manual_native.unwrap();
+    let RootRetirement {
+        origin: generated_origin,
+        retirement: generated_native,
+    } = generated_native.unwrap();
+    let RootRetirement {
+        origin: manual_origin,
+        retirement: manual_native,
+    } = manual_native.unwrap();
     let generated_address = generated_origin.address();
     let manual_address = manual_origin.address();
     compare_garden_retirements(
@@ -647,8 +654,14 @@ async fn generated_outer_timer_matches_manual_native_custody() {
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
     }
-    let (generated_origin, generated_native) = generated_native.unwrap();
-    let (manual_origin, manual_native) = manual_native.unwrap();
+    let RootRetirement {
+        origin: generated_origin,
+        retirement: generated_native,
+    } = generated_native.unwrap();
+    let RootRetirement {
+        origin: manual_origin,
+        retirement: manual_native,
+    } = manual_native.unwrap();
     let generated_address = generated_origin.address();
     let manual_address = manual_origin.address();
     compare_garden_retirements(
@@ -800,8 +813,14 @@ async fn generated_singleton_matches_manual_original_initialization_refusal() {
         assert!(notifications.termination.is_ok());
         assert!(notifications.retirement.is_ok());
     }
-    let (_, generated_native) = generated_native.unwrap();
-    let (_, manual_native) = manual_native.unwrap();
+    let RootRetirement {
+        retirement: generated_native,
+        ..
+    } = generated_native.unwrap();
+    let RootRetirement {
+        retirement: manual_native,
+        ..
+    } = manual_native.unwrap();
     let generated = inspect_refused_garden(generated_native, generated_id, generated_allocation);
     let manual = inspect_refused_garden(manual_native, manual_id, manual_allocation);
     assert_eq!(generated, manual);

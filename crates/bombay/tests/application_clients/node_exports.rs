@@ -3,6 +3,7 @@ use super::counter::{CounterMessage, CounterProcessed, CounterValue};
 use super::ledger::{LedgerCommand, Receipts};
 use actors::{ActorExports, CounterReport, Counters, CountersRole, Creator, Exports, topology};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     BehaviorBase, BehaviorSettlements, ChildChoice, ChildCreationOutcome, ClassifySettlement,
@@ -157,7 +158,10 @@ async fn combined_actor_exports_use_the_exact_family_hosts() {
     let CompletedWork { output, cleanup } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the fixture retains the complete supplied Work result"));
-    let (origin, native) = native.expect("the concrete root retirement remains independent");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the concrete root retirement remains independent");
     let notifications = notifications.expect("both original notifications are acquired");
     let (family, ()) = families;
     let (_, family) = family.expect("the exact family shutdown is acquired");

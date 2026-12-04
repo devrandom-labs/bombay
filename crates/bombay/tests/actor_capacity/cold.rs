@@ -90,7 +90,9 @@ async fn cold_member_passes_actor_capacity_to_its_fresh_child_and_returns_comple
         .expect("both notifications return");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (_, root) = retirement
+    let RootRetirement {
+        retirement: root, ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the original root remains owned");

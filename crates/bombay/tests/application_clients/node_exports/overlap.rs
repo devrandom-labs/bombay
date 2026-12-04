@@ -8,6 +8,7 @@ use super::super::super::counter::{Counter, CounterMessage, CounterValue};
 use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::Application;
@@ -384,7 +385,10 @@ async fn isolated_deployments() {
             .as_ref()
             .expect("the directed peer closes independently");
         let report = report.expect("the joined original report remains");
-        let (origin, native) = native.expect("the complete original Counter remains");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the complete original Counter remains");
         let notifications = notifications.expect("both original notifications remain");
         notifications.termination.expect("termination is published");
         notifications
@@ -978,8 +982,14 @@ async fn overlapping_counters() {
     } = other_work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("other Work retained its independent FIFO Read"));
-    let (origin, native) = native.expect("the actual assigned native root remains");
-    let (other_origin, other_native) = other_native.expect("the actual other native root remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the actual assigned native root remains");
+    let RootRetirement {
+        origin: other_origin,
+        retirement: other_native,
+    } = other_native.expect("the actual other native root remains");
     let report = report.expect("the independent assigned report remains");
     let other_report = other_report.expect("the independent other report remains");
     let notes = notes.expect("both assigned notifications remain");

@@ -1,6 +1,7 @@
-#[cfg(feature = "remote")]
 use bombay::CompletedWork;
 use bombay::RetirementOutcome;
+#[cfg(feature = "remote")]
+use bombay::RootRetirement;
 #[cfg(feature = "remote")]
 use bombay::SendError;
 use bombay::WorkOutcome;
@@ -330,7 +331,10 @@ fn coordinated_recovery_prepares_replacement_roles_in_declaration_order() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, joined)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: joined,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -516,7 +520,10 @@ fn coordinated_recovery_rejects_the_second_role_after_preparing_the_first() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, joined)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: joined,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -836,7 +843,11 @@ fn joined_root_retirement_waits_for_owned_preparation_while_another_application_
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((target_origin, target_native)),
+        root:
+            Ok(RootRetirement {
+                origin: target_origin,
+                retirement: target_native,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -854,7 +865,11 @@ fn joined_root_retirement_waits_for_owned_preparation_while_another_application_
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((sibling_origin, sibling_native)),
+        root:
+            Ok(RootRetirement {
+                origin: sibling_origin,
+                retirement: sibling_native,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1304,7 +1319,10 @@ fn joined_child_retirement_waits_for_owned_preparation_while_parent_and_sibling_
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, native)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: native,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1637,7 +1655,10 @@ fn export_clients_preserve_root_sibling_nested_and_closed_actor_ownership() {
     let CompletedWork { output, cleanup } = outcome
         .try_into_completed()
         .unwrap_or_else(|_| panic!("actual Work output acquired"));
-    let (origin, native) = native.expect("original root and complete descendants acquired");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("original root and complete descendants acquired");
     let notifications = notifications.expect("original independent notification pair acquired");
     let (
         activations,

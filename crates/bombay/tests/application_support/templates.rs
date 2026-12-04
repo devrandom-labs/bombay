@@ -109,6 +109,6 @@ where
         })
     ));
     let terminal = root.expect("the joined root remains independently receivable");
-    assert_eq!(terminal.0.address(), MailAddr::APPLICATION_ROOT);
+    assert_eq!(terminal.origin.address(), MailAddr::APPLICATION_ROOT);
     (output, terminal)
 }

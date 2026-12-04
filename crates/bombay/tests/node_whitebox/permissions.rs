@@ -7,6 +7,7 @@ use super::protocol::{
     same_scheduled_counter, same_scheduled_ledger, scheduled,
 };
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
 use bombay::remote::{
@@ -222,7 +223,10 @@ async fn borrowed_permission() {
         .unwrap_or_else(|_| panic!("actual Work and its Query ending remain acquired"));
     cleanup.expect("actual Application cleanup joins");
     closed.expect("actual Node Session close succeeds");
-    let (origin, native) = native.expect("the complete original Counter root remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete original Counter root remains");
     let actor = origin.address();
     let _counter = completed_actor(origin, native);
     let report = report.expect("the actual root report remains independent");
@@ -674,7 +678,10 @@ async fn counter_permissions<Receipt>(
         .unwrap_or_else(|_| panic!("the actual Work remains complete"));
     cleanup.expect("actual Application cleanup joins");
     closed.expect("actual Session close succeeds");
-    let (origin, native) = native.expect("the complete native root remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete native root remains");
     let _counter = completed_actor(origin, native);
     let report = report.expect("the root report remains independent");
     let notifications = notifications.expect("both notification receipts remain");
@@ -1133,7 +1140,10 @@ async fn ledger_permissions<Receipt>(
         .unwrap_or_else(|_| panic!("the actual Work remains complete"));
     cleanup.expect("actual Application cleanup joins");
     closed.expect("actual Session close succeeds");
-    let (origin, native) = native.expect("the complete native root remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the complete native root remains");
     let ledger = completed_actor(origin, native).into_inner();
     let report = report.expect("the root report remains independent");
     let notifications = notifications.expect("both notification receipts remain");
@@ -1436,7 +1446,7 @@ mod delegation {
     };
     use bombay::{
         ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
-        RetirementAssessment,
+        RetirementAssessment, RootRetirement,
     };
     use core::ops::AsyncFn;
     use serde::{Deserialize, Serialize};
@@ -1745,7 +1755,6 @@ mod delegation {
             Binding, DelegatedRequest, Evidence, Grant, ProtectedMessage, ProviderProfile, Rc,
             VerificationError, authenticated, oneshot,
         };
-
         pub(super) struct Receipt {
             request: DelegatedRequest,
             grants: Rc<[Grant]>,
@@ -2211,7 +2220,10 @@ mod delegation {
             .unwrap_or_else(|_| panic!("the actual Work finishes before native cleanup"));
         cleanup.expect("actual Application cleanup joins");
         closed.expect("actual Session disposal completes");
-        let (origin, native) = native.expect("the complete original native Counter remains");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the complete original native Counter remains");
         let _counter = completed_actor(origin, native);
         let report = report.expect("the independent root report remains");
         let notifications = notifications.expect("both original publication receipts remain");
@@ -2803,7 +2815,10 @@ mod delegation {
         } = work
             .try_into_completed()
             .unwrap_or_else(|_| panic!("Work and native Query endings remain acquired"));
-        let (origin, native) = native.expect("the complete original Counter remains");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("the complete original Counter remains");
         let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
         let rows = requests
             .into_iter()

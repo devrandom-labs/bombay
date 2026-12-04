@@ -118,7 +118,9 @@ async fn inferred_cold_branch_creates_worker_and_keeps_native_reply_and_complete
         .expect("both notifications return");
     assert!(notifications.termination.is_ok());
     assert!(notifications.retirement.is_ok());
-    let (_, root) = retirement
+    let RootRetirement {
+        retirement: root, ..
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the original root remains owned");

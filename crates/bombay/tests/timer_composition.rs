@@ -107,7 +107,7 @@ async fn independent_timers_preserve_every_wrapper_notice_and_complete_retiremen
     };
     assert_eq!(
         terminal
-            .1
+            .retirement
             .behavior()
             .expect("the original session survives")
             .base()
@@ -117,7 +117,7 @@ async fn independent_timers_preserve_every_wrapper_notice_and_complete_retiremen
     observer.close_admission();
     let mut notices = Vec::new();
     while let Some(notice) = observer.receive().await {
-        assert_eq!(notice.from, terminal.0.address());
+        assert_eq!(notice.from, terminal.origin.address());
         notices.push(notice.message);
     }
     assert_eq!(
@@ -175,7 +175,7 @@ async fn equal_timer_ids_replace_the_inner_schedule_without_fabricating_its_noti
     };
     assert_eq!(
         terminal
-            .1
+            .retirement
             .behavior()
             .expect("the exact session is retained")
             .base()
@@ -185,7 +185,7 @@ async fn equal_timer_ids_replace_the_inner_schedule_without_fabricating_its_noti
     observer.close_admission();
     let mut notices = Vec::new();
     while let Some(notice) = observer.receive().await {
-        assert_eq!(notice.from, terminal.0.address());
+        assert_eq!(notice.from, terminal.origin.address());
         notices.push(notice.message);
     }
     // This is the existing explicit-ID replacement law, and the falsifier of
@@ -353,7 +353,8 @@ async fn rejected_owned_timer_preserves_prefix_suffix_original_state_and_retirem
     else {
         panic!("both original notification results are received");
     };
-    let (origin, retirement) = native.expect("the original actor retirement remains owned");
+    let RootRetirement { origin, retirement } =
+        native.expect("the original actor retirement remains owned");
     let ActorRetirement::Retained {
         custody,
         outcome:

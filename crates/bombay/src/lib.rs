@@ -31,8 +31,8 @@ pub use crate::application::{
     ActorInterface, ApplicationBehavior, ApplicationCleanupError, ApplicationClient,
     ApplicationDefinitionError, ApplicationHandle, ApplicationLifecycle, ApplicationOutcome,
     ApplicationParts, ApplicationRetirement, ApplicationSender, ApplicationStagingError,
-    CompletedApplicationWork, CompletedWork, EntityStagingRejection, ExternalActor,
-    ExternalActorError, ExternalTarget, RunError, WorkOutcome,
+    ClientTargetError, CompletedApplicationWork, CompletedWork, EntityStagingRejection,
+    ExternalActor, ExternalActorError, ExternalTarget, RootRetirement, RunError, WorkOutcome,
 };
 pub use crate::application::{
     Application, ApplicationScope, MailboxCapacity, MailboxCapacityError,
@@ -106,9 +106,9 @@ pub mod prelude {
     pub use crate::{
         ActorInterface, ActorRef, ActorRetirement, Application, ApplicationBehavior,
         ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
-        ApplicationStagingError, ChildFailure, ChildOrigin, Completion, ExternalActor,
-        ExternalActorError, ExternalTarget, Hosted, MailAddr, RootOrigin, RunError,
-        SettlementFailure, TerminalProjection,
+        ApplicationStagingError, ChildFailure, ChildOrigin, ClientTargetError, Completion,
+        ExternalActor, ExternalActorError, ExternalTarget, Hosted, MailAddr, RootOrigin, RootRetirement,
+        RunError, SettlementFailure, TerminalProjection,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

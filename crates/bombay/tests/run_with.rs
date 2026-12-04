@@ -359,7 +359,11 @@ async fn live_boundary_receives_root_once_and_returns_its_exact_value() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -393,15 +397,15 @@ async fn live_boundary_receives_root_once_and_returns_its_exact_value() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(rejected, RootCommand::Stop);
     assert_completed_root(terminal, None);
@@ -417,7 +421,11 @@ async fn boundary_owned_error_remains_an_unaggregated_output() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -442,15 +450,15 @@ async fn boundary_owned_error_remains_an_unaggregated_output() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(output, Err("boundary refused its own work"));
     assert_completed_root(terminal, None);
@@ -478,7 +486,7 @@ fn run_is_the_unit_boundary_specialization() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -490,7 +498,7 @@ fn run_is_the_unit_boundary_specialization() {
             drop(application_outcome);
             panic!("the original startup phase and complete joined root remain exact");
         };
-        let terminal: ApplicationTerminal<_> = (origin, retirement);
+        let terminal: ApplicationTerminal<_> = RootRetirement { origin, retirement };
         terminal
     };
     assert_completed_root(terminal, None);
@@ -517,7 +525,7 @@ fn run_is_the_unit_boundary_specialization() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -529,7 +537,7 @@ fn run_is_the_unit_boundary_specialization() {
             panic!("the generic boundary must withhold the unpublished root");
         };
         drop((work, startup_error));
-        (origin, retirement)
+        RootRetirement { origin, retirement }
     };
     assert_completed_root(terminal, None);
 }
@@ -543,7 +551,11 @@ async fn application_handle_separates_shutdown_request_from_exact_termination() 
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -587,15 +599,15 @@ async fn application_handle_separates_shutdown_request_from_exact_termination() 
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(termination.0, Ok(Exit::Normal));
     assert_eq!(termination.1, Err(ShutdownRejection::AlreadyStopped));
@@ -611,7 +623,11 @@ async fn terminal_outcome_report_selects_the_exact_publication_before_stop() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -636,15 +652,15 @@ async fn terminal_outcome_report_selects_the_exact_publication_before_stop() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(termination, Ok(Exit::LinkDied(MailAddr(19))));
     assert_completed_root(terminal, Some(()));
@@ -659,7 +675,11 @@ async fn continuing_report_cannot_select_the_later_stop_outcome() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -686,15 +706,15 @@ async fn continuing_report_cannot_select_the_later_stop_outcome() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(termination, Ok(Exit::Normal));
     assert_completed_root(terminal, None);
@@ -714,7 +734,11 @@ async fn supervision_report_selects_the_typed_failure_publication_before_stop() 
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -744,15 +768,15 @@ async fn supervision_report_selects_the_typed_failure_publication_before_stop() 
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(
         termination,
@@ -772,7 +796,11 @@ async fn supervision_report_from_a_continuing_action_cannot_override_later_shutd
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -802,15 +830,15 @@ async fn supervision_report_from_a_continuing_action_cannot_override_later_shutd
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(termination, Ok(Exit::Normal));
     assert_completed_root(terminal, None);
@@ -825,7 +853,11 @@ async fn run_delegates_shutdown_to_the_explicit_root_policy() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -868,15 +900,15 @@ async fn run_delegates_shutdown_to_the_explicit_root_policy() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_eq!(finalization, Some(FinalizationEvent::Finalized));
     assert_completed_root(terminal, None);
 }
@@ -928,7 +960,11 @@ async fn outer_finalization_keeps_its_notice_through_inner_timer() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -979,15 +1015,15 @@ async fn outer_finalization_keeps_its_notice_through_inner_timer() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_eq!(finalization, Some(FinalizationEvent::Finalized));
     assert_completed_root(terminal, None);
 }
@@ -1001,7 +1037,11 @@ async fn inner_finalization_keeps_its_notice_through_outer_timer() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1041,15 +1081,15 @@ async fn inner_finalization_keeps_its_notice_through_outer_timer() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
     assert_eq!(finalization, Some(FinalizationEvent::Finalized));
     assert_completed_root(terminal, None);
 }
@@ -1095,7 +1135,7 @@ async fn finalization_panic_keeps_its_payload_actor_and_independent_work_result(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1181,7 +1221,7 @@ async fn activation_failure_does_not_invoke_the_boundary() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1193,8 +1233,8 @@ async fn activation_failure_does_not_invoke_the_boundary() {
         panic!("startup refusal returns the unpublished complete root retirement");
     };
     drop((work, startup_error));
-    let terminal: ApplicationTerminal<_> = (origin, retirement);
-    let (origin, retirement) = terminal;
+    let terminal: ApplicationTerminal<_> = RootRetirement { origin, retirement };
+    let RootRetirement { origin, retirement } = terminal;
     let ActorRetirement::Retained {
         custody:
             ActorCustody {
@@ -1254,7 +1294,11 @@ async fn behavior_failure_returns_the_exact_behavior_and_domain_error() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root:
+            Ok(RootRetirement {
+                origin: root_origin,
+                retirement: joined_actor,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1278,45 +1322,46 @@ async fn behavior_failure_returns_the_exact_behavior_and_domain_error() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let terminal: ApplicationTerminal<_> = RootRetirement {
+        origin: root_origin,
+        retirement: match joined_actor {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
-    let (
+    let RootRetirement {
         origin,
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    child_failures,
-                    capability_failures,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
-                    behavior: _behavior,
-                    control,
-                    user,
-                    descendants,
-                },
-            outcome:
-                RetirementOutcome::BehaviorFailed {
-                    interpretation,
-                    source,
-                    settlements,
-                    error: RootFailure,
-                },
-        },
-    ) = terminal
+        retirement:
+            ActorRetirement::Retained {
+                custody:
+                    ActorCustody {
+                        child_failures,
+                        capability_failures,
+                        additional_failures,
+                        received_interpretation,
+                        received_source,
+                        source_index,
+                        acquired_ingress,
+                        retirement_failures,
+                        terminal_report,
+                        unread_owner_cancellation,
+                        behavior: _behavior,
+                        control,
+                        user,
+                        descendants,
+                    },
+                outcome:
+                    RetirementOutcome::BehaviorFailed {
+                        interpretation,
+                        source,
+                        settlements,
+                        error: RootFailure,
+                    },
+            },
+    } = terminal
     else {
         panic!("the root behavior failure must remain an exact typed terminal")
     };
@@ -1348,7 +1393,7 @@ async fn application_delegates_to_the_explicit_single_space_app() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1380,15 +1425,15 @@ async fn application_delegates_to_the_explicit_single_space_app() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let ordinary_terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let ordinary_terminal: ApplicationTerminal<_> = RootRetirement {
+        origin,
+        retirement: match retirement {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     let ApplicationParts {
         disposition:
@@ -1397,7 +1442,7 @@ async fn application_delegates_to_the_explicit_single_space_app() {
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((root_origin, joined_actor)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -1429,15 +1474,15 @@ async fn application_delegates_to_the_explicit_single_space_app() {
     else {
         panic!("the original completed output and both cleanup join boundaries remain exact");
     };
-    let explicit_terminal: ApplicationTerminal<_> = (
-        root_origin,
-        match joined_actor {
+    let explicit_terminal: ApplicationTerminal<_> = RootRetirement {
+        origin,
+        retirement: match retirement {
             ActorRetirement::ActorTaskFailed(failure) => {
                 panic!("the actual application actor task failed: {failure}")
             }
             retirement => retirement,
         },
-    );
+    };
 
     assert_eq!(ordinary, explicit);
     assert_completed_root(ordinary_terminal, None);
@@ -1608,7 +1653,7 @@ fn public_run_blocking_returns_entered_host_inputs_and_retries_both_configuratio
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -1694,7 +1739,7 @@ fn public_run_blocking_recovers_real_build_error_in_limited_child() {
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),

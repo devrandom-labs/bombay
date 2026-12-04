@@ -41,7 +41,10 @@ async fn main() {
         retirement.cleanup(),
         retirement.notifications()
     );
-    let (origin, root) = retirement
+    let RootRetirement {
+        origin,
+        retirement: root,
+    } = retirement
         .retirement()
         .as_ref()
         .expect("the original counter retirement remains available");

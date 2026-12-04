@@ -179,7 +179,10 @@ fn notification_unwind_preserves_the_admitted_original_and_independent_actor_pro
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, native)),
+        root: Ok(RootRetirement {
+            origin,
+            retirement: native,
+        }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

@@ -427,7 +427,10 @@ async fn held_receiver() {
     } = work
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the real release and shutdown Work completed"));
-    let (origin, native) = native.expect("the actual original receiving Counter");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the actual original receiving Counter");
     let report = report.expect("the independent Counter retirement assessment");
     let notes = notes.expect("both actual Counter notifications");
     let (_inputs, _declarations, declared, withdrawn, diagnostics, rows) = export.into_parts();
@@ -844,7 +847,10 @@ async fn waiting_caller() {
         .unwrap_or_else(|_| panic!("the actual caller has genuine Work absence"));
     let report = report.expect("the independent caller retirement assessment");
     let notes = notes.expect("both actual caller notifications");
-    let (origin, native) = native.expect("the actual original Burst actor");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the actual original Burst actor");
     let (mut source, _inputs, startup, withdrawal, joined, source_eof, rows, routes) =
         client.into_parts();
     let pending = pressure
@@ -1564,7 +1570,10 @@ async fn mailbox_receiver() {
     let notes = notes.expect("both original notifications remain");
     notes.termination.expect("termination publication succeeds");
     notes.retirement.expect("retirement publication succeeds");
-    let (origin, native) = native.expect("the original Counter custody remains");
+    let RootRetirement {
+        origin,
+        retirement: native,
+    } = native.expect("the original Counter custody remains");
     assert_eq!(origin.address(), actor);
     let _counter = custody::completed_actor(origin, native);
     assert_eq!(rows.len(), 3);

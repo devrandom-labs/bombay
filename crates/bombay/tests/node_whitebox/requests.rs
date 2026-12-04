@@ -13,6 +13,7 @@ use super::{
     CounterValue, Permission, Scope, completed_actor,
 };
 use bombay::ApplicationScope;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
@@ -379,9 +380,9 @@ async fn live_read<Receipt>(
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     }
-    let (origin, retirement) = caller_native.unwrap();
+    let RootRetirement { origin, retirement } = caller_native.unwrap();
     let requester = completed_actor(origin, retirement).into_inner();
-    let (origin, retirement) = receiver_native.unwrap();
+    let RootRetirement { origin, retirement } = receiver_native.unwrap();
     let receiver_actor = completed_actor(origin, retirement);
     // This delivery oracle remains finite when the obsolete constant proof is
     // substituted: peer refusal sends a native error, and no ACK is awaited.
@@ -1024,7 +1025,7 @@ async fn cold_pending_protection<Receipt>(
                 .unwrap_or_else(|_| panic!("actual producer custody leases end"))
         })
         .collect::<Vec<_>>();
-    let (origin, retirement) = native.expect("actual Counter root remains");
+    let RootRetirement { origin, retirement } = native.expect("actual Counter root remains");
     let root_address = origin.address();
     let _counter = completed_actor(origin, retirement);
     let report = report.expect("independent root report remains");
