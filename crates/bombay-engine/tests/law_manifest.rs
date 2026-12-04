@@ -5,8 +5,8 @@ use std::{env, fs};
 use serde::Deserialize;
 use serde_json::Value;
 
-const BEHAVIOR_REVISION: &str = "3a4e1eebd671ee0f9e67649f7478e1578e872efe";
-const ACTORS_REVISION: &str = "3a4e1eebd671ee0f9e67649f7478e1578e872efe";
+const BEHAVIOR_REVISION: &str = "5bb6836af4eded8ce1778a51c6827d616b58e3c0";
+const ACTORS_REVISION: &str = "5bb6836af4eded8ce1778a51c6827d616b58e3c0";
 const EVIDENCE_BEHAVIOR_REVISION: &str = "98983b456c4a8f7cd0911982eaf9488455b6d8bc";
 
 #[derive(Deserialize)]
@@ -484,9 +484,9 @@ fn manifest_exactly_matches_canonical_law_index() {
     let manifest = manifest();
     assert_eq!(manifest.schema, 2);
     assert_eq!(manifest.law_source, "docs/driver-law.md");
-    assert_eq!(manifest.behavior.core, "0.31.0");
-    assert_eq!(manifest.behavior.actors, "0.31.0");
-    assert_eq!(manifest.behavior.macros, "0.16.0");
+    assert_eq!(manifest.behavior.core, "0.33.0");
+    assert_eq!(manifest.behavior.actors, "0.33.0");
+    assert_eq!(manifest.behavior.macros, "0.16.1");
     assert_eq!(manifest.behavior.revision, BEHAVIOR_REVISION);
     assert_eq!(
         manifest.gate.command,
@@ -737,7 +737,7 @@ fn engine_does_not_mirror_actor_template_laws() {
     }
     for (field, expected) in [
         ("package", "bombay-behavior-actors"),
-        ("version", "0.31.0"),
+        ("version", "0.33.0"),
         ("revision", ACTORS_REVISION),
     ] {
         if manifest["owner"][field] != expected {
