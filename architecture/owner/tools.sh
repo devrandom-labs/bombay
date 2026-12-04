@@ -187,22 +187,18 @@ while IFS='|' read -r id when purpose command; do
   printf '== tool: %s — %s ==\n' "$id" "$purpose"
   result=0
   run_check || result=$?
-  if [ -f "$work/timeout" ]; then
-    echo '  timeout'
-    tail -n 5 "$work/out" | sed 's/^/  /'
+  if [ -f "$work/timeout" ] || { [ "$result" != 0 ] && [ ! -f "$work/absent" ]; }; then
+    if [ -f "$work/timeout" ]; then echo '  timeout'; fi
+    if [ "$id" = doctor ]; then sed 's/^/  /' "$work/out"; else tail -n 5 "$work/out" | sed 's/^/  /'; fi
     failed="$failed $id"
     failed_count=$((failed_count + 1))
   elif [ -f "$work/absent" ]; then
     sed -n '1,40s/^/  /p' "$work/out"
     absent="$absent $id"
     absent_count=$((absent_count + 1))
-  elif [ "$result" = 0 ]; then
+  else
     if [ -s "$work/out" ]; then sed -n '1,40s/^/  /p' "$work/out"; else echo '  none'; fi
     passed=$((passed + 1))
-  else
-    if [ "$id" = doctor ]; then sed 's/^/  /' "$work/out"; else tail -n 5 "$work/out" | sed 's/^/  /'; fi
-    failed="$failed $id"
-    failed_count=$((failed_count + 1))
   fi
 done < <(registry)
 total=$(registry | awk -F '|' '$2 == "check" { n++ } END { print n+0 }')

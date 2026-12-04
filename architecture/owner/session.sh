@@ -91,7 +91,7 @@ claim_once() {
 end_session() {
   local code=$? outcome
   outcome="failed $code"
-  trap '' ALRM
+  trap '' HUP INT TERM ALRM
   if [ -n "$timeout_note" ] && [ -f "$timeout_note" ]; then outcome=timeout; fi
   if [ -n "$watch" ]; then
     kill -KILL -- "-$watch" 2>/dev/null || true
@@ -411,32 +411,33 @@ check() {
   wait "$child" 2>/dev/null || measured=$?
   child=''
   summary=$(last_line < "$HARNESS_OWNER_REPORT") || summary=''
-  case "$summary" in
-    'check: measure '*'; tools == tools run: '*'; absent: '*' ==')
-      set -m
-      hold_signals
-      child_signal=KILL
-      if [ "$owner_cli" = agy ]; then
-        HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-          agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-          "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
-      else
-        HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-          claude -p --model sonnet --agent harness-owner --settings "$settings" \
-          --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
-          </dev/null >> "$log" 2>&1 &
-      fi
-      child=$!
-      release_signals
-      set +m
-      wait "$child" 2>/dev/null || code=$?
-      child=''
-      ;;
-    *)
-      printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT" >> "$log"
-      code=1
-      ;;
-  esac
+  # A registered tool either ran or was explicitly reported absent.
+  local counts='^check: measure (ok|failed); tools == tools run: ([0-9]+) of ([0-9]+); passed: ([0-9]+); failed: ([0-9]+)( [(][^)]*[)])?; absent: ([0-9]+)( [(][^)]*[)])? ==$'
+  if [[ $summary =~ $counts ]] &&
+    (( BASH_REMATCH[2] == BASH_REMATCH[4] + BASH_REMATCH[5] &&
+       BASH_REMATCH[3] == BASH_REMATCH[2] + BASH_REMATCH[7] )); then
+    set -m
+    hold_signals
+    child_signal=KILL
+    if [ "$owner_cli" = agy ]; then
+      HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+        agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+        "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
+    else
+      HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+        claude -p --model sonnet --agent harness-owner --settings "$settings" \
+        --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
+        </dev/null >> "$log" 2>&1 &
+    fi
+    child=$!
+    release_signals
+    set +m
+    wait "$child" 2>/dev/null || code=$?
+    child=''
+  else
+    printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT" >> "$log"
+    code=1
+  fi
   kill -KILL -- "-$watch" 2>/dev/null || true
   wait "$watch" 2>/dev/null || true
   watch=

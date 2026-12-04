@@ -11,12 +11,15 @@ if [ "${FIXTURE_HOLD_MEASURE:-0}" = 1 ]; then
   set -m
   (exec 7<> "$FIXTURE/hold"; read -r unused <&7) &
   tool=$!
-  trap 'kill -TERM "$tool"; wait "$tool"; touch "$FIXTURE/measuring-reaped"; exit 143' TERM
+  trap 'kill -TERM "$PPID"; kill -TERM "$tool"; wait "$tool"; touch "$FIXTURE/measuring-reaped"; exit 143' TERM
   echo "$tool" > "$FIXTURE/measuring-tool"
   wait "$tool"
   exit 1
 fi
-if [ "${FIXTURE_PARTIAL_MEASURE:-0}" = 1 ]; then echo "check: measure ok; tools unfinished"; exit 1; fi
+case ${FIXTURE_PARTIAL_MEASURE:-0} in
+  1) echo 'check: measure ok; tools unfinished'; exit 1 ;;
+  counts) echo 'check: measure ok; tools == tools run: 12 of 13; passed: 12; failed: 0; absent: 0 =='; exit 1 ;;
+esac
 printf 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 ==\n'
 exit 1
 MEASURE
@@ -304,7 +307,9 @@ diff -u <(printf 'first output\nlast output\n\n') "${log_files[0]}"
 
 expect 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 ==' "$(cat "$fixture/agy-measure")"
 runs_before=$(wc -l < "$fixture/claude-runs")
-FIXTURE_PARTIAL_MEASURE=1 invoke 1 "$BASH" "$session" check
+for partial in 1 counts; do
+  FIXTURE_PARTIAL_MEASURE=$partial invoke 1 "$BASH" "$session" check
+done
 expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
 grep -q 'owner: measurement incomplete' "$state/owner.history"
 FIXTURE_HOLD_MEASURE=1 OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" check
