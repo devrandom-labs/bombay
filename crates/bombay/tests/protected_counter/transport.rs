@@ -1164,7 +1164,7 @@ async fn counter_native_applications<R>(
                         cleanup: Ok(()),
                     },
                 root_report: _root_report,
-                root: Ok((origin, retirement)),
+                root: Ok(RootRetirement { origin, retirement }),
                 notifications:
                     Ok(ActorNotificationReceipts {
                         termination: Ok(()),
@@ -1326,7 +1326,7 @@ async fn counter_native_applications<R>(
                             cleanup: Ok(()),
                         },
                     root_report: _root_report,
-                    root: Ok((origin, retirement)),
+                    root: Ok(RootRetirement { origin, retirement }),
                     notifications:
                         Ok(ActorNotificationReceipts {
                             termination: Ok(()),
@@ -1401,7 +1401,7 @@ async fn counter_native_applications<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -1675,7 +1675,7 @@ async fn counter_native_applications<R>(
                     cleanup: Ok(()),
                 },
             root_report: _root_report,
-            root: Ok((origin, retirement)),
+            root: Ok(RootRetirement { origin, retirement }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -2011,7 +2011,11 @@ fn counter_child_stop<R>(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, parent_terminal)),
+        root:
+            Ok(RootRetirement {
+                origin,
+                retirement: parent_terminal,
+            }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),
@@ -2535,7 +2539,7 @@ fn counter_query_count<R>(
                 cleanup: Ok(()),
             },
         root_report: _root_report,
-        root: Ok((origin, retirement)),
+        root: Ok(RootRetirement { origin, retirement }),
         notifications:
             Ok(ActorNotificationReceipts {
                 termination: Ok(()),

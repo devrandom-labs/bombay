@@ -6,6 +6,7 @@ use super::{
     CounterValue, listening_configuration,
 };
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{ClassifySettlement, EstablishedRecipient, SettlementStatus};
 use bombay::prelude::Completion;
@@ -301,7 +302,7 @@ fn same_address_foreign_child_keeps_its_owning_application() {
         assert!(challenged.is_err() && attempted.is_none());
         assert!(associated.is_ok() && matches!(&control, Some(Ok(()))));
         assert_ne!(challenged.as_ref().err(), associated.as_ref().ok());
-        for ((origin, retirement), root_address, expected_children) in [
+        for (RootRetirement { origin, retirement }, root_address, expected_children) in [
             (native_a, root_address_a, [address_a, sibling_address_a]),
             (native_b, root_address_b, [address_b, sibling_address_b]),
         ] {
@@ -662,7 +663,7 @@ fn unhosted_export_clients_preserve_exact_application_ownership() {
             published_b.as_ref().map(|reply| reply.from),
             Some(root_address_b)
         );
-        for ((origin, retirement), root_address, expected_children) in [
+        for (RootRetirement { origin, retirement }, root_address, expected_children) in [
             (native_a, root_address_a, [address_a, sibling_address_a]),
             (native_b, root_address_b, [address_b, sibling_address_b]),
         ] {

@@ -4,6 +4,7 @@ use super::stop_admission::{
 };
 use super::{Counter, CounterMessage, CounterValue, completed_actor};
 use bombay::RetirementOutcome;
+use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Behavior, ClassifySettlement, Here, Ingress, SettlementStatus};
 use bombay::prelude::{Application, Completion, StopOnShutdown};
@@ -281,7 +282,7 @@ fn public_node_root_preserves_borrowed_execution_and_original_second_work() {
         assert_eq!(retained_bytes.as_deref(), Some([13_u8, 17].as_slice()));
         assert!(!permission_before_disposal && permission_after_disposal);
         assert!(after_disposal.is_none());
-        let (origin, retirement) = native.expect("original native root");
+        let RootRetirement { origin, retirement } = native.expect("original native root");
         let notifications = notifications.expect("original independent notifications");
         assert!(matches!(notifications.termination, Ok(())));
         assert!(matches!(notifications.retirement, Ok(())));
@@ -422,7 +423,10 @@ fn public_node_child_keeps_installed_target_and_complete_descendant_receipts() {
             sibling_installed,
         ));
         let closed = node.close().await;
-        let (origin, native) = native.expect("complete native parent");
+        let RootRetirement {
+            origin,
+            retirement: native,
+        } = native.expect("complete native parent");
         let ActorNotificationReceipts {
             termination,
             retirement,
@@ -615,7 +619,7 @@ fn public_node_native_open_refusal_preserves_usable_application_and_original_con
         else {
             panic!("original local Work result");
         };
-        let (origin, retirement) = native.expect("original native root");
+        let RootRetirement { origin, retirement } = native.expect("original native root");
         let notifications = notifications.expect("both original notifications");
         assert_eq!(absent.kind(), ErrorKind::NotFound);
         assert_eq!(retained, original);
@@ -770,7 +774,8 @@ fn public_node_missing_host_restores_the_declaration_for_original_work_retry() {
             (permitted, stopped, original, cleanup, native, notifications)
         };
         let closed = node.close().await;
-        let (origin, retirement) = native.expect("original native root after retry");
+        let RootRetirement { origin, retirement } =
+            native.expect("original native root after retry");
         let notifications = notifications.expect("both original notifications after retry");
         let entries_after_retry = calls.load(Ordering::SeqCst);
         let output_allocation = Arc::as_ptr(&original);
@@ -873,7 +878,8 @@ fn public_node_absent_startup_host_preserves_original_inputs_and_usable_applicat
     else {
         panic!("original local Work output survives startup refusal");
     };
-    let (origin, retirement) = native.expect("actual returned Application's complete native root");
+    let RootRetirement { origin, retirement } =
+        native.expect("actual returned Application's complete native root");
     let notifications = notifications.expect("both actual original notifications");
     assert!(cleanup.is_ok() && admitted.is_ok() && stopped.is_ok());
     assert!(matches!(&notifications.termination, Ok(())));
