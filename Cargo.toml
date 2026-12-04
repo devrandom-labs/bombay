@@ -59,7 +59,7 @@ quote = "1"
 syn = { version = "3", features = ["full"] }
 proc-macro-crate = "3"
 axum = "0.8.9"
-zenoh = { package = "bombay-zenoh", version = "=1.10.16", default-features = false, features = ["transport_tls", "unstable"] }
+zenoh = { package = "bombay-zenoh", version = "=1.11.0", default-features = false, features = ["transport_tls", "unstable"] }
 zenoh_config = { package = "bombay-zenoh-config", version = "=1.10.5", default-features = false }
 zenoh_protocol = { package = "zenoh-protocol", version = "=1.10.1", default-features = false }
 cesr = { package = "cesr-rs", version = "0.12.0", default-features = false, features = ["std", "core"] }
