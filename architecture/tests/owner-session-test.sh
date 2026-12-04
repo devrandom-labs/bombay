@@ -5,6 +5,12 @@ set -euo pipefail
 fixture_init
 fixture_session_commands
 fixture_copy architecture/owner/session.sh
+cat > "$checkout/architecture/owner/check.sh" <<'MEASURE'
+printf 'tool: doctor\n'
+if [ "${FIXTURE_PARTIAL_MEASURE:-0}" = 1 ]; then exit 1; fi
+printf 'check: measure ok; tools passed: 11; failed: 1 (doctor); absent: 0\n'
+exit 1
+MEASURE
 fixture_copy architecture/owner/agy-settings.json
 mkdir -p "$checkout/.agents/agents"
 fixture_copy .agents/agents/harness-owner.md
@@ -83,6 +89,7 @@ esac
 STUB
 fixture_stub agy <<'STUB'
 set -eu
+if [ -n "${HARNESS_OWNER_REPORT:-}" ]; then tail -n 1 "$HARNESS_OWNER_REPORT" > "$FIXTURE/agy-measure"; fi
 if [ "$#" = 0 ]; then
   printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
   printf '%s\n' "$0" > "$FIXTURE/plain-command"
@@ -135,6 +142,7 @@ STUB
 # The Claude runner: the agy stub above already models every outcome of the
 # runner-independent session code, so this one records its call.
 fixture_stub claude <<'STUB'
+if [ -n "${HARNESS_OWNER_REPORT:-}" ]; then tail -n 1 "$HARNESS_OWNER_REPORT" > "$FIXTURE/claude-measure"; fi
 set -eu
 if [ "$#" = 0 ]; then
   printf '%s\n' "$PWD" > "$FIXTURE/plain-cwd"
@@ -285,6 +293,12 @@ log_files=("$state"/owner-checks/*.log)
 [ "${#log_files[@]}" = 1 ]
 diff -u <(printf 'first output\nlast output\n\n') "${log_files[0]}"
 
+expect 'check: measure ok; tools passed: 11; failed: 1 (doctor); absent: 0' "$(cat "$fixture/agy-measure")"
+runs_before=$(wc -l < "$fixture/claude-runs")
+FIXTURE_PARTIAL_MEASURE=1 invoke 1 "$BASH" "$session" check
+expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
+grep -q 'owner: measurement incomplete' "$state/owner.history"
+
 # Simulate a PID taken by an unrelated command, by the tool for another
 # state folder, and by the same tool with a different process start time.
 printf '%s\n' '/bin/sleep 2' > "$fixture/commands/$$"
@@ -334,6 +348,9 @@ invoke 0 "$BASH" "$session" check
 expect_history ok "$(printf '%.0sX' {1..200})"
 log_files=("$state"/owner-checks/*.log)
 [ "${#log_files[@]}" = 3 ]
+reports=("$state"/owner-checks/*.report)
+[ "${#reports[@]}" = "${#log_files[@]}" ]
+for log in "${log_files[@]}"; do [ -s "${log%.log}.report" ]; done
 expect 'The sign-in window ends soon.' "$(cat "${log_files[0]}")"
 expect 'Not logged in. Please run /login.' "$(cat "${log_files[1]}")"
 expect "$(printf '%.0sX' {1..220})" "$(head -n 1 "${log_files[2]}")"
@@ -799,6 +816,7 @@ loop=$(cat "$state/owner-loop.pid")
 await history_count "$((start_count + 1))"
 await test ! -e "$state/owner.lock"
 expect_history ok 'Claude check output'
+expect 'check: measure ok; tools passed: 11; failed: 1 (doctor); absent: 0' "$(cat "$fixture/claude-measure")"
 expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"

@@ -40,8 +40,13 @@ They have the same weight. A session that only does the first one is half a sess
 
 ## Start of a session
 
-Do these in order before you answer or act. Work from the tools and the records, never
-from what you remember of an earlier session.
+For an unattended check, first run `printenv HARNESS_OWNER_REPORT` and read
+that path with the file reader. Then read the [standing decisions](../../.agents/skills/harness-owner/references/open.md#what-a-new-session-must-know).
+Use its board eligibility, lane status and final tool counts. The launcher
+ran doctor and the measure for this check. Continue with the skill’s actions
+and final `owner check` line.
+
+For an interactive session, follow these steps:
 
 1. `bash architecture/harness.sh doctor`: where this session is and what this machine
    has. When it says that this checkout is the worktree of a lane, you are not the

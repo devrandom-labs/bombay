@@ -2,7 +2,7 @@
 # Usage: session.sh talk [runner arguments ...], session.sh check,
 #        session.sh loop start|status|stop, session.sh --where
 # Run one harness owner at a time. Writes owner.lock, owner.history,
-# owner-checks/*.log, and the loop's PID, next check time and log in the state
+# owner-checks/*.{log,report}, and the loop's PID, next check time and log in the state
 # folder. Stop the loop and end any talk before removing the saved records.
 set -euo pipefail
 unset CDPATH
@@ -368,7 +368,7 @@ check() {
   : > "$log" || { fail_start 1 "owner: cannot write $log"; return; }
   local files=("$logs"/*.log) index
   for ((index = 0; index < ${#files[@]} - limit; index++)); do
-    rm -f -- "${files[index]}" ||
+    rm -f -- "${files[index]}" "${files[index]%.log}.report" ||
       { fail_start 1 "owner: cannot remove ${files[index]}"; return; }
   done
   seconds=$(env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { printf "%.9f", minutes * 60 }') ||
@@ -389,17 +389,25 @@ check() {
   # As in tools.sh, job control gives each tree a separate process group.
   set -m
   hold_signals
-  if [ "$owner_cli" = agy ]; then
-    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-      agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-      "${permission[@]}" -p "$prompt" \
-      </dev/null >> "$log" 2>&1 &
-  else
-    HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-      claude -p --model sonnet --agent harness-owner --settings "$settings" \
-      --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
-      </dev/null >> "$log" 2>&1 &
-  fi
+  (
+    set +m
+    export HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main
+    export HARNESS_OWNER_REPORT=${log%.log}.report
+    local measured=0 summary
+    "$BASH" "$architecture/owner/check.sh" > "$HARNESS_OWNER_REPORT" 2>&1 || measured=$?
+    summary=$(last_line < "$HARNESS_OWNER_REPORT") || summary=''
+    case "$summary" in
+      'check: measure '*'; tools '*) ;;
+      *) printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT"; exit 1 ;;
+    esac
+    if [ "$owner_cli" = agy ]; then
+      exec agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+        "${permission[@]}" -p "$prompt"
+    else
+      exec claude -p --model sonnet --agent harness-owner --settings "$settings" \
+        --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.'
+    fi
+  ) </dev/null >> "$log" 2>&1 &
   child=$!
   (
     sleep "$seconds" || exit 1
