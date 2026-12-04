@@ -52,7 +52,8 @@ order, a quality or what a decision releases, run the tool that measures it and
 give its numbers. When no tool measures it, say so and build the tool.
 
 1. **Read the state.** The owner's record of this machine, the open harness
-   steps and the decisions that are still open.
+   steps and the decisions linked from [open.md](references/open.md). Read the
+   decision on its card before treating a question in an old log as open.
 2. **Measure the outcome first, then the activity.** Outcome: cards merged and
    closed, the cards that block the most cards, the state of the last Checks
    run of `main`, cards that no run can select, the facts of the design and of
@@ -64,7 +65,9 @@ give its numbers. When no tool measures it, say so and build the tool.
    tool. Its last line says how many tools passed, failed and are absent;
    repair a tool that failed or is absent in the same check.
    Use a GitHub CLI login with access to the project board and repository,
-   or set `GH_TOKEN` for that account.
+   or set `GH_TOKEN` for that account. If doctor reports low disk, run the
+   measure and report which tools actually failed. The disk threshold applies
+   when a lane starts a work session.
 3. **Find the largest stall.** Use this order:
    1. the machine (memory, disk, a host that slows every gate);
    2. a lane that does not run, or that runs and only waits;
@@ -78,6 +81,20 @@ give its numbers. When no tool measures it, say so and build the tool.
    line each. Close each card that the tool `merged-open` lists
    (`bash architecture/cards/close-merged.sh close`): the progress graph of
    the project counts closed issues.
+   For an ended lane, read `bash architecture/lane.sh status` in the owning
+   checkout. Check the current board with the lane's own selector (replace
+   `runtime` with the lane name):
+
+   ```bash
+   bash architecture/board.sh |
+     jq -er --arg lane runtime --arg mode report --arg skip '' -f architecture/backlog.jq
+   ```
+
+   A failed board read leaves readiness unknown. With zero ready cards, record
+   the prerequisite and leave the lane idle. When a card is ready, check its
+   ownership and the lane's park or set-aside reason. For available work, run
+   `bash architecture/lane.sh start <lane> --unless-stopped` in the owning
+   checkout. The supervisor enforces the disk limit and retries there.
 5. **Report**, shortest first: the quality numbers and what changed in them,
    what moved (count plan cards, the cards with a Task ID), what you changed
    and what it should change in the next numbers, what waits for Joel. Merged
