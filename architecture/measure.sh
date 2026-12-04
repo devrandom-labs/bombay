@@ -44,8 +44,22 @@ printf 'window: %s to %s (%s hours)\n' "$since" "$now" "$hours"
 result=0
 echo
 echo '== board =='
-if ! bash "$here/board.sh" | jq -er --arg mode measure --arg lane '' --arg skip '' \
-    --arg assignee "$assignee" -f "$here/backlog.jq"; then
+read -ra lanes <<< "$HARNESS_LANES"
+if board=$(bash "$here/board.sh") &&
+    jq -er --arg mode measure --arg lane '' --arg skip '' \
+      --arg assignee "$assignee" -f "$here/backlog.jq" <<< "$board"; then
+  echo
+  echo 'board eligibility (before run-local parks and deferrals):'
+  for lane in "${lanes[@]}"; do
+    if counts=$(jq -er --arg mode report --arg lane "$lane" --arg skip '' \
+        --arg assignee "$assignee" -f "$here/backlog.jq" <<< "$board" | sed -n '1p'); then
+      printf '  %s: %s\n' "$lane" "$counts"
+    else
+      printf '  %s: eligibility unavailable\n' "$lane"
+      result=1
+    fi
+  done
+else
   echo 'the board could not be read'
   result=1
 fi
@@ -206,7 +220,6 @@ history() {
 }
 echo
 echo '== lanes (from run.history) =='
-read -ra lanes <<< "$HARNESS_LANES"
 for lane in "${lanes[@]}"; do history "$lane"; done
 
 echo

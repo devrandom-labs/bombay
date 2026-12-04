@@ -60,7 +60,11 @@ give its numbers. When no tool measures it, say so and build the tool.
    the tests and what changed in them. Activity, for each lane from its
    `run.history`: sessions, merged steps, gates and their minutes, waits for the
    merge turn, parks and set-aside cards. Host: free disk, memory, swap, load.
-   From the Nix shell, run `bash architecture/owner/check.sh [hours]`. It brings
+   For an unattended check, the launcher has run the measure. Read the file
+   named by `HARNESS_OWNER_REPORT`, including board eligibility and its final
+   `check: measure` line. Use [the standing decisions](references/open.md#what-a-new-session-must-know)
+   when acting on it. For an interactive check, run
+   `bash architecture/owner/check.sh [hours]` from the Nix shell. It brings
    the checkout to `main`, runs `architecture/measure.sh` and then every check
    tool. Its last line says how many tools passed, failed and are absent;
    repair a tool that failed or is absent in the same check.

@@ -282,6 +282,11 @@ case "${0##*/}" in
     echo 'fixture dx-audit ok' ;;
   harness.sh)
     [ "$*" = doctor ] && [ -d "$HARNESS_STATE" ] && [ -d "$HARNESS_WORKTREES" ]
+    if [[ ${REGISTRY_FAIL:-0} = doctor* ]]; then
+      printf '%s\n' 'GitHub access failed' 'runtime idle' 'lane 2' 'lane 3' 'lane 4' 'disk low' 'doctor: 2 missing'
+      if [ "$REGISTRY_FAIL" = doctor-timeout ]; then sleep 10; fi
+      exit 1
+    fi
     echo "fixture doctor: $HARNESS_STATE $HARNESS_WORKTREES" ;;
   session.sh)
     [ "$*" = 'loop status' ] && [ -d "$HARNESS_STATE" ] && [ -d "$HARNESS_WORKTREES" ]
@@ -406,6 +411,14 @@ expect_error 0 '' bash "$registry" check "$state" "$worktrees"
 diff -u "$work/passed" "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 [ ! -s "$INPUT" ]
+
+for failure in doctor doctor-timeout; do
+  REGISTRY_FAIL=$failure OWNER_TOOL_TIMEOUT=2 expect_error 1 '' bash "$registry" check "$state" "$worktrees"
+  grep -Fxq '  GitHub access failed' "$work/out"
+  grep -Fxq '  runtime idle' "$work/out"
+  grep -Fxq '  doctor: 2 missing' "$work/out"
+done
+grep -Fxq '  timeout' "$work/out"
 
 : > "$CALLS"
 (cd -- "$work" && expect_error 0 '' bash "$registry" check "$state" "$worktrees")

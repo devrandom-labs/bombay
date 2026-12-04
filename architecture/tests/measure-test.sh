@@ -193,6 +193,8 @@ Steps with a High or Medium finding: 3
 
 EXPECTED
 expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
+expect 'board eligibility (before run-local parks and deferrals):'
+expect "  domain: open 0, ready 0, waiting for Joel's answer 0"
 expect '  age: 5h 0m'
 expect '  main commits since run: 12'
 reject 'WARNING:'
@@ -326,6 +328,7 @@ printf '%s\t%s\n' \
   '2025-11-10 14:02' '#11 STEP merged no-PR-qualification-7' > "$work/lane copies/nix/.cache/run.history"
 if BOARD_FAIL=1 PR_FAIL=1 OPEN_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'failed read returned success'; fi
 expect 'the board could not be read'
+reject 'board eligibility (before run-local parks and deferrals):'
 expect 'pull requests merged: unavailable'
 expect 'open pull requests: unavailable'
 expect 'nix: session starts 2, merged 2 (by the run 0, without a PR 2), planned 1, gate requests 0, gates 0 = 0 minutes (failed 0), main advanced during a gate 0, merge turn waits 0 = 0 minutes, later/waiting 1, set aside 1, failed/blocked 0, parks 0'

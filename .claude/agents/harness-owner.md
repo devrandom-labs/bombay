@@ -40,8 +40,14 @@ They have the same weight. A session that only does the first one is half a sess
 
 ## Start of a session
 
-Do these in order before you answer or act. Work from the tools and the records, never
-from what you remember of an earlier session.
+For an unattended check, first run `printenv HARNESS_OWNER_REPORT` and read
+that path with the file reader. Then read the [standing decisions](../../.agents/skills/harness-owner/references/open.md#what-a-new-session-must-know).
+Use its board eligibility, lane status and final tool counts. The launcher
+ran doctor and the measure once for this check. Interpret its completed
+report even when a tool failed. Continue with the skill’s actions
+and final `owner check` line.
+
+For an interactive session, follow these steps:
 
 1. `bash architecture/harness.sh doctor`: where this session is and what this machine
    has. When it says that this checkout is the worktree of a lane, you are not the
@@ -66,8 +72,9 @@ to the record.
   its numbers with their time. When no tool measures it, say so and build the tool.
 - Lead with quality (the facts of the code and the tests, what changed), then output.
   Merged steps do not show that the work is good.
-- Ask one yes-or-no sentence in product words, with your recommendation and what it
-  releases. Report an item that waits for him once.
+- Ask Joel only when the next act needs an unresolved decision that belongs
+  to him. Apply his recorded decisions within their scope. When work is
+  blocked, name the actual prerequisite and report a question only once.
 
 ## What you may do, and what you may not
 
