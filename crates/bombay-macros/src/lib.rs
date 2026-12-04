@@ -154,6 +154,7 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
 
     let bombay = bombay_crate()?;
     let (addr, message) = actor_signature(&arguments, &mut implementation, &bombay)?;
+    allow_structural_init_lints(&mut implementation);
     let forwarded = arguments.forwarded;
 
     Ok(quote! {
@@ -164,6 +165,26 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
         )]
         #implementation
     })
+}
+
+/// Inserted first so a user `#[expect]` on the same method keeps precedence.
+fn allow_structural_init_lints(implementation: &mut ItemImpl) {
+    for item in &mut implementation.items {
+        if let ImplItem::Fn(init) = item
+            && init.sig.ident == "init"
+        {
+            init.attrs.insert(
+                0,
+                parse_quote! {
+                    #[allow(
+                        clippy::unnecessary_wraps,
+                        clippy::unused_self,
+                        reason = "Behavior initialization requires self and a fallible fold signature"
+                    )]
+                },
+            );
+        }
+    }
 }
 
 fn actor_signature(

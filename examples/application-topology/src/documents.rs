@@ -54,11 +54,6 @@ pub(super) struct DocumentSystem;
     creation_settlements = retain_for_retirement,
 )]
 impl DocumentSystem {
-    #[allow(
-        clippy::unused_self,
-        clippy::unnecessary_wraps,
-        reason = "the generated foundational fold fixes the controlled-error boundary"
-    )]
     fn init(&mut self) -> BehaviorActed<Self> {
         let mut creations = CreationSequence::new();
         let indexer = creations
