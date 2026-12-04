@@ -566,7 +566,9 @@ loop_status() {
     echo 'owner loop is not running'
     result=1
   fi
-  if [ -f "$history" ]; then tail -n 3 "$history"; fi
+  # The unattended report measures this loop now. Previous answers stay in
+  # owner.history and in the ordinary status shown to a person.
+  if [ -z "${HARNESS_OWNER_REPORT:-}" ] && [ -f "$history" ]; then tail -n 3 "$history"; fi
   return "$result"
 }
 

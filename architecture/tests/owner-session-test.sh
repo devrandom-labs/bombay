@@ -442,6 +442,8 @@ echo "$impostor" > "$state/owner-loop.pid"
 printf '%s %s loop run %s\n' "$BASH" "$session" "$fixture/other state" > "$fixture/commands/$impostor"
 invoke 1 "$BASH" "$session" loop status
 expect "$(printf '%s\n' 'owner loop is not running' "$(tail -n 3 "$state/owner.history")")" "$actual"
+HARNESS_OWNER_REPORT="$fixture/measure.report" invoke 1 "$BASH" "$session" loop status
+expect 'owner loop is not running' "$actual"
 expect 'owner loop is not running' "$("$BASH" "$session" loop stop)"
 fixture_alive "$impostor"
 printf 'close\n' > "$fixture/hold"
@@ -477,6 +479,8 @@ next=$("$FIXTURE_DATE" -d @1795168812 '+%Y-%m-%d %H:%M:%S' 2>/dev/null ||
   "$FIXTURE_DATE" -r 1795168812 '+%Y-%m-%d %H:%M:%S')
 expect "$(printf '%s\n' "owner loop is running (process $loop)" "next check: $next" "$(tail -n 3 "$state/owner.history")")" \
   "$("$BASH" "$other_session" loop status)"
+expect "$(printf '%s\n' "owner loop is running (process $loop)" "next check: $next")" \
+  "$(HARNESS_OWNER_REPORT="$fixture/measure.report" "$BASH" "$other_session" loop status)"
 echo 1795168800 > "$fixture/clock"
 next_is_reset() { [ "$(cat "$state/owner-loop.next")" = 1795168802 ]; }
 await next_is_reset

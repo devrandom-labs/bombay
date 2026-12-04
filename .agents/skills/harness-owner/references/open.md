@@ -7,6 +7,29 @@ session on any machine can continue. Change it in the pull request that
 changes the state of a piece, and remove a piece when its acceptance holds on
 `main`. It is not a log: it holds no history and no dated notes.
 
+## What a new session must know
+
+A decision is on the card that it changes. These hold for every card:
+
+- Joel approved routine restarts of eligible ended lanes and cleanup of verified
+  completed Bombay worktrees and unused owned build outputs after checking for
+  consumers. Preserve the canonical lanes, active work, required evidence and
+  Codex session history. If owned cleanup cannot reach the disk floor, report the
+  free space, which supervisors are retrying, the approved cleanup and which
+  paths it protects. The existing approval covers
+  these operations. Older owner questions are history. [Decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852).
+- Joel's decision principles: [docs/arch/principles.md](../../../../docs/arch/principles.md).
+- Start the harness owner through `architecture/owner/session.sh`.
+  In Claude Code, `claude --agent claude` gives an ordinary session.
+- The lanes of a board run from one checkout on one machine. Do not run
+  `bash architecture/harness.sh up` or `bash architecture/lane.sh start` in a
+  second clone or on a second machine for a board whose lanes already run:
+  nothing stops a second set of lanes yet. `doctor` and `status` only read.
+- A lane that a person stopped stays stopped until a person starts it.
+- The state folder of a machine holds only what can be made again. Nothing
+  that a new session needs is only there, and nothing of the harness is in a
+  folder that Git ignores inside the checkout.
+
 ## In work
 
 ### The supervisor as an agent
@@ -78,20 +101,3 @@ and step, in the OpenTelemetry form.
 - On the first machine of the harness, the folder `.cache/harness` of the main
   checkout still holds the record of the time before this file. Move the
   record to the state folder, then remove that folder.
-
-## What a new session must know
-
-A decision is on the card that it changes. These hold for every card:
-
-- Joel approved routine restarts of eligible ended lanes and removal of verified completed Bombay worktrees and unused owned build outputs after checking for consumers. Apply this [standing decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852). Preserve the canonical lanes, active work, required evidence and Codex history.
-- Joel's decision principles: [docs/arch/principles.md](../../../../docs/arch/principles.md).
-- Start the harness owner through `architecture/owner/session.sh`.
-  In Claude Code, `claude --agent claude` gives an ordinary session.
-- The lanes of a board run from one checkout on one machine. Do not run
-  `bash architecture/harness.sh up` or `bash architecture/lane.sh start` in a
-  second clone or on a second machine for a board whose lanes already run:
-  nothing stops a second set of lanes yet. `doctor` and `status` only read.
-- A lane that a person stopped stays stopped until a person starts it.
-- The state folder of a machine holds only what can be made again. Nothing
-  that a new session needs is only there, and nothing of the harness is in a
-  folder that Git ignores inside the checkout.
