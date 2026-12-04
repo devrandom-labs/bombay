@@ -107,9 +107,10 @@ pub mod prelude {
     pub use crate::{
         ActorInterface, ActorRef, ActorRetirement, Application, ApplicationBehavior,
         ApplicationCallRefusal, ApplicationClient, ApplicationHandle, ApplicationLifecycle,
-        ApplicationSender, ApplicationStagingError, CallError, ChildFailure, ChildOrigin, ClientTargetError,
-        Completion, ExternalActor, ExternalActorError, ExternalTarget, Hosted, MailAddr, Reply,
-        ReplyToCaller, RootOrigin, RootRetirement, RunError, SettlementFailure, TerminalProjection,
+        ApplicationSender, ApplicationStagingError, CallError, ChildFailure, ChildOrigin,
+        ClientTargetError, Completion, ExternalActor, ExternalActorError, ExternalTarget, Hosted,
+        MailAddr, Reply, ReplyToCaller, RootOrigin, RootRetirement, RunError, SettlementFailure,
+        TerminalProjection,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

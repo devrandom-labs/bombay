@@ -80,11 +80,11 @@ impl<Value> InterpreterRequest for ReplyToCaller<Value> {
     type LogicalProtocols = NoBirthProtocols;
 }
 
-impl<Actor, Spaces, Parent, Bindings, Origins, Value, Path, Services>
-    InterpretItem<ReplyToCaller<Value>, Actor::Event, Path>
-    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>
+impl<Responder, Spaces, Parent, Bindings, Origins, Value, Path, Services>
+    InterpretItem<ReplyToCaller<Value>, Responder::Event, Path>
+    for ApplicationCapabilities<Responder, Spaces, Parent, Bindings, Origins, Services>
 where
-    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Responder: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Value: Send,
     Self: Send,
 {

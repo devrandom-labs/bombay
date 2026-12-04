@@ -457,8 +457,8 @@ native roots, fresh children, Entity family propagation and complete custody.
 The [capacity witnesses](../crates/bombay/tests/client_capacity.rs) exercise
 saturation, prefix draining, exact rejection, shutdown and missing-host retry.
 
-The [counter](../examples/counter/src/main.rs) and
-[FIFO pool](../examples/worker-pool/src/main.rs) use this root-bound path.
+The [FIFO pool](../examples/worker-pool/src/main.rs) uses this root-bound path;
+the [counter](../examples/counter/src/main.rs) reads through a correlated call.
 [Client regressions](../crates/bombay/tests/application_clients.rs) preserve
 real sender identity, move-only rejections, accepted replies and both wrapper
 orders; compile denials prevent cloned receiving, forged construction,
@@ -469,12 +469,12 @@ Entity reference once with `application.client_to(target)` or
 `application.sender_to(target)`. The same client methods apply; a selected
 target keeps its own exact-incarnation or Entity admission contract. If endpoint
 allocation fails, both constructors return `ClientTargetError { target, cause }`,
-retaining the original target beside the allocation cause for recovery or retry. The [Entity example](../examples/entity/src/main.rs) uses:
+retaining the original target beside the allocation cause for recovery or retry:
 
 ```text
 let account = application.entities(AccountsRole).entity(account_id);
 let sender = application.sender_to(account)?;
-sender.send(AccountCommand::Deposit(40)).await?;
+sender.send(command).await?;
 ```
 
 For genuinely shared reply receiving across targets, `application.external()`
@@ -484,6 +484,102 @@ named product for exported capabilities outside the application callable and
 provides the same `client_to`/`sender_to` constructors. Exporting a target never
 exports its lifecycle authority. No universal request/reply convention is inferred
 from arbitrary domain commands.
+
+### Correlated calls
+
+A command that needs one answer carries a `Reply<Value>` field. The caller forms
+the command from a fresh reply token and awaits the answer:
+`application.call(build)` targets the exact root, `application.call_to(&target, build)`
+an exact recipient or stable Entity reference, `entity.call(&application, build)`
+an Entity through the handle's allocator, and `actor_ref.call(from, build)` an exact
+local actor from an explicit typed origin. The responder emits
+`reply.respond(value)` or `reply.decline()` in a named
+`InterpreterRequests<ReplyToCaller<Value>>` lane; the interpreter publishes the
+answer outside the fold. One slot per call is the correlation, so overlapping
+calls cannot exchange answers and no reply protocol or caller mailbox is declared.
+
+`CallError::Refused` keeps the target's native refusal with the complete original
+command; an application call also returns the uninvoked builder when no caller
+identity can be allocated. `CallError::Declined` is the responder's explicit
+answer. Dropping or retaining an unused `Reply` publishes nothing, so the call stays
+pending; select a deadline with `tokio::time::timeout` or end the wait on
+`application.termination()`. Neither proves non-execution. Dropping a call after
+admission surrenders only the answer; it cannot recall the command or its effects.
+
+A rootless application hosts Entity families without an authored root.
+`Application::hosted().entities(role, definition)` uses `DirectoryConfig::default()`
+and `EntityCapacity::standard()`, and the [Entity example](../examples/entity/src/main.rs)
+implements only `hydrate`:
+
+```rust
+use bombay::behavior::{Behavior, InterpreterRequests, Never};
+use bombay::entity::{EntityDefinition, EntityId};
+use bombay::prelude::*;
+
+enum AccountCommand {
+    Deposit { amount: u64, reply: Reply<u64> },
+    Balance(Reply<u64>),
+}
+
+struct Account {
+    balance: u64,
+}
+
+#[bombay::actor(sends = { replies: InterpreterRequests<ReplyToCaller<u64>> })]
+#[allow(clippy::unnecessary_wraps, reason = "the fold returns typed actions")]
+impl Account {
+    fn receive(&mut self, command: AccountCommand) -> BehaviorActed<Self> {
+        let answer = match command {
+            AccountCommand::Deposit { amount, reply } => match self.balance.checked_add(amount) {
+                Some(balance) => {
+                    self.balance = balance;
+                    reply.respond(balance)
+                }
+                None => reply.decline(),
+            },
+            AccountCommand::Balance(reply) => reply.respond(self.balance),
+        };
+        Ok(Actions::cont().send_replies(answer))
+    }
+}
+
+struct Accounts;
+
+impl EntityDefinition for Accounts {
+    type Id = u64;
+    type Behavior = StopOnShutdown<Account>;
+    type Hosts = Hosted<bombay::ActorSpace<<StopOnShutdown<Account> as Behavior>::Protocol>>;
+    type HydrationError = Never;
+    type Terminal = Never;
+
+    async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
+        Ok(Account { balance: 0 }.stop_on_shutdown())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AccountsRole;
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() {
+let outcome = Application::hosted()
+    .entities(AccountsRole, Accounts)
+    .run_with(|application| async move {
+        let account = application.entities(AccountsRole).entity(7);
+        let deposited = account
+            .call(&application, |reply| AccountCommand::Deposit { amount: 40, reply })
+            .await;
+        assert_eq!(deposited.ok(), Some(40));
+        let retired = application.retire_entity(AccountsRole, &7).await;
+        assert!(retired.is_ok());
+        let replaced = account.call(&application, AccountCommand::Balance).await;
+        assert_eq!(replaced.ok(), Some(0));
+        application.shutdown().expect("shutdown admitted");
+    })
+    .await;
+assert!(outcome.is_ok());
+# }
+```
 
 `ApplicationHandle::root()` projects delivery, and `lifecycle()` projects
 shutdown/termination authority. The lifecycle projection's `retirement()` waits for a runtime-issued
@@ -1211,7 +1307,7 @@ Users never manually construct or implement:
 An ordinary application names asynchronous reconstruction and exact lifecycle
 report consumers once in a nominal definition. The executable account family keeps
 [actor state](../examples/entity/src/account.rs),
-[family policy and complete reports](../examples/entity/src/accounts.rs), and
+[family policy](../examples/entity/src/accounts.rs), and
 [application assembly](../examples/entity/src/main.rs) under their respective owners:
 
 Directory limits are validated before any root, child, family or runtime port
@@ -1244,9 +1340,9 @@ impl EntityDefinition for Accounts {
         load_account(id).await.map(|account| account.stop_on_shutdown())
     }
 
-    // Consume activation failure, actor-originated refusal, forced-drain,
-    // and exact native retirement with its read-only subtree assessment here.
-    # /* ... */
+    // Optionally override activation_failed, admission_refused,
+    // forced_retirement and retired to consume those exact values; each
+    // default discards its values without storing them.
 }
 
 let capacity = EntityCapacity::new(concurrent_hydrations, residents)?;

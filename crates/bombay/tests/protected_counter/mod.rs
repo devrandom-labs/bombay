@@ -652,7 +652,9 @@ impl<R> CounterAuthorization<R> {
                         CounterMessage::Increment | CounterMessage::IncrementAndReply { .. } => {
                             CounterDelivery::IncrementAdmitted
                         }
-                        CounterMessage::Read(_) => CounterDelivery::ReadAdmitted,
+                        CounterMessage::Read(_) | CounterMessage::ReadLocal(_) => {
+                            CounterDelivery::ReadAdmitted
+                        }
                     };
                     match service.try_send(&self.target, command) {
                         Ok(()) => admitted,
@@ -2391,7 +2393,9 @@ async fn run_counter_profile<R>(
                         CounterCommand::Message(
                             CounterMessage::Increment | CounterMessage::IncrementAndReply { .. },
                         ) => CounterOperation::Increment,
-                        CounterCommand::Message(CounterMessage::Read(_)) => CounterOperation::Read,
+                        CounterCommand::Message(
+                            CounterMessage::Read(_) | CounterMessage::ReadLocal(_),
+                        ) => CounterOperation::Read,
                         CounterCommand::Stop => CounterOperation::Stop,
                     };
                     panic!("Counter {operation:?} admission refused: {refusal:?}");
@@ -3435,6 +3439,7 @@ async fn run_protected_counter_profile<R>(
                         CounterSends {
                             values,
                             processed_increments,
+                            replies,
                         },
                     creates,
                     become_,
@@ -3444,7 +3449,9 @@ async fn run_protected_counter_profile<R>(
                     values[0].message, 1,
                     "original Counter and sibling native values"
                 );
-                assert!(processed_increments.is_empty() && creates.is_empty());
+                assert!(
+                    processed_increments.is_empty() && replies.is_empty() && creates.is_empty()
+                );
                 assert!(matches!(become_, Step::Continue));
             }
         }
@@ -3790,13 +3797,14 @@ async fn run_protected_counter_profile<R>(
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
         } = read;
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].message, 1);
-        assert!(processed_increments.is_empty() && creates.is_empty());
+        assert!(processed_increments.is_empty() && replies.is_empty() && creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         assert!(publication.is_ok() && permission.is_ok());
     }
@@ -3925,7 +3933,9 @@ async fn run_protected_counter_profile<R>(
                     CounterCommand::Message(
                         CounterMessage::Increment | CounterMessage::IncrementAndReply { .. },
                     ) => CounterOperation::Increment,
-                    CounterCommand::Message(CounterMessage::Read(_)) => CounterOperation::Read,
+                    CounterCommand::Message(
+                        CounterMessage::Read(_) | CounterMessage::ReadLocal(_),
+                    ) => CounterOperation::Read,
                     CounterCommand::Stop => CounterOperation::Stop,
                 };
                 panic!("native {operation:?} remained refused: {refusal:?}");

@@ -738,9 +738,9 @@ async fn certified_client_try_send_preserves_full_retry_and_exact_root_closure()
                 Some(Err(TrySendError::Full(original))) => {
                     let actual_reply = match &original {
                         CounterMessage::Read(reply_to) => Some(reply_to.clone()),
-                        CounterMessage::Increment | CounterMessage::IncrementAndReply { .. } => {
-                            None
-                        }
+                        CounterMessage::Increment
+                        | CounterMessage::IncrementAndReply { .. }
+                        | CounterMessage::ReadLocal(_) => None,
                     };
                     let retried = client.try_send(original);
                     (actual_reply, Some(retried))

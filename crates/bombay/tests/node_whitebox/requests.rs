@@ -1280,7 +1280,7 @@ fn recorded_cold_protection_preserves_requests_and_replay() {
         .block_on(async {
             timeout(
                 Duration::from_secs(40),
-                cold_pending_protection(
+                Box::pin(cold_pending_protection(
                     ProviderProfile::Recorded,
                     recorded::verify,
                     recorded::protect,
@@ -1291,7 +1291,7 @@ fn recorded_cold_protection_preserves_requests_and_replay() {
                         recorded::projection(left).1.identity
                             == recorded::projection(right).1.identity
                     },
-                ),
+                )),
             )
             .await
             .expect("finite pending provider trace completes before native expiry");
@@ -1308,7 +1308,7 @@ fn scheduled_cold_protection_preserves_requests_and_replay() {
         .block_on(async {
             timeout(
                 Duration::from_secs(40),
-                cold_pending_protection(
+                Box::pin(cold_pending_protection(
                     ProviderProfile::Scheduled,
                     scheduled::verify,
                     scheduled::protect,
@@ -1319,7 +1319,7 @@ fn scheduled_cold_protection_preserves_requests_and_replay() {
                         scheduled::projection(left).1.identity
                             == scheduled::projection(right).1.identity
                     },
-                ),
+                )),
             )
             .await
             .expect("finite pending provider trace completes before native expiry");

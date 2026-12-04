@@ -948,7 +948,10 @@ where
     ///
     /// # Panics
     /// Execution propagates staging panics; receiving preserves the actual cleanup publication result.
-    pub async fn run(self) -> IdleRun<Self, Root, Spaces, Members, StagingFailure, Actor>
+    #[rustfmt::skip]
+    pub async fn run(
+        self,
+    ) -> IdleRun<Self, Root, Spaces, Members, StagingFailure, Actor>
     where
         Spaces: ApplicationTopology<Root, Members> + NativeHost,
         Spaces::Runtime: NativeConstruction,

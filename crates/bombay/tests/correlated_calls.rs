@@ -532,7 +532,8 @@ async fn termination_ends_the_wait_and_joined_retirement_keeps_the_unread_call()
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the caller work finishes"));
     assert!(cleanup.is_ok());
-    let (_origin, retirement) = root.expect("the joined root retirement remains available");
+    let RootRetirement { retirement, .. } =
+        root.expect("the joined root retirement remains available");
     let custody = retirement
         .custody()
         .expect("the root retains its unread input");

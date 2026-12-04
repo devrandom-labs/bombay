@@ -44,7 +44,7 @@ struct Root;
 impl Root {}
 
 mod account {
-    include!("../../../examples/entity/src/account.rs");
+    include!("accounts/account.rs");
 }
 
 use account::{Account, AccountCommand};
@@ -870,7 +870,7 @@ fn reactivated_entity_cannot_reuse_the_previous_retirement_fact() {
 }
 
 mod account_reports {
-    include!("../../../examples/entity/src/accounts.rs");
+    include!("accounts/reporting_accounts.rs");
 
     #[cfg(test)]
     mod tests {

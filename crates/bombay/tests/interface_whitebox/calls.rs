@@ -4,7 +4,7 @@ use crate::actors::ActorExt;
 use crate::address::ApplicationAddresses;
 use crate::application::{Application, ApplicationParts, CompletedWork, ExternalActorError};
 use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, correlate};
-use crate::{Completion, ShutdownLedger};
+use crate::{Completion, RootRetirement, ShutdownLedger};
 use behavior::{AllocationRejection, BehaviorBase};
 
 fn assert_uninvoked_builder<Build>(build: Build, allocation: *const u64)
@@ -82,7 +82,8 @@ async fn exhausted_allocation_returns_the_uninvoked_builder() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("work completed"));
     cleanup.expect("the actual cleanup producer completed independently");
-    let (_, retirement) = root.expect("the original root retirement remains available");
+    let RootRetirement { retirement, .. } =
+        root.expect("the original root retirement remains available");
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
     let custody = retirement
         .custody()

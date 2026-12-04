@@ -33,12 +33,14 @@ mod counter {
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
         } = initialized.actions;
         assert_eq!(values.as_slice(), []);
         assert_eq!(processed_increments.as_slice(), []);
+        assert!(replies.is_empty());
         assert!(creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         let mut counter = initialized.behavior;
@@ -57,6 +59,7 @@ mod counter {
                     CounterSends {
                         values,
                         processed_increments,
+                        replies,
                     },
                 creates,
                 become_,
@@ -65,6 +68,7 @@ mod counter {
             assert!(creates.is_empty());
             assert_eq!(values.as_slice(), []);
             assert_eq!(processed_increments.len(), 1);
+            assert!(replies.is_empty());
             assert_eq!(
                 processed_increments[0].message,
                 CounterIncremented { request_sequence },
@@ -80,12 +84,14 @@ mod counter {
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
         } = increment;
         assert_eq!(values.as_slice(), []);
         assert_eq!(processed_increments.as_slice(), []);
+        assert!(replies.is_empty());
         assert!(creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         let read = counter
@@ -96,6 +102,7 @@ mod counter {
                 CounterSends {
                     values,
                     processed_increments,
+                    replies,
                 },
             creates,
             become_,
@@ -103,6 +110,7 @@ mod counter {
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].message, 3);
         assert_eq!(processed_increments.as_slice(), []);
+        assert!(replies.is_empty());
         assert!(creates.is_empty());
         assert!(matches!(become_, Step::Continue));
         let mut exhausted = Counter::at_maximum().initialize().unwrap().behavior;
@@ -692,6 +700,7 @@ mod tests {
                         CounterSettlements {
                             values,
                             processed_increments,
+                            replies,
                         },
                 },
             become_,
@@ -700,6 +709,7 @@ mod tests {
             assert!(creations.is_empty());
             assert_eq!(owned.settlement_status(), SettlementStatus::Accepted);
             assert_eq!(processed_increments.as_slice(), []);
+            assert!(replies.is_empty());
             assert!(matches!(become_, Step::Continue | Step::Stop(_)));
             for original in values {
                 let SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) = original
