@@ -51,7 +51,7 @@ zenoh_config = { workspace = true, optional = true }
 zenoh_protocol = { workspace = true, optional = true }
 
 [dev-dependencies]
-behavior-macros = { package = "bombay-behavior-macros", version = "=0.16.0" }
+behavior-macros = { workspace = true }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
 futures-util = { version = "0.3.34", default-features = false, features = [

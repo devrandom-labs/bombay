@@ -35,7 +35,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 triomphe = { workspace = true }
 
 [dev-dependencies]
-behavior-macros = { package = "bombay-behavior-macros", version = "=0.16.0" }
+behavior-macros = { workspace = true }
 mnesis-fjall = { workspace = true }
 mnesis-inmemory = { workspace = true }
 proptest = { workspace = true }
