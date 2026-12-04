@@ -4,6 +4,7 @@ use crate::address::MailAddr;
 use crate::local::ingress::{
     Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress,
 };
+use crate::local::reply::{CallError, Reply, correlate};
 use crate::observe::{Observation, affine_pair};
 use crate::termination::ActorRetirementReport;
 use crate::termination::Termination;
@@ -285,6 +286,37 @@ impl<P: Protocol> ActorRef<P> {
                 .await
                 .map_err(SendError::from_entity_rejection),
         }
+    }
+
+    /// Admit one correlated call from an explicitly supplied typed origin and
+    /// wait for the responder's terminal answer.
+    ///
+    /// `build` receives this attempt's fresh [`Reply`] and forms the command.
+    /// Like [`Self::send_from`], this reference resolves only the target and
+    /// does not claim, host, or validate `from`.
+    ///
+    /// The call stays pending while the responder retains or forwards the
+    /// token, including after target termination when unread input or state
+    /// still holds it. Dropping the future after admission surrenders only
+    /// reply observation; it cannot recall the accepted command or undo its
+    /// effects. Select a deadline with `tokio::time::timeout` when the caller
+    /// needs one; expiry provides no non-execution result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CallError::Refused`] with the native [`SendError`] and the
+    /// complete original command when this incarnation's user lane is no
+    /// longer live, or [`CallError::Declined`] when the responder declines.
+    pub async fn call<Value>(
+        &self,
+        from: P::Addr,
+        build: impl FnOnce(Reply<Value>) -> P::Msg,
+    ) -> Result<Value, CallError<SendError<P::Msg>>> {
+        let (reply, awaited) = correlate();
+        self.send_from(from, build(reply))
+            .await
+            .map_err(CallError::Refused)?;
+        awaited.answer().await
     }
 
     #[cfg(feature = "remote")]

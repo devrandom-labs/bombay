@@ -72,6 +72,7 @@ pub use launch::ActorSpace;
 pub use local::endpoint::{ActorRef, InstalledActor, SendError};
 pub use local::environment::LocalActivationRejection;
 pub use local::mailbox::{MailboxCapacity, MailboxCapacityError};
+pub use local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use retirement::Retirement;
 pub use terminal::{
     ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,

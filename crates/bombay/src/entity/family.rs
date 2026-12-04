@@ -30,8 +30,10 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::launch::SpawnError;
 use crate::local::endpoint::ActorRef;
 use crate::local::mailbox::MailboxCapacity;
+use crate::local::reply::{ApplicationCallResult, Reply};
 use crate::topology::Hosts as LocalHosts;
 use crate::{ActorRetirement, ActorRetirementReport, RetirementNotificationError};
+use crate::{ApplicationHandle, ExternalTarget};
 
 use super::bombay::{
     BombayEntityRuntime, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
@@ -582,6 +584,35 @@ where
             .receptionist
             .admit(origin, self.id.clone(), command)
             .await
+    }
+
+    /// Call this Entity from outside the application's actors and wait for its
+    /// correlated answer.
+    ///
+    /// The handle's allocator supplies one fresh caller identity through the
+    /// normal family admission path, following the external caller provenance
+    /// contract of [`ApplicationHandle::call_to`]. Dropping the future while
+    /// activation is pending may remove its still-linked waiter; after mailbox
+    /// admission it surrenders only reply observation. Actor-originated
+    /// one-way commands use [`Self::request`].
+    ///
+    /// # Errors
+    /// Returns the uninvoked builder on allocation exhaustion, the native
+    /// admission refusal with the complete original command, or
+    /// [`crate::CallError::Declined`].
+    pub fn call<'call, Root: Protocol, Event, Families, Value, Build>(
+        &'call self,
+        application: &'call ApplicationHandle<Root, Event, Families>,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, <Self as ExternalTarget>::Error>>
+    + Send
+    + use<'call, D, Root, Event, Families, Value, Build>
+    where
+        Self: ExternalTarget + Sync,
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> <Self as ExternalTarget>::Message + Send,
+    {
+        application.call_to(self, build)
     }
 
     /// Form one typed request for the emitting actor's interpreter.

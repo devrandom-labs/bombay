@@ -78,6 +78,7 @@ pub(crate) use crate::actor_outcome::ActorExecutionOutcome;
 pub use crate::launch::ActorSpace;
 pub use crate::local::endpoint::{ActorRef, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
+pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use crate::retirement::Retirement;
 pub use crate::terminal::{
     ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
@@ -105,10 +106,10 @@ pub mod prelude {
     };
     pub use crate::{
         ActorInterface, ActorRef, ActorRetirement, Application, ApplicationBehavior,
-        ApplicationClient, ApplicationHandle, ApplicationLifecycle, ApplicationSender,
-        ApplicationStagingError, ChildFailure, ChildOrigin, ClientTargetError, Completion,
-        ExternalActor, ExternalActorError, ExternalTarget, Hosted, MailAddr, RootOrigin, RootRetirement,
-        RunError, SettlementFailure, TerminalProjection,
+        ApplicationCallRefusal, ApplicationClient, ApplicationHandle, ApplicationLifecycle,
+        ApplicationSender, ApplicationStagingError, CallError, ChildFailure, ChildOrigin, ClientTargetError,
+        Completion, ExternalActor, ExternalActorError, ExternalTarget, Hosted, MailAddr, Reply,
+        ReplyToCaller, RootOrigin, RootRetirement, RunError, SettlementFailure, TerminalProjection,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

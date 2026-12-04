@@ -6,6 +6,9 @@ use crate::entity::{
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, SendError, request_actor_shutdown};
 use crate::local::ingress::{Admission, AdmissionClosure};
 use crate::local::mailbox::MailboxCapacity;
+use crate::local::reply::{
+    ApplicationCallRefusal, ApplicationCallResult, CallError, Reply, correlate,
+};
 use crate::observe::{Observation, Publisher, pair};
 use crate::termination::{ActorRetirementReport, Termination};
 use behavior::{
@@ -157,6 +160,33 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         ApplicationSender::establish(target, &self.allocations)
     }
 
+    /// Call one exact actor recipient or stable Entity reference and wait for
+    /// its correlated answer.
+    ///
+    /// Polling allocates one fresh caller identity before `build` receives the
+    /// attempt's [`Reply`]; dropping the future before its first poll allocates
+    /// nothing. The target keeps its own admission and cancellation contract.
+    /// See [`Self::call`] for deadlines and termination-aware waits.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationCallRefusal::Allocation`] with the uninvoked builder,
+    /// [`ApplicationCallRefusal::Admission`] with the target's native refusal and
+    /// complete original command, or [`CallError::Declined`].
+    pub fn call_to<'call, Target, Value, Build>(
+        &'call self,
+        target: &'call Target,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, Target::Error>>
+    + Send
+    + use<'call, P, Event, Families, Target, Value, Build>
+    where
+        Target: ExternalTarget + Sync,
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> Target::Message + Send,
+    {
+        call_target(&self.allocations, target, build)
+    }
+
     /// Project lifecycle authority without exposing topology ownership.
     #[must_use]
     pub fn lifecycle(&self) -> ApplicationLifecycle<P, Event> {
@@ -297,6 +327,116 @@ where
         ApplicationSender::establish(self.root.established_recipient(), &self.allocations)
             .map_err(|ClientTargetError { cause, .. }| cause)
     }
+}
+
+impl<P, Event, Families> ApplicationHandle<P, Event, Families>
+where
+    P: Protocol<Addr = MailAddr, Msg: Send + 'static>,
+{
+    /// Call the exact live root and wait for its correlated answer.
+    ///
+    /// Polling allocates one fresh caller identity, then `build` receives the
+    /// attempt's [`Reply`] and forms the root command. Dropping the future
+    /// before its first poll allocates nothing; dropping it after admission
+    /// surrenders only reply observation and cannot recall the command or its
+    /// effects. No retry, deadline or retargeting is applied.
+    ///
+    /// The call stays pending while the responder retains or forwards the
+    /// token, even after the root terminates with unread input or state still
+    /// holding it. A caller selects a deadline with `tokio::time::timeout`, or
+    /// ends the wait on the root's observed termination with `select!`. Both
+    /// end the wait only: neither proves non-execution, and termination proves
+    /// nothing about a delegated reply. The application result still holds
+    /// complete unread custody.
+    ///
+    /// ```
+    /// use bombay::prelude::*;
+    /// use core::time::Duration;
+    ///
+    /// enum Command {
+    ///     Double { value: u64, reply: Reply<u64> },
+    /// }
+    ///
+    /// struct Doubler;
+    ///
+    /// #[bombay::actor(sends = { replies: bombay::behavior::InterpreterRequests<ReplyToCaller<u64>> })]
+    /// #[allow(clippy::unnecessary_wraps, clippy::unused_self, reason = "the fold returns typed actions")]
+    /// impl Doubler {
+    ///     fn receive(&mut self, command: Command) -> BehaviorActed<Self> {
+    ///         let Command::Double { value, reply } = command;
+    ///         Ok(Actions::cont().send_replies(reply.respond(value * 2)))
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let outcome = Application::new(Doubler.stop_on_shutdown())
+    ///     .run_with(|application| async move {
+    ///         let deadline = tokio::time::timeout(
+    ///             Duration::from_secs(5),
+    ///             application.call(|reply| Command::Double { value: 4, reply }),
+    ///         );
+    ///         let doubled = deadline.await.expect("answered before the deadline");
+    ///         assert_eq!(doubled.ok(), Some(8));
+    ///
+    ///         let call = application.call(|reply| Command::Double { value: 5, reply });
+    ///         let answer = tokio::select! {
+    ///             biased;
+    ///             answer = call => answer.ok(),
+    ///             _terminated = application.termination() => None,
+    ///         };
+    ///         assert_eq!(answer, Some(10));
+    ///         application.shutdown().expect("shutdown admitted");
+    ///     })
+    ///     .await;
+    /// assert!(outcome.is_ok());
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`ApplicationCallRefusal::Allocation`] with the uninvoked builder,
+    /// [`ApplicationCallRefusal::Admission`] with the root's native
+    /// [`SendError`] and complete original command, or [`CallError::Declined`].
+    pub fn call<Value, Build>(
+        &self,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, SendError<P::Msg>>>
+    + Send
+    + use<'_, P, Event, Families, Value, Build>
+    where
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> P::Msg + Send,
+    {
+        let allocations = &self.allocations;
+        let root = self.root.established_recipient();
+        async move { call_target(allocations, &root, build).await }
+    }
+}
+
+async fn call_target<Target, Value, Build>(
+    allocations: &ApplicationAddresses,
+    target: &Target,
+    build: Build,
+) -> ApplicationCallResult<Value, Build, Target::Error>
+where
+    Target: ExternalTarget,
+    Build: FnOnce(Reply<Value>) -> Target::Message,
+{
+    let origin = match allocations.allocate() {
+        Ok(origin) => origin,
+        Err(rejection) => {
+            return Err(CallError::Refused(ApplicationCallRefusal::Allocation {
+                build,
+                cause: ExternalActorError::Allocation(rejection),
+            }));
+        }
+    };
+    let (reply, awaited) = correlate();
+    target
+        .send_from(origin, build(reply))
+        .await
+        .map_err(|refusal| CallError::Refused(ApplicationCallRefusal::Admission(refusal)))?;
+    awaited.answer().await
 }
 
 /// One affine reply endpoint bound to an explicitly selected typed target.
@@ -896,3 +1036,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "../tests/interface_whitebox/endpoints.rs"]
 mod installed_shutdown_contract;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../tests/interface_whitebox/calls.rs"]
+mod correlated_calls;
