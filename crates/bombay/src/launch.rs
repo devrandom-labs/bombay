@@ -691,6 +691,15 @@ impl<B, Descendants> OwnedActor<B, Descendants>
 where
     B: BehaviorSettlements,
 {
+    #[cfg(feature = "durable")]
+    pub(crate) fn with_retirement_observation(
+        mut self,
+        publication: Option<observe::Publisher<()>>,
+    ) -> Self {
+        self.task.cancellation.observation = publication;
+        self
+    }
+
     pub(crate) fn acknowledge_binding(&mut self) {
         if let Some(binding) = self.binding.take() {
             let acknowledgement = binding.send(());
@@ -714,12 +723,16 @@ where
 /// Requests actor cleanup if its startup or join waiter disappears.
 pub(crate) struct OwnerCancellationAuthority {
     sender: Option<oneshot::Sender<OwnerCancellation>>,
+    #[cfg(feature = "durable")]
+    observation: Option<observe::Publisher<()>>,
 }
 
 impl OwnerCancellationAuthority {
     fn new(sender: oneshot::Sender<OwnerCancellation>) -> Self {
         Self {
             sender: Some(sender),
+            #[cfg(feature = "durable")]
+            observation: None,
         }
     }
 
@@ -727,6 +740,10 @@ impl OwnerCancellationAuthority {
         if let Some(sender) = self.sender.take() {
             match sender.send(OwnerCancellation) {
                 Ok(()) | Err(OwnerCancellation) => {}
+            }
+            #[cfg(feature = "durable")]
+            if let Some(observation) = self.observation.take() {
+                observation.complete(());
             }
         }
     }

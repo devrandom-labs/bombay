@@ -31,21 +31,24 @@ pub struct PlacementClaim {
 }
 
 /// Receipt from a committed authority snapshot. Operations still check the current fence.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlacementGrant {
     claim: PlacementClaim,
     expires_at: AuthorityTime,
 }
 
 impl PlacementGrant {
+    #[must_use]
     pub fn claim(&self) -> &PlacementClaim {
         &self.claim
     }
 
+    #[must_use]
     pub fn into_claim(self) -> PlacementClaim {
         self.claim
     }
 
+    #[must_use]
     pub fn expires_at(&self) -> AuthorityTime {
         self.expires_at
     }
@@ -53,7 +56,7 @@ impl PlacementGrant {
 
 /// A stored row or a proposed replacement awaiting authority commit.
 #[must_use]
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Ownership {
     /// Authority has proved that this slot has never issued an epoch.
     Unassigned,
@@ -72,6 +75,7 @@ pub struct Lease {
 
 impl Lease {
     /// Reconstruct a row read from the trusted authority store.
+    #[must_use]
     pub fn from_stored(holder: Holder, epoch: OwnershipEpoch, expires_at: NonZeroU64) -> Self {
         Self {
             holder,
@@ -80,6 +84,7 @@ impl Lease {
         }
     }
 
+    #[must_use]
     pub fn holder(&self) -> &Holder {
         &self.holder
     }
@@ -88,6 +93,7 @@ impl Lease {
         self.epoch
     }
 
+    #[must_use]
     pub fn expires_at(&self) -> AuthorityTime {
         self.expires_at
     }
@@ -184,6 +190,13 @@ pub enum PlacementRefusal<'input> {
 
 impl AuthorityView<'_> {
     /// Propose the next row. Only the authority interpreter can commit it.
+    ///
+    /// # Errors
+    /// Returns a fence refusal if authority is unavailable or the offered claim
+    /// fails its check. Acquisition can fail while a live lease exists, and
+    /// supersession requires a different holder. Issuing a lease can fail on
+    /// ineligible candidacy or epoch exhaustion. Lease expiry can overflow, and
+    /// renewal must extend the current expiry.
     pub fn decide<'input>(
         &self,
         request: PlacementRequest<'input>,
@@ -241,6 +254,10 @@ impl AuthorityView<'_> {
     }
 
     /// Read a live receipt from the committed observation.
+    ///
+    /// # Errors
+    /// Returns a fence refusal if authority is unavailable, the slot has no
+    /// holder, or the lease has expired.
     pub fn grant(&self) -> Result<PlacementGrant, FenceRefusal> {
         let Self::Current {
             scope,
@@ -263,6 +280,10 @@ impl AuthorityView<'_> {
     }
 
     /// Verify the complete offered fence against the live committed row.
+    ///
+    /// # Errors
+    /// Returns a fence refusal if authority is unavailable, the scope differs,
+    /// the slot is vacant, the epoch or holder differs, or the lease has expired.
     pub fn check(&self, claim: &PlacementClaim) -> Result<(), FenceRefusal> {
         let Self::Current {
             scope,

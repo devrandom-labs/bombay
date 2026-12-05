@@ -164,6 +164,11 @@ pub(super) struct Slot<C, E, L> {
     execution: Mutex<SlotExecution<C, E, L>>,
 }
 
+pub(super) struct SlotRow<Id, DirectorySlot> {
+    pub(super) id: Arc<EntityId<Id>>,
+    pub(super) slot: Arc<DirectorySlot>,
+}
+
 struct SlotExecution<C, E, L> {
     state: SlotState<C, E, L>,
     pending: VecDeque<SlotRequest<C, E, L>>,
@@ -642,38 +647,36 @@ where
     /// activation and delivery tasks before calling this operation. Snapshot
     /// entries are addressed by their exact activation identity, so a stale
     /// decision cannot drain a replacement incarnation.
-    #[expect(
-        clippy::type_complexity,
-        reason = "closed family drain returns every original key with its exact owned slot"
-    )]
-    pub(super) fn take_family(&self) -> Vec<(Arc<EntityId<I>>, Arc<Slot<C, E, L>>)> {
+    pub(super) fn take_family(&self) -> Vec<SlotRow<I, Slot<C, E, L>>> {
         self.shards
             .iter()
             .flat_map(|shard| {
                 let mut entries = shard.lock().unwrap_or_else(PoisonError::into_inner);
                 entries
                     .drain()
-                    .map(|(id, slot)| (Arc::new(id), slot))
+                    .map(|(id, slot)| SlotRow {
+                        id: Arc::new(id),
+                        slot,
+                    })
                     .collect::<Vec<_>>()
             })
             .collect()
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "removal returns the original key and exact selected slot together"
-    )]
     pub(super) fn take_slot(
         &self,
         selected: &Arc<Slot<C, E, L>>,
-    ) -> Option<(Arc<EntityId<I>>, Arc<Slot<C, E, L>>)> {
+    ) -> Option<SlotRow<I, Slot<C, E, L>>> {
         for shard in &self.shards {
             let mut entries = shard.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((id, slot)) = entries
                 .extract_if(|_, slot| Arc::ptr_eq(slot, selected))
                 .next()
             {
-                return Some((Arc::new(id), slot));
+                return Some(SlotRow {
+                    id: Arc::new(id),
+                    slot,
+                });
             }
         }
         None

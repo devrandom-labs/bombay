@@ -9,6 +9,7 @@ use behavior_actors::{ChildStopped, Exit, PeerStopped};
 use communication::{Config, mailbox_channel};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
+use tokio::sync::oneshot;
 use tokio::task;
 
 #[derive(Debug, PartialEq, Eq)]

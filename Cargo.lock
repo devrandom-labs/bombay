@@ -374,6 +374,7 @@ dependencies = [
 name = "bombay-domain-durable"
 version = "0.0.0"
 dependencies = [
+ "mnesis-store",
  "proptest",
 ]
 
@@ -554,12 +555,15 @@ dependencies = [
  "keri-events",
  "loom",
  "mnesis",
+ "mnesis-fjall",
+ "mnesis-inmemory",
  "mnesis-store",
  "parking_lot",
  "proptest",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "tower",

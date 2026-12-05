@@ -119,6 +119,12 @@ pub trait ActiveEnvironment<B: Behavior<Ph = Never>> {
         received: &mut Option<Interpretation<Self::Settlement>>,
     ) -> impl Future<Output = ()>;
 
+    /// Take a retirement request that interrupted application of an action.
+    /// The environment keeps the unfinished interpretation in its custody.
+    fn take_application_retirement(&mut self) -> Option<Self::RetirementRequest> {
+        None
+    }
+
     /// Offer at most one ordered source result from a complete settlement.
     fn offer_next(
         &mut self,

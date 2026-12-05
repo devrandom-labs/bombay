@@ -21,7 +21,7 @@ workspace = true
 [features]
 default = []
 conformance = []
-durable = ["dep:mnesis", "dep:mnesis-store", "dep:sha2", "dep:getrandom"]
+durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store", "dep:sha2", "dep:getrandom"]
 remote = ["dep:serde", "dep:serde_json", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser", "dep:futures-util"]
 axum = ["dep:axum", "tokio/net"]
 
@@ -65,6 +65,9 @@ trybuild = "1"
 dhat = "0.3"
 loom = { version = "0.7.2", features = ["futures"] }
 proptest = { workspace = true }
+mnesis-inmemory.workspace = true
+mnesis-fjall.workspace = true
+tempfile = "3.27.0"
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
 loom = "0.7.2"

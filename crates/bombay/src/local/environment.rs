@@ -697,6 +697,14 @@ where
         }
     }
 
+    #[cfg(feature = "durable")]
+    fn take_application_retirement(&mut self) -> Option<Self::RetirementRequest> {
+        self.interpreter.as_ref()?.commit_retirement()?;
+        let request = self.owner_cancellation.as_mut()?.try_recv().ok()?;
+        self.owner_cancellation = None;
+        Some(LocalRetirementRequest::OwnerCancellation(request))
+    }
+
     async fn offer_next(
         &mut self,
         settlement: &mut Option<Self::Settlement>,

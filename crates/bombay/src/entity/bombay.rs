@@ -8,14 +8,20 @@ use core::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+#[cfg(feature = "durable")]
+use crate::observe::{Observation, Publisher, pair};
 use behavior::{
     Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
     ChildOccurrenceProduct, ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
 };
 use behavior_actors::ShutdownRequested;
 use communication::Config;
+#[cfg(feature = "durable")]
+use std::sync::Weak;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+#[cfg(feature = "durable")]
+use tokio::task::JoinHandle;
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::ActionInterpreter;
@@ -32,7 +38,11 @@ use crate::local::settlement::CommitActions;
 use crate::topology::Hosts;
 use crate::{ActorRetirement, ActorRetirementReport};
 
+#[cfg(feature = "durable")]
+use super::HydrationTiming;
 use super::family::{EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure};
+#[cfg(feature = "durable")]
+use super::runtime::Runtime;
 use super::{
     Activated, ActivationId, EntityActivationError, EntityId, FenceFailure, LocalEntityRuntime,
     RetirementMode,
@@ -47,8 +57,19 @@ type NativeEntityCapabilities<B, N, Terminal> = NativeCapabilities<
 >;
 type NativeEntityInterpreter<B, N, Terminal> =
     ActionInterpreter<NativeEntityCapabilities<B, N, Terminal>>;
-type NativeEntityActor<B, Terminal> =
-    OwnedActor<B, (Vec<Terminal>, Vec<<Terminal as RetirementSchema>::Failure>)>;
+type Descendants<Terminal> = (Vec<Terminal>, Vec<<Terminal as RetirementSchema>::Failure>);
+type NativeEntityActor<B, Terminal> = OwnedActor<B, Descendants<Terminal>>;
+type NativeLaunch<B, Terminal> =
+    Result<NativeEntityActor<B, Terminal>, SpawnError<B, Descendants<Terminal>>>;
+
+pub(crate) struct EntityLaunch<B> {
+    address: MailAddr,
+    allocations: ApplicationAddresses,
+    behavior: B,
+    mailbox_capacity: MailboxCapacity,
+    #[cfg(feature = "durable")]
+    work: Option<WorkLaunch>,
+}
 
 #[diagnostic::on_unimplemented(
     message = "the application host product cannot execute Entity behavior `{B}`",
@@ -59,22 +80,10 @@ where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
     Terminal: RetirementSchema,
 {
-    #[expect(
-        clippy::type_complexity,
-        reason = "the native actor and startup rejection retain their distinct owning results"
-    )]
     fn launch_entity(
         self: Arc<Self>,
-        address: MailAddr,
-        allocations: ApplicationAddresses,
-        behavior: B,
-        mailbox_capacity: MailboxCapacity,
-    ) -> impl Future<
-        Output = Result<
-            NativeEntityActor<B, Terminal>,
-            SpawnError<B, (Vec<Terminal>, Vec<Terminal::Failure>)>,
-        >,
-    > + Send;
+        launch: EntityLaunch<B>,
+    ) -> impl Future<Output = NativeLaunch<B, Terminal>> + Send;
 }
 
 impl<B, N, Terminal> NativeEntityHost<B, Terminal> for N
@@ -105,18 +114,22 @@ where
     Terminal: RetirementSchema + Send + 'static,
     Terminal::Failure: Send + 'static,
 {
-    async fn launch_entity(
-        self: Arc<Self>,
-        address: MailAddr,
-        allocations: ApplicationAddresses,
-        behavior: B,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Result<
-        NativeEntityActor<B, Terminal>,
-        SpawnError<B, (Vec<Terminal>, Vec<Terminal::Failure>)>,
-    > {
+    async fn launch_entity(self: Arc<Self>, launch: EntityLaunch<B>) -> NativeLaunch<B, Terminal> {
+        let EntityLaunch {
+            address,
+            allocations,
+            behavior,
+            mailbox_capacity,
+            #[cfg(feature = "durable")]
+            work,
+        } = launch;
+        #[cfg(feature = "durable")]
+        let (work, cancellation) = match work {
+            Some(launch) => (Some(launch.work), Some(launch.cancellation)),
+            None => (None, None),
+        };
         let addresses = <N as Hosts<B::Protocol>>::space(&self).clone();
-        spawn_owned_entity_with(
+        let actor = spawn_owned_entity_with(
             addresses,
             Config::new(mailbox_capacity.get()),
             address,
@@ -129,7 +142,7 @@ where
                     Terminal,
                     StructuralOrigins<<B as BehaviorBase>::Base>,
                 >::new_in(&self);
-                ActionInterpreter::new(<N::Runtime as NativeConstruction>::capabilities(
+                let capabilities = <N::Runtime as NativeConstruction>::capabilities(
                     crate::capabilities::ApplicationCapabilityInputs {
                         address,
                         actor_spaces: Arc::new(self),
@@ -141,10 +154,16 @@ where
                         terminal_reports,
                     },
                     bindings,
-                ))
+                );
+                #[cfg(feature = "durable")]
+                let capabilities = capabilities.with_entity_work(work);
+                ActionInterpreter::new(capabilities)
             },
         )
-        .await
+        .await?;
+        #[cfg(feature = "durable")]
+        let actor = actor.with_retirement_observation(cancellation);
+        Ok(actor)
     }
 }
 
@@ -162,6 +181,82 @@ impl HydrationMeasurement {
 impl Drop for HydrationMeasurement {
     fn drop(&mut self) {
         self.metrics.hydration_finished();
+    }
+}
+
+pub(crate) struct Hydration {
+    _measurement: HydrationMeasurement,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Hydration {
+    async fn acquire(permits: &Arc<Semaphore>, metrics: &Arc<EntityMetricState>) -> Self {
+        let permit = Arc::clone(permits)
+            .acquire_owned()
+            .await
+            .expect("the family hydration semaphore remains open");
+        Self {
+            _measurement: HydrationMeasurement::begin(Arc::clone(metrics)),
+            _permit: permit,
+        }
+    }
+}
+
+#[cfg(feature = "durable")]
+struct WorkLaunch {
+    work: EntityWork,
+    cancellation: Publisher<()>,
+}
+
+#[cfg(feature = "durable")]
+pub(crate) struct EntityWork {
+    pub(super) activation: ActivationId,
+    pub(crate) retirement: Observation<()>,
+    family: Box<dyn Fn(WorkRequest) + Send + Sync>,
+    executor: Handle,
+    jobs: Arc<Semaphore>,
+    pub(super) scans: Scans,
+}
+
+#[cfg(feature = "durable")]
+enum WorkRequest {
+    Register(JoinHandle<()>),
+    Drain,
+}
+
+#[cfg(feature = "durable")]
+#[derive(Clone)]
+pub(crate) struct Scans {
+    permits: Arc<Semaphore>,
+    metrics: Arc<EntityMetricState>,
+}
+
+#[cfg(feature = "durable")]
+impl Scans {
+    pub(crate) async fn acquire(&self) -> Hydration {
+        Hydration::acquire(&self.permits, &self.metrics).await
+    }
+
+    pub(crate) fn failed(&self) {
+        self.metrics.hydration_failed();
+    }
+}
+
+#[cfg(feature = "durable")]
+impl EntityWork {
+    pub(super) fn reserve(&self) -> Option<OwnedSemaphorePermit> {
+        if self.retirement.try_get().is_some() {
+            return None;
+        }
+        Arc::clone(&self.jobs).try_acquire_owned().ok()
+    }
+
+    pub(super) fn spawn(&self, operation: impl Future<Output = ()> + Send + 'static) {
+        (self.family)(WorkRequest::Register(self.executor.spawn(operation)));
+    }
+
+    pub(super) fn drain(&self) {
+        (self.family)(WorkRequest::Drain);
     }
 }
 
@@ -185,6 +280,8 @@ where
     metrics: Arc<EntityMetricState>,
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
+    #[cfg(feature = "durable")]
+    family: Weak<NativeFamily<D>>,
 }
 
 impl<D> Clone for BombayEntityRuntime<D>
@@ -201,6 +298,8 @@ where
             metrics: Arc::clone(&self.metrics),
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
+            #[cfg(feature = "durable")]
+            family: self.family.clone(),
         }
     }
 }
@@ -226,6 +325,70 @@ where
         metrics,
         executor,
         mailbox_capacity,
+        #[cfg(feature = "durable")]
+        family: Weak::new(),
+    }
+}
+
+#[cfg(feature = "durable")]
+type NativeFamily<D> = Runtime<
+    <D as EntityDefinition>::Id,
+    BehaviorMessage<<D as EntityDefinition>::Behavior>,
+    BombayEntityRuntime<D>,
+    MailAddr,
+    ActorRef<<<D as EntityDefinition>::Behavior as Behavior>::Protocol>,
+    NativeEntityLease<D>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinError,
+    EntityRetirementFailure,
+>;
+
+impl<D> BombayEntityRuntime<D>
+where
+    D: EntityDefinition,
+    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
+{
+    #[cfg(feature = "durable")]
+    pub(super) fn bind_family(mut self, family: &Weak<NativeFamily<D>>) -> Self {
+        self.family = family.clone();
+        self
+    }
+
+    async fn hydrate_permit(&self) -> Hydration {
+        Hydration::acquire(&self.hydrations, &self.metrics).await
+    }
+
+    #[cfg(feature = "durable")]
+    fn entity_work(&self, id: EntityId<D::Id>, activation: ActivationId) -> Option<WorkLaunch> {
+        let family = self.family.upgrade()?;
+        if !family.has_activation(&id, activation) {
+            return None;
+        }
+        let register = family.durable_registration();
+        let jobs = family.durable_permits()?;
+        let weak = self.family.clone();
+        let (cancellation, retirement) = pair();
+        Some(WorkLaunch {
+            cancellation,
+            work: EntityWork {
+                activation,
+                retirement,
+                family: Box::new(move |request| match request {
+                    WorkRequest::Register(task) => register(task),
+                    WorkRequest::Drain => {
+                        if let Some(family) = weak.upgrade() {
+                            family.drain_activation(&id, activation);
+                        }
+                    }
+                }),
+                executor: self.executor.clone(),
+                jobs,
+                scans: Scans {
+                    permits: Arc::clone(&self.hydrations),
+                    metrics: Arc::clone(&self.metrics),
+                },
+            },
+        })
     }
 }
 
@@ -253,7 +416,7 @@ where
     async fn activate(
         &self,
         entity_id: EntityId<D::Id>,
-        _: ActivationId,
+        activation: ActivationId,
     ) -> Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError> {
         let resident = Arc::clone(&self.residents)
             .try_acquire_owned()
@@ -266,16 +429,31 @@ where
                 self.metrics.capacity_refused();
                 EntityActivationError::ResidentCapacity
             })?;
-        let hydration = Arc::clone(&self.hydrations)
-            .acquire_owned()
-            .await
-            .expect("the application-owned hydration semaphore remains open");
-        let measurement = HydrationMeasurement::begin(Arc::clone(&self.metrics));
+        #[cfg(not(feature = "durable"))]
+        let _ = activation;
+        #[cfg(feature = "durable")]
+        let work = match self.definition.hydration_timing() {
+            HydrationTiming::Activation => None,
+            HydrationTiming::Replay => Some(
+                self.entity_work(entity_id.clone(), activation)
+                    .ok_or(EntityActivationError::ActivationEnded)?,
+            ),
+        };
+        #[cfg(feature = "durable")]
+        let hydration = if work.is_some() {
+            None
+        } else {
+            Some(self.hydrate_permit().await)
+        };
+        #[cfg(not(feature = "durable"))]
+        let hydration = Some(self.hydrate_permit().await);
         let behavior = self.definition.hydrate(entity_id).await.map_err(|error| {
-            self.metrics.hydration_failed();
+            if hydration.is_some() {
+                self.metrics.hydration_failed();
+            }
             EntityActivationError::Hydration(error)
         })?;
-        drop((measurement, hydration));
+        drop(hydration);
         let address = match self.allocations.allocate() {
             Ok(address) => address,
             Err(reason) => {
@@ -286,12 +464,14 @@ where
             }
         };
         let mut actor = Arc::clone(&self.actors)
-            .launch_entity(
+            .launch_entity(EntityLaunch {
                 address,
-                self.allocations.clone(),
+                allocations: self.allocations.clone(),
                 behavior,
-                self.mailbox_capacity,
-            )
+                mailbox_capacity: self.mailbox_capacity,
+                #[cfg(feature = "durable")]
+                work,
+            })
             .await
             .map_err(|failure| {
                 self.metrics.launch_failed();
@@ -328,6 +508,10 @@ where
     }
 
     async fn fence(&self, endpoint: Self::Endpoint) -> Result<(), FenceFailure> {
+        #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+        if self.definition.interrupt_fence().is_some() {
+            return endpoint.interrupted_fence::<D::Behavior>().await;
+        }
         endpoint.fence().await
     }
 
@@ -484,12 +668,14 @@ mod tests {
         let address = addresses.allocate().expect("fresh Entity address");
         let hosts = Arc::new(ActorSpace::<DeliveryLedger>::new());
         let original = hosts
-            .launch_entity(
+            .launch_entity(EntityLaunch {
                 address,
-                addresses,
-                DeliveryLedger::default().stop_on_shutdown(),
-                MailboxCapacity::new(2).expect("two native Entity slots"),
-            )
+                allocations: addresses,
+                behavior: DeliveryLedger::default().stop_on_shutdown(),
+                mailbox_capacity: MailboxCapacity::new(2).expect("two native Entity slots"),
+                #[cfg(feature = "durable")]
+                work: None,
+            })
             .await;
         let Ok(mut original) = original else {
             panic!("the actual Entity host commits its original actor");
@@ -1083,14 +1269,16 @@ mod tests {
         let address = addresses.allocate().expect("real original actor address");
         let spaces = Arc::new(ActorSpace::<ShutdownConversionActor>::new());
         let original = Arc::clone(&spaces)
-            .launch_entity(
+            .launch_entity(EntityLaunch {
                 address,
-                addresses.clone(),
-                ShutdownConversionActor {
+                allocations: addresses.clone(),
+                behavior: ShutdownConversionActor {
                     entries: Arc::clone(&inputs),
                 },
-                MailboxCapacity::default(),
-            )
+                mailbox_capacity: MailboxCapacity::default(),
+                #[cfg(feature = "durable")]
+                work: None,
+            })
             .await;
         let Ok(mut original) = original else {
             panic!("real original actor is privately committed")

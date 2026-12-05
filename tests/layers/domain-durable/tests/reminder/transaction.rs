@@ -1,27 +1,59 @@
 use std::num::NonZeroU64;
 
 use bombay_domain_durable::{
-    CommandResult, CommitFailure, CommitPlan, CommitPosition, CommitReceipt, DeduplicationRecord,
-    DeduplicationStop, NoOpDisposition, ReminderMutation, ReminderReceipt, ReminderStop,
-    ResultRetention, Settlement, WriteObservation, WriteRefusal, WriteRefusalReason,
+    CommandResult, CommitPosition, CommitReceipt, DeduplicationRecord, DeduplicationStop,
+    ReminderMutation, ReminderReceipt, ReminderStop, ResultRetention, StreamHead, StreamVersion,
+    WriteFence, WriteRefusal, WriteRefusalReason,
 };
 use proptest::prelude::*;
 
 use super::{
-    A, Authority, B, CHANGED, Claim, Claimed, CommandDecision, CommandGeneration, Complete,
-    DeduplicationFence, DeduplicationKey, DeduplicationLookup, DeduplicationWindow, Delivery,
-    EPOCH, FIRST, Generation, Head, HostingEpoch, ISSUED, Key, Lookup, Machine, ONCE, ORIGINAL,
-    OTHER, OWNER, Pending, Progress, Refusal, ReminderConsumption, ReminderUpdate, SCOPE, Schedule,
-    SkipMissed, StreamHead, StreamVersion, Time, Token, Waiting, authority, claimed, consume,
-    dispatch, fresh, generation, install, nz, periodic, poll, restore, schedule, update, window,
-    write,
+    A, Authority, B, CHANGED, Claim, Claimed, CommandGeneration, Complete, DeduplicationFence,
+    DeduplicationKey, DeduplicationLookup, DeduplicationWindow, Delivery, EPOCH, FIRST, Generation,
+    Head, HostingEpoch, ISSUED, Key, Lookup, Machine, ONCE, ORIGINAL, OTHER, OWNER, Pending,
+    Progress, Refusal, ReminderConsumption, ReminderUpdate, SCOPE, Schedule, SkipMissed, Time,
+    Token, Waiting, authority, claimed, consume, dispatch, fresh, generation, install, nz,
+    periodic, poll, restore, schedule, update, window,
 };
 
 type Answer = CommandResult<u8, u8>;
 type Receipt<'view> = ReminderReceipt<'static, &'view Answer>;
 type Batch = Vec<ReminderMutation<Key<'static>, &'static [u8]>>;
-type Write<'fence, 'request> =
-    super::PendingWrite<&'fence DeduplicationFence<'request>, u8, u8, u8>;
+
+#[derive(Debug, Eq, PartialEq)]
+enum CommitPlan {
+    Change { mutation: u8, reply: u8 },
+    RecordNoOp(u8),
+    RecordRejection(u8),
+}
+
+struct Write<'fence, 'request> {
+    command: &'fence DeduplicationFence<'request>,
+    fence: WriteFence,
+    plan: CommitPlan,
+}
+
+impl<'fence, 'request> Write<'fence, 'request> {
+    const fn new(
+        command: &'fence DeduplicationFence<'request>,
+        epoch: HostingEpoch,
+        version: u64,
+        plan: CommitPlan,
+    ) -> Self {
+        Self {
+            command,
+            fence: WriteFence::new(epoch, StreamVersion::new(version)),
+            plan,
+        }
+    }
+
+    const fn fence(&self) -> &WriteFence {
+        &self.fence
+    }
+    const fn plan(&self) -> &CommitPlan {
+        &self.plan
+    }
+}
 
 const VERSION: u64 = 2;
 
@@ -31,11 +63,11 @@ fn change<'fence, 'request>(
     version: u64,
     amount: u8,
 ) -> Write<'fence, 'request> {
-    write(
+    Write::new(
         fence,
         epoch,
         version,
-        CommandDecision::Change {
+        CommitPlan::Change {
             mutation: amount,
             reply: amount + 10,
         },
@@ -75,7 +107,7 @@ impl<'view> Read<'view> {
             }
             checked => checked,
         };
-        let fence = match consumption.bind(write) {
+        let fence = match consumption.bind(write.command, write.fence.epoch()) {
             Ok(fence) => fence,
             Err(refused) => return Admission::Reminder(refused),
         };
@@ -88,7 +120,9 @@ impl<'view> Read<'view> {
                 stop,
             )));
         }
-        if let Err(refused) = consumption.check(authority, self.reminder, write) {
+        if let Err(refused) =
+            consumption.check(authority, self.reminder, write.command, write.fence.epoch())
+        {
             return Admission::Reminder(refused);
         }
         match version {
@@ -188,13 +222,20 @@ fn crossed_writes_refuse_before_command_effects() {
         (row_a, &consumption_a, &write_a, &write_b, &fence_a),
         (row_b, &consumption_b, &write_b, &write_a, &fence_b),
     ] {
-        let bound = consumption.bind(own).expect("own command");
+        let bound = consumption
+            .bind(own.command, own.fence.epoch())
+            .expect("own command");
         assert!(std::ptr::eq(bound, own_fence));
         let bound = consumption
-            .bind(crossed)
+            .bind(crossed.command, crossed.fence.epoch())
             .expect_err("another command's valid write");
         assert_eq!(bound, Refusal::WrongCommand);
-        let checked = consumption.check(authority(EPOCH), Lookup::Loaded(row), crossed);
+        let checked = consumption.check(
+            authority(EPOCH),
+            Lookup::Loaded(row),
+            crossed.command,
+            crossed.fence.epoch(),
+        );
         assert_eq!(checked, Err(Refusal::WrongCommand));
 
         let mut store = Store::new();
@@ -213,9 +254,16 @@ fn crossed_writes_refuse_before_command_effects() {
     let other_key = DeduplicationKey::new(OTHER, key_a.command_id());
     let other_fence = fresh(&other_key, bytes_a, &other_window);
     let different_scope = change(&other_fence, EPOCH, VERSION, 3);
-    let refused = consumption_a.bind(&different_scope).expect_err("scope");
+    let refused = consumption_a
+        .bind(different_scope.command, different_scope.fence.epoch())
+        .expect_err("scope");
     assert_eq!(refused, Refusal::WrongCommandScope);
-    let refused = consumption_a.check(authority(EPOCH), Lookup::Missing(A), &different_scope);
+    let refused = consumption_a.check(
+        authority(EPOCH),
+        Lookup::Missing(A),
+        different_scope.command,
+        different_scope.fence.epoch(),
+    );
     assert_eq!(refused, Err(Refusal::WrongCommandScope));
 }
 
@@ -344,29 +392,59 @@ fn commit_fences_the_write_owner_and_observed_claim() {
     let old_write = change(&fence, EPOCH, VERSION, 1);
     let epoch_mismatch = EPOCH.check(Some(OWNER)).expect_err("old write epoch");
     let bound = new_consumption
-        .bind(&old_write)
+        .bind(old_write.command, old_write.fence.epoch())
         .expect_err("old write with exact bytes");
     assert_eq!(bound, Refusal::EpochFenced(epoch_mismatch));
-    let full = new_consumption.check(authority(OWNER), Lookup::Loaded(future), &old_write);
+    let full = new_consumption.check(
+        authority(OWNER),
+        Lookup::Loaded(future),
+        old_write.command,
+        old_write.fence.epoch(),
+    );
     assert_eq!(full, Err(Refusal::EpochFenced(epoch_mismatch)));
 
     let new_write = change(&fence, OWNER, VERSION, 1);
     let replaced = Head::restore(A, generation(2), plan, future.progress())
         .expect("replacement with the same claim stamp and bytes");
-    let refused = new_consumption.check(authority(OWNER), Lookup::Loaded(replaced), &new_write);
+    let refused = new_consumption.check(
+        authority(OWNER),
+        Lookup::Loaded(replaced),
+        new_write.command,
+        new_write.fence.epoch(),
+    );
     assert_eq!(refused, Err(Refusal::SupersededWrite));
     let changed = restore(
         A,
         plan,
         Claimed(Claim::new(Pending::new(1, 2, ISSUED, OWNER), CHANGED)),
     );
-    let refused = new_consumption.check(authority(OWNER), Lookup::Loaded(changed), &new_write);
+    let refused = new_consumption.check(
+        authority(OWNER),
+        Lookup::Loaded(changed),
+        new_write.command,
+        new_write.fence.epoch(),
+    );
     assert_eq!(refused, Err(Refusal::ConflictingCommandBytes));
-    let crossed = new_consumption.check(authority(OWNER), Lookup::Missing(B), &new_write);
+    let crossed = new_consumption.check(
+        authority(OWNER),
+        Lookup::Missing(B),
+        new_write.command,
+        new_write.fence.epoch(),
+    );
     assert_eq!(crossed, Err(Refusal::WrongReminder));
-    let absent = new_consumption.check(authority(OWNER), Lookup::Missing(A), &new_write);
+    let absent = new_consumption.check(
+        authority(OWNER),
+        Lookup::Missing(A),
+        new_write.command,
+        new_write.fence.epoch(),
+    );
     assert_eq!(absent, Err(Refusal::Absent));
-    let fenced = new_consumption.check(authority(EPOCH), Lookup::Missing(B), &old_write);
+    let fenced = new_consumption.check(
+        authority(EPOCH),
+        Lookup::Missing(B),
+        old_write.command,
+        old_write.fence.epoch(),
+    );
     assert_eq!(
         fenced,
         Err(Refusal::EpochFenced(
@@ -375,8 +453,12 @@ fn commit_fences_the_write_owner_and_observed_claim() {
     );
 
     let previous_consumption = consume(row, &delivery, &fence);
-    let future_row =
-        previous_consumption.check(authority(EPOCH), Lookup::Loaded(future), &old_write);
+    let future_row = previous_consumption.check(
+        authority(EPOCH),
+        Lookup::Loaded(future),
+        old_write.command,
+        old_write.fence.epoch(),
+    );
     assert_eq!(
         future_row,
         Err(Refusal::ClaimFromFutureOwner { claim_epoch: OWNER })
@@ -477,10 +559,15 @@ fn bytes_are_bound_before_a_duplicate_or_expiry_can_answer_the_offer() {
         };
         let forged_write = change(&forged, EPOCH, VERSION, 1);
         let bound = consumption
-            .bind(&forged_write)
+            .bind(forged_write.command, forged_write.fence.epoch())
             .expect_err("original bytes are mandatory");
         assert_eq!(bound, Refusal::ConflictingCommandBytes);
-        let checked = consumption.check(authority(EPOCH), Lookup::Missing(A), &forged_write);
+        let checked = consumption.check(
+            authority(EPOCH),
+            Lookup::Missing(A),
+            forged_write.command,
+            forged_write.fence.epoch(),
+        );
         assert_eq!(checked, Err(Refusal::ConflictingCommandBytes));
         let refused = read().admit(&consumption, &forged_write);
         assert!(
@@ -1281,7 +1368,12 @@ fn replacement_uses_its_own_grid_and_old_periodic_deliveries_stay_fenced() {
             &old_fence,
         );
         assert_eq!(stale.expect_err("old generation"), Refusal::StaleDelivery);
-        let stale = old_consumption.check(authority(EPOCH), Lookup::Loaded(row), &old_write);
+        let stale = old_consumption.check(
+            authority(EPOCH),
+            Lookup::Loaded(row),
+            old_write.command,
+            old_write.fence.epoch(),
+        );
         assert_eq!(stale, Err(Refusal::SupersededWrite));
     }
 }
@@ -1439,20 +1531,14 @@ fn transient_noops_and_rejections_settle_once_even_when_the_reply_is_lost() {
     let receipt = CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(2));
     for (decision, expected) in [
         (
-            CommandDecision::NoOp {
-                reply: 8,
-                disposition: NoOpDisposition::Transient,
-            },
+            CommitPlan::RecordNoOp(8),
             CommandResult::NoOpAccepted {
                 reply: 8,
                 retention: ResultRetention::Recorded(receipt),
             },
         ),
         (
-            CommandDecision::Reject {
-                rejection: 9,
-                disposition: NoOpDisposition::Transient,
-            },
+            CommitPlan::RecordRejection(9),
             CommandResult::DomainRejected {
                 rejection: 9,
                 retention: ResultRetention::Recorded(receipt),
@@ -1469,7 +1555,7 @@ fn transient_noops_and_rejections_settle_once_even_when_the_reply_is_lost() {
         let key = delivery.token().deduplication_key();
         let fence = fresh(&key, bytes, &horizon);
         let consumption = consume(row, &delivery, &fence);
-        let write = write(&fence, EPOCH, store.version, decision);
+        let write = Write::new(&fence, EPOCH, store.version, decision);
         let lost = store.settle(
             &consumption,
             &write,
@@ -1477,11 +1563,6 @@ fn transient_noops_and_rejections_settle_once_even_when_the_reply_is_lost() {
             DeliveryOutcome::LostCommitted,
         );
         assert_eq!(lost, Outcome::Uncertain);
-        let settlement = write.settle(WriteObservation::Uncertain("reply lost"));
-        assert!(matches!(
-            settlement,
-            Settlement::Finished(Err(CommitFailure::UncertainCommit("reply lost")))
-        ));
         assert_eq!(store.version, 1);
         assert_eq!(store.effects, 0);
         assert_eq!(store.position, 2);

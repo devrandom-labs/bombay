@@ -141,6 +141,8 @@ impl fmt::Display for AccountReport {
                 failure,
             } => {
                 let cause = match failure {
+                    #[cfg(feature = "durable")]
+                    EntityActivationError::ActivationEnded => "activation ended",
                     EntityActivationError::ResidentCapacity => "resident capacity",
                     EntityActivationError::Hydration(never) => match *never {},
                     EntityActivationError::AllocationRejected { .. } => "address allocation",

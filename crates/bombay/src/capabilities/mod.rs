@@ -32,13 +32,13 @@ use communication::{ControlClosed, ControlSender};
 use core::marker::PhantomData;
 
 use interpreters::InterpreterStartup;
+use observation::ObservationRegistration;
 use reports::TerminalReportTransaction;
 use std::any::Any;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
-use tokio::sync::oneshot;
 use tokio::task::{JoinError, coop};
 
 #[cfg(test)]
@@ -66,6 +66,8 @@ where
     ) -> Self {
         Self {
             services,
+            #[cfg(feature = "durable")]
+            entity_work: None,
             actor_spaces: inputs.actor_spaces,
             allocations: inputs.allocations,
             mailbox_capacity: inputs.mailbox_capacity,
@@ -91,12 +93,20 @@ impl<C, N, P, Bindings, Origins, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
 {
+    #[cfg(feature = "durable")]
+    pub(crate) fn with_entity_work(mut self, work: Option<crate::entity::EntityWork>) -> Self {
+        self.entity_work = work;
+        self
+    }
+
     fn with_parent<Parent>(
         self,
         parent_reports: Parent,
     ) -> ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services> {
         ApplicationCapabilities {
             services: self.services,
+            #[cfg(feature = "durable")]
+            entity_work: self.entity_work,
             actor_spaces: self.actor_spaces,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
@@ -124,6 +134,8 @@ where
     fn dispose(self, failures: &mut Vec<Box<dyn Any + Send>>) {
         let ApplicationCapabilities {
             services,
+            #[cfg(feature = "durable")]
+            entity_work,
             actor_spaces,
             allocations,
             mailbox_capacity,
@@ -149,6 +161,8 @@ where
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
             drop((
                 actor_spaces,
+                #[cfg(feature = "durable")]
+                entity_work,
                 allocations,
                 mailbox_capacity,
                 address,
@@ -270,7 +284,7 @@ where
                 .take()
                 .into_iter()
                 .flat_map(HashMap::into_values)
-                .map(|(_, cancel)| cancel)
+                .map(|registration| registration.revocation)
                 .collect::<Vec<_>>()
         };
         for cancellation in cancellations {
@@ -453,6 +467,16 @@ where
             .finish_terminal_reports(terminal_disposition);
     }
 
+    #[cfg(feature = "durable")]
+    fn commit_retirement(&self) -> Option<()> {
+        self.capabilities
+            .as_ref()?
+            .entity_work
+            .as_ref()?
+            .retirement
+            .try_get()
+    }
+
     async fn offer_next(
         &mut self,
         progress: &mut Option<SourceProgress<ActionSettlementOf<B>, B::SourceCustody>>,
@@ -534,36 +558,33 @@ enum LocalSource {
 }
 
 pub(crate) struct ApplicationCapabilities<
-    C,
-    N,
-    P = NoParent,
+    Actor,
+    Spaces,
+    Parent = NoParent,
     Bindings = NoChildBindings,
-    Origins = StructuralOrigins<C>,
+    Origins = StructuralOrigins<Actor>,
     Services = (),
 > where
-    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
 {
-    actor_spaces: Arc<N>,
+    actor_spaces: Arc<Spaces>,
     services: Services,
+    #[cfg(feature = "durable")]
+    pub(crate) entity_work: Option<crate::entity::EntityWork>,
     allocations: ApplicationAddresses,
     mailbox_capacity: MailboxCapacity,
     address: MailAddr,
-    control: ControlSender<C::Event>,
-    timers: LocalTimers<C::Event>,
-    observations: TerminationObservations<MailAddr, C::Event>,
+    control: ControlSender<Actor::Event>,
+    timers: LocalTimers<Actor::Event>,
+    observations: TerminationObservations<MailAddr, Actor::Event>,
     next_local_source: LocalSource,
     next_child_route: u64,
     operation_failures: ActorFailureAssessment,
     child_bindings: Option<Bindings>,
-    activation_tasks: Option<ActivationTasks<C::Event>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "Keep admission ownership, exact identity, and revocation in the same existing map."
-    )]
-    exact_observations:
-        Arc<Mutex<Option<HashMap<ObservationId, (Arc<ObservationId>, oneshot::Sender<()>)>>>>,
+    activation_tasks: Option<ActivationTasks<Actor::Event>>,
+    exact_observations: Arc<Mutex<Option<HashMap<ObservationId, ObservationRegistration>>>>,
     terminal_reports: LocalTerminalReports,
-    parent_reports: P,
+    parent_reports: Parent,
     origins: PhantomData<fn() -> Origins>,
 }
 
@@ -1171,7 +1192,7 @@ mod atomic_interpretation_contract {
                 .expect("live observation registrations remain installed")
                 .get(&observation)
                 .expect("the started control event follows exact registration")
-                .0
+                .identity
                 .clone()
         };
 
@@ -1254,7 +1275,7 @@ mod atomic_interpretation_contract {
                 .expect("live owner")
                 .get(&id)
                 .expect("committed before Started")
-                .0
+                .identity
                 .clone()
         };
         // Completion wins this first relationship while its affine grant stays
@@ -1285,7 +1306,9 @@ mod atomic_interpretation_contract {
         let replacement_after_stale = {
             let current = capabilities.exact_observations.lock().unwrap();
             current.as_ref().and_then(|observations| {
-                observations.get(&id).map(|(identity, _)| identity.clone())
+                observations
+                    .get(&id)
+                    .map(|registration| Arc::clone(&registration.identity))
             })
         };
         // Both real cancellation interpretations synchronously return one

@@ -716,7 +716,17 @@ where
         if (self.actions.is_some() || self.interpretation.is_none())
             && !matches!(self.phase, ExecutionPhase::Retiring)
         {
-            self.reject(DriverError::InterpreterContractFailed);
+            let retirement = if self.actions.is_none() {
+                self.active
+                    .as_mut()
+                    .and_then(<E::Active as ActiveEnvironment<B>>::take_application_retirement)
+            } else {
+                None
+            };
+            match retirement {
+                Some(request) => self.complete(Completion::RetirementRequested(request)),
+                None => self.reject(DriverError::InterpreterContractFailed),
+            }
         }
     }
 

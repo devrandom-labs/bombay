@@ -6,7 +6,8 @@ use bombay_domain_durable::{
     CommandGeneration, CommandId, CommandResult, CommitPosition, CommitReceipt, DeduplicationFence,
     DeduplicationKey, DeduplicationLookup, DeduplicationRecord, DeduplicationRefusal,
     DeduplicationStop, DeduplicationVerdict, DeduplicationWindow, GenerationRetention,
-    HorizonError, RecordedEvidence, ResultRetention, StreamScope, StreamVersion, TransientResult,
+    HorizonError, OrdinaryCommandId, RecordedEvidence, ResultRetention, StreamScope, StreamVersion,
+    TransientResult,
 };
 use proptest::prelude::*;
 
@@ -417,6 +418,7 @@ fn assert_submission(
                 recorded: recorded.as_ref().map(|evidence| match evidence {
                     RecordedEvidence::Matching(answer) => RecordedEvidence::Matching(answer),
                     RecordedEvidence::ConflictingPayload => RecordedEvidence::ConflictingPayload,
+                    RecordedEvidence::Unreadable(answer) => RecordedEvidence::Unreadable(answer),
                 }),
             }
         );
@@ -546,4 +548,13 @@ fn borrowed_contracts_and_owned_results_are_send_sync_and_unpin() {
     traits::<DeduplicationVerdict<'_, &CommandResult<Answer, Answer>>>();
     traits::<DeduplicationStop<CommandResult<Answer, Answer>>>();
     traits::<TransientResult<CommandResult<Answer, Answer>>>();
+}
+
+proptest! {
+    #[test]
+    fn ordinary_discriminator_only_clears_the_reminder_bit(value in any::<u128>()) {
+        let ordinary = OrdinaryCommandId::clear_reserved_bit(value);
+        prop_assert_eq!(ordinary % 2, 0);
+        prop_assert_eq!(ordinary / 2, value / 2);
+    }
 }

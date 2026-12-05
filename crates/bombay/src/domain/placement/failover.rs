@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use crate::domain::auth::{AuthorityTime, DeploymentId};
 
@@ -45,7 +46,7 @@ pub(crate) enum PeerFollowUp {
 
 #[must_use]
 pub(crate) struct PeerHealth {
-    claim: PlacementClaim,
+    claim: Arc<PlacementClaim>,
     contact: PeerContact,
     loss: Option<OwnershipLoss>,
     conflict: Option<OwnershipEpoch>,
@@ -167,7 +168,7 @@ pub(crate) enum LeaseLossRestriction {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum AdmissionRefusal {
+pub enum AdmissionRefusal {
     AuthorityRegression,
     LeaseEnded,
     Retired,
@@ -178,9 +179,9 @@ pub(crate) enum AdmissionRefusal {
 }
 
 impl PeerHealth {
-    pub(crate) fn new(claim: PlacementClaim) -> Self {
+    pub(crate) fn new(claim: impl Into<Arc<PlacementClaim>>) -> Self {
         Self {
-            claim,
+            claim: claim.into(),
             contact: PeerContact::Suspected,
             loss: None,
             conflict: None,
@@ -231,13 +232,13 @@ impl PeerHealth {
             AdmissionRefusal::Authority
         } else {
             match gate {
-                SourceGate::Open(claim) if claim == &self.claim => {
+                SourceGate::Open(claim) if claim == self.claim.as_ref() => {
                     return PeerOwnershipObservation {
                         health: self,
                         restriction: LeaseLossRestriction::Admit,
                     };
                 }
-                SourceGate::Frozen(attempt) if attempt.source == self.claim => {
+                SourceGate::Frozen(attempt) if attempt.source == *self.claim => {
                     AdmissionRefusal::Frozen(attempt.id)
                 }
                 SourceGate::Open(_) | SourceGate::Frozen(_) => AdmissionRefusal::WrongGate,
@@ -341,14 +342,15 @@ impl PeerHealth {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MigrationId(NonZeroU64);
+pub struct MigrationId(NonZeroU64);
 
 impl MigrationId {
     pub(crate) fn new(id: NonZeroU64) -> Self {
         Self(id)
     }
 
-    pub(crate) fn get(self) -> NonZeroU64 {
+    #[must_use]
+    pub fn get(self) -> NonZeroU64 {
         self.0
     }
 }
@@ -469,7 +471,9 @@ impl VolatileLossPolicy {
             .map_err(VolatileRefusal::ReplacementFence)?;
         let prior = match evidence {
             VolatileLossEvidence::Unproven => VolatileState::Abandoned,
-            VolatileLossEvidence::Destroyed(claim) if claim == &watch.claim => VolatileState::Lost,
+            VolatileLossEvidence::Destroyed(claim) if claim == watch.claim.as_ref() => {
+                VolatileState::Lost
+            }
             VolatileLossEvidence::Destroyed(_) => return Err(VolatileRefusal::WrongLossEvidence),
         };
         Ok(VolatileRecovery {

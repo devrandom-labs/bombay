@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::num::{NonZeroU64, NonZeroU128};
 
-use super::command::{CommandResult, ResultRetention};
+use super::receipt::{CommandResult, ResultRetention};
 
 /// The exact stream identity selected by the durable interpreter.
 #[must_use]
@@ -118,6 +118,12 @@ impl TryFrom<CommandId> for OrdinaryCommandId {
 }
 
 impl OrdinaryCommandId {
+    /// Clear the bit reserved for deterministic reminder identities.
+    #[must_use]
+    pub const fn clear_reserved_bit(discriminator: u128) -> u128 {
+        discriminator & !REMINDER_DISCRIMINATOR_TAG.get()
+    }
+
     pub const fn get(self) -> CommandId {
         self.0
     }
@@ -161,19 +167,21 @@ impl<'scope> DeduplicationKey<'scope> {
 /// The inclusive issuance and expiration watermarks for one stream.
 #[must_use]
 #[derive(Debug)]
-pub struct DeduplicationWindow<'scope> {
-    scope: StreamScope<'scope>,
+pub struct Horizon<Scope> {
+    scope: Scope,
     issued_through: CommandGeneration,
     expired_through: Option<CommandGeneration>,
 }
 
-impl<'scope> DeduplicationWindow<'scope> {
+pub type DeduplicationWindow<'scope> = Horizon<StreamScope<'scope>>;
+
+impl<Scope: Copy> Horizon<Scope> {
     /// Validate the watermarks read together from the durable store.
     ///
     /// # Errors
     /// Returns `ExpirationBeyondIssuance` if expiry is ahead of issuance.
     pub fn new(
-        scope: StreamScope<'scope>,
+        scope: Scope,
         issued_through: CommandGeneration,
         expired_through: Option<CommandGeneration>,
     ) -> Result<Self, HorizonError> {
@@ -188,7 +196,7 @@ impl<'scope> DeduplicationWindow<'scope> {
     }
 
     #[must_use]
-    pub const fn scope(&self) -> &StreamScope<'scope> {
+    pub const fn scope(&self) -> &Scope {
         &self.scope
     }
 
@@ -236,6 +244,44 @@ impl<'scope> DeduplicationWindow<'scope> {
         Ok(proposed)
     }
 
+    /// Apply the horizon to evidence already classified against the exact scoped key.
+    pub fn classify_recorded<RecordedResult>(
+        &self,
+        generation: CommandGeneration,
+        recorded: Option<RecordedEvidence<RecordedResult>>,
+    ) -> Option<DeduplicationStop<RecordedResult>> {
+        Some(match (self.retention(generation), recorded) {
+            (GenerationRetention::Eligible, None) => return None,
+            (GenerationRetention::Eligible, Some(RecordedEvidence::Matching(result))) => {
+                DeduplicationStop::DuplicateRecorded(result)
+            }
+            (GenerationRetention::Eligible, Some(RecordedEvidence::ConflictingPayload)) => {
+                DeduplicationStop::ConflictingPayload
+            }
+            (GenerationRetention::Eligible, Some(RecordedEvidence::Unreadable(result))) => {
+                DeduplicationStop::Unreadable(result)
+            }
+            (GenerationRetention::Expired { through }, recorded) => {
+                DeduplicationStop::RetentionExpired { through, recorded }
+            }
+            (GenerationRetention::Unissued { issued_through }, Some(recorded)) => {
+                DeduplicationStop::InconsistentHorizon {
+                    issued_through,
+                    observed: generation,
+                    recorded,
+                }
+            }
+            (GenerationRetention::Unissued { issued_through }, None) => {
+                DeduplicationStop::Refused(DeduplicationRefusal::UnissuedGeneration {
+                    issued_through,
+                    requested: generation,
+                })
+            }
+        })
+    }
+}
+
+impl Horizon<StreamScope<'_>> {
     /// Classify the original command bytes using a lookup from the same store read.
     /// A fresh verdict establishes eligibility and absence at that read.
     pub fn classify<'request, RecordedResult>(
@@ -267,34 +313,10 @@ impl<'scope> DeduplicationWindow<'scope> {
                 RecordedEvidence::ConflictingPayload
             }
         });
-        let stop = match (self.retention(generation), recorded) {
-            (GenerationRetention::Eligible, None) => {
-                return DeduplicationVerdict::Fresh(DeduplicationFence { key, payload });
-            }
-            (GenerationRetention::Eligible, Some(RecordedEvidence::Matching(result))) => {
-                DeduplicationStop::DuplicateRecorded(result)
-            }
-            (GenerationRetention::Eligible, Some(RecordedEvidence::ConflictingPayload)) => {
-                DeduplicationStop::ConflictingPayload
-            }
-            (GenerationRetention::Expired { through }, recorded) => {
-                DeduplicationStop::RetentionExpired { through, recorded }
-            }
-            (GenerationRetention::Unissued { issued_through }, Some(recorded)) => {
-                DeduplicationStop::InconsistentHorizon {
-                    issued_through,
-                    observed: generation,
-                    recorded,
-                }
-            }
-            (GenerationRetention::Unissued { issued_through }, None) => {
-                DeduplicationStop::Refused(DeduplicationRefusal::UnissuedGeneration {
-                    issued_through,
-                    requested: generation,
-                })
-            }
-        };
-        DeduplicationVerdict::Stopped(stop)
+        match self.classify_recorded(generation, recorded) {
+            None => DeduplicationVerdict::Fresh(DeduplicationFence { key, payload }),
+            Some(stop) => DeduplicationVerdict::Stopped(stop),
+        }
     }
 
     /// Classify a command and retain the exact offer even when admission stops.
@@ -511,6 +533,7 @@ impl<'scope, RecordedResult> ScopedDeduplicationStop<'scope, RecordedResult> {
 pub enum DeduplicationStop<RecordedResult> {
     DuplicateRecorded(RecordedResult),
     ConflictingPayload,
+    Unreadable(RecordedResult),
     RetentionExpired {
         through: CommandGeneration,
         recorded: Option<RecordedEvidence<RecordedResult>>,
@@ -529,6 +552,7 @@ pub enum DeduplicationStop<RecordedResult> {
 pub enum RecordedEvidence<RecordedResult> {
     Matching(RecordedResult),
     ConflictingPayload,
+    Unreadable(RecordedResult),
 }
 
 /// A request or lookup that cannot be accepted by this window.
