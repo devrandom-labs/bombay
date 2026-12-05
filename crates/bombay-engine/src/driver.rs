@@ -712,11 +712,16 @@ where
             &mut None,
         )
         .await;
-        self.receive_execution_failures(failures);
-        if (self.actions.is_some() || self.interpretation.is_none())
-            && !matches!(self.phase, ExecutionPhase::Retiring)
-        {
+        if !failures.is_empty() {
+            self.receive_execution_failures(failures);
+        } else if self.actions.is_some() {
             self.reject(DriverError::InterpreterContractFailed);
+        } else if self.interpretation.is_none() {
+            match catch_unwind(AssertUnwindSafe(|| active.take_application_retirement())) {
+                Ok(Some(request)) => self.complete(Completion::RetirementRequested(request)),
+                Ok(None) => self.reject(DriverError::InterpreterContractFailed),
+                Err(payload) => self.reject(DriverError::HostExecutionPanicked(payload)),
+            }
         }
     }
 

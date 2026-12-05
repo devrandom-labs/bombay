@@ -50,7 +50,7 @@ impl<Value> Reply<Value> {
 }
 
 impl<Value> ReplyToCaller<Value> {
-    fn publish(self) {
+    pub(crate) fn publish(self) {
         self.reply.publish.complete(self.value);
     }
 }

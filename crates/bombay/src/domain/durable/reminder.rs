@@ -2,13 +2,13 @@ use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use super::command::{CommandResult, PendingWrite};
 use super::dedup::{
     CommandGeneration, CommandId, DeduplicationFence, DeduplicationKey, DeduplicationRefusal,
     DeduplicationStop, DeduplicationWindow, GenerationRetention, REMINDER_DISCRIMINATOR_TAG,
     RecordedEvidence, ScopedDeduplicationStop, StreamScope,
 };
 use super::epoch::{EpochMismatch, HostingEpoch};
+use super::receipt::CommandResult;
 
 /// An absolute time supplied by the interpreter in Unix epoch milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -978,16 +978,14 @@ impl<'scope, 'view> ReminderConsumption<'scope, 'view> {
     ///
     /// # Errors
     /// Refuses a different scope, ID, original bytes or hosting epoch.
-    pub fn bind<'fence, 'request, Mutation, Reply, Rejection>(
+    pub fn bind<'fence, 'request>(
         &self,
-        write: &PendingWrite<&'fence DeduplicationFence<'request>, Mutation, Reply, Rejection>,
+        fence: &'fence DeduplicationFence<'request>,
+        epoch: HostingEpoch,
     ) -> Result<&'fence DeduplicationFence<'request>, ReminderRefusal> {
-        let fence = *write.command();
         self.token().check_command(fence.key())?;
         self.expected.check_bytes(fence.payload())?;
-        write
-            .fence()
-            .epoch()
+        epoch
             .check(Some(self.expected.pending.epoch))
             .map_err(ReminderRefusal::EpochFenced)?;
         Ok(fence)
@@ -997,15 +995,16 @@ impl<'scope, 'view> ReminderConsumption<'scope, 'view> {
     ///
     /// # Errors
     /// Refuses stale authority, a mismatched write or a changed claim.
-    pub fn check<Mutation, Reply, Rejection>(
+    pub fn check(
         &self,
         authority: ReminderAuthority<'_>,
         lookup: ReminderLookup<'_>,
-        write: &PendingWrite<&DeduplicationFence<'_>, Mutation, Reply, Rejection>,
+        fence: &DeduplicationFence<'_>,
+        offered: HostingEpoch,
     ) -> Result<(), ReminderRefusal> {
         let epoch = self.expected.pending.epoch;
         authority.check(&self.key, epoch)?;
-        self.bind(write)?;
+        self.bind(fence, offered)?;
         self.key.check(*lookup.key())?;
         let head = lookup.loaded()?;
         head.check_progress(
@@ -1242,7 +1241,16 @@ impl<'view> StopEvidence<'view> {
             }
             DeduplicationStop::Refused(
                 DeduplicationRefusal::ScopeMismatch | DeduplicationRefusal::LookupMismatch,
-            ) => Self::RefusedLookup,
+            )
+            | DeduplicationStop::Unreadable(_)
+            | DeduplicationStop::RetentionExpired {
+                recorded: Some(RecordedEvidence::Unreadable(_)),
+                ..
+            }
+            | DeduplicationStop::InconsistentHorizon {
+                recorded: RecordedEvidence::Unreadable(_),
+                ..
+            } => Self::RefusedLookup,
         }
     }
 

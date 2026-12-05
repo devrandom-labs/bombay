@@ -11,16 +11,30 @@ use core::hash::Hash;
 
 mod bombay;
 mod directory;
+#[cfg(feature = "durable")]
+pub mod durable;
 mod family;
 mod lifecycle;
 mod retirement;
 mod runtime;
 
+pub(crate) use bombay::EntityHost;
+#[cfg(feature = "durable")]
+pub(crate) use bombay::EntityWork;
+#[cfg(feature = "durable")]
+pub(crate) use bombay::HostIdentity;
 pub(crate) use bombay::NativeEntityHost;
+#[cfg(all(feature = "durable", not(bombay_layer_check)))]
+pub(crate) use bombay::Scans;
 pub use directory::{
     DirectoryConfig, DirectoryConfigError, DirectoryError, EffectInterpreter, InstalledDispatch,
     InstalledSlotDecision, LocalDirectory,
 };
+#[cfg(all(feature = "durable", feature = "remote"))]
+pub(crate) use family::EntityDispatch;
+#[cfg(feature = "durable")]
+#[doc(hidden)]
+pub use family::HydrationTiming;
 pub use family::{
     Entities, EntityActivationError, EntityAdmission, EntityApplicationFamilies, EntityCapacity,
     EntityCapacityError, EntityDefinition, EntityFamilyAt, EntityMetrics, EntityRef,

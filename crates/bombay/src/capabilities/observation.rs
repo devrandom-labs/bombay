@@ -13,8 +13,8 @@ use behavior::{
 use behavior_actors::{
     CancelObservation, ChildShutdownRejection, ChildStopped, CreationResolved,
     EstablishedObservation, EstablishedShutdownResolved, InterpretEstablishedObservation,
-    InterpretEstablishedShutdown, ObservationAuthority, ObservationRejection, ObserveChild,
-    ObserveCreation, ObserveEstablished, ObserveEstablishedCreation, ObservePeer,
+    InterpretEstablishedShutdown, ObservationAuthority, ObservationId, ObservationRejection,
+    ObserveChild, ObserveCreation, ObserveEstablished, ObserveEstablishedCreation, ObservePeer,
     PeerObservationRejection, PeerStopped, ShutdownChild, ShutdownEstablished, ShutdownId,
     ShutdownRejection, ShutdownRequested,
 };
@@ -26,6 +26,11 @@ use std::hash::Hash;
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 use tokio::sync::oneshot;
+
+pub(super) struct ObservationRegistration {
+    pub(super) identity: Arc<ObservationId>,
+    pub(super) revocation: oneshot::Sender<()>,
+}
 
 impl<C, N, P, Bindings, Origins, ChildProtocol, Occurrence, Path, Services>
     InterpretItem<ObserveCreation<ChildProtocol, Occurrence>, C::Event, Path>
@@ -391,7 +396,13 @@ where
         let authority = ObservationAuthority::issued(request);
         let relationship = authority.relationship().clone();
         let (revocation, revoked) = oneshot::channel();
-        observations.insert(id, (relationship.identity().clone(), revocation));
+        observations.insert(
+            id,
+            ObservationRegistration {
+                identity: Arc::clone(relationship.identity()),
+                revocation,
+            },
+        );
         drop(observation_admission);
         // Synchronous exclusive interpretation publishes the committed grant
         // before spawning its observation. No completion may precede Started.
@@ -413,8 +424,8 @@ where
                         let Some(observations) = observation_admission.as_mut() else {
                             return Poll::Ready(None);
                         };
-                        let registered = observations.get(&id).is_some_and(|(registered, _)| {
-                            Arc::ptr_eq(registered, relationship.identity())
+                        let registered = observations.get(&id).is_some_and(|registration| {
+                            Arc::ptr_eq(&registration.identity, relationship.identity())
                         });
                         if !registered {
                             return Poll::Ready(None);
@@ -469,9 +480,9 @@ where
         let Some(observations) = observation_admission.as_mut() else {
             unreachable!("exclusive live capability interpretation precedes capability retirement");
         };
-        let matching = observations
-            .get(&id)
-            .is_some_and(|(identity, _)| Arc::ptr_eq(identity, request.relationship().identity()));
+        let matching = observations.get(&id).is_some_and(|registration| {
+            Arc::ptr_eq(&registration.identity, request.relationship().identity())
+        });
         let cancellation = if matching {
             observations.remove(&id)
         } else {
@@ -479,8 +490,8 @@ where
         };
         drop(observation_admission);
         match cancellation {
-            Some((_, cancellation)) => {
-                match cancellation.send(()) {
+            Some(ObservationRegistration { revocation, .. }) => {
+                match revocation.send(()) {
                     Ok(()) | Err(()) => {}
                 }
                 self.capabilities.inject_control_event::<_, Path>(

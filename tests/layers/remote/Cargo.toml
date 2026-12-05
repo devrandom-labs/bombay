@@ -13,7 +13,7 @@ workspace = true
 [features]
 conformance = []
 default = ["remote"]
-durable = ["dep:mnesis", "dep:mnesis-store"]
+durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store"]
 remote = ["dep:futures-util", "dep:json-event-parser", "dep:serde", "dep:serde_json", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol"]
 
 [dependencies]

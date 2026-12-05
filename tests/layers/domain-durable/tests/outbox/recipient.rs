@@ -1,12 +1,9 @@
-use std::convert::Infallible;
 use std::num::{NonZeroU64, NonZeroU128};
 
 use bombay_domain_durable::{
-    CommandDecision, CommandGeneration, CommandId, CommandResult, CommitFailure, CommitPlan,
-    CommitPosition, CommitReceipt, Decision as CommandPlan, DeduplicationKey, DeduplicationLookup,
-    DeduplicationRecord, DeduplicationStop, DeduplicationVerdict, DeduplicationWindow,
-    ExecuteRequest, ExecutionPolicy, LoadedStream, NoOpDisposition, RecordedEvidence,
-    ResultRetention, Settlement, StreamHead, StreamVersion, WriteObservation,
+    CommandGeneration, CommandId, CommandResult, CommitPosition, CommitReceipt, DeduplicationKey,
+    DeduplicationLookup, DeduplicationRecord, DeduplicationStop, DeduplicationVerdict,
+    DeduplicationWindow, RecordedEvidence, ResultRetention, StreamHead, StreamVersion, WriteFence,
 };
 
 use super::{
@@ -312,64 +309,42 @@ impl Recipient {
             return DeliveryResult::TechnicalFailure;
         }
         self.executions += 1;
-        let command = match request.decision {
-            Business::Change => CommandDecision::Change {
-                mutation: (),
-                reply: self.executions,
-            },
-            Business::NoOp => CommandDecision::NoOp {
-                reply: self.executions,
-                disposition: NoOpDisposition::Recorded,
-            },
-            Business::Reject => CommandDecision::Reject {
-                rejection: self.executions,
-                disposition: NoOpDisposition::Recorded,
-            },
-            Business::TechnicalFailure => panic!("technical failure has no command decision"),
-        };
         let epoch = if self.defect == Defect::IgnoreEpoch {
             request.epoch
         } else {
             self.epoch
         };
         let head = StreamHead::new(Some(epoch), StreamVersion::new(self.version));
-        let loaded = ExecuteRequest::new((), request.epoch, ExecutionPolicy::Once)
-            .admit()
-            .loaded(Ok::<_, Infallible>(LoadedStream::new(head, ())))
-            .expect("authorized recipient epoch");
-        let CommandPlan::Write(write) = loaded.decide(command) else {
-            panic!("every completed delivery requires a record");
-        };
-        let admitted = write.fence().check(head);
-        assert_eq!(admitted, Ok(()));
+        let fence = WriteFence::new(request.epoch, StreamVersion::new(self.version));
+        assert_eq!(fence.check(head), Ok(()));
         if !tx.committed() {
-            let observed = match tx {
-                Transaction::Abort => WriteObservation::NotCommitted("aborted"),
-                Transaction::LoseAbortReply => WriteObservation::Uncertain("reply lost"),
+            return match tx {
+                Transaction::Abort => DeliveryResult::Aborted,
+                Transaction::LoseAbortReply => DeliveryResult::Unknown,
                 _ => panic!("expected an abort"),
             };
-            let settlement = write.settle(observed);
-            return match settlement {
-                Settlement::Finished(Err(CommitFailure::NotCommitted("aborted"))) => {
-                    DeliveryResult::Aborted
-                }
-                Settlement::Finished(Err(CommitFailure::UncertainCommit("reply lost"))) => {
-                    DeliveryResult::Unknown
-                }
-                unexpected => panic!("wrong abort settlement: {unexpected:?}"),
-            };
         }
-        // Store one batch after the fences. A lost reply does not change this batch.
-        self.version += u64::from(matches!(write.plan(), CommitPlan::Change { .. }));
+        // Persist the command result and registration atomically, even when acknowledgement is lost.
+        self.version += u64::from(matches!(request.decision, Business::Change));
         let position = (self.records.len() + 1) as u64;
         let receipt = CommitReceipt::new(
             StreamVersion::new(self.version),
             CommitPosition::new(position),
         );
-        let Settlement::Finished(Ok(answer)) =
-            write.settle(WriteObservation::<Infallible>::Committed(receipt))
-        else {
-            panic!("confirmed store result");
+        let answer = match request.decision {
+            Business::Change => CommandResult::Committed {
+                reply: self.executions,
+                receipt,
+            },
+            Business::NoOp => CommandResult::NoOpAccepted {
+                reply: self.executions,
+                retention: ResultRetention::Recorded(receipt),
+            },
+            Business::Reject => CommandResult::DomainRejected {
+                rejection: self.executions,
+                retention: ResultRetention::Recorded(receipt),
+            },
+            Business::TechnicalFailure => panic!("technical failure has no command decision"),
         };
         if self.defect != Defect::RegisterBeforeCommit {
             self.registrations.extend(registration);
@@ -415,22 +390,10 @@ impl Origin {
     fn commit(&mut self, tx: Transaction, effects: [&'static [u8]; 2]) -> OriginReply<'_> {
         if self.batch.is_none() && tx.committed() {
             let head = StreamHead::new(Some(EPOCH), StreamVersion::EMPTY);
-            let loaded = ExecuteRequest::new((), EPOCH, ExecutionPolicy::Once)
-                .admit()
-                .loaded(Ok::<_, Infallible>(LoadedStream::new(head, ())))
-                .expect("current origin");
-            let CommandPlan::Write(write) = loaded.decide(CommandDecision::<_, _, u64>::Change {
-                reply: 42,
-                mutation: (),
-            }) else {
-                panic!("origin write");
-            };
+            let fence = WriteFence::new(EPOCH, StreamVersion::EMPTY);
+            assert_eq!(fence.check(head), Ok(()));
             let receipt = CommitReceipt::new(StreamVersion::new(1), CommitPosition::new(1));
-            let Settlement::Finished(Ok(answer)) =
-                write.settle(WriteObservation::<Infallible>::Committed(receipt))
-            else {
-                panic!("atomic origin commit");
-            };
+            let answer = CommandResult::Committed { reply: 42, receipt };
             self.batch = Some(OriginBatch {
                 bytes: b"place order",
                 answer,

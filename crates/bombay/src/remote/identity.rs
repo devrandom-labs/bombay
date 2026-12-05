@@ -1,13 +1,15 @@
 //! Identity configured for one native Node session.
 
+use super::ExportError;
 use super::json;
+use crate::address::MailAddr;
 use crate::domain::auth::{ReplayWindow, RequestSequence};
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, DeploymentId, DeploymentMode, Identity, IdentityPort,
-    IdentityStartupError, NodeAid, PrincipalAid, RuntimeSessionId,
+    IdentityStartupError, NodeAid, PrincipalAid, RequestScope, RuntimeSessionId,
 };
 use json_event_parser::{JsonEvent, LowLevelJsonParser};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -74,6 +76,7 @@ impl NodeIdentity {
 pub(crate) struct IdentityPreflight<'node> {
     node: Option<&'node NodeIdentity>,
     failure: Option<IdentityStartupError>,
+    scopes: BTreeMap<MailAddr, BTreeSet<RequestScope>>,
 }
 
 impl<'node> IdentityPreflight<'node> {
@@ -81,7 +84,22 @@ impl<'node> IdentityPreflight<'node> {
         Self {
             node,
             failure: None,
+            scopes: BTreeMap::new(),
         }
+    }
+
+    /// One signed scope at a mailbox generation can select only one export.
+    pub(crate) fn register(
+        &mut self,
+        address: MailAddr,
+        scopes: BTreeSet<RequestScope>,
+    ) -> Result<(), ExportError> {
+        let registered = self.scopes.entry(address).or_default();
+        if !registered.is_disjoint(&scopes) {
+            return Err(ExportError::DuplicateTarget);
+        }
+        registered.extend(scopes);
+        Ok(())
     }
 
     pub(crate) fn legacy(&mut self) -> Result<(), ()> {

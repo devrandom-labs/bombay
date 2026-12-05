@@ -50,6 +50,8 @@ mod address;
 mod application;
 mod capabilities;
 pub(crate) mod domain;
+#[cfg(all(feature = "durable", not(bombay_layer_check)))]
+pub mod durable;
 pub mod entity;
 #[cfg(feature = "axum")]
 pub mod http;

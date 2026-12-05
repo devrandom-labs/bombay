@@ -23,21 +23,32 @@ use behavior::{
     NoReturnToEmitter, Protocol, finish_item, prepare_item,
 };
 use behavior_actors::ShutdownRequested;
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
 use tokio::runtime::Handle;
 
-use crate::address::{ApplicationAddresses, MailAddr};
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
+use crate::address::ApplicationAddresses;
+use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 use crate::launch::SpawnError;
 use crate::local::endpoint::ActorRef;
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::{ApplicationCallResult, Reply};
 use crate::topology::Hosts as LocalHosts;
 use crate::{ActorRetirement, ActorRetirementReport, RetirementNotificationError};
 use crate::{ApplicationHandle, ExternalTarget};
 
+#[cfg(feature = "durable")]
+use super::bombay::HydrationHost;
 use super::bombay::{
-    BombayEntityRuntime, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
+    BombayEntityRuntime, EntityHost, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
 };
+#[cfg(all(feature = "durable", feature = "remote"))]
+use super::runtime::DispatchWait;
 use super::runtime::EntityReceptionist;
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
@@ -61,6 +72,42 @@ pub type EntityRetirement<D> = Result<
 >;
 
 /// One nominal, asynchronously hydrated native Entity family.
+#[cfg_attr(
+    all(feature = "durable", not(bombay_layer_check)),
+    doc = r"
+
+Only the native durable host can select separate replay accounting. An ordinary
+downstream definition implements `hydrate` and keeps the normal family limit.
+
+```compile_fail,E0050
+use bombay::behavior::Never;
+use bombay::entity::{EntityDefinition, EntityId, HydrationTiming};
+use bombay::prelude::*;
+use bombay::ActorSpace;
+
+struct Ordinary;
+#[bombay::actor(message = Never)]
+impl Ordinary {}
+
+struct Family;
+impl EntityDefinition for Family {
+    type Id = u64;
+    type Behavior = StopOnShutdown<Ordinary>;
+    type Hosts = ActorSpace<Ordinary>;
+    type HydrationError = Never;
+    type Terminal = Never;
+
+    async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
+        Ok(Ordinary.stop_on_shutdown())
+    }
+
+    fn hydration_timing(&self) -> HydrationTiming {
+        HydrationTiming::Replay
+    }
+}
+```
+"
+)]
 pub trait EntityDefinition: Send + Sync + 'static {
     /// Stable domain identity stored by one Entity reference.
     type Id: Clone + Eq + Hash + Send + Sync + 'static;
@@ -94,6 +141,18 @@ pub trait EntityDefinition: Send + Sync + 'static {
         &self,
         id: EntityId<Self::Id>,
     ) -> impl Future<Output = Result<Self::Behavior, Self::HydrationError>> + Send;
+
+    /// Native hydration accounting for this definition.
+    #[doc(hidden)]
+    #[cfg(feature = "durable")]
+    fn hydration_timing(&self, _host: HydrationHost) -> HydrationTiming {
+        HydrationTiming::Activation
+    }
+
+    #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+    fn interrupt_fence(&self) -> Option<()> {
+        None
+    }
 
     /// Consume one exact activation failure.
     ///
@@ -149,6 +208,16 @@ pub trait EntityDefinition: Send + Sync + 'static {
         _retirement_report: ActorRetirementReport,
     ) {
     }
+}
+
+/// When the native family spends a hydration permit.
+#[doc(hidden)]
+#[cfg(feature = "durable")]
+pub enum HydrationTiming {
+    /// Hydrate before publishing the actor.
+    Activation,
+    /// Hydrate separately for a durable writer after publishing its lookup shell.
+    Replay,
 }
 
 /// Available failures after a native actor task has finished and its original
@@ -313,6 +382,9 @@ where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
     Terminal: RetirementSchema,
 {
+    /// The exact directory activation ended before native launch.
+    #[cfg(feature = "durable")]
+    ActivationEnded,
     /// The explicit active-or-activating family bound was full.
     ResidentCapacity,
     /// Domain reconstruction failed before address allocation.
@@ -465,6 +537,12 @@ type InstalledRuntimeFor<D> = EntityRuntime<
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
     BombayEntityRuntime<D>,
 >;
+#[cfg(all(feature = "durable", feature = "remote"))]
+pub(crate) type EntityDispatch<D> = DispatchWait<
+    <D as EntityDefinition>::Id,
+    BehaviorMessage<<D as EntityDefinition>::Behavior>,
+    BombayEntityRuntime<D>,
+>;
 type ReceptionistFor<D> = EntityReceptionist<
     <D as EntityDefinition>::Id,
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
@@ -502,6 +580,21 @@ impl<D> Entities<D>
 where
     D: EntityDefinition,
 {
+    #[cfg(feature = "durable")]
+    pub(crate) fn definition(&self) -> &D {
+        &self.definition
+    }
+
+    #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+    pub(crate) async fn shutdown_for_test(
+        &self,
+    ) -> EntityShutdown<JoinError, EntityRetirementFailure, D::Id>
+    where
+        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
+    {
+        self.receptionist.shutdown_for_test().await
+    }
+
     fn from_runtime(runtime: &InstalledRuntimeFor<D>, definition: Arc<D>) -> Self
     where
         D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
@@ -584,6 +677,20 @@ where
             .receptionist
             .admit(origin, self.id.clone(), command)
             .await
+    }
+
+    #[cfg(all(feature = "durable", feature = "remote"))]
+    pub(crate) fn dispatch_from(
+        &self,
+        origin: MailAddr,
+        command: BehaviorMessage<D::Behavior>,
+    ) -> Result<EntityDispatch<D>, AdmissionFailure<BehaviorMessage<D::Behavior>>>
+    where
+        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
+    {
+        self.entities
+            .receptionist
+            .dispatch(origin, self.id.clone(), command)
     }
 
     /// Call this Entity from outside the application's actors and wait for its
@@ -846,13 +953,7 @@ pub(crate) trait InstallEntityFamilies<Hosts>: EntityApplicationFamilies<Hosts> 
     type Installed: InstalledEntityFamilies<Receptionists = Self::Receptionists, Shutdowns = Self::Shutdowns>
         + Send;
 
-    fn install(
-        self,
-        hosts: Arc<Hosts>,
-        allocations: ApplicationAddresses,
-        executor: Handle,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Self::Installed;
+    fn install(self, hosts: Arc<Hosts>, host: EntityHost) -> Self::Installed;
 
     #[cfg(not(bombay_layer_check))]
     #[cfg(feature = "axum")]
@@ -871,14 +972,7 @@ where
 {
     type Installed = ();
 
-    fn install(
-        self,
-        _: Arc<Hosts>,
-        _: ApplicationAddresses,
-        _: Handle,
-        _: MailboxCapacity,
-    ) -> Self::Installed {
-    }
+    fn install(self, _: Arc<Hosts>, _: EntityHost) -> Self::Installed {}
 
     #[cfg(not(bombay_layer_check))]
     #[cfg(feature = "axum")]
@@ -903,25 +997,26 @@ where
 {
     type Installed = (Role, InstalledEntityFamily<D>, Tail::Installed);
 
-    fn install(
-        self,
-        hosts: Arc<Hosts>,
-        allocations: ApplicationAddresses,
-        executor: Handle,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Self::Installed {
+    fn install(self, hosts: Arc<Hosts>, host: EntityHost) -> Self::Installed {
         let (role, definition, directory, capacity, tail) = self;
         let definition = Arc::new(definition);
         let metrics = Arc::new(EntityMetricState::default());
         let runtime = bombay_entity_runtime(
             Arc::clone(&definition),
             Arc::clone(&hosts),
-            allocations.clone(),
+            host.allocations.clone(),
             capacity,
             Arc::clone(&metrics),
-            executor.clone(),
-            mailbox_capacity,
+            host.executor.clone(),
+            host.mailbox_capacity,
         );
+        #[cfg(feature = "durable")]
+        let runtime = EntityRuntime::new_cyclic(directory, capacity.residents(), |family| {
+            runtime
+                .with_identity(host.identity.clone())
+                .bind_family(family)
+        });
+        #[cfg(not(feature = "durable"))]
         let runtime = EntityRuntime::new(directory, runtime);
         let entities = Entities::from_runtime(&runtime, definition);
         let family = InstalledEntityFamily {
@@ -929,7 +1024,7 @@ where
             entities,
             metrics,
         };
-        let tail = tail.install(hosts, allocations, executor, mailbox_capacity);
+        let tail = tail.install(hosts, host);
         (role, family, tail)
     }
 
@@ -942,7 +1037,16 @@ where
         executor: Handle,
         mailbox_capacity: MailboxCapacity,
     ) -> Self::Installed {
-        self.install(Arc::clone(hosts), allocations, executor, mailbox_capacity)
+        self.install(
+            Arc::clone(hosts),
+            EntityHost {
+                allocations,
+                executor,
+                mailbox_capacity,
+                #[cfg(feature = "durable")]
+                identity: None,
+            },
+        )
     }
 }
 

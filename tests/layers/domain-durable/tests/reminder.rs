@@ -1,19 +1,18 @@
-use std::convert::Infallible;
 use std::num::{NonZeroU64, NonZeroU128, NonZeroUsize};
 
 use bombay_domain_durable::{
     CatchUpPolicy::{self, BoundedReplay, CoalesceLatest, SkipMissed},
-    CommandDecision, CommandGeneration, CommandId, DeduplicationFence, DeduplicationKey,
-    DeduplicationLookup, DeduplicationWindow, ExecuteRequest, ExecutionPolicy, HostingEpoch,
-    IneligibleCommandGeneration, InvalidReminder, LoadedStream, OrdinaryCommandId, PendingWrite,
-    PersistentTimestamp as Time, ReminderAuthority as Authority, ReminderClaim as Claim,
-    ReminderClaimWrite as ClaimWrite, ReminderConsumption, ReminderConsumptionToken as Token,
+    CommandGeneration, CommandId, DeduplicationFence, DeduplicationKey, DeduplicationLookup,
+    DeduplicationWindow, HostingEpoch, IneligibleCommandGeneration, InvalidReminder,
+    OrdinaryCommandId, PersistentTimestamp as Time, ReminderAuthority as Authority,
+    ReminderClaim as Claim, ReminderClaimWrite as ClaimWrite, ReminderConsumption,
+    ReminderConsumptionToken as Token,
     ReminderCursor::{Complete, Replay, Waiting},
     ReminderDecision as Decision, ReminderDelivery as Delivery, ReminderGeneration as Generation,
     ReminderHead as Head, ReminderKey as Key, ReminderLookup as Lookup, ReminderPending as Pending,
     ReminderProgress::{self as Progress, Claimed},
     ReminderRefusal as Refusal, ReminderSchedule as Schedule, ReminderScheduleMachine as Machine,
-    ReminderUpdate, StreamHead, StreamScope, StreamVersion,
+    ReminderUpdate, StreamScope, StreamVersion,
 };
 use proptest::prelude::*;
 
@@ -149,22 +148,6 @@ fn fresh<'offer>(
         .expect("fresh offer")
 }
 
-fn write<Mutation, Reply, Rejection, Command: std::fmt::Debug>(
-    command: Command,
-    epoch: HostingEpoch,
-    version: u64,
-    decision: CommandDecision<Mutation, Reply, Rejection>,
-) -> PendingWrite<Command, Mutation, Reply, Rejection> {
-    ExecuteRequest::new(command, epoch, ExecutionPolicy::Once)
-        .admit()
-        .loaded(Ok::<_, Infallible>(LoadedStream::new(
-            StreamHead::new(Some(epoch), StreamVersion::new(version)),
-            (),
-        )))
-        .expect("current stream head")
-        .decide_recorded(decision)
-}
-
 fn consume<'view>(
     row: Head<'view>,
     delivery: &Delivery<'static>,
@@ -186,17 +169,8 @@ fn settle_cursor(row: Head<'static>, epoch: HostingEpoch) -> Head<'static> {
     let key = delivery.token().deduplication_key();
     let fence = fresh(&key, bytes, &horizon);
     let consumption = consume(row, &delivery, &fence);
-    let write = write(
-        &fence,
-        epoch,
-        0,
-        CommandDecision::<(), _, ()>::Change {
-            mutation: (),
-            reply: (),
-        },
-    );
     consumption
-        .check(authority(epoch), Lookup::Loaded(row), &write)
+        .check(authority(epoch), Lookup::Loaded(row), &fence, epoch)
         .expect("matching write");
     assert_eq!(consumption.key(), row.key());
     assert_eq!(consumption.generation(), row.generation());

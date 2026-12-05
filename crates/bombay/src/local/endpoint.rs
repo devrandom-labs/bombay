@@ -366,6 +366,19 @@ impl<P: Protocol> ActorRef<P> {
         }
         observation.await
     }
+
+    #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+    pub(crate) async fn interrupted_fence<B>(&self) -> Result<(), FenceFailure>
+    where
+        B: behavior::Behavior<Protocol = P>,
+        crate::local::ingress::EntityIngress:
+            crate::local::ingress::IngressMode<B, Item = LocalIngress<P::Addr, P::Msg>>,
+    {
+        let (publisher, observation) = affine_pair();
+        let fence = LocalIngress::Fence(publisher);
+        drop(<crate::local::ingress::EntityIngress as crate::local::ingress::IngressMode<B>>::retain_at_retirement(fence));
+        observation.await
+    }
 }
 
 impl<P> ActorRef<P>

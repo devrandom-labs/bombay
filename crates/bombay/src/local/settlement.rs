@@ -29,6 +29,11 @@ pub(crate) trait CommitActions<B: BehaviorSettlements<Ph = Never>> {
         >,
     ) -> impl Future<Output = ()> + Send;
 
+    #[cfg(feature = "durable")]
+    fn commit_retirement(&self) -> Option<()> {
+        None
+    }
+
     fn offer_next(
         &mut self,
         source: &mut Option<SourceProgress<ActionSettlementOf<B>, B::SourceCustody>>,

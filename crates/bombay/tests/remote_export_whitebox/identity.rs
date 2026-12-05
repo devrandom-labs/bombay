@@ -42,6 +42,10 @@ use zenoh::Session;
 use zenoh::query::{ConsolidationMode, Reply};
 use zenoh::sample::Locality;
 
+#[cfg(all(feature = "durable", not(bombay_layer_check)))]
+#[path = "identity/durable.rs"]
+mod durable;
+
 #[path = "../application_clients/node_exports/actors.rs"]
 #[allow(
     clippy::duplicate_mod,
@@ -504,9 +508,18 @@ async fn deliver(session: &Session, record: &Record) -> Vec<Reply> {
 }
 
 async fn deliver_to(session: &Session, key: &str, record: &Record) -> Vec<Reply> {
+    deliver_in(session, key, record, Locality::SessionLocal).await
+}
+
+async fn deliver_in(
+    session: &Session,
+    key: &str,
+    record: &Record,
+    locality: Locality,
+) -> Vec<Reply> {
     let receiving = session
         .get(key)
-        .allowed_destination(Locality::SessionLocal)
+        .allowed_destination(locality)
         .consolidation(ConsolidationMode::None)
         .timeout(Duration::from_secs(5))
         .payload(record.protected.to_vec())

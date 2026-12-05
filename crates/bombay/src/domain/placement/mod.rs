@@ -25,12 +25,12 @@ pub(crate) use failover::restore::{
     RestoreRefusal, RestoreRequest, RestoreScope, RestoreSnapshot, RestoreStream, SnapshotId,
     SnapshotRestoreFence,
 };
+pub use failover::{AdmissionRefusal, MigrationId};
 pub(crate) use failover::{
-    AdmissionRefusal, LeaseLossRestriction, MigrationAttempt, MigrationId, OwnershipLoss,
-    PeerContact, PeerFollowUp, PeerHealth, PeerHealthState, PeerObservation, PeerObservationResult,
-    PeerOwnershipObservation, PeerReport, PeerReportRefusal, RetirementEvidence, SourceGate,
-    VolatileDecision, VolatileLossEvidence, VolatileLossPolicy, VolatileRecovery, VolatileRefusal,
-    VolatileState,
+    LeaseLossRestriction, MigrationAttempt, OwnershipLoss, PeerContact, PeerFollowUp, PeerHealth,
+    PeerHealthState, PeerObservation, PeerObservationResult, PeerOwnershipObservation, PeerReport,
+    PeerReportRefusal, RetirementEvidence, SourceGate, VolatileDecision, VolatileLossEvidence,
+    VolatileLossPolicy, VolatileRecovery, VolatileRefusal, VolatileState,
 };
 pub use grant::{
     AuthorityView, FenceRefusal, Holder, Lease, Ownership, PlacementClaim, PlacementGrant,

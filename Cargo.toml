@@ -10,6 +10,7 @@ members = [
     "examples/remote-counter",
     "examples/supervision",
     "examples/worker-pool",
+    "tests/durable-drivers",
     "tests/renamed-downstream",
     "crates/bombay",
     "crates/bombay-macros",

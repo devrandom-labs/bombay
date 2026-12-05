@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 conformance = []
-durable = ["dep:mnesis", "dep:mnesis-store"]
+durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store"]
 # Compile feature-gated runtime code without pulling in any transport.
 remote = ["dep:futures-util"]
 

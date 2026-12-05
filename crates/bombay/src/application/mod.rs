@@ -61,6 +61,8 @@ where
             members: self.members,
             families: self.families,
             scope: self.scope,
+            #[cfg(feature = "durable")]
+            entity_host: self.entity_host,
         }
     }
 
@@ -94,11 +96,24 @@ impl<Root, Spaces> Application<Root, Spaces> {
             members: (),
             families: (),
             scope: None,
+            #[cfg(feature = "durable")]
+            entity_host: None,
         }
     }
 }
 
 impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Families> {
+    #[cfg(all(feature = "durable", any(feature = "remote", test)))]
+    fn with_entity_host(mut self, host: Option<crate::entity::HostIdentity>) -> Self {
+        self.entity_host = host.map(std::sync::Arc::new);
+        self
+    }
+
+    #[cfg(all(test, feature = "durable"))]
+    pub(crate) fn with_test_host(self, host: crate::entity::HostIdentity) -> Self {
+        self.with_entity_host(Some(host))
+    }
+
     /// Select the bounded user mailbox size for every actor in this application.
     /// The root, fresh children, cold members and Entity actors inherit this
     /// limit; client reply endpoints keep their independent client capacity.
@@ -152,6 +167,8 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
             spaces: self.spaces,
             families: self.families,
             members: (role, actor, self.members),
+            #[cfg(feature = "durable")]
+            entity_host: self.entity_host,
         }
     }
 
@@ -185,28 +202,13 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     /// Directory configuration is validated before any application input
     /// transfers. Declaration starts no task and retains all existing inputs.
     #[must_use]
-    #[allow(
-        clippy::type_complexity,
-        reason = "the inferred role-indexed family product is the public static composition"
-    )]
     pub fn entity_family<Role, D>(
         self,
         role: Role,
         definition: D,
-        directory: crate::entity::DirectoryConfig,
-        capacity: crate::entity::EntityCapacity,
-    ) -> Application<
-        Root,
-        Spaces,
-        Members,
-        (
-            Role,
-            D,
-            crate::entity::DirectoryConfig,
-            crate::entity::EntityCapacity,
-            Families,
-        ),
-    >
+        directory: DirectoryConfig,
+        capacity: EntityCapacity,
+    ) -> Application<Root, Spaces, Members, EntityFamilies<Role, D, Families>>
     where
         D: EntityDefinition<Hosts = Spaces>,
     {
@@ -216,6 +218,8 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
             spaces: self.spaces,
             members: self.members,
             families: (role, definition, directory, capacity, self.families),
+            #[cfg(feature = "durable")]
+            entity_host: self.entity_host,
         }
     }
 
@@ -255,4 +259,6 @@ pub struct Application<Root, Spaces, Members = (), Families = ()> {
     members: Members,
     families: Families,
     scope: Option<ApplicationScope>,
+    #[cfg(feature = "durable")]
+    entity_host: Option<std::sync::Arc<crate::entity::HostIdentity>>,
 }

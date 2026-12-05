@@ -701,6 +701,13 @@ where
 }
 
 impl<Api> ActorInterface<Api> {
+    #[cfg(all(feature = "durable", feature = "remote"))]
+    pub(crate) fn allocate_caller(&self) -> Result<MailAddr, ExternalActorError> {
+        self.allocations
+            .allocate()
+            .map_err(ExternalActorError::Allocation)
+    }
+
     pub(crate) const fn new(
         api: Api,
         allocations: ApplicationAddresses,
@@ -908,7 +915,7 @@ where
     }
 }
 
-mod target_sealed {
+pub(crate) mod target_sealed {
     pub trait Sealed {}
 }
 

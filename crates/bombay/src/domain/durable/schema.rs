@@ -1,3 +1,5 @@
+//! Compatibility for raw versioned snapshots, command bodies and result bodies.
+
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 

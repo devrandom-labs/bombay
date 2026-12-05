@@ -1,8 +1,12 @@
 //! Cold actor declarations and their bounded original request ownership.
 mod declaration;
+#[cfg(feature = "durable")]
+mod durable;
 mod identity;
 mod inputs;
 mod query;
+#[cfg(feature = "durable")]
+pub(crate) use durable::BindDurable;
 pub(crate) use query::Exports;
 mod request;
 
@@ -18,6 +22,11 @@ use core::fmt;
 use core::marker::PhantomData;
 pub use declaration::{
     OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
+};
+#[cfg(feature = "durable")]
+pub use durable::{
+    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, DurableRoute,
+    durable_reply,
 };
 pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
 pub use inputs::CallbackExportInputs;
@@ -53,8 +62,11 @@ pub enum ExportError {
     Conflict,
     /// This export cannot retain another distinct request.
     RetentionCapacity,
-    /// Another declaration selected the same exact actor.
+    /// This Node already has a declaration for the same actor mailbox or protected scope.
     DuplicateTarget,
+    /// The installed durable Entity refused its configured route.
+    #[cfg(feature = "durable")]
+    DurableTarget { cause: Box<dyn Error + Send + Sync> },
     /// This target has no supplied exact shutdown capability.
     StopAuthority,
     /// Protected request framing or bounded JSON was refused.
@@ -176,7 +188,11 @@ impl fmt::Display for ExportError {
             Self::Withdrawal { .. } => formatter.write_str("network withdrawal was refused"),
             Self::Conflict => formatter.write_str("request identity protects different bytes"),
             Self::RetentionCapacity => formatter.write_str("retained request capacity exhausted"),
-            Self::DuplicateTarget => formatter.write_str("actor is already exported by this Node"),
+            Self::DuplicateTarget => formatter.write_str("the Node already exports this target"),
+            #[cfg(feature = "durable")]
+            Self::DurableTarget { .. } => {
+                formatter.write_str("the installed durable target refused its configured route")
+            }
             Self::StopAuthority => formatter.write_str("exact actor shutdown authority is absent"),
             Self::Json { .. } => formatter.write_str("protected request shape was refused"),
             Self::IngressCapacity { .. } => formatter.write_str("query custody is full"),
@@ -210,6 +226,8 @@ impl Error for ExportError {
             Self::IngressCapacity { cause } => Some(cause),
             Self::Endpoint { cause } => Some(cause),
             Self::Storage { cause } => Some(cause),
+            #[cfg(feature = "durable")]
+            Self::DurableTarget { cause } => Some(cause.as_ref()),
             Self::Declaration { cause } | Self::Withdrawal { cause } => Some(cause.as_ref()),
         }
     }
