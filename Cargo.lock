@@ -548,6 +548,7 @@ dependencies = [
  "cesr-rs",
  "dhat",
  "futures-util",
+ "getrandom 0.4.3",
  "http-body-util",
  "json-event-parser",
  "keri-events",
@@ -558,6 +559,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tower",
@@ -2368,9 +2370,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "765df2382e264ca6b36185f5b46643ffeebfd5c2a22a3474004e546322eedec7"
+checksum = "1ec09a98bfa542bd4502b976833d8e1336d4265edf9c9b3495adf022a8918fc5"
 dependencies = [
  "arrayvec",
  "thiserror",
@@ -2378,9 +2380,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-fjall"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82091795e8dbf67d1d2f4586635b25d400c162a70b0d1479ec3a17f0e883bf75"
+checksum = "06668a845f76f044ee55564155107d7d2630b42ba0b04f0db82a3d0d282f6efe"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2396,9 +2398,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-inmemory"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcb8ee8a02d4130827df63d2ac3dc4b0b3ad25701e1593c8de71ead7dc1e0dcc"
+checksum = "615447baade1d64c1b0fb0d97827cab2646a62bf2fa166d0d386528ee11d16b4"
 dependencies = [
  "bytes",
  "futures",
@@ -2411,9 +2413,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-store"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2434f669e8ff55e53bcd419250256fe3218e55eb0fbc3c354d4a313f586e5e81"
+checksum = "fb052cb601089a0903d76c7ddbf462496df253538f5f7d1bd0ab9c1b153755fc"
 dependencies = [
  "aligned-vec",
  "arrayvec",
@@ -2427,9 +2429,9 @@ dependencies = [
 
 [[package]]
 name = "mnesis-wake"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "249d7f1034e0a838d58372e817a9d9fc41bb88e2e7be15b7418c3202678abdb6"
+checksum = "76af2158f96184dcf394cff69fa651bf12a046aea975f2aa7109ee725711006c"
 dependencies = [
  "foldhash 0.2.0",
  "mnesis-store",

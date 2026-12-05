@@ -64,10 +64,12 @@ zenoh_config = { package = "bombay-zenoh-config", version = "=1.10.5", default-f
 zenoh_protocol = { package = "zenoh-protocol", version = "=1.10.1", default-features = false }
 cesr = { package = "cesr-rs", version = "0.12.0", default-features = false, features = ["std", "core"] }
 keri-events = { version = "0.6.0", default-features = false, features = ["std"] }
-mnesis = { version = "0.6.0", default-features = false, features = ["std"] }
-mnesis-store = { version = "0.6.0", default-features = false, features = ["std"] }
-mnesis-inmemory = { version = "0.6.0" }
-mnesis-fjall = { version = "0.6.0" }
+mnesis = { version = "0.7.0", default-features = false, features = ["std"] }
+mnesis-store = { version = "0.7.0", default-features = false, features = ["std"] }
+mnesis-inmemory = { version = "0.7.0" }
+mnesis-fjall = { version = "0.7.0" }
+sha2 = { version = "0.10.9", default-features = false }
+getrandom = { version = "0.4.3", default-features = false }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

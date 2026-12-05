@@ -21,7 +21,7 @@ workspace = true
 [features]
 default = []
 conformance = []
-durable = ["dep:mnesis", "dep:mnesis-store"]
+durable = ["dep:mnesis", "dep:mnesis-store", "dep:sha2", "dep:getrandom"]
 remote = ["dep:serde", "dep:serde_json", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser", "dep:futures-util"]
 axum = ["dep:axum", "tokio/net"]
 
@@ -42,6 +42,8 @@ triomphe = { workspace = true }
 axum = { workspace = true, optional = true }
 mnesis = { workspace = true, optional = true }
 mnesis-store = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
