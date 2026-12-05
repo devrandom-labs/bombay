@@ -202,15 +202,15 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     /// Directory configuration is validated before any application input
     /// transfers. Declaration starts no task and retains all existing inputs.
     #[must_use]
-    pub fn entity_family<Role, Definition>(
+    pub fn entity_family<Role, D>(
         self,
         role: Role,
-        definition: Definition,
+        definition: D,
         directory: DirectoryConfig,
         capacity: EntityCapacity,
-    ) -> Application<Root, Spaces, Members, EntityFamilies<Role, Definition, Families>>
+    ) -> Application<Root, Spaces, Members, EntityFamilies<Role, D, Families>>
     where
-        Definition: EntityDefinition<Hosts = Spaces>,
+        D: EntityDefinition<Hosts = Spaces>,
     {
         Application {
             root: self.root,
