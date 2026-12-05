@@ -227,6 +227,9 @@ enum SettlementPlan {
     Accepted,
     ClassificationPanicked(Arc<NativeClassification>),
     AcceptedWithDisposal(Arc<NativeCause>),
+    Interrupted(Option<Box<[u64]>>),
+    UnclaimedActions,
+    RetirementLookupPanicked(Arc<str>),
     HostPanicked,
     Rejected(&'static str),
     Corrupt(&'static str),
@@ -244,6 +247,11 @@ fn settle_actions(committed: Vec<u64>, plan: SettlementPlan) -> Interpretation<A
                 committed,
                 classification,
             })
+        }
+        SettlementPlan::Interrupted(_)
+        | SettlementPlan::UnclaimedActions
+        | SettlementPlan::RetirementLookupPanicked(_) => {
+            panic!("interrupted application cannot publish an interpretation")
         }
         SettlementPlan::Accepted => Interpretation::Complete(ActionSettlement::Applied(committed)),
         SettlementPlan::AcceptedWithDisposal(payload) => {
@@ -524,7 +532,8 @@ impl ActiveEnvironment<CustodyBehavior> for ActiveCustodyEnvironment {
         actions: &mut Option<ActionsOf<CustodyBehavior>>,
         received: &mut Option<Interpretation<Self::Settlement>>,
     ) {
-        if received.is_some() {
+        if received.is_some() || matches!(self.active_settlement, SettlementPlan::UnclaimedActions)
+        {
             return;
         }
         let Some(actions) = actions.take() else {
@@ -532,7 +541,21 @@ impl ActiveEnvironment<CustodyBehavior> for ActiveCustodyEnvironment {
         };
         let committed = actions.sends;
         self.committed.extend(committed.iter().copied());
+        if matches!(
+            self.active_settlement,
+            SettlementPlan::Interrupted(_) | SettlementPlan::RetirementLookupPanicked(_)
+        ) {
+            return;
+        }
         *received = Some(settle_actions(committed, self.active_settlement.clone()));
+    }
+
+    fn take_application_retirement(&mut self) -> Option<Self::RetirementRequest> {
+        match &mut self.active_settlement {
+            SettlementPlan::Interrupted(request) => request.take(),
+            SettlementPlan::RetirementLookupPanicked(payload) => panic_any(Arc::clone(payload)),
+            _ => panic!("only an acquired action without an interpretation can offer retirement"),
+        }
     }
 
     fn offer_next(
@@ -1009,6 +1032,92 @@ async fn apply_failure_returns_mutated_behavior_and_active_residual() {
         },
         Err(DriverError::Settlement(SettlementFailure::Corrupt)),
     );
+}
+
+fn interrupted_driver(plan: SettlementPlan) -> Driver<CustodyBehavior, PreparedEnvironment> {
+    driver(
+        CustodyBehavior {
+            value: 10,
+            initialization_failure: None,
+            initialization_decision: InitializationDecision::Continue,
+        },
+        [4, 99],
+        None,
+        SettlementPlan::Accepted,
+        plan,
+        SettlementCustody::RetainNext,
+    )
+}
+
+async fn applied_without_interpretation(
+    plan: SettlementPlan,
+) -> Result<Completion<Box<[u64]>>, DriverError<&'static str, &'static str>> {
+    let retired = interrupted_driver(plan)
+        .run()
+        .await
+        .unwrap_or_else(|_| panic!("the host consumed its action and completed retirement"));
+    assert_eq!(retired.behavior.value, 15);
+    assert_eq!(retired.residual.committed, [11, 15]);
+    assert_eq!(
+        retired.residual.settlements,
+        [ActionSettlement::Applied(vec![11])]
+    );
+    assert_eq!(retired.residual.remaining_events, [99]);
+    assert_eq!(retired.residual.retirements, 1);
+    assert!(retired.additional_failures.is_empty());
+    retired.disposition
+}
+
+#[tokio::test]
+async fn interrupted_action_delivers_the_original_retirement_request() {
+    let request = vec![17, 29, 41].into_boxed_slice();
+    let original = request.as_ptr();
+    let result = applied_without_interpretation(SettlementPlan::Interrupted(Some(request))).await;
+    let Ok(Completion::RetirementRequested(request)) = result else {
+        panic!("the original application retirement was lost: {result:?}");
+    };
+    assert_eq!(request.as_ptr(), original);
+    assert_eq!(request.as_ref(), [17, 29, 41]);
+}
+
+#[tokio::test]
+async fn interrupted_action_without_a_retirement_request_is_a_contract_failure() {
+    let result = applied_without_interpretation(SettlementPlan::Interrupted(None)).await;
+    assert!(matches!(
+        result,
+        Err(DriverError::InterpreterContractFailed)
+    ));
+}
+
+#[tokio::test]
+async fn interrupted_action_keeps_the_native_retirement_lookup_panic() {
+    let payload: Arc<str> = "retirement lookup".into();
+    let result = applied_without_interpretation(SettlementPlan::RetirementLookupPanicked(
+        Arc::clone(&payload),
+    ))
+    .await;
+    let Err(DriverError::HostExecutionPanicked(original)) = result else {
+        panic!("the host execution panic was lost: {result:?}");
+    };
+    let original = original
+        .downcast::<Arc<str>>()
+        .expect("the original payload type");
+    assert!(Arc::ptr_eq(&payload, &original));
+}
+
+#[tokio::test]
+async fn unclaimed_action_keeps_the_incomplete_driver_and_skips_retirement_lookup() {
+    let Err(owner) = interrupted_driver(SettlementPlan::UnclaimedActions)
+        .run()
+        .await
+    else {
+        panic!("the original action is still owned by the driver");
+    };
+    assert!(matches!(
+        owner.disposition(),
+        Some(Err(DriverError::InterpreterContractFailed))
+    ));
+    assert!(owner.additional_failures().is_empty());
 }
 
 #[tokio::test]

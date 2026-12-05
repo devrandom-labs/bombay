@@ -712,20 +712,15 @@ where
             &mut None,
         )
         .await;
-        self.receive_execution_failures(failures);
-        if (self.actions.is_some() || self.interpretation.is_none())
-            && !matches!(self.phase, ExecutionPhase::Retiring)
-        {
-            let retirement = if self.actions.is_none() {
-                self.active
-                    .as_mut()
-                    .and_then(<E::Active as ActiveEnvironment<B>>::take_application_retirement)
-            } else {
-                None
-            };
-            match retirement {
-                Some(request) => self.complete(Completion::RetirementRequested(request)),
-                None => self.reject(DriverError::InterpreterContractFailed),
+        if !failures.is_empty() {
+            self.receive_execution_failures(failures);
+        } else if self.actions.is_some() {
+            self.reject(DriverError::InterpreterContractFailed);
+        } else if self.interpretation.is_none() {
+            match catch_unwind(AssertUnwindSafe(|| active.take_application_retirement())) {
+                Ok(Some(request)) => self.complete(Completion::RetirementRequested(request)),
+                Ok(None) => self.reject(DriverError::InterpreterContractFailed),
+                Err(payload) => self.reject(DriverError::HostExecutionPanicked(payload)),
             }
         }
     }
