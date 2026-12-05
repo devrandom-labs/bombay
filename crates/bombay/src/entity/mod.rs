@@ -30,6 +30,8 @@ pub use directory::{
     DirectoryConfig, DirectoryConfigError, DirectoryError, EffectInterpreter, InstalledDispatch,
     InstalledSlotDecision, LocalDirectory,
 };
+#[cfg(all(feature = "durable", feature = "remote"))]
+pub(crate) use family::EntityDispatch;
 #[cfg(feature = "durable")]
 #[doc(hidden)]
 pub use family::HydrationTiming;

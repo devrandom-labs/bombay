@@ -721,16 +721,22 @@ pub struct OperationDeclaration<Declaration> {
     declaration: Declaration,
 }
 
-impl<Input, Target, Replies, Projection, Encode> Reply<Input, Target, Replies, Projection, Encode> {
-    /// Name this reply operation. Its native mailbox entry requires Send.
-    pub fn with_operation(self, name: OperationName) -> OperationDeclaration<Self> {
-        OperationDeclaration {
+impl<Declaration> OperationDeclaration<Declaration> {
+    pub(super) fn sending(declaration: Declaration, name: OperationName) -> Self {
+        Self {
             operation: Operation {
                 name,
                 permission: OperationPermission::Send,
             },
-            declaration: self,
+            declaration,
         }
+    }
+}
+
+impl<Input, Target, Replies, Projection, Encode> Reply<Input, Target, Replies, Projection, Encode> {
+    /// Name this reply operation. Its native mailbox entry requires Send.
+    pub fn with_operation(self, name: OperationName) -> OperationDeclaration<Self> {
+        OperationDeclaration::sending(self, name)
     }
 }
 

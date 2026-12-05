@@ -35,18 +35,6 @@ pub struct IdentityExportConfig {
     pub protocol: ProtocolName,
 }
 
-/// A protected durable export's configured labels differed from its fixed target.
-#[cfg(feature = "durable")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum DurableExportMismatch {
-    #[error("the configured actor differs from the durable target")]
-    Actor,
-    #[error("the configured tenant differs from the durable target")]
-    Tenant,
-    #[error("the configured protocol differs from the durable target")]
-    Protocol,
-}
-
 #[cfg(feature = "durable")]
 impl IdentityExportConfig {
     /// Derive the export's labels from an installed durable target.
@@ -185,44 +173,13 @@ where
             declarations,
         )
     }
-
-    /// Declare a protected export for a fixed durable descriptor. Bind that
-    /// descriptor through the installed family before forwarding requests.
-    ///
-    /// # Errors
-    /// Returns the configured label that differs from the descriptor.
-    #[cfg(feature = "durable")]
-    pub fn with_durable_target<Port: crate::entity::durable::DurablePort>(
-        config: IdentityExportConfig,
-        target: &crate::entity::durable::DurableDescriptor<Port>,
-        declarations: Declarations,
-        codec: Codec,
-        identity: Identity<Provider, Policy>,
-    ) -> Result<Self, DurableExportMismatch> {
-        let scope = target.scope();
-        if config.actor != scope.actor {
-            return Err(DurableExportMismatch::Actor);
-        }
-        if config.tenant != scope.tenant {
-            return Err(DurableExportMismatch::Tenant);
-        }
-        if &config.protocol != target.protocol() {
-            return Err(DurableExportMismatch::Protocol);
-        }
-        Ok(Self::cold(
-            IdentityExportInputs {
-                config,
-                codec,
-                identity,
-                route: None,
-                durable_deployment: Some(scope.deployment.clone()),
-            },
-            declarations,
-        ))
-    }
 }
 
 impl<Provider, Policy, Codec> IdentityExportInputs<Provider, Policy, Codec> {
+    #[cfg(feature = "durable")]
+    pub(super) fn require_deployment(&mut self, deployment: DeploymentId) {
+        self.durable_deployment = Some(deployment);
+    }
     fn route(&self) -> &ExportRoute {
         self.route
             .as_ref()

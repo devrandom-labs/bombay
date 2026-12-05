@@ -136,19 +136,28 @@ impl Namespace {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ScopeError<ProviderError = Infallible> {
+    #[error("the canonical ID is not a textual placement name")]
     Utf8(str::Utf8Error),
+    #[error("the selected placement actor name is invalid")]
     Actor(IdentityNameError),
+    #[error("the store has no configured placement scope")]
     Unscoped,
+    #[error("the owner has no placement mapping for this ID")]
     Unmapped,
+    #[error("the mapped actor belongs to another controller")]
     Controller {
         expected: Box<PrincipalAid>,
         observed: Box<PrincipalAid>,
     },
-    PlacementMap(ProviderError),
+    #[error("the placement owner refused to resolve the ID")]
+    PlacementMap(#[source] ProviderError),
+    #[error("the descriptor belongs to another family")]
     DifferentFamily,
+    #[error("the descriptor belongs to another Entity")]
     DifferentEntity,
+    #[error("the descriptor's placement scope has changed")]
     Changed {
         expected: Box<PlacementScope>,
         observed: Box<PlacementScope>,
@@ -558,6 +567,14 @@ struct Writer<Family: Model<EXTRA>, const EXTRA: usize> {
     cache: Cache<Family, EXTRA>,
 }
 
+impl<Family: Model<EXTRA>, const EXTRA: usize> Writer<Family, EXTRA> {
+    fn discard_behind_floor(&mut self) {
+        if matches!(&self.cache, Cache::Ready(root) if root.version() < self.floor) {
+            self.cache = Cache::Reload;
+        }
+    }
+}
+
 /// State owned by one native activation.
 pub struct Session<Family: Model<EXTRA>, const EXTRA: usize> {
     id: EntityId<IdOf<Family, EXTRA>>,
@@ -649,6 +666,9 @@ where
                     stream: session.stream.clone(),
                     result,
                 });
+                if let Some(writer) = session.writer.as_mut() {
+                    writer.discard_behind_floor();
+                }
                 SessionUpdate::Resume(session)
             }
             Run::Drain(result) => {
@@ -1081,14 +1101,13 @@ where
             };
             match self.attempt(writer, execution, progress).await {
                 Attempt::End(run) => return run,
-                Attempt::Conflict { expected, actual } => {
+                Attempt::Conflict { actual, .. } => {
                     if attempts == limit || actual.is_none() {
-                        return Run::Done(Resolution::Conflict {
-                            expected,
-                            actual,
-                            attempts,
-                        });
+                        return Run::Settled;
                     }
+                    // Until this point disposal can still interrupt the finished attempt.
+                    // The next attempt starts without an outstanding submission.
+                    progress.confirmed_no_effect();
                     fresh = match self.refresh(stream, offer, writer, progress).await {
                         Ok(fresh) => fresh,
                         Err(run) => return run,
@@ -1111,12 +1130,7 @@ where
                 actual: head,
             }));
         }
-        if head > writer.floor {
-            writer.floor = head;
-            if matches!(writer.cache, Cache::Ready(_)) {
-                writer.cache = Cache::Reload;
-            }
-        }
+        writer.floor = head;
         Ok(())
     }
 
@@ -1191,6 +1205,7 @@ where
     ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
         Self::check_writer(writer, fresh.epoch, fresh.head)?;
         self.admit(&mut writer.claim).await?;
+        writer.discard_behind_floor();
         match &writer.cache {
             Cache::Ready(_) => return Ok(()),
             Cache::Quarantined(record) => {
@@ -1288,8 +1303,17 @@ where
             }
             other => {
                 let discarded = prepared.discard();
+                let replacement = match &other {
+                    Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
+                    _ => Some(Cache::Reload),
+                };
                 let attempt = self.refused(writer, execution, expected, other, progress);
                 let settled = Self::settle_refusal(execution, attempt, progress);
+                if let Some(replacement) = replacement {
+                    writer.cache = replacement;
+                } else {
+                    writer.discard_behind_floor();
+                }
                 drop(discarded);
                 settled
             }
@@ -1338,9 +1362,7 @@ where
         } = execution;
         let result = match submission {
             Submission::Conflict { actual } => {
-                progress.confirmed_no_effect();
                 writer.floor = writer.floor.max(actual);
-                writer.cache = Cache::Reload;
                 return Attempt::Conflict { expected, actual };
             }
             Submission::StaleAuthority { current } => {
@@ -1348,26 +1370,14 @@ where
                 let run = Self::check_epoch(offered, current).expect_err("native epoch differs");
                 return Attempt::End(run);
             }
-            Submission::Regressed { actual } => {
-                writer.cache = Cache::Reload;
-                Resolution::Regressed {
-                    floor: expected,
-                    actual,
-                }
-            }
+            Submission::Regressed { actual } => Resolution::Regressed {
+                floor: expected,
+                actual,
+            },
             Submission::Invalid(cause) => {
-                writer.cache = Cache::Reload;
                 return Attempt::End(Run::Drain(Resolution::Inbox(cause)));
             }
-            Submission::Uncertain(cause) => {
-                let settled = Self::settle_refusal(
-                    execution,
-                    Attempt::End(Run::Done(Resolution::Uncertain(cause))),
-                    progress,
-                );
-                writer.cache = Cache::Reload;
-                return settled;
-            }
+            Submission::Uncertain(cause) => Resolution::Uncertain(cause),
             Submission::StalePolicy(point) => {
                 if let Err(run) = Self::check_writer(writer, point.epoch, point.head) {
                     return Attempt::End(run);
@@ -1383,20 +1393,13 @@ where
                     },
                 }
             }
-            Submission::Replayed(record) => {
-                let result = self.replayed(
-                    stream,
-                    offer.command,
-                    CommandLookup::Recorded(record),
-                    progress,
-                );
-                let settled =
-                    Self::settle_refusal(execution, Attempt::End(Run::Done(result)), progress);
-                writer.cache = Cache::Reload;
-                return settled;
-            }
+            Submission::Replayed(record) => self.replayed(
+                stream,
+                offer.command,
+                CommandLookup::Recorded(record),
+                progress,
+            ),
             Submission::ConflictingPayload => {
-                writer.cache = Cache::Reload;
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             }
             Submission::Committed(_) => unreachable!("confirmation consumes the prepared command"),

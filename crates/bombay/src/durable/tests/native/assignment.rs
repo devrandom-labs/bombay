@@ -43,6 +43,7 @@ struct Owner {
     map: Option<ScopedActorId>,
     row: PlacementRow,
     pending: Option<Assignment>,
+    reservations: usize,
     gate: Gate,
     candidate: Durability,
     returned: ReturnedReservation,
@@ -103,6 +104,7 @@ impl Authority {
                     now: AuthorityTime(1),
                 },
                 pending: None,
+                reservations: 0,
                 gate: Gate::Open,
                 candidate: Durability::Durable,
                 returned: ReturnedReservation::Requested,
@@ -140,6 +142,11 @@ impl Authority {
             Ownership::Held(lease) => Some(lease.holder().clone()),
             Ownership::Unassigned | Ownership::Vacant(_) => None,
         }
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn reservations(&self) -> usize {
+        self.owner.lock().expect("fixture authority").reservations
     }
 
     fn after_confirmation(&self, change: ObservationChange) {
@@ -207,6 +214,7 @@ impl Authority {
         request: &AssignmentRequest<'_, Id>,
     ) -> Result<Assignment, Refusal> {
         let mut owner = self.owner.lock().expect("fixture authority");
+        owner.reservations += 1;
         if owner.id.as_ref() != request.id.as_ref()
             || &owner.row.scope != request.scope
             || &owner.protocol != request.family

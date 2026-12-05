@@ -1,13 +1,21 @@
 //! Bind protected durable routes to an exact installed family and Entity.
 
+#[cfg(feature = "remote")]
+use behavior::Protocol;
 use std::sync::Arc;
 
 use mnesis_store::inbox::PolicyInbox;
 
 use crate::domain::placement::PlacementScope;
+#[cfg(feature = "remote")]
+use crate::entity::EntityFamilyAt;
 use crate::entity::durable::{DurableDescriptor, DurableScope, DurableTarget};
 use crate::entity::{Entities, EntityDefinition, EntityId};
+#[cfg(feature = "remote")]
+use crate::interface::ApplicationHandle;
 use crate::ports::identity::ProtocolName;
+#[cfg(feature = "remote")]
+use crate::remote::{BindDurable, DurableRoute};
 use crate::topology::Hosts;
 
 use super::mnesis_port::IdOf;
@@ -113,5 +121,37 @@ where
             &target.scope.entity,
         )?;
         Ok(target)
+    }
+}
+
+#[cfg(feature = "remote")]
+impl<Families, Role, Position, Backend, Family, Authority, Spaces, const EXTRA: usize>
+    BindDurable<Families>
+    for DurableRoute<Role, Position, Mnesis<Backend, Family, Authority, EXTRA>>
+where
+    Backend: PolicyInbox + 'static,
+    Family: Model<EXTRA>,
+    Authority: Assignments<IdOf<Family, EXTRA>>,
+    Spaces:
+        Hosts<DurableProtocol<Mnesis<Backend, Family, Authority, EXTRA>>> + Send + Sync + 'static,
+    Families: EntityFamilyAt<
+            Role,
+            Position,
+            Definition = FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>,
+        >,
+    FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>:
+        EntityDefinition<Id = IdOf<Family, EXTRA>>,
+    Role: Clone,
+{
+    type Definition = FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>;
+    type Error = ScopeError<Authority::Error>;
+
+    fn bind<Root: Protocol, Event>(
+        &self,
+        application: &ApplicationHandle<Root, Event, Families>,
+    ) -> Result<DurableTarget<Self::Definition>, Self::Error> {
+        application
+            .entities(self.role().clone())
+            .bind_target(self.descriptor())
     }
 }

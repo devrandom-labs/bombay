@@ -47,6 +47,8 @@ use super::bombay::HydrationHost;
 use super::bombay::{
     BombayEntityRuntime, EntityHost, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
 };
+#[cfg(all(feature = "durable", feature = "remote"))]
+use super::runtime::DispatchWait;
 use super::runtime::EntityReceptionist;
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
@@ -535,6 +537,12 @@ type InstalledRuntimeFor<D> = EntityRuntime<
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
     BombayEntityRuntime<D>,
 >;
+#[cfg(all(feature = "durable", feature = "remote"))]
+pub(crate) type EntityDispatch<D> = DispatchWait<
+    <D as EntityDefinition>::Id,
+    BehaviorMessage<<D as EntityDefinition>::Behavior>,
+    BombayEntityRuntime<D>,
+>;
 type ReceptionistFor<D> = EntityReceptionist<
     <D as EntityDefinition>::Id,
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
@@ -669,6 +677,20 @@ where
             .receptionist
             .admit(origin, self.id.clone(), command)
             .await
+    }
+
+    #[cfg(all(feature = "durable", feature = "remote"))]
+    pub(crate) fn dispatch_from(
+        &self,
+        origin: MailAddr,
+        command: BehaviorMessage<D::Behavior>,
+    ) -> Result<EntityDispatch<D>, AdmissionFailure<BehaviorMessage<D::Behavior>>>
+    where
+        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
+    {
+        self.entities
+            .receptionist
+            .dispatch(origin, self.id.clone(), command)
     }
 
     /// Call this Entity from outside the application's actors and wait for its

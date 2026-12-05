@@ -91,6 +91,18 @@ pub(crate) struct Counter(u32);
 
 thread_local! {
     static APPLY_PANIC: Cell<Option<()>> = const { Cell::new(None) };
+    static CACHE_DROP_PANIC: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+impl Drop for Counter {
+    fn drop(&mut self) {
+        CACHE_DROP_PANIC.with(|armed| {
+            if armed.get() == Some(self.0) {
+                armed.set(None);
+                panic!("cached aggregate disposal");
+            }
+        });
+    }
 }
 
 impl AggregateState for Counter {
@@ -219,7 +231,7 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    fn closed() -> Arc<Self> {
+    pub(crate) fn closed() -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
             arrived: Semaphore::new(0),
@@ -237,12 +249,17 @@ impl Gate {
             .forget();
     }
 
-    async fn entered(&self, calls: u32) {
+    pub(crate) async fn entered(&self, calls: u32) {
         timeout(DEADLINE, self.arrived.acquire_many(calls))
             .await
             .expect("operation entered its gate")
             .expect("arrival gate is open")
             .forget();
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn open(&self) {
+        self.release.add_permits(1);
     }
 
     fn calls(&self) -> usize {

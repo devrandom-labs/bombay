@@ -728,6 +728,15 @@ where
         entity_id: EntityId<I>,
         command: C,
     ) -> Result<(), AdmissionFailure<C>> {
+        self.dispatch(origin, entity_id, command)?.await
+    }
+
+    fn dispatch(
+        &self,
+        origin: R::Origin,
+        entity_id: EntityId<I>,
+        command: C,
+    ) -> Result<DispatchWait<I, C, R>, AdmissionFailure<C>> {
         let (observation, activation_id, dispatch_id) = {
             let admission = self
                 .inner
@@ -766,14 +775,13 @@ where
             self.inner.interpret(dispatched.decision);
             (observation, activation_id, dispatch_id)
         };
-        DispatchWait {
+        Ok(DispatchWait {
             observation,
             entity_id,
             activation_id,
             dispatch_id,
             runtime: Arc::downgrade(&self.inner),
-        }
-        .await
+        })
     }
 
     /// Close admission, settle installed work, drain every represented exact
@@ -1037,6 +1045,19 @@ where
         .await
     }
 
+    #[cfg(all(feature = "durable", feature = "remote"))]
+    pub(crate) fn dispatch(
+        &self,
+        origin: Origin,
+        entity_id: EntityId<I>,
+        command: C,
+    ) -> Result<DispatchWait<I, C, R>, AdmissionFailure<C>> {
+        EntityRuntime {
+            inner: Arc::clone(&self.inner),
+        }
+        .dispatch(origin, entity_id, command)
+    }
+
     pub(crate) async fn retire_entity(
         &self,
         entity_id: &EntityId<I>,
@@ -1056,36 +1077,36 @@ where
     }
 }
 
-struct DispatchWait<I, C, R>
+pub(crate) struct DispatchWait<Identity, Command, Runtime>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<I, C>,
+    Identity: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Runtime: LocalEntityRuntime<Identity, Command>,
 {
-    observation: AffineObservation<Result<(), AdmissionFailure<C>>>,
-    entity_id: EntityId<I>,
+    observation: AffineObservation<Result<(), AdmissionFailure<Command>>>,
+    entity_id: EntityId<Identity>,
     activation_id: Option<ActivationId>,
     dispatch_id: DispatchId,
-    runtime: Weak<RuntimeState<I, C, R>>,
+    runtime: Weak<RuntimeState<Identity, Command, Runtime>>,
 }
 
 // The observation owns its pinned state in a heap-stable slot and is Unpin.
 // No other field is projected as pinned or refers into this future.
-impl<I, C, R> Unpin for DispatchWait<I, C, R>
+impl<Identity, Command, Runtime> Unpin for DispatchWait<Identity, Command, Runtime>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<I, C>,
+    Identity: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Runtime: LocalEntityRuntime<Identity, Command>,
 {
 }
 
-impl<I, C, R> Future for DispatchWait<I, C, R>
+impl<Identity, Command, Runtime> Future for DispatchWait<Identity, Command, Runtime>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<I, C>,
+    Identity: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Runtime: LocalEntityRuntime<Identity, Command>,
 {
-    type Output = Result<(), AdmissionFailure<C>>;
+    type Output = Result<(), AdmissionFailure<Command>>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -1100,11 +1121,11 @@ where
     }
 }
 
-impl<I, C, R> Drop for DispatchWait<I, C, R>
+impl<Identity, Command, Runtime> Drop for DispatchWait<Identity, Command, Runtime>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<I, C>,
+    Identity: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Runtime: LocalEntityRuntime<Identity, Command>,
 {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.upgrade()

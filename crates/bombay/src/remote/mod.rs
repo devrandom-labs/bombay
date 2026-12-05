@@ -19,13 +19,18 @@ pub use client::{
 };
 
 #[cfg(feature = "durable")]
-pub use export::DurableExportMismatch;
+pub(crate) use export::BindDurable;
 pub(crate) use export::Exports;
 pub use export::{
     Attempt, CallbackExportInputs, Export, ExportClientError, ExportError, ExportLimits,
     ExportPanics, ExportProtocol, ExportRefusals, ExportRequest as Request, IdentityExport,
     IdentityExportConfig, IdentityExportInputs, OperationDeclaration, ReceivedPair,
     RefusalRetention, Reply, RequestKey, RequestParts, Stop, Submission, reply, stop, submission,
+};
+#[cfg(feature = "durable")]
+pub use export::{
+    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, DurableRoute,
+    durable_reply,
 };
 
 /// Select Send or Administer for a Submission declaration.

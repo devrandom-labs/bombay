@@ -940,3 +940,322 @@ async fn a_proven_conflict_without_a_returned_head_does_not_retry_or_report_regr
     ));
     assert_eq!(service.events().await.len(), 3);
 }
+
+#[tokio::test]
+async fn a_warm_forward_hit_keeps_its_receipt_when_the_cached_aggregate_panics_on_drop() {
+    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+        .entities(Wallets, DurableEntity::new(service.port.clone()));
+    let run = app.run_with(|live| async move {
+        let wallet = live.entities(Wallets).entity("wallet".to_owned());
+        let offered = command(CHANGE);
+        let (initial, saved) = tokio::join!(
+            wallet.call(&live, |reply| DurableCall::new(
+                execute(offered.clone(), Retry::Once),
+                reply
+            )),
+            commit_next(&mut service)
+        );
+        original(
+            settle(initial.expect("warm command")).result,
+            CHANGE,
+            0,
+            saved,
+        );
+        extend(service.raw.raw(), &service.stream, 1, 2).await;
+        super::super::super::CACHE_DROP_PANIC.with(|armed| armed.set(Some(1)));
+
+        let recovered = wallet
+            .call(&live, |reply| {
+                DurableCall::new(DurableRequest::Recover(offered.clone()), reply)
+            })
+            .await
+            .expect("warm Recover preserves the prior receipt");
+        original(settle(recovered).result, CHANGE, 0, saved);
+        super::super::super::CACHE_DROP_PANIC.with(|armed| assert_eq!(armed.get(), Some(1)));
+
+        let duplicate = wallet
+            .call(&live, |reply| {
+                DurableCall::new(execute(offered, Retry::Once), reply)
+            })
+            .await
+            .expect("the warm duplicate still answers");
+        original(settle(duplicate).result, CHANGE, 0, saved);
+        super::super::super::CACHE_DROP_PANIC.with(|armed| assert_eq!(armed.get(), None));
+        assert_eq!(service.observe.decisions(), 1);
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(live.shutdown(), Ok(()));
+    });
+    let Ok(ended) = timeout(DEADLINE, run).await.expect("native family joins") else {
+        panic!("application starts");
+    };
+    assert!(
+        ended.work_output().is_some(),
+        "the original caller assertions ran"
+    );
+    let (family, ()) = ended.into_parts().families;
+    let (_, family) = family.expect("cache panic reaches the family owner");
+    let (shutdown, _, _) = family.into_parts();
+    assert_detached_panic(shutdown, "cached aggregate disposal");
+}
+
+#[derive(Clone, Copy)]
+enum WarmRefusal {
+    Fingerprint,
+    Regression,
+    Cutoff,
+}
+
+#[tokio::test]
+async fn definitive_write_refusals_survive_panicking_cached_aggregate_disposal() {
+    for refused in [
+        WarmRefusal::Fingerprint,
+        WarmRefusal::Regression,
+        WarmRefusal::Cutoff,
+    ] {
+        let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+        let mirror = restored(&service, 1, 0).await;
+        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+            .entities(Wallets, DurableEntity::new(service.port.clone()));
+        let run = app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            let (initial, saved) = tokio::join!(
+                wallet.call(&live, |reply| DurableCall::new(
+                    execute(command(CHANGE), Retry::Once),
+                    reply
+                )),
+                commit_next(&mut service)
+            );
+            original(
+                settle(initial.expect("warm command")).result,
+                CHANGE,
+                0,
+                saved,
+            );
+            let offered = offer(FIRST, 10, NO_OP);
+            let call = wallet.call(&live, |reply| {
+                DurableCall::new(execute(offered.clone(), Retry::Once), reply)
+            });
+            let (answer, ()) =
+                tokio::join!(call, refuse_and_arm_cache(&mut service, &mirror, refused));
+            let settled = settle(answer.expect("definitive native refusal reaches the caller"));
+            assert_refusal_after_cache_panic(refused, settled.result);
+            assert_eq!(settled.offer.original(), offered.original());
+            assert_eq!(service.observe.decisions(), 2);
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 2);
+            assert_eq!(live.shutdown(), Ok(()));
+        });
+        let Ok(ended) = timeout(DEADLINE, run).await.expect("native family joins") else {
+            panic!("application starts");
+        };
+        assert!(
+            ended.work_output().is_some(),
+            "the original caller assertions ran"
+        );
+        let (family, ()) = ended.into_parts().families;
+        let (_, family) = family.expect("cache panic reaches the family owner");
+        let (shutdown, _, _) = family.into_parts();
+        assert_detached_panic(shutdown, "cached aggregate disposal");
+    }
+}
+
+async fn commit_next(service: &mut Service) -> CommandReceipt<Cursor> {
+    let Pending { write, ack } = service.pending().await;
+    let native = write.apply(service.raw.raw()).await;
+    let saved = committed(&native);
+    assert!(ack.send(native).is_ok());
+    saved
+}
+
+async fn refuse_and_arm_cache(
+    service: &mut Service,
+    mirror: &Store<InMemoryStore>,
+    refused: WarmRefusal,
+) {
+    let Pending { write, ack } = service.pending().await;
+    assert_eq!(write.expected, Some(Version::INITIAL));
+    let native = match refused {
+        WarmRefusal::Fingerprint => {
+            save_alternate_fingerprint(service, &write).await;
+            let returned = write.apply(service.raw.raw()).await;
+            assert!(matches!(
+                &returned,
+                Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch))
+            ));
+            returned
+        }
+        WarmRefusal::Regression => {
+            let returned = write.apply(mirror.raw()).await;
+            assert!(matches!(
+                &returned,
+                Ok(GuardedCommit::HeadRegressed { actual: None })
+            ));
+            returned
+        }
+        WarmRefusal::Cutoff => cutoff_after_prepare(service, &write).await,
+    };
+    super::super::super::CACHE_DROP_PANIC.with(|armed| armed.set(Some(1)));
+    assert!(ack.send(native).is_ok());
+}
+
+async fn cutoff_after_prepare(
+    service: &Service,
+    write: &super::super::inbox::StoredWrite,
+) -> Commit {
+    extend(service.raw.raw(), &service.stream, 1, 2).await;
+    let second = FIRST.checked_next().expect("second generation");
+    let revision = service
+        .port
+        .advance(&service.id, second, Some(FIRST))
+        .await
+        .expect("retire first generation");
+    let returned = write.apply(service.raw.raw()).await;
+    assert!(matches!(&returned, Ok(GuardedCommit::StalePolicy(point))
+        if point.head == Version::new(2) && point.policy.as_ref().is_some_and(|policy| policy.revision == revision)));
+    returned
+}
+
+async fn save_alternate_fingerprint(service: &Service, write: &super::super::inbox::StoredWrite) {
+    let original = offer(FIRST, 10, REJECT);
+    let key = ledger::key(&service.stream, &original);
+    assert_eq!(key.id, write.key.id);
+    assert_ne!(key.fingerprint, write.key.fingerprint);
+    let saved = WalletModel::default()
+        .encode_result(&Decision::Rejected(super::super::Rejection(Box::new(13))))
+        .expect("original refusal bytes");
+    let result = service
+        .raw
+        .raw()
+        .commit_guarded(
+            &service.stream,
+            write.revision,
+            GuardedWrite {
+                key,
+                epoch: write.epoch,
+                expected: write.expected,
+                events: None,
+                record: Some(record::encode(&original, &saved).expect("independent record")),
+            },
+        )
+        .await
+        .expect("native alternate commit");
+    assert!(matches!(
+        result,
+        GuardedCommit::Checked(CommandCommit::Committed(_))
+    ));
+}
+
+fn assert_refusal_after_cache_panic(refused: WarmRefusal, result: ResultKind) {
+    assert!(matches!(
+        (refused, result),
+        (
+            WarmRefusal::Fingerprint,
+            Resolution::Retention(DeduplicationStop::ConflictingPayload)
+        ) | (
+            WarmRefusal::Regression,
+            Resolution::Regressed {
+                floor: Some(Version::INITIAL),
+                actual: None
+            }
+        ) | (
+            WarmRefusal::Cutoff,
+            Resolution::Retention(DeduplicationStop::RetentionExpired {
+                through: FIRST,
+                recorded: None
+            })
+        )
+    ));
+}
+
+fn assert_detached_panic(
+    shutdown: crate::entity::EntityShutdown<
+        tokio::task::JoinError,
+        crate::entity::EntityRetirementFailure,
+        String,
+    >,
+    expected: &str,
+) {
+    let crate::entity::EntityShutdown::Unsettled { mut failures, .. } = shutdown else {
+        panic!("the detached job must retain the actual panic");
+    };
+    assert_eq!(failures.len(), 1);
+    let payload = failures.pop().expect("one native task panic").into_panic();
+    let panic = payload
+        .downcast::<Arc<crate::entity::durable::DurablePanic>>()
+        .expect("original panic custody");
+    panic.inspect(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(message, Some(expected));
+    });
+}
+
+#[derive(Clone, Copy)]
+enum RetryPanic {
+    LosingReply,
+    RefreshReplay,
+}
+
+#[tokio::test]
+async fn a_retry_clears_its_conflict_only_after_the_losing_proposal_is_disposed() {
+    for fault in [RetryPanic::LosingReply, RetryPanic::RefreshReplay] {
+        let (encoding, message) = match fault {
+            RetryPanic::LosingReply => (
+                ResultEncoding::PanickingReply,
+                "losing model reply disposal",
+            ),
+            RetryPanic::RefreshReplay => (ResultEncoding::Enabled, "actual aggregate apply"),
+        };
+        let mut service = Service::new(encoding, Receipts::Omit).await;
+        service.append(1).await;
+        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+            .entities(Wallets, DurableEntity::new(service.port.clone()));
+        let run = app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            let offered = command(NO_OP);
+            let retry = Retry::OnConflict(NonZeroU8::new(2).expect("one retry"));
+            let call = wallet.call(&live, |reply| DurableCall::new(execute(offered.clone(), retry), reply));
+            let (answer, ()) = tokio::join!(call, async {
+                let Pending { write, ack } = service.pending().await;
+                extend(service.raw.raw(), &service.stream, 1, 2).await;
+                let native = write.apply(service.raw.raw()).await;
+                assert!(matches!(&native, Err(AppendError::Conflict { expected, actual, .. })
+                    if *expected == Version::new(1) && *actual == Version::new(2)));
+                if matches!(fault, RetryPanic::RefreshReplay) {
+                    super::super::super::APPLY_PANIC.with(|armed| armed.set(Some(())));
+                }
+                assert!(ack.send(native).is_ok());
+            });
+            match (fault, answer.expect("the native job answers after panicking")) {
+                (RetryPanic::LosingReply, Answer::Outcome(outcome)) => {
+                    assert_eq!(outcome.offer.original(), offered.original());
+                    assert!(matches!(outcome.result, Resolution::Conflict { expected, actual, attempts: 1 }
+                        if expected == Version::new(1) && actual == Version::new(2)));
+                }
+                (RetryPanic::RefreshReplay, Answer::Interrupted(crate::entity::durable::Interruption::BeforeSubmission(
+                    crate::entity::durable::InterruptedBy::Panic(cause)
+                ))) => {
+                    cause.inspect(|payload| assert_eq!(payload.downcast_ref::<&str>().copied(), Some(message)));
+                }
+                _ => panic!("an elected retry must report the before-submission panic, while disposal retains its conflict"),
+            }
+            assert_eq!(service.observe.decisions(), 1);
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+            assert!(matches!(service.lookup(&offered).await, CommandLookup::Missing));
+            assert_eq!(live.shutdown(), Ok(()));
+        });
+        let Ok(ended) = timeout(DEADLINE, run).await.expect("native family joins") else {
+            panic!("application starts");
+        };
+        assert!(
+            ended.work_output().is_some(),
+            "the original caller assertions ran"
+        );
+        let (family, ()) = ended.into_parts().families;
+        let (_, family) = family.expect("retry panic reaches the family owner");
+        let (shutdown, _, _) = family.into_parts();
+        assert_detached_panic(shutdown, message);
+    }
+}

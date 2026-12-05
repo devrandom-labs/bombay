@@ -163,7 +163,8 @@ where
     }
 }
 
-type ReplyOf<Port> = Answer<<Port as DurablePort>::Request, <Port as DurablePort>::Outcome>;
+pub(crate) type ReplyOf<Port> =
+    Answer<<Port as DurablePort>::Request, <Port as DurablePort>::Outcome>;
 
 /// A request and its unique publication capability, carried by the native mailbox.
 pub struct DurableCall<Port: DurablePort> {
@@ -236,6 +237,27 @@ where
         self.entity
             .admit_from(origin, message.with_target(self.scope.clone()))
             .await
+    }
+}
+
+#[cfg(feature = "remote")]
+impl<Port: DurablePort, Spaces> DurableTarget<DurableEntity<Port, Spaces>>
+where
+    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
+{
+    pub(crate) fn dispatch(
+        &self,
+        origin: MailAddr,
+        message: DurableCall<Port>,
+    ) -> Result<
+        super::EntityDispatch<DurableEntity<Port, Spaces>>,
+        AdmissionFailure<DurableCall<Port>>,
+    >
+    where
+        Spaces: NativeEntityHost<StopOnShutdown<DurableActor<Port>>, Never>,
+    {
+        self.entity
+            .dispatch_from(origin, message.with_target(self.scope.clone()))
     }
 }
 
