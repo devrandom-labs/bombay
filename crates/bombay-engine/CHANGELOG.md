@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/devrandom-labs/bombay/compare/bombay-engine-v0.4.1...bombay-engine-v0.5.0) - 2026-12-05
+
+### Fixed
+
+- *(deps)* [**breaking**] register Behavior 0.34 for early startup reports ([#674](https://github.com/devrandom-labs/bombay/pull/674))
+- *(deps)* [**breaking**] register Behavior 0.33 for cancellation during worker startup ([#672](https://github.com/devrandom-labs/bombay/pull/672))
+
+### Other
+
+- Host durable Bombay Entities with the native Mnesis command inbox ([#677](https://github.com/devrandom-labs/bombay/pull/677))
+
 ### Changed
 
 - **Breaking:** The public `Driver` contract uses Behavior 0.34.
