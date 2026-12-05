@@ -139,7 +139,7 @@ impl Namespace {
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError<ProviderError = Infallible> {
     #[error("the canonical ID is not a textual placement name")]
-    Utf8(str::Utf8Error),
+    Utf8(#[source] str::Utf8Error),
     #[error("the selected placement actor name is invalid")]
     Actor(IdentityNameError),
     #[error("the store has no configured placement scope")]
@@ -1233,6 +1233,8 @@ where
             }
         };
         let actual = root.version();
+        // Keep the freshly replayed state in the session until its result is published.
+        writer.cache = Cache::Ready(root);
         if actual < writer.floor {
             return Err(Run::Done(Resolution::Regressed {
                 floor: writer.floor,
@@ -1240,7 +1242,6 @@ where
             }));
         }
         writer.floor = actual;
-        writer.cache = Cache::Ready(root);
         Ok(())
     }
 

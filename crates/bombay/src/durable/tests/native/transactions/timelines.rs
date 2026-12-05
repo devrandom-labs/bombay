@@ -1067,6 +1067,62 @@ async fn commit_next(service: &mut Service) -> CommandReceipt<Cursor> {
     saved
 }
 
+#[tokio::test]
+async fn replay_regression_survives_panicking_replayed_root_disposal() {
+    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let ahead = restored(&service, 1, 3).await;
+    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+        .entities(Wallets, DurableEntity::new(service.port.clone()));
+    let run = app.run_with(move |live| async move {
+        let wallet = live.entities(Wallets).entity("wallet".to_owned());
+        let (initial, saved) = tokio::join!(
+            wallet.call(&live, |reply| DurableCall::new(
+                execute(command(CHANGE), Retry::Once),
+                reply
+            )),
+            commit_next(&mut service)
+        );
+        original(
+            settle(initial.expect("warm command")).result,
+            CHANGE,
+            0,
+            saved,
+        );
+        extend(service.raw.raw(), &service.stream, 1, 2).await;
+        service.reads.next(ReadReply::Restored(ahead));
+        // The old cached state is 1. Only the newly replayed state of 2 panics.
+        super::super::super::CACHE_DROP_PANIC.with(|armed| armed.set(Some(2)));
+        let offered = offer(FIRST, 10, CHANGE);
+        let answer = wallet
+            .call(&live, |reply| {
+                DurableCall::new(execute(offered.clone(), Retry::Once), reply)
+            })
+            .await
+            .expect("typed replay regression reaches the caller");
+        let settled = settle(answer);
+        assert!(
+            matches!(settled.result, Resolution::Regressed { floor, actual }
+            if floor == Version::new(3) && actual == Version::new(2))
+        );
+        assert_eq!(settled.offer.original(), offered.original());
+        assert_eq!(service.counts.scans.load(Ordering::Relaxed), 2);
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+        let stopped = live.shutdown();
+        assert_eq!(stopped, Ok(()));
+    });
+    let Ok(ended) = timeout(DEADLINE, run).await.expect("native family joins") else {
+        panic!("application starts");
+    };
+    assert!(
+        ended.work_output().is_some(),
+        "the replay regression was observed"
+    );
+    let (family, ()) = ended.into_parts().families;
+    let (_, family) = family.expect("replayed root panic reaches the family owner");
+    let (shutdown, _, _) = family.into_parts();
+    assert_detached_panic(shutdown, "cached aggregate disposal");
+}
+
 async fn refuse_and_arm_cache(
     service: &mut Service,
     mirror: &Store<InMemoryStore>,

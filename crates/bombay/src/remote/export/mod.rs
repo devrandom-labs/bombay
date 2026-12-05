@@ -62,7 +62,7 @@ pub enum ExportError {
     Conflict,
     /// This export cannot retain another distinct request.
     RetentionCapacity,
-    /// Another declaration selected the same exact actor.
+    /// This Node already has a declaration for the same actor mailbox or protected scope.
     DuplicateTarget,
     /// The installed durable Entity refused its configured route.
     #[cfg(feature = "durable")]
@@ -188,7 +188,7 @@ impl fmt::Display for ExportError {
             Self::Withdrawal { .. } => formatter.write_str("network withdrawal was refused"),
             Self::Conflict => formatter.write_str("request identity protects different bytes"),
             Self::RetentionCapacity => formatter.write_str("retained request capacity exhausted"),
-            Self::DuplicateTarget => formatter.write_str("actor is already exported by this Node"),
+            Self::DuplicateTarget => formatter.write_str("the Node already exports this target"),
             #[cfg(feature = "durable")]
             Self::DurableTarget { .. } => {
                 formatter.write_str("the installed durable target refused its configured route")

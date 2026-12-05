@@ -882,6 +882,17 @@ where
         }
     }
 
+    pub(super) fn preflight_route(
+        &mut self,
+        identity: &mut IdentityPreflight<'_>,
+        address: MailAddr,
+    ) -> Result<(), ()> {
+        self.inputs.preflight(identity, address)?;
+        self.inputs
+            .register(&self.declarations, identity, address)
+            .map_err(|cause| self.startup = Some(Err(cause)))
+    }
+
     fn bind_target<Root, Event, Families, Endpoint>(
         &mut self,
         application: &ApplicationHandle<Root, Event, Families>,
@@ -905,7 +916,7 @@ where
         let ((interface, control), address) = result.map_err(|cause| {
             self.startup = Some(Err(cause));
         })?;
-        self.inputs.preflight(identity, address)?;
+        self.preflight_route(identity, address)?;
         Ok((interface, control, application.lifecycle()))
     }
     pub(super) async fn declare_queryable(&mut self, session: &Session) -> Result<(), ()> {

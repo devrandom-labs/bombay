@@ -1,14 +1,14 @@
 use super::declaration::{IdentityCommands, Reception};
 use super::inputs::{CanonicalTime, ExportEndpoint, ExportInputs, Selection};
-use super::{Export, ExportLimits, ExportRequest, RefusalRetention, json};
+use super::{Export, ExportError, ExportLimits, ExportRequest, RefusalRetention, json};
 use crate::address::MailAddr;
 use crate::domain::auth::ReplayWindow;
 use crate::ports::identity::{
     ActorHost, AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId,
     EvidenceClaims, EvidenceIssuance, GrantRefusal, Identity, IdentityPort,
     IdentityVerificationFailure, ProofBinding, ProofPurpose, ProtectionInput, ProtocolName,
-    RequestBinding, ScopedActorId, TenantId, VerificationContext, VerificationFailure,
-    VerificationInput, VerifiedEvidence, widen_refusal,
+    RequestBinding, RequestScope, ScopedActorId, TenantId, VerificationContext,
+    VerificationFailure, VerificationInput, VerifiedEvidence, widen_refusal,
 };
 use crate::remote::identity::IdentityPreflight;
 use behavior::Protocol;
@@ -243,6 +243,21 @@ where
 
     fn json_limits(&self) -> &json::Limits {
         &self.config.json
+    }
+
+    fn register(
+        &self,
+        declarations: &Declarations,
+        identity: &mut IdentityPreflight<'_>,
+        address: MailAddr,
+    ) -> Result<(), ExportError> {
+        let scopes = declarations.operations().map(|operation| RequestScope {
+            tenant: self.config.tenant.clone(),
+            actor: self.config.actor.clone(),
+            protocol: self.config.protocol.clone(),
+            operation: operation.clone(),
+        });
+        identity.register(address, scopes.collect())
     }
 
     fn preflight(

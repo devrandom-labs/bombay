@@ -1,5 +1,5 @@
 use super::declaration::Commands;
-use super::{ExportLimits, RefusalRetention, json};
+use super::{ExportError, ExportLimits, RefusalRetention, json};
 use crate::address::MailAddr;
 use crate::ports::identity::{AuthorizationDenial, ProofPurpose};
 use crate::remote::identity::IdentityPreflight;
@@ -52,6 +52,14 @@ pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
         identity: &mut IdentityPreflight<'_>,
         address: MailAddr,
     ) -> Result<(), ()>;
+    fn register(
+        &self,
+        _declarations: &Declarations,
+        _identity: &mut IdentityPreflight<'_>,
+        _address: MailAddr,
+    ) -> Result<(), ExportError> {
+        Ok(())
+    }
     fn verify<'a>(
         &'a self,
         protected: &'a [u8],

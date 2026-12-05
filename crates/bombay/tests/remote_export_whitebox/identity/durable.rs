@@ -49,6 +49,9 @@ use super::{
     request,
 };
 
+#[path = "durable/composition.rs"]
+mod composition;
+
 const ENTITY: &str = "private-actor";
 const DEADLINE: Duration = Duration::from_secs(25);
 

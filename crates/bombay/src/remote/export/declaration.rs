@@ -779,6 +779,8 @@ pub(super) struct SelectedOperation<'a, Native> {
 pub(super) trait IdentityCommands<Input, Target: Protocol<Addr = MailAddr>>:
     Commands<Input, VerifiedEvidence, Target>
 {
+    fn operations(&self) -> impl Iterator<Item = &Operation>;
+
     fn select_identity(&self, input: Input) -> Result<SelectedOperation<'_, Self::Native>, Input>;
 }
 
@@ -822,6 +824,10 @@ where
     Target: Protocol<Addr = MailAddr>,
     Declaration: Commands<Input, VerifiedEvidence, Target>,
 {
+    fn operations(&self) -> impl Iterator<Item = &Operation> {
+        core::iter::once(&self.operation)
+    }
+
     fn select_identity(&self, input: Input) -> Result<SelectedOperation<'_, Self::Native>, Input> {
         self.declaration
             .select(input)
@@ -838,6 +844,10 @@ where
     Left: IdentityCommands<Input, Target>,
     Right: IdentityCommands<Input, Target, EncodingError = Left::EncodingError>,
 {
+    fn operations(&self) -> impl Iterator<Item = &Operation> {
+        self.0.operations().chain(self.1.operations())
+    }
+
     fn select_identity(&self, input: Input) -> Result<SelectedOperation<'_, Self::Native>, Input> {
         match self.0.select_identity(input) {
             Ok(selected) => Ok(SelectedOperation {

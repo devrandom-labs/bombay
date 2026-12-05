@@ -28,11 +28,8 @@ use crate::remote::identity::IdentityPreflight;
 use crate::topology::Hosts;
 
 use super::declaration::{Commands, Delivery, IdentityCommands, OperationDeclaration, Reception};
-use super::inputs::ExportInputs;
 use super::query::{BoundExport, Exports, Retirement};
-use super::{
-    Export, ExportError, ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs,
-};
+use super::{Export, ExportError, ExportProtocol, IdentityExport, IdentityExportConfig};
 
 /// Labels refused before a durable export can be attached to the Node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -216,7 +213,7 @@ where
         let address = application.actor_address(&ingress).map_err(|cause| {
             self.export.startup = Some(Err(cause));
         })?;
-        <IdentityExportInputs<Provider, Policy, Codec> as ExportInputs<Root, Declarations>>::preflight(&mut self.export.inputs, identity, address)?;
+        self.export.preflight_route(identity, address)?;
         let target = self.route.bind(application).map_err(|cause| {
             self.export.startup = Some(Err(ExportError::DurableTarget {
                 cause: Box::new(cause),
