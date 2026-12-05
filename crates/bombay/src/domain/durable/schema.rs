@@ -3,7 +3,21 @@
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 
-pub use mnesis_store::SchemaVersion;
+/// A validated, positive version of a durable representation.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SchemaVersion(NonZeroU32);
+
+impl SchemaVersion {
+    pub const fn new(version: NonZeroU32) -> Self {
+        Self(version)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+}
 
 /// The original storage tag and bytes read from the durable store.
 #[must_use]
@@ -46,8 +60,7 @@ impl<Error> Upcast<Error> {
         self.from
             .get()
             .checked_add(1)
-            .and_then(NonZeroU32::new)
-            .map(SchemaVersion::new)
+            .map(SchemaVersion)
             .ok_or(InvalidSchemaChain::VersionExhausted { from: self.from })
     }
 }
@@ -96,12 +109,10 @@ impl<'steps, Value, Error> SchemaUpcaster<'steps, Value, Error> {
         })
     }
 
-    #[must_use]
     pub fn oldest(&self) -> SchemaVersion {
         self.steps.first().map_or(self.current, |step| step.from)
     }
 
-    #[must_use]
     pub const fn current(&self) -> SchemaVersion {
         self.current
     }
@@ -125,9 +136,8 @@ impl<'steps, Value, Error> SchemaUpcaster<'steps, Value, Error> {
         &self,
         record: StoredRecord<'record>,
     ) -> Result<HydrationCompatibility<'record, Value, Error>, Incompatibility<Error>> {
-        let from = SchemaVersion::new(
-            NonZeroU32::new(record.version).ok_or(Incompatibility::InvalidVersion)?,
-        );
+        let from =
+            SchemaVersion(NonZeroU32::new(record.version).ok_or(Incompatibility::InvalidVersion)?);
         let oldest = self.oldest();
         if from < oldest {
             return Err(Incompatibility::TooOld { oldest });

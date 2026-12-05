@@ -10,13 +10,6 @@ repository.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["durable"]
-durable = ["dep:mnesis-store"]
-
-[dependencies]
-mnesis-store = { workspace = true, optional = true }
-
 [lib]
 path = "../../../crates/bombay/src/domain/durable/mod.rs"
 

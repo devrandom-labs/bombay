@@ -18,8 +18,11 @@ mod lifecycle;
 mod retirement;
 mod runtime;
 
+pub(crate) use bombay::EntityHost;
 #[cfg(feature = "durable")]
 pub(crate) use bombay::EntityWork;
+#[cfg(feature = "durable")]
+pub(crate) use bombay::HostIdentity;
 pub(crate) use bombay::NativeEntityHost;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 pub(crate) use bombay::Scans;

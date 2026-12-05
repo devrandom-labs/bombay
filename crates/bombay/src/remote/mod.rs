@@ -18,6 +18,8 @@ pub use client::{
     IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
 };
 
+#[cfg(feature = "durable")]
+pub use export::DurableExportMismatch;
 pub(crate) use export::Exports;
 pub use export::{
     Attempt, CallbackExportInputs, Export, ExportClientError, ExportError, ExportLimits,

@@ -1,19 +1,13 @@
-#![cfg(feature = "durable")]
-
 use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use std::ptr;
 use std::sync::OnceLock;
 
-use bombay_domain_durable::schema::{
-    HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine, SchemaUpcaster,
-    StoredRecord, Upcast,
-};
 use bombay_domain_durable::{
     CommandGeneration, CommandId, CommandResult, CommitPosition, CommitReceipt, DeduplicationKey,
     DeduplicationLookup, DeduplicationRecord, DeduplicationStop, DeduplicationVerdict,
-    DeduplicationWindow, StreamScope, StreamVersion,
+    DeduplicationWindow, HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine,
+    SchemaUpcaster, SchemaVersion, StoredRecord, StreamScope, StreamVersion, Upcast,
 };
-use mnesis_store::SchemaVersion;
 use proptest::prelude::*;
 
 #[test]
@@ -121,7 +115,7 @@ fn the_maximum_version_is_readable_without_a_successor() {
     let empty = SchemaUpcaster::new(max, &[], snapshot).unwrap();
     assert_eq!(empty.oldest(), max);
     assert_eq!(empty.current(), max);
-    assert_eq!(max.get(), u32::MAX);
+    assert_eq!(max.get().get(), u32::MAX);
     let hydrated = empty.hydrate(StoredRecord::new(u32::MAX, b"current"));
     assert_eq!(
         hydrated,

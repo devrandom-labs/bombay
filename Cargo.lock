@@ -374,7 +374,6 @@ dependencies = [
 name = "bombay-domain-durable"
 version = "0.0.0"
 dependencies = [
- "mnesis-store",
  "proptest",
 ]
 

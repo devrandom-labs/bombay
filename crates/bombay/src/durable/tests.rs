@@ -18,6 +18,7 @@ use mnesis_store::{
     AppendError, Decode, Encode, EventMorsel, Payload, PendingBatch, PersistedEnvelope,
     RawEventStore, SchemaVersion, Store, StreamKey, pending_envelope,
 };
+use tokio::sync::oneshot;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
@@ -88,6 +89,10 @@ impl Decode<Increment> for Codec {
 #[derive(Debug)]
 pub(crate) struct Counter(u32);
 
+thread_local! {
+    static APPLY_PANIC: Cell<Option<()>> = const { Cell::new(None) };
+}
+
 impl AggregateState for Counter {
     type Event = Increment;
 
@@ -96,6 +101,7 @@ impl AggregateState for Counter {
     }
 
     fn apply(self, _: &Increment) -> Self {
+        APPLY_PANIC.with(|armed| assert!(armed.take().is_none(), "actual aggregate apply"));
         Self(self.0 + 1)
     }
 }
@@ -295,6 +301,29 @@ pub(crate) enum Probe {
     Recover,
     Scan,
     Panic(PanicAt),
+    Orphan { reply: Vec<u8>, disposal: Disposal },
+}
+
+#[derive(Debug)]
+pub(crate) struct Disposal {
+    arrived: Option<oneshot::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for Disposal {
+    fn drop(&mut self) {
+        if let Some(arrived) = self.arrived.take() {
+            let _notified = arrived.send(());
+            tokio::task::block_in_place(|| {
+                let _released = self.release.recv_timeout(DEADLINE);
+            });
+        }
+    }
+}
+
+pub(crate) struct ProbeSession {
+    id: String,
+    disposal: Option<Disposal>,
 }
 
 #[derive(Debug)]
@@ -429,19 +458,22 @@ impl DurablePort for Port {
     type Id = String;
     type Request = Probe;
     type Outcome = Outcome;
-    type Session = String;
+    type Session = ProbeSession;
 
-    fn open(&self, id: EntityId<String>) -> String {
-        id.into_inner()
+    fn open(&self, id: EntityId<String>) -> ProbeSession {
+        ProbeSession {
+            id: id.into_inner(),
+            disposal: None,
+        }
     }
 
     async fn execute(
         &self,
-        id: String,
+        mut session: ProbeSession,
         request: Probe,
         progress: &mut Progress<Outcome>,
-    ) -> SessionUpdate<String> {
-        let stream = StreamKey::from_slice(id.as_bytes());
+    ) -> SessionUpdate<ProbeSession> {
+        let stream = StreamKey::from_slice(session.id.as_bytes());
         let outcome = match request {
             Probe::WriteAndDrain(reply) => {
                 let outcome = self.write(stream, reply, progress).await;
@@ -449,6 +481,10 @@ impl DurablePort for Port {
                 return SessionUpdate::Drain;
             }
             Probe::Write(reply) => self.write(stream, reply, progress).await,
+            Probe::Orphan { reply, disposal } => {
+                session.disposal = Some(disposal);
+                self.write(stream, reply, progress).await
+            }
             Probe::Recover => {
                 Outcome::Lookup(lookup(&self.inbox, &stream, KEY).await.expect("point read"))
             }
@@ -456,7 +492,7 @@ impl DurablePort for Port {
                 let replayed = replay(
                     &self.history,
                     &CounterModel::new(Ok(())),
-                    id.clone(),
+                    session.id.clone(),
                     &stream,
                     &progress.scans,
                 )
@@ -478,7 +514,7 @@ impl DurablePort for Port {
             }
         };
         progress.settle(outcome);
-        SessionUpdate::Resume(id)
+        SessionUpdate::Resume(session)
     }
 }
 
@@ -910,4 +946,51 @@ async fn panics_preserve_submission_progress_and_the_original_join_failure() {
     assert!(causes.iter().any(|cause| {
         cause.inspect(|payload| payload.downcast_ref::<&str>().copied() == Some("after commit"))
     }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
+    let writes = Gate::closed();
+    let port = Port::new(Gate::closed(), Arc::clone(&writes));
+    port.claim(&StreamKey::from_slice(b"orphan")).await;
+    let one = NonZeroUsize::MIN;
+    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+        .entity_family(
+            Counters,
+            DurableEntity::new(port).losing_fence(),
+            DirectoryConfig::default(),
+            EntityCapacity::new(one, one).expect("capacity one"),
+        );
+    let result = timeout(DEADLINE, app.run_with(move |live| async move {
+        let counter = live.entities(Counters).entity("orphan".into());
+        let source = counter.clone();
+        let client = live.clone();
+        let (arrived, dropping) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::sync_channel(1);
+        let disposal = Disposal { arrived: Some(arrived), release: wait };
+        let original = tokio::spawn(async move {
+            source.call(&client, |reply| DurableCall::new(Probe::Orphan { reply: vec![42], disposal }, reply)).await
+        });
+        writes.entered(1).await;
+        let retired = live.retire_entity(Counters, counter.id()).await.expect("forced source retirement");
+        assert!(matches!(retired, RetirementMode::Forced(_)));
+        writes.release.add_permits(1);
+        dropping.await.expect("the orphan destructor has possession of the old session");
+        let original = original.await.expect("original caller task").expect("reply published before disposal");
+        assert!(matches!(original, Answer::Outcome(Outcome::Committed(receipt)) if receipt.version == Some(Version::INITIAL)));
+        let replacement = counter.call(&live, |reply| DurableCall::new(Probe::Recover, reply)).await.expect("replacement sees the whole job charge");
+        assert!(matches!(replacement, Answer::Busy(Probe::Recover)));
+        release.send(()).expect("finish orphan disposal");
+        loop {
+            let result = counter.call(&live, |reply| DurableCall::new(Probe::Recover, reply)).await.expect("recover after disposal");
+            match result {
+                Answer::Outcome(Outcome::Lookup(CommandLookup::Recorded(_))) => break,
+                Answer::Busy(Probe::Recover) => tokio::task::yield_now().await,
+                _ => panic!("replacement resolves the original result once capacity returns"),
+            }
+        }
+        assert_eq!(writes.calls(), 1);
+        assert_eq!(live.shutdown(), Ok(()));
+    })).await.expect("retirement, disposal and replacement finish");
+    assert!(result.is_ok());
 }

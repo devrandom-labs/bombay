@@ -14,7 +14,9 @@ use mnesis_store::{
 pub use crate::domain::durable::{
     CommandGeneration, CommandId, HostingEpoch, OrdinaryCommandId, ReservedReminderCommand,
 };
-pub use crate::entity::durable::{Answer, DurableCall, DurableEntity, DurableProtocol};
+pub use crate::entity::durable::{
+    Answer, DurableCall, DurableDescriptor, DurableEntity, DurableProtocol, DurableTarget,
+};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{ConfirmedAnswer, PrepareError, ReceiptMismatch};
 
@@ -22,16 +24,30 @@ pub(crate) mod command;
 pub(crate) mod ledger;
 mod mnesis_port;
 mod replay;
+mod target;
 
 pub mod placement;
 pub use crate::domain::durable::schema;
+
+impl From<SchemaVersion> for schema::SchemaVersion {
+    fn from(version: SchemaVersion) -> Self {
+        Self::new(core::num::NonZeroU32::new(version.get()).expect("native schema is positive"))
+    }
+}
+
+impl From<schema::SchemaVersion> for SchemaVersion {
+    fn from(version: schema::SchemaVersion) -> Self {
+        Self::new(version.get())
+    }
+}
 pub use crate::domain::durable::{
     DeduplicationRefusal, DeduplicationStop, HorizonError, RecordedEvidence,
 };
 pub use ledger::{
-    AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
+    AdoptionError, AdvanceError, InboxViolation, IssueError, LegacyIssuance, LegacyObservation,
+    LegacyPolicy, LegacyStream, PolicyError, PolicyValueEvidence, TransferError,
 };
-pub use mnesis_port::{Assigned, Mnesis, Namespace, Outcome, ResultOf, ScopeError};
+pub use mnesis_port::{Assigned, AssignedKeys, Mnesis, Namespace, Outcome, ResultOf, ScopeError};
 pub use mnesis_port::{AuthorityError, Evidence, RecordError, Resolution};
 
 #[cfg(test)]

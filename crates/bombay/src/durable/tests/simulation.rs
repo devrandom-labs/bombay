@@ -1,7 +1,6 @@
 //! The simulated service accepts owned native store inputs, separately from host lifetime.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::io;
 use std::sync::Arc;
@@ -16,10 +15,10 @@ use tokio::sync::mpsc;
 
 use crate::Application;
 use crate::actors::ActorExt;
-use crate::durable::placement::Ownership;
+use crate::durable::placement::{Holder, Ownership};
 use crate::durable::{
-    Answer, Decision, DurableCall, DurableEntity, DurableProtocol, DurableRequest, Mnesis,
-    Resolution, ResultOf, Retry,
+    Answer, AssignedKeys, Decision, DurableCall, DurableEntity, DurableProtocol, DurableRequest,
+    Mnesis, Resolution, ResultOf, Retry,
 };
 use crate::ports::transport::Endpoint;
 use crate::testing::{
@@ -53,7 +52,6 @@ enum Command {
 struct Configuration {
     store: Store<Observed>,
     owner: Authority,
-    starts: Arc<AtomicUsize>,
 }
 
 struct Host {
@@ -68,21 +66,34 @@ impl SimHost for Host {
     type Observation = Response;
     type StartupError = io::Error;
 
-    fn boot(config: &Configuration, _: &Endpoint, _: Duration) -> Result<Self, Self::StartupError> {
+    fn boot(
+        config: &Configuration,
+        endpoint: &Endpoint,
+        _: Duration,
+    ) -> Result<Self, Self::StartupError> {
         let runtime = Builder::new_current_thread().build()?;
         let (input, mut requests) = mpsc::channel(1);
         let (answers, output) = mpsc::channel(1);
-        let session = config.starts.fetch_add(1, Ordering::Relaxed);
-        let authority = config.owner.replacement(&format!("session-{session}"));
+        let scope = namespace()
+            .placement(&entity("wallet"))
+            .expect("simulated deployment");
+        let identity = crate::entity::HostIdentity {
+            deployment: scope.deployment,
+            holder: Holder {
+                node: endpoint.node().clone(),
+                runtime: endpoint.session().clone(),
+            },
+        };
         let port = Mnesis::assigned(
             config.store.clone(),
             WalletModel::default(),
             namespace(),
-            authority.holder.clone(),
-            authority,
+            config.owner.clone(),
+            AssignedKeys::Shared,
         );
         let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(port));
+            .entities(Wallets, DurableEntity::new(port))
+            .with_test_host(identity);
         drop(runtime.spawn(async move {
             let result = app
                 .run_with(move |live| async move {
@@ -135,6 +146,8 @@ struct Scenario {
     service: mpsc::Receiver<Pending>,
     controller: Runtime,
     stream: StreamKey,
+    owner: Authority,
+    endpoint: Option<Endpoint>,
 }
 
 impl Scenario {
@@ -156,10 +169,10 @@ impl Scenario {
         let _revision = controller
             .block_on(administration.advance(&id, FIRST, None))
             .expect("persist policy");
+        let owner = Authority::new("wallet", "controller", Ownership::Unassigned).live();
         let config = Configuration {
             store,
-            starts: Arc::default(),
-            owner: Authority::new("wallet", "controller", Ownership::Unassigned),
+            owner: owner.clone(),
         };
         let hosts = ClusterSimulator::new(vec![config], NonZeroUsize::MIN).expect("one host");
         let mut scenario = Self {
@@ -169,6 +182,8 @@ impl Scenario {
             service,
             controller,
             stream,
+            owner,
+            endpoint: None,
         };
         scenario.start();
         scenario
@@ -194,10 +209,27 @@ impl Scenario {
     }
 
     fn start(&mut self) {
-        let _started = self
+        let started = self
             .hosts
             .advance(ScenarioInput::Start(HOST))
             .expect("fresh session boots");
+        let [ScenarioEvent::Started { endpoint, .. }] = started.as_slice() else {
+            panic!("the simulator identifies the exact boot endpoint");
+        };
+        if let Some(previous) = self.endpoint.replace(endpoint.clone()) {
+            assert_eq!(previous.node(), endpoint.node());
+            assert_ne!(previous.session(), endpoint.session());
+        }
+    }
+
+    fn assert_installed_boot(&self) {
+        let endpoint = self.endpoint.as_ref().expect("simulated boot");
+        let installed = self
+            .owner
+            .installed_holder()
+            .expect("confirmed simulator writer");
+        assert_eq!(&installed.node, endpoint.node());
+        assert_eq!(&installed.runtime, endpoint.session());
     }
 
     fn execute(&mut self, discriminator: u128) {
@@ -211,6 +243,7 @@ impl Scenario {
     fn submit(&mut self) -> Pending {
         self.before.release.add_permits(1);
         self.execute(8);
+        self.assert_installed_boot();
         self.service
             .try_recv()
             .expect("the service owns the exact submitted write")
@@ -219,6 +252,7 @@ impl Scenario {
     fn transfer(&mut self) -> core::num::NonZeroU64 {
         self.start();
         self.execute(10);
+        self.assert_installed_boot();
         let read = self
             .controller
             .block_on(self.raw.raw().read_policy(&self.stream, None))

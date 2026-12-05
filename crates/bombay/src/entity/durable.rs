@@ -18,17 +18,22 @@ use behavior::{
 use behavior_actors::StopOnShutdown;
 use bombay_engine::ActionsOf;
 use futures_util::FutureExt;
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
+use crate::ApplicationHandle;
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
-use crate::local::reply::{Reply, ReplyToCaller};
+use crate::interface::{ExternalTarget, target_sealed};
+use crate::local::reply::{ApplicationCallResult, Reply, ReplyToCaller};
 use crate::topology::Hosts;
 
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::EntityRetirement;
-use super::bombay::Scans;
-use super::{ActivationId, EntityDefinition, EntityId, HydrationTiming};
+use super::bombay::{HostIdentity, HydrationHost, Scans};
+use super::{
+    ActivationId, AdmissionFailure, EntityDefinition, EntityId, EntityRef, HydrationTiming,
+    NativeEntityHost,
+};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::{ActorRetirement, ActorRetirementReport};
 
@@ -70,6 +75,10 @@ type DurableRetirement<Port> = Result<
 >;
 
 impl<Port: DurablePort, Spaces> DurableEntity<Port, Spaces> {
+    pub(crate) fn port(&self) -> &Port {
+        &self.port
+    }
+
     /// Use the native directory, mailbox and task owner for this family.
     #[must_use]
     pub fn new(port: Port) -> Self {
@@ -131,7 +140,7 @@ where
         })
     }
 
-    fn hydration_timing(&self) -> HydrationTiming {
+    fn hydration_timing(&self, _host: HydrationHost) -> HydrationTiming {
         HydrationTiming::Replay
     }
 
@@ -160,13 +169,112 @@ type ReplyOf<Port> = Answer<<Port as DurablePort>::Request, <Port as DurablePort
 pub struct DurableCall<Port: DurablePort> {
     request: Port::Request,
     reply: Reply<ReplyOf<Port>>,
+    target: Option<Arc<DurableScope>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DurableScope {
+    pub(crate) placement: crate::domain::placement::PlacementScope,
+    pub(crate) family: crate::ports::identity::ProtocolName,
+    pub(crate) entity: Arc<[u8]>,
+}
+
+/// A cold protected route selection, checked against its installed family before use.
+pub struct DurableDescriptor<Port: DurablePort> {
+    pub(crate) port: Port,
+    pub(crate) id: EntityId<Port::Id>,
+    pub(crate) scope: DurableScope,
+}
+
+impl<Port: DurablePort> DurableDescriptor<Port> {
+    #[must_use]
+    pub const fn scope(&self) -> &crate::domain::placement::PlacementScope {
+        &self.scope.placement
+    }
+
+    #[must_use]
+    pub const fn protocol(&self) -> &crate::ports::identity::ProtocolName {
+        &self.scope.family
+    }
+}
+
+/// An installed durable target whose entity identity cannot change at dispatch.
+pub struct DurableTarget<Definition: EntityDefinition> {
+    pub(crate) entity: EntityRef<Definition>,
+    pub(crate) scope: Arc<DurableScope>,
+}
+
+impl<Definition: EntityDefinition> DurableTarget<Definition> {
+    #[must_use]
+    pub fn scope(&self) -> &crate::domain::placement::PlacementScope {
+        &self.scope.placement
+    }
+
+    #[must_use]
+    pub fn protocol(&self) -> &crate::ports::identity::ProtocolName {
+        &self.scope.family
+    }
+}
+
+impl<Port: DurablePort, Spaces> target_sealed::Sealed for DurableTarget<DurableEntity<Port, Spaces>> where
+    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static
+{
+}
+
+impl<Port: DurablePort, Spaces> ExternalTarget for DurableTarget<DurableEntity<Port, Spaces>>
+where
+    Spaces: Hosts<DurableProtocol<Port>>
+        + NativeEntityHost<StopOnShutdown<DurableActor<Port>>, Never>
+        + Send
+        + Sync
+        + 'static,
+{
+    type Message = DurableCall<Port>;
+    type Error = AdmissionFailure<Self::Message>;
+
+    async fn send_from(&self, origin: MailAddr, message: Self::Message) -> Result<(), Self::Error> {
+        self.entity
+            .admit_from(origin, message.with_target(self.scope.clone()))
+            .await
+    }
+}
+
+impl<Port: DurablePort, Spaces> DurableTarget<DurableEntity<Port, Spaces>>
+where
+    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
+    Self: ExternalTarget<Message = DurableCall<Port>, Error = AdmissionFailure<DurableCall<Port>>>,
+{
+    /// Call the installed target using its immutable route and Entity ID.
+    pub fn call<'call, Root: Protocol, Event, Families, Value, Build>(
+        &'call self,
+        application: &'call ApplicationHandle<Root, Event, Families>,
+        build: Build,
+    ) -> impl Future<
+        Output = ApplicationCallResult<Value, Build, AdmissionFailure<DurableCall<Port>>>,
+    > + Send
+    + use<'call, Port, Spaces, Root, Event, Families, Value, Build>
+    where
+        Value: Send,
+        Build: FnOnce(Reply<Value>) -> DurableCall<Port> + Send,
+    {
+        application.call_to(self, build)
+    }
 }
 
 impl<Port: DurablePort> DurableCall<Port> {
     /// Build the owned input to `EntityRef::call`.
     #[must_use]
     pub const fn new(request: Port::Request, reply: Reply<ReplyOf<Port>>) -> Self {
-        Self { request, reply }
+        Self {
+            request,
+            reply,
+            target: None,
+        }
+    }
+
+    pub(crate) fn with_target(mut self, target: Arc<DurableScope>) -> Self {
+        self.target = Some(target);
+        self
     }
 
     fn busy(self) -> ReplyToCaller<ReplyOf<Port>> {
@@ -381,9 +489,19 @@ enum Submission<Outcome> {
 pub struct Progress<Outcome> {
     submission: Submission<Outcome>,
     pub(crate) scans: Scans,
+    host: Option<Arc<HostIdentity>>,
+    target: Option<Arc<DurableScope>>,
 }
 
 impl<Outcome> Progress<Outcome> {
+    pub(crate) fn host(&self) -> Option<&HostIdentity> {
+        self.host.as_deref()
+    }
+
+    pub(crate) fn target(&self) -> Option<&DurableScope> {
+        self.target.as_deref()
+    }
+
     pub(crate) fn submitted(&mut self) {
         self.submission = Submission::Submitted;
     }
@@ -436,6 +554,28 @@ impl<Port: DurablePort> Drop for Completion<Port> {
     }
 }
 
+struct Handoff<Value>(Arc<Mutex<Option<Value>>>);
+
+impl<Value> Drop for Handoff<Value> {
+    fn drop(&mut self) {
+        let orphan = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(orphan);
+    }
+}
+
+struct Admission {
+    _permit: OwnedSemaphorePermit,
+    _released: oneshot::Sender<()>,
+}
+
+struct DurableJob<Port: DurablePort> {
+    completion: Completion<Port>,
+    handoff: Handoff<Returned<Port::Session>>,
+    // Field order keeps publication and orphan disposal ahead of release,
+    // including when the detached task unwinds or is itself dropped.
+    _admission: Admission,
+}
+
 impl<Actor, Spaces, Parent, Bindings, Origins, Services, Port, Path>
     InterpretItem<DurableEffect<Port>, Actor::Event, Path>
     for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>
@@ -478,31 +618,53 @@ where
             } = input
                 .take()
                 .expect("reservation was made for the original effect");
-            let DurableCall { request, reply } = call;
-            let mut completion = Completion::<Port> {
+            let DurableCall {
+                request,
+                reply,
+                target,
+            } = call;
+            let completion = Completion::<Port> {
                 progress: Progress {
                     submission: Submission::Unsubmitted,
                     scans: work.scans.clone(),
+                    host: work.identity.clone(),
+                    target,
                 },
                 reply: Some(reply),
             };
             let (returned, waiting) = oneshot::channel();
+            let (claimed, claiming) = oneshot::channel();
+            let (released, releasing) = oneshot::channel();
+            let handoff = Arc::new(Mutex::new(None));
+            let mut job = DurableJob {
+                completion,
+                handoff: Handoff(Arc::clone(&handoff)),
+                _admission: Admission {
+                    _permit: permit,
+                    _released: released,
+                },
+            };
             work.spawn(async move {
                 let result = AssertUnwindSafe(async {
-                    port.execute(session, request, &mut completion.progress)
+                    port.execute(session, request, &mut job.completion.progress)
                         .await
                 })
                 .catch_unwind()
                 .await;
                 match result {
                     Ok(update) => {
-                        drop(permit);
-                        let update = completion.finish(update);
-                        drop(returned.send(Returned { activation, update }));
+                        let update = job.completion.finish(update);
+                        *job.handoff.0.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(Returned { activation, update });
+                        if returned.send(()).is_ok() {
+                            let _claimed = claiming.await;
+                        }
+                        drop(job);
                     }
                     Err(payload) => {
                         let cause = Arc::new(DurablePanic(Mutex::new(payload)));
-                        completion.publish(InterruptedBy::Panic(Arc::clone(&cause)));
+                        job.completion
+                            .publish(InterruptedBy::Panic(Arc::clone(&cause)));
                         resume_unwind(Box::new(cause));
                     }
                 }
@@ -510,8 +672,11 @@ where
             tokio::select! {
                 biased;
                 () = work.retirement.clone() => {}
-                result = waiting => {
-                    let returned = result.unwrap_or(Returned {
+                _ = waiting => {
+                    let update = handoff.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let _claim = claimed.send(());
+                    let _released = releasing.await;
+                    let returned = update.unwrap_or(Returned {
                         activation,
                         update: SessionUpdate::Drain,
                     });

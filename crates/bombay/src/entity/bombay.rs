@@ -208,6 +208,26 @@ struct WorkLaunch {
     cancellation: Publisher<()>,
 }
 
+/// The runtime alone selects native hydration accounting.
+#[cfg(feature = "durable")]
+pub struct HydrationHost(());
+
+#[cfg(feature = "durable")]
+#[derive(Clone, Debug)]
+pub(crate) struct HostIdentity {
+    pub(crate) deployment: crate::ports::identity::DeploymentId,
+    pub(crate) holder: crate::domain::placement::Holder,
+}
+
+#[derive(Clone)]
+pub(crate) struct EntityHost {
+    pub(crate) allocations: ApplicationAddresses,
+    pub(crate) executor: Handle,
+    pub(crate) mailbox_capacity: MailboxCapacity,
+    #[cfg(feature = "durable")]
+    pub(crate) identity: Option<Arc<HostIdentity>>,
+}
+
 #[cfg(feature = "durable")]
 pub(crate) struct EntityWork {
     pub(super) activation: ActivationId,
@@ -216,6 +236,7 @@ pub(crate) struct EntityWork {
     executor: Handle,
     jobs: Arc<Semaphore>,
     pub(super) scans: Scans,
+    pub(super) identity: Option<Arc<HostIdentity>>,
 }
 
 #[cfg(feature = "durable")]
@@ -281,6 +302,8 @@ where
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
     #[cfg(feature = "durable")]
+    identity: Option<Arc<HostIdentity>>,
+    #[cfg(feature = "durable")]
     family: Weak<NativeFamily<D>>,
 }
 
@@ -298,6 +321,8 @@ where
             metrics: Arc::clone(&self.metrics),
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
+            #[cfg(feature = "durable")]
+            identity: self.identity.clone(),
             #[cfg(feature = "durable")]
             family: self.family.clone(),
         }
@@ -326,6 +351,8 @@ where
         executor,
         mailbox_capacity,
         #[cfg(feature = "durable")]
+        identity: None,
+        #[cfg(feature = "durable")]
         family: Weak::new(),
     }
 }
@@ -348,6 +375,12 @@ where
     D: EntityDefinition,
     D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
+    #[cfg(feature = "durable")]
+    pub(super) fn with_identity(mut self, identity: Option<Arc<HostIdentity>>) -> Self {
+        self.identity = identity;
+        self
+    }
+
     #[cfg(feature = "durable")]
     pub(super) fn bind_family(mut self, family: &Weak<NativeFamily<D>>) -> Self {
         self.family = family.clone();
@@ -383,6 +416,7 @@ where
                 }),
                 executor: self.executor.clone(),
                 jobs,
+                identity: self.identity.clone(),
                 scans: Scans {
                     permits: Arc::clone(&self.hydrations),
                     metrics: Arc::clone(&self.metrics),
@@ -432,7 +466,7 @@ where
         #[cfg(not(feature = "durable"))]
         let _ = activation;
         #[cfg(feature = "durable")]
-        let work = match self.definition.hydration_timing() {
+        let work = match self.definition.hydration_timing(HydrationHost(())) {
             HydrationTiming::Activation => None,
             HydrationTiming::Replay => Some(
                 self.entity_work(entity_id.clone(), activation)

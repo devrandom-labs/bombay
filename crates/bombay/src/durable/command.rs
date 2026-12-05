@@ -58,6 +58,14 @@ pub(super) struct Prepared<'attempt, Family: Model<EXTRA>, const EXTRA: usize> {
     result: Option<CommandOutcome>,
 }
 
+/// Retain the losing decision without borrowing the root. Destroy it only
+/// after the authoritative return has been recorded by the interpreter.
+pub(super) struct Discarded<Family: Model<EXTRA>, const EXTRA: usize> {
+    _decision: FamilyDecision<Family, EXTRA>,
+    _change: Option<EventBatch<FamilyEvent<Family, EXTRA>, EXTRA>>,
+    _result: Option<CommandOutcome>,
+}
+
 /// Values needed by the guarded inbox. A recorded outcome owns the complete
 /// original command and the application's independently versioned result.
 pub(super) struct PreparedWrite<'attempt> {
@@ -164,6 +172,14 @@ fn encode_event<Family: Model<EXTRA>, const EXTRA: usize>(
 }
 
 impl<'attempt, Family: Model<EXTRA>, const EXTRA: usize> Prepared<'attempt, Family, EXTRA> {
+    pub(super) fn discard(self) -> Discarded<Family, EXTRA> {
+        Discarded {
+            _decision: self.decision,
+            _change: self.change,
+            _result: self.result,
+        }
+    }
+
     pub(super) fn write(&self) -> PreparedWrite<'_> {
         PreparedWrite {
             offer: self.offer,

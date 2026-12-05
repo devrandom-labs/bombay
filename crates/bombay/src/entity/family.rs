@@ -23,20 +23,29 @@ use behavior::{
     NoReturnToEmitter, Protocol, finish_item, prepare_item,
 };
 use behavior_actors::ShutdownRequested;
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
 use tokio::runtime::Handle;
 
-use crate::address::{ApplicationAddresses, MailAddr};
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
+use crate::address::ApplicationAddresses;
+use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 use crate::launch::SpawnError;
 use crate::local::endpoint::ActorRef;
+#[cfg(not(bombay_layer_check))]
+#[cfg(feature = "axum")]
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::{ApplicationCallResult, Reply};
 use crate::topology::Hosts as LocalHosts;
 use crate::{ActorRetirement, ActorRetirementReport, RetirementNotificationError};
 use crate::{ApplicationHandle, ExternalTarget};
 
+#[cfg(feature = "durable")]
+use super::bombay::HydrationHost;
 use super::bombay::{
-    BombayEntityRuntime, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
+    BombayEntityRuntime, EntityHost, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
 };
 use super::runtime::EntityReceptionist;
 use super::{
@@ -61,6 +70,42 @@ pub type EntityRetirement<D> = Result<
 >;
 
 /// One nominal, asynchronously hydrated native Entity family.
+#[cfg_attr(
+    all(feature = "durable", not(bombay_layer_check)),
+    doc = r"
+
+Only the native durable host can select separate replay accounting. An ordinary
+downstream definition implements `hydrate` and keeps the normal family limit.
+
+```compile_fail,E0050
+use bombay::behavior::Never;
+use bombay::entity::{EntityDefinition, EntityId, HydrationTiming};
+use bombay::prelude::*;
+use bombay::ActorSpace;
+
+struct Ordinary;
+#[bombay::actor(message = Never)]
+impl Ordinary {}
+
+struct Family;
+impl EntityDefinition for Family {
+    type Id = u64;
+    type Behavior = StopOnShutdown<Ordinary>;
+    type Hosts = ActorSpace<Ordinary>;
+    type HydrationError = Never;
+    type Terminal = Never;
+
+    async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
+        Ok(Ordinary.stop_on_shutdown())
+    }
+
+    fn hydration_timing(&self) -> HydrationTiming {
+        HydrationTiming::Replay
+    }
+}
+```
+"
+)]
 pub trait EntityDefinition: Send + Sync + 'static {
     /// Stable domain identity stored by one Entity reference.
     type Id: Clone + Eq + Hash + Send + Sync + 'static;
@@ -98,7 +143,7 @@ pub trait EntityDefinition: Send + Sync + 'static {
     /// Native hydration accounting for this definition.
     #[doc(hidden)]
     #[cfg(feature = "durable")]
-    fn hydration_timing(&self) -> HydrationTiming {
+    fn hydration_timing(&self, _host: HydrationHost) -> HydrationTiming {
         HydrationTiming::Activation
     }
 
@@ -527,6 +572,11 @@ impl<D> Entities<D>
 where
     D: EntityDefinition,
 {
+    #[cfg(feature = "durable")]
+    pub(crate) fn definition(&self) -> &D {
+        &self.definition
+    }
+
     #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
     pub(crate) async fn shutdown_for_test(
         &self,
@@ -881,13 +931,7 @@ pub(crate) trait InstallEntityFamilies<Hosts>: EntityApplicationFamilies<Hosts> 
     type Installed: InstalledEntityFamilies<Receptionists = Self::Receptionists, Shutdowns = Self::Shutdowns>
         + Send;
 
-    fn install(
-        self,
-        hosts: Arc<Hosts>,
-        allocations: ApplicationAddresses,
-        executor: Handle,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Self::Installed;
+    fn install(self, hosts: Arc<Hosts>, host: EntityHost) -> Self::Installed;
 
     #[cfg(not(bombay_layer_check))]
     #[cfg(feature = "axum")]
@@ -906,14 +950,7 @@ where
 {
     type Installed = ();
 
-    fn install(
-        self,
-        _: Arc<Hosts>,
-        _: ApplicationAddresses,
-        _: Handle,
-        _: MailboxCapacity,
-    ) -> Self::Installed {
-    }
+    fn install(self, _: Arc<Hosts>, _: EntityHost) -> Self::Installed {}
 
     #[cfg(not(bombay_layer_check))]
     #[cfg(feature = "axum")]
@@ -938,28 +975,24 @@ where
 {
     type Installed = (Role, InstalledEntityFamily<D>, Tail::Installed);
 
-    fn install(
-        self,
-        hosts: Arc<Hosts>,
-        allocations: ApplicationAddresses,
-        executor: Handle,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Self::Installed {
+    fn install(self, hosts: Arc<Hosts>, host: EntityHost) -> Self::Installed {
         let (role, definition, directory, capacity, tail) = self;
         let definition = Arc::new(definition);
         let metrics = Arc::new(EntityMetricState::default());
         let runtime = bombay_entity_runtime(
             Arc::clone(&definition),
             Arc::clone(&hosts),
-            allocations.clone(),
+            host.allocations.clone(),
             capacity,
             Arc::clone(&metrics),
-            executor.clone(),
-            mailbox_capacity,
+            host.executor.clone(),
+            host.mailbox_capacity,
         );
         #[cfg(feature = "durable")]
         let runtime = EntityRuntime::new_cyclic(directory, capacity.residents(), |family| {
-            runtime.bind_family(family)
+            runtime
+                .with_identity(host.identity.clone())
+                .bind_family(family)
         });
         #[cfg(not(feature = "durable"))]
         let runtime = EntityRuntime::new(directory, runtime);
@@ -969,7 +1002,7 @@ where
             entities,
             metrics,
         };
-        let tail = tail.install(hosts, allocations, executor, mailbox_capacity);
+        let tail = tail.install(hosts, host);
         (role, family, tail)
     }
 
@@ -982,7 +1015,16 @@ where
         executor: Handle,
         mailbox_capacity: MailboxCapacity,
     ) -> Self::Installed {
-        self.install(Arc::clone(hosts), allocations, executor, mailbox_capacity)
+        self.install(
+            Arc::clone(hosts),
+            EntityHost {
+                allocations,
+                executor,
+                mailbox_capacity,
+                #[cfg(feature = "durable")]
+                identity: None,
+            },
+        )
     }
 }
 

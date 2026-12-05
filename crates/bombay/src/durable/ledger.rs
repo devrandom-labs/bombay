@@ -182,8 +182,17 @@ pub(super) async fn advance<Backend: PolicyInbox>(
         .map_err(AdvanceError::Invalid)?;
         (None, next)
     };
+    compare(store, stream, expected, &next).await
+}
+
+async fn compare<Backend: PolicyInbox>(
+    store: &Backend,
+    stream: &StreamKey,
+    expected: Option<PolicyRevision>,
+    proposed: &Horizon<&[u8]>,
+) -> Result<PolicyRevision, AdvanceError<Backend::Error>> {
     let change = store
-        .compare_policy(stream, expected, encode(&next))
+        .compare_policy(stream, expected, encode(proposed))
         .await
         .map_err(AdvanceError::Uncertain)?;
     let successor = PolicyChange::compare(expected, expected);
@@ -194,6 +203,129 @@ pub(super) async fn advance<Backend: PolicyInbox>(
         }
         PolicyChange::Exhausted if change == successor => Err(AdvanceError::Exhausted),
         returned => Err(AdvanceError::InvalidRevision { expected, returned }),
+    }
+}
+
+/// Issuance and inclusive expiry established by the migration owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyIssuance {
+    /// The owner has established that no previous issuer or retained offer exists.
+    NoPriorIssuer,
+    Reconciled {
+        issued_through: CommandGeneration,
+        expired_through: Option<CommandGeneration>,
+    },
+}
+
+/// An exact native stream observation attested by the exclusive migration owner.
+#[derive(Clone, Debug)]
+pub struct LegacyStream {
+    pub stream: StreamKey,
+    pub head: Option<Version>,
+    pub epoch: Option<HostingEpoch>,
+    pub issuance: LegacyIssuance,
+}
+
+/// A coherent observation of the stream being adopted.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LegacyObservation {
+    pub head: Option<Version>,
+    pub epoch: Option<HostingEpoch>,
+    pub policy: Option<LegacyPolicy>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct LegacyPolicy {
+    pub revision: PolicyRevision,
+    pub issued_through: CommandGeneration,
+    pub expired_through: Option<CommandGeneration>,
+}
+
+#[derive(Debug)]
+pub enum AdoptionError<StoreError> {
+    WrongStream {
+        selected: StreamKey,
+        attested: StreamKey,
+    },
+    Invalid(HorizonError),
+    Read(StoreError),
+    Policy(PolicyError),
+    UnexpectedLookup,
+    MissingHistory,
+    Changed(LegacyObservation),
+    AlreadyInstalled(LegacyObservation),
+    Compare(AdvanceError<StoreError>),
+    Uncertain {
+        cause: StoreError,
+        observed: Result<LegacyObservation, Box<AdoptionError<StoreError>>>,
+    },
+}
+
+async fn legacy_observation<Backend: PolicyInbox>(
+    store: &Backend,
+    stream: &StreamKey,
+) -> Result<LegacyObservation, AdoptionError<Backend::Error>> {
+    let read = read_policy(store, stream, None)
+        .await
+        .map_err(AdoptionError::Read)?;
+    if read.command.is_some() {
+        return Err(AdoptionError::UnexpectedLookup);
+    }
+    let policy = if read.policy.is_some() {
+        let Window { revision, current } =
+            Window::read(stream.as_bytes(), read.policy).map_err(AdoptionError::Policy)?;
+        Some(LegacyPolicy {
+            revision,
+            issued_through: current.issued_through(),
+            expired_through: current.expired_through(),
+        })
+    } else {
+        None
+    };
+    Ok(LegacyObservation {
+        head: read.head,
+        epoch: read.epoch.map(HostingEpoch::new),
+        policy,
+    })
+}
+
+pub(super) async fn adopt<Backend: PolicyInbox>(
+    store: &Backend,
+    stream: StreamKey,
+    attested: &LegacyStream,
+) -> Result<PolicyRevision, AdoptionError<Backend::Error>> {
+    if stream != attested.stream {
+        return Err(AdoptionError::WrongStream {
+            selected: stream,
+            attested: attested.stream.clone(),
+        });
+    }
+    let (issued, expired) = match attested.issuance {
+        LegacyIssuance::NoPriorIssuer => (CommandGeneration::new(NonZeroU64::MIN), None),
+        LegacyIssuance::Reconciled {
+            issued_through,
+            expired_through,
+        } => (issued_through, expired_through),
+    };
+    let proposed =
+        Horizon::new(stream.as_bytes(), issued, expired).map_err(AdoptionError::Invalid)?;
+    let observed = legacy_observation(store, &stream).await?;
+    if observed.head != attested.head || observed.epoch != attested.epoch {
+        return Err(AdoptionError::Changed(observed));
+    }
+    if observed.policy.is_some() {
+        return Err(AdoptionError::AlreadyInstalled(observed));
+    }
+    if observed.head.is_none() && observed.epoch.is_none() {
+        return Err(AdoptionError::MissingHistory);
+    }
+    match compare(store, &stream, None, &proposed).await {
+        Ok(revision) => Ok(revision),
+        Err(AdvanceError::Uncertain(cause)) => Err(AdoptionError::Uncertain {
+            cause,
+            observed: legacy_observation(store, &stream).await.map_err(Box::new),
+        }),
+        Err(cause) => Err(AdoptionError::Compare(cause)),
     }
 }
 

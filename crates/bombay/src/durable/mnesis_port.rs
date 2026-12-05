@@ -1,5 +1,6 @@
 //! The Mnesis interpreter for the native durable Entity effect.
 
+use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::str;
 use std::sync::Arc;
@@ -12,17 +13,18 @@ use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 
 use crate::domain::durable::Horizon;
 use crate::domain::placement::{LeaseLossRestriction, PeerHealth};
-use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
-use crate::entity::{EntityId, Scans};
+use crate::entity::durable::{DurablePort, DurableScope, Progress, SessionUpdate, sealed};
+use crate::entity::{EntityId, HostIdentity, Scans};
 use crate::ports::identity::{
     ActorName, DeploymentId, IdentityNameError, PrincipalAid, ProtocolName, ScopedActorId, TenantId,
 };
 
 use super::command::record::{self, MalformedRecord, RecordedLookup, UnreadableRecord};
 use super::command::{self, ConfirmedAnswer, Failure, FamilyDecision, ReceiptMismatch};
-use super::ledger::{self, Fence, Point, Submission, Window};
+use super::ledger::{self, AdoptionError, Fence, LegacyStream, Point, Submission, Window};
 use super::placement::{
-    AdmissionRefusal, Assignment, Assignments, FenceRefusal, Holder, PlacementClaim, PlacementScope,
+    AdmissionRefusal, Assignment, AssignmentRequest, Assignments, FenceRefusal, Holder,
+    PlacementClaim, PlacementScope,
 };
 use super::replay::{self, EventError, Quarantine, ReplayError};
 use super::{
@@ -31,7 +33,8 @@ use super::{
     PolicyError, Receipts, RecordedEvidence, Retry, TransferError,
 };
 
-type IdOf<Family, const EXTRA: usize> = <<Family as Model<EXTRA>>::Aggregate as Aggregate>::Id;
+pub(super) type IdOf<Family, const EXTRA: usize> =
+    <<Family as Model<EXTRA>>::Aggregate as Aggregate>::Id;
 type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
 type StoreErrorOf<Backend> = <Backend as RawEventStore>::Error;
 type AuthorityErrorOf<Family, Authority, const EXTRA: usize> =
@@ -94,6 +97,13 @@ impl Namespace {
         &self,
         id: &EntityId<Id>,
     ) -> Result<PlacementScope, ScopeError> {
+        self.textual_placement(id)
+    }
+
+    fn textual_placement<Id: AsRef<[u8]>, ProviderError>(
+        &self,
+        id: &EntityId<Id>,
+    ) -> Result<PlacementScope, ScopeError<ProviderError>> {
         let id = str::from_utf8(id.get().as_ref()).map_err(ScopeError::Utf8)?;
         let family = self.family.as_str();
         let name = format!("{}:{family}:{id}", family.len());
@@ -107,23 +117,62 @@ impl Namespace {
             },
         })
     }
+
+    fn mapped<ProviderError>(
+        &self,
+        actor: ScopedActorId,
+    ) -> Result<PlacementScope, ScopeError<ProviderError>> {
+        if actor.controller != self.controller {
+            return Err(ScopeError::Controller {
+                expected: Box::new(self.controller.clone()),
+                observed: Box::new(actor.controller),
+            });
+        }
+        Ok(PlacementScope {
+            deployment: self.deployment.clone(),
+            tenant: self.tenant.clone(),
+            actor,
+        })
+    }
 }
 
 #[derive(Debug)]
-pub enum ScopeError {
+pub enum ScopeError<ProviderError = Infallible> {
     Utf8(str::Utf8Error),
     Actor(IdentityNameError),
+    Unscoped,
+    Unmapped,
+    Controller {
+        expected: Box<PrincipalAid>,
+        observed: Box<PrincipalAid>,
+    },
+    PlacementMap(ProviderError),
+    DifferentFamily,
+    DifferentEntity,
+    Changed {
+        expected: Box<PlacementScope>,
+        observed: Box<PlacementScope>,
+    },
+}
+
+/// How a configured assigned family selects its native stream key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssignedKeys {
+    /// The store is shared and uses the namespace's framed keys.
+    Shared,
+    /// Canonical IDs are existing injective keys in this scope's storage.
+    Existing,
 }
 
 pub struct Assigned<Authority> {
     authority: Authority,
-    holder: Holder,
+    keys: AssignedKeys,
 }
 
 impl<Authority> Assigned<Authority> {
-    /// Bind an authority owner to the holder authenticated for this runtime.
-    pub const fn new(authority: Authority, holder: Holder) -> Self {
-        Self { authority, holder }
+    /// Select the authority owner and stable native key format for this family.
+    pub const fn new(authority: Authority, keys: AssignedKeys) -> Self {
+        Self { authority, keys }
     }
 }
 
@@ -144,7 +193,15 @@ enum Streams<Authority> {
 impl<Authority> Streams<Authority> {
     fn key<Id: AsRef<[u8]>>(&self, id: &EntityId<Id>) -> StreamKey {
         match self {
-            Self::Dedicated => StreamKey::from_slice(id.get().as_ref()),
+            Self::Dedicated
+            | Self::Shared {
+                mode:
+                    DurabilityMode::Assigned(Assigned {
+                        keys: AssignedKeys::Existing,
+                        ..
+                    }),
+                ..
+            } => StreamKey::from_slice(id.get().as_ref()),
             Self::Shared { namespace, .. } => namespace.stream(id),
         }
     }
@@ -238,21 +295,21 @@ impl<Backend, Family, Authority, const EXTRA: usize> Mnesis<Backend, Family, Aut
         }
     }
 
-    /// Install a port bound to the authenticated target node and exact runtime session.
-    /// The caller supplies the holder from its trusted runtime configuration.
+    /// Install a family whose writer requires the live host's authenticated identity.
+    /// Use existing keys only for injective IDs already isolated to the owning scope.
     #[must_use]
     pub fn assigned(
         store: Store<Backend>,
         model: Family,
         namespace: Namespace,
-        holder: Holder,
         authority: Authority,
+        keys: AssignedKeys,
     ) -> Self {
         Self::new(
             store,
             model,
             namespace,
-            DurabilityMode::Assigned(Assigned::new(authority, holder)),
+            DurabilityMode::Assigned(Assigned::new(authority, keys)),
             Receipts::Record,
         )
     }
@@ -268,6 +325,29 @@ impl<Backend, Family, Authority, const EXTRA: usize> Mnesis<Backend, Family, Aut
 impl<Backend: PolicyInbox, Family: Model<EXTRA>, Authority, const EXTRA: usize>
     Mnesis<Backend, Family, Authority, EXTRA>
 {
+    /// Adopt the initial policy of a pre-existing native stream under exclusive maintenance.
+    ///
+    /// The migration owner must quiesce legacy and raw writers, issuers, old holders,
+    /// and queued offers. The attestation binds the native key, observed head and
+    /// epoch, and reconciled issuance and expiry. The native compare checks policy
+    /// absence only. The owner supplies exclusion over history and authority.
+    ///
+    /// # Errors
+    /// Returns exact mismatches and failures. An uncertain compare retains the
+    /// original cause and a fresh authoritative observation or its original error.
+    pub async fn adopt_existing(
+        &self,
+        id: &EntityId<IdOf<Family, EXTRA>>,
+        attested: &LegacyStream,
+    ) -> Result<PolicyRevision, AdoptionError<Backend::Error>> {
+        ledger::adopt(
+            self.family.store.raw(),
+            self.family.streams.key(id),
+            attested,
+        )
+        .await
+    }
+
     /// Install a window on a pristine stream or advance the existing window monotonically.
     ///
     /// # Errors
@@ -393,7 +473,13 @@ pub enum Resolution<
 /// Failure to acquire or retain the precise writer claim.
 #[derive(Debug)]
 pub enum AuthorityError<StoreError, ProviderError> {
-    Scope(ScopeError),
+    Scope(ScopeError<ProviderError>),
+    PlacementMap(ProviderError),
+    MissingHostIdentity,
+    WrongDeployment {
+        expected: DeploymentId,
+        observed: DeploymentId,
+    },
     Reserve(ProviderError),
     WrongScope {
         expected: PlacementScope,
@@ -490,10 +576,21 @@ struct Fresh {
     revision: PolicyRevision,
 }
 
+struct WriterTarget<'scope> {
+    scope: &'scope PlacementScope,
+    holder: &'scope Holder,
+}
+
+struct SelectedScope<'scope> {
+    placement: PlacementScope,
+    family: &'scope ProtocolName,
+}
+
 enum Run<Result> {
     Done(Result),
     Drain(Result),
-    Confirmed,
+    Settled,
+    SettledDrain,
 }
 
 type ResolutionOf<Backend, Family, Authority, const EXTRA: usize> =
@@ -562,7 +659,8 @@ where
                 });
                 SessionUpdate::Drain
             }
-            Run::Confirmed => SessionUpdate::Resume(session),
+            Run::Settled => SessionUpdate::Resume(session),
+            Run::SettledDrain => SessionUpdate::Drain,
         }
     }
 }
@@ -573,6 +671,91 @@ where
     Family: Model<EXTRA>,
     Authority: Assignments<IdOf<Family, EXTRA>>,
 {
+    pub(super) fn target_scope(
+        &self,
+        id: &EntityId<IdOf<Family, EXTRA>>,
+    ) -> Result<DurableScope, ScopeError<Authority::Error>> {
+        let scope = self.select_scope(id)?;
+        Ok(DurableScope {
+            placement: scope.placement,
+            family: scope.family.clone(),
+            entity: id.get().as_ref().into(),
+        })
+    }
+
+    fn select_scope(
+        &self,
+        id: &EntityId<IdOf<Family, EXTRA>>,
+    ) -> Result<SelectedScope<'_>, ScopeError<Authority::Error>> {
+        let Streams::Shared { namespace, mode } = &self.family.streams else {
+            return Err(ScopeError::Unscoped);
+        };
+        let placement = match mode {
+            DurabilityMode::Local => namespace.textual_placement(id)?,
+            DurabilityMode::Assigned(assigned) => {
+                match assigned
+                    .authority
+                    .placement(id.get())
+                    .map_err(ScopeError::PlacementMap)?
+                {
+                    Some(actor) => namespace.mapped(actor)?,
+                    None if assigned.keys == AssignedKeys::Shared => {
+                        namespace.textual_placement(id)?
+                    }
+                    None => return Err(ScopeError::Unmapped),
+                }
+            }
+        };
+        Ok(SelectedScope {
+            placement,
+            family: &namespace.family,
+        })
+    }
+
+    pub(super) fn same_family(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.family, &other.family)
+    }
+
+    fn check_scope(
+        &self,
+        id: &EntityId<IdOf<Family, EXTRA>>,
+        host: Option<&HostIdentity>,
+        target: Option<&DurableScope>,
+    ) -> Result<Option<PlacementScope>, AuthorityError<Backend::Error, Authority::Error>> {
+        let assigned = matches!(
+            self.family.streams,
+            Streams::Shared {
+                mode: DurabilityMode::Assigned(_),
+                ..
+            }
+        );
+        if !assigned && target.is_none() {
+            return Ok(None);
+        }
+        if let Streams::Shared { namespace, .. } = &self.family.streams
+            && let Some(host) = host
+            && host.deployment != namespace.deployment
+        {
+            return Err(AuthorityError::WrongDeployment {
+                expected: namespace.deployment.clone(),
+                observed: host.deployment.clone(),
+            });
+        }
+        let scope = self.select_scope(id).map_err(|cause| match cause {
+            ScopeError::PlacementMap(error) => AuthorityError::PlacementMap(error),
+            other => AuthorityError::Scope(other),
+        })?;
+        if let Some(target) = target {
+            if host.is_none() {
+                return Err(AuthorityError::MissingHostIdentity);
+            }
+            target
+                .check(&scope.placement, scope.family, id.get().as_ref())
+                .map_err(AuthorityError::Scope)?;
+        }
+        Ok(Some(scope.placement))
+    }
+
     async fn point(
         &self,
         stream: &StreamKey,
@@ -666,6 +849,7 @@ where
         id: &EntityId<IdOf<Family, EXTRA>>,
         stream: &StreamKey,
         prior: Option<HostingEpoch>,
+        target: Option<WriterTarget<'_>>,
     ) -> ClaimResult<Backend, Family, Authority, EXTRA> {
         let store = self.family.store.raw();
         let Streams::Shared {
@@ -682,21 +866,26 @@ where
                     cause,
                 });
         };
-        let scope = namespace.placement(id).map_err(AuthorityError::Scope)?;
+        let WriterTarget { scope, holder } = target.ok_or(AuthorityError::MissingHostIdentity)?;
         let reservation = assigned
             .authority
-            .reserve(id.get())
+            .reserve(AssignmentRequest {
+                id: id.get(),
+                scope,
+                holder,
+                family: &namespace.family,
+            })
             .await
             .map_err(AuthorityError::Reserve)?;
-        if reservation.target().scope != scope {
+        if &reservation.target().scope != scope {
             return Err(AuthorityError::WrongScope {
-                expected: scope,
+                expected: scope.clone(),
                 reservation: Box::new(reservation),
             });
         }
-        if reservation.target().holder != assigned.holder {
+        if &reservation.target().holder != holder {
             return Err(AuthorityError::WrongTarget {
-                expected: assigned.holder.clone(),
+                expected: holder.clone(),
                 reservation: Box::new(reservation),
             });
         }
@@ -740,7 +929,7 @@ where
             });
         }
         let exact = Arc::new(claim);
-        let continuity = Some(PeerHealth::new(Arc::clone(&exact)));
+        let continuity = Some(reservation.continuity(PeerHealth::new(Arc::clone(&exact))));
         Ok(Claim::Assigned(Box::new(AssignedClaim {
             exact,
             continuity,
@@ -813,6 +1002,7 @@ struct Execution<'command, 'session> {
     offer: &'command Offer<'command>,
     stream: &'session StreamKey,
     revision: PolicyRevision,
+    attempts: u8,
 }
 
 impl<Backend, Family, Authority, const EXTRA: usize> Mnesis<Backend, Family, Authority, EXTRA>
@@ -829,14 +1019,16 @@ where
         progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
     ) -> RunOf<Backend, Family, Authority, EXTRA> {
         let Session { id, stream, writer } = session;
+        let selected = match self.check_scope(id, progress.host(), progress.target()) {
+            Ok(scope) => scope,
+            Err(cause) => return Run::Done(Resolution::Authority(cause)),
+        };
         let point = match self.point(stream, offer.key).await {
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };
-        if let Some(writer) = writer
-            && let Err(result) = Self::check_revision(writer, &point)
-        {
-            return Run::Done(result);
+        if let Err(run) = Self::check_point(writer.as_mut(), &point, retry.as_ref()) {
+            return run;
         }
         let mut fresh = match self.classify(stream, offer, point, progress) {
             Ok(fresh) => fresh,
@@ -848,7 +1040,15 @@ where
         let writer = match writer {
             Some(writer) => writer,
             unloaded @ None => {
-                let claim = match self.claim(id, stream, fresh.epoch).await {
+                let target =
+                    selected
+                        .as_ref()
+                        .zip(progress.host())
+                        .map(|(scope, host)| WriterTarget {
+                            scope,
+                            holder: &host.holder,
+                        });
+                let claim = match self.claim(id, stream, fresh.epoch, target).await {
                     Ok(claim) => claim,
                     Err(cause) => return Run::Drain(Resolution::Authority(cause)),
                 };
@@ -877,6 +1077,7 @@ where
                 offer,
                 stream,
                 revision: fresh.revision,
+                attempts,
             };
             match self.attempt(writer, execution, progress).await {
                 Attempt::End(run) => return run,
@@ -903,18 +1104,7 @@ where
         current: Option<HostingEpoch>,
         head: Option<Version>,
     ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
-        let offered = writer.claim.epoch();
-        if current > Some(offered) {
-            return Err(Run::Drain(Resolution::Authority(AuthorityError::Stale {
-                offered,
-                current,
-            })));
-        }
-        if current < Some(offered) {
-            return Err(Run::Done(Resolution::Authority(
-                AuthorityError::EpochRegressed { offered, current },
-            )));
-        }
+        Self::check_epoch(writer.claim.epoch(), current)?;
         if head < writer.floor {
             return Err(Run::Done(Resolution::Regressed {
                 floor: writer.floor,
@@ -928,6 +1118,36 @@ where
             }
         }
         Ok(())
+    }
+
+    fn check_point(
+        writer: Option<&mut Writer<Family, EXTRA>>,
+        point: &Point<Backend::AllPosition>,
+        retry: Option<&Retry>,
+    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+        if let Some(writer) = writer {
+            if retry.is_some() {
+                Self::check_writer(writer, point.epoch, point.head)?;
+            }
+            Self::check_revision(writer, point).map_err(Run::Done)?;
+        }
+        Ok(())
+    }
+
+    fn check_epoch(
+        offered: HostingEpoch,
+        current: Option<HostingEpoch>,
+    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+        match current.cmp(&Some(offered)) {
+            Ordering::Greater => Err(Run::Drain(Resolution::Authority(AuthorityError::Stale {
+                offered,
+                current,
+            }))),
+            Ordering::Less => Err(Run::Done(Resolution::Authority(
+                AuthorityError::EpochRegressed { offered, current },
+            ))),
+            Ordering::Equal => Ok(()),
+        }
     }
 
     fn check_revision(
@@ -1019,6 +1239,7 @@ where
             offer,
             stream,
             revision,
+            ..
         } = execution;
         let Cache::Ready(root) = &mut writer.cache else {
             unreachable!("attempt requires the verified root");
@@ -1063,23 +1284,42 @@ where
                     }
                     Err(_) => writer.cache = Cache::Reload,
                 }
-                Attempt::End(Run::Confirmed)
+                Attempt::End(Run::Settled)
             }
             other => {
-                drop(prepared);
-                self.refused(
-                    writer,
-                    Execution {
-                        offer,
-                        stream,
-                        revision,
-                    },
-                    expected,
-                    other,
-                    progress,
-                )
+                let discarded = prepared.discard();
+                let attempt = self.refused(writer, execution, expected, other, progress);
+                let settled = Self::settle_refusal(execution, attempt, progress);
+                drop(discarded);
+                settled
             }
         }
+    }
+
+    fn settle_refusal(
+        execution: Execution<'_, '_>,
+        attempt: AttemptOf<Backend, Family, Authority, EXTRA>,
+        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
+    ) -> AttemptOf<Backend, Family, Authority, EXTRA> {
+        let (result, next) = match attempt {
+            Attempt::End(Run::Done(result)) => (result, Attempt::End(Run::Settled)),
+            Attempt::End(Run::Drain(result)) => (result, Attempt::End(Run::SettledDrain)),
+            Attempt::Conflict { expected, actual } => (
+                Resolution::Conflict {
+                    expected,
+                    actual,
+                    attempts: execution.attempts,
+                },
+                Attempt::Conflict { expected, actual },
+            ),
+            settled @ Attempt::End(Run::Settled | Run::SettledDrain) => return settled,
+        };
+        progress.settle(Outcome {
+            offer: execution.offer.command.clone(),
+            stream: execution.stream.clone(),
+            result,
+        });
+        next
     }
 
     fn refused(
@@ -1094,6 +1334,7 @@ where
             offer,
             stream,
             revision,
+            ..
         } = execution;
         let result = match submission {
             Submission::Conflict { actual } => {
@@ -1104,17 +1345,7 @@ where
             }
             Submission::StaleAuthority { current } => {
                 let offered = writer.claim.epoch();
-                let run = if current > Some(offered) || current.is_none() {
-                    Run::Drain(Resolution::Authority(AuthorityError::Stale {
-                        offered,
-                        current,
-                    }))
-                } else {
-                    Run::Done(Resolution::Authority(AuthorityError::EpochRegressed {
-                        offered,
-                        current,
-                    }))
-                };
+                let run = Self::check_epoch(offered, current).expect_err("native epoch differs");
                 return Attempt::End(run);
             }
             Submission::Regressed { actual } => {
@@ -1129,8 +1360,13 @@ where
                 return Attempt::End(Run::Drain(Resolution::Inbox(cause)));
             }
             Submission::Uncertain(cause) => {
+                let settled = Self::settle_refusal(
+                    execution,
+                    Attempt::End(Run::Done(Resolution::Uncertain(cause))),
+                    progress,
+                );
                 writer.cache = Cache::Reload;
-                Resolution::Uncertain(cause)
+                return settled;
             }
             Submission::StalePolicy(point) => {
                 if let Err(run) = Self::check_writer(writer, point.epoch, point.head) {
@@ -1148,13 +1384,16 @@ where
                 }
             }
             Submission::Replayed(record) => {
-                writer.cache = Cache::Reload;
-                self.replayed(
+                let result = self.replayed(
                     stream,
                     offer.command,
                     CommandLookup::Recorded(record),
                     progress,
-                )
+                );
+                let settled =
+                    Self::settle_refusal(execution, Attempt::End(Run::Done(result)), progress);
+                writer.cache = Cache::Reload;
+                return settled;
             }
             Submission::ConflictingPayload => {
                 writer.cache = Cache::Reload;

@@ -1,6 +1,5 @@
 //! Transaction evidence observed through native Entity calls.
 
-use core::cell::Cell;
 use core::fmt::Write as _;
 use core::num::{NonZeroU8, NonZeroU64};
 use core::sync::atomic::Ordering;
@@ -27,16 +26,16 @@ use crate::entity::{DirectoryConfig, DrainStage, EntityCapacity, EntityId, Retir
 use super::super::super::command::record;
 use super::super::super::ledger;
 use super::super::super::{
-    AdvanceError, Answer, AuthorityError, CommandGeneration, CommandOffer, Decision,
+    AdoptionError, AdvanceError, Answer, AuthorityError, CommandGeneration, CommandOffer, Decision,
     DeduplicationStop, DurableCall, DurableEntity, DurableProtocol, DurableRequest, Evidence,
-    IssueError, Mnesis, Model, Receipts, RecordError, RecordedEvidence, Resolution, ResultOf,
-    Retry,
+    IssueError, LegacyIssuance, LegacyStream, Mnesis, Model, Receipts, RecordError,
+    RecordedEvidence, Resolution, ResultOf, Retry,
 };
 use super::super::{DEADLINE, Root};
 use super::inbox::{Acknowledgement, Commit, Counts, Cursor, Fault, Observed, Pending};
 use super::{
-    CHANGE, FIRST, NO_OP, Observations, REJECT, ResultEncoding, WalletModel, command, entity,
-    namespace, offer,
+    CHANGE, FIRST, NO_OP, Observations, REJECT, ResultEncoding, WalletModel, WalletReply, command,
+    entity, namespace, offer,
 };
 
 type Port = Mnesis<Observed, WalletModel>;
@@ -369,6 +368,145 @@ async fn assert_cutoff_refusal(service: &Service, result: ResultKind, bytes: &'s
     assert_eq!(service.events().await, Vec::<Version>::new());
 }
 
+#[tokio::test]
+async fn omitted_eventless_write_checks_a_second_generation_cutoff() {
+    let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+    let second = FIRST.checked_next().expect("second generation");
+    let third = second.checked_next().expect("third generation");
+    let offered = offer(second, 8, NO_OP);
+    let _issued = service
+        .port
+        .advance(&service.id, second, None)
+        .await
+        .expect("issue generation two");
+    let call = visit(
+        service.port.clone(),
+        service.id.clone(),
+        execute(offered.clone(), Retry::Once),
+    );
+    let (answer, ()) = tokio::join!(call, async {
+        let Pending { write, ack } = service.pending().await;
+        assert!(write.events.is_empty());
+        assert!(write.record.is_none());
+        assert!(write.key == ledger::key(&service.stream, &offered));
+        let revision = service
+            .port
+            .advance(&service.id, third, Some(second))
+            .await
+            .expect("close generation two");
+        assert_eq!(revision.get(), 3);
+        let result = write.apply(service.raw.raw()).await;
+        assert!(
+            matches!(&result, Ok(GuardedCommit::StalePolicy(point)) if point.head.is_none()
+            && point.epoch == Some(write.epoch) && matches!(&point.command, Some(CommandLookup::Missing)))
+        );
+        assert!(ack.send(result).is_ok());
+    });
+    assert_eq!(answer.offer.original(), NO_OP);
+    assert!(
+        matches!(answer.result, Resolution::Retention(DeduplicationStop::RetentionExpired {
+        through, recorded: None,
+    }) if through == second)
+    );
+    assert!(matches!(
+        service.lookup(&offered).await,
+        CommandLookup::Missing
+    ));
+    assert_eq!(service.events().await, [] as [Version; 0]);
+    assert_eq!(service.observe.encodes(), 0);
+    assert_eq!(service.observe.decisions(), 1);
+    assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn omitted_eventless_write_checks_native_replay_and_real_fingerprint_mismatch() {
+    for bytes in [NO_OP, REJECT] {
+        let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+        let call = visit(
+            service.port.clone(),
+            service.id.clone(),
+            execute(command(NO_OP), Retry::Once),
+        );
+        let (answer, saved) = tokio::join!(call, async {
+            let Pending { write, ack } = service.pending().await;
+            assert!(write.events.is_empty());
+            assert!(write.record.is_none());
+            let saved = save_eventless(&service, &write, bytes).await;
+            let result = write.apply(service.raw.raw()).await;
+            match (bytes, &result) {
+                (NO_OP, Ok(GuardedCommit::Checked(CommandCommit::Replayed(replayed)))) => {
+                    assert_eq!(replayed.receipt, saved);
+                }
+                (REJECT, Ok(GuardedCommit::Checked(CommandCommit::FingerprintMismatch))) => {}
+                _ => panic!("native inbox did not classify the real fingerprint"),
+            }
+            assert!(ack.send(result).is_ok());
+            saved
+        });
+        assert_eq!(answer.offer.original(), NO_OP);
+        if bytes == NO_OP {
+            original(answer.result, NO_OP, 0, saved);
+        } else {
+            assert!(matches!(
+                answer.result,
+                Resolution::Retention(DeduplicationStop::ConflictingPayload)
+            ));
+            assert!(matches!(
+                service.lookup(&command(NO_OP)).await,
+                CommandLookup::FingerprintMismatch
+            ));
+        }
+        assert!(
+            matches!(service.lookup(&command(bytes)).await, CommandLookup::Recorded(kept)
+            if super::inbox::receipt(kept.receipt) == saved)
+        );
+        assert_eq!(service.events().await, [] as [Version; 0]);
+        assert_eq!(service.observe.encodes(), 0);
+        assert_eq!(service.observe.decisions(), 1);
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+    }
+}
+
+async fn save_eventless(
+    service: &Service,
+    write: &super::inbox::StoredWrite,
+    bytes: &'static [u8],
+) -> CommandReceipt<Cursor> {
+    let offered = command(bytes);
+    let key = ledger::key(&service.stream, &offered);
+    assert_eq!(key.id, write.key.id);
+    assert_eq!(key.fingerprint == write.key.fingerprint, bytes == NO_OP);
+    let model = WalletModel::default();
+    let decision = if bytes == NO_OP {
+        Decision::NoOp(WalletReply::new(19))
+    } else {
+        Decision::Rejected(super::Rejection(Box::new(13)))
+    };
+    let encoded = model
+        .encode_result(&decision)
+        .expect("original eventless decision");
+    let written = service
+        .raw
+        .raw()
+        .commit_guarded(
+            &service.stream,
+            write.revision,
+            GuardedWrite {
+                key,
+                epoch: write.epoch,
+                expected: write.expected,
+                events: None,
+                record: Some(record::encode(&offered, &encoded).expect("original receipt frame")),
+            },
+        )
+        .await
+        .expect("independent eventless commit");
+    let GuardedCommit::Checked(CommandCommit::Committed(saved)) = written else {
+        panic!("saved a genuine record prior to the omitted submission");
+    };
+    super::inbox::receipt(saved)
+}
+
 enum Order {
     CutoffFirst,
     CommitFirst,
@@ -525,7 +663,7 @@ async fn original_bytes_win_over_a_matching_digest_and_unreadable_results_keep_e
             let Pending { write, ack } = service.pending().await;
             let replacement = command(bytes);
             let other_result = WalletModel::default()
-                .encode_result(&Decision::NoOp(Box::new(Cell::new(3))))
+                .encode_result(&Decision::NoOp(WalletReply::new(3)))
                 .expect("result");
             let record = record::encode(&replacement, &other_result).expect("native frame");
             // Preserve this fingerprint intentionally to exercise the exact byte check.
@@ -1016,7 +1154,7 @@ mod fjall {
             .build()
             .expect("native event frame");
         let decision = DiskModel::default()
-            .encode_result(&Decision::Changed(Box::new(Cell::new(19))))
+            .encode_result(&Decision::Changed(WalletReply::new(19)))
             .expect("persisted result schema");
         let committed = store
             .raw()
@@ -1039,6 +1177,113 @@ mod fjall {
             panic!("native receipt")
         };
         receipt
+    }
+
+    async fn append_legacy(
+        store: &FjallStore,
+        stream: &StreamKey,
+        epoch: NonZeroU64,
+    ) -> DiskReceipt {
+        let original = pending_envelope(Version::INITIAL)
+            .event_type("increment")
+            .payload(Bytes::from_static(b"1"))
+            .metadata(Bytes::from_static(b"pre-existing"))
+            .build()
+            .expect("legacy event");
+        let saved = store
+            .append(stream, None, PendingBatch::of(&original))
+            .await
+            .expect("raw owner appends before running Bombay");
+        assert_eq!(
+            store
+                .transfer_authority(stream, None)
+                .await
+                .expect("legacy epoch"),
+            AuthorityChange::Advanced(epoch)
+        );
+        DiskReceipt {
+            version: Some(Version::INITIAL),
+            position: Some(saved),
+        }
+    }
+
+    #[tokio::test]
+    async fn adopts_a_raw_legacy_fjall_stream_with_attested_generation_and_expiry() {
+        let directory = tempfile::tempdir().expect("legacy Fjall path");
+        let stream = StreamKey::from_slice(b"legacy/\xff\x00wallet");
+        let id = EntityId::new(stream.clone());
+        let expired = FIRST.checked_next().expect("legacy cutoff");
+        let issued = expired.checked_next().expect("legacy issuance");
+        let store = FjallStore::builder(directory.path())
+            .open()
+            .expect("legacy open")
+            .into_store();
+        let epoch = NonZeroU64::MIN;
+        let original = append_legacy(store.raw(), &stream, epoch).await;
+        let port = Mnesis::local(store.clone(), DiskModel::default());
+        assert!(matches!(
+            port.advance(&id, issued, Some(expired)).await,
+            Err(AdvanceError::MissingOnExistingStream {
+                epoch: Some(_),
+                head: Some(Version::INITIAL)
+            })
+        ));
+        let attested = LegacyStream {
+            stream: stream.clone(),
+            head: Some(Version::INITIAL),
+            epoch: Some(crate::durable::HostingEpoch::new(epoch)),
+            issuance: LegacyIssuance::Reconciled {
+                issued_through: issued,
+                expired_through: Some(expired),
+            },
+        };
+        assert_eq!(
+            port.adopt_existing(&id, &attested)
+                .await
+                .expect("maintenance owner adopts")
+                .get(),
+            1
+        );
+        let observed = store
+            .raw()
+            .read_policy(&stream, None)
+            .await
+            .expect("adoption preserves raw stream");
+        assert_eq!(observed.head, attested.head);
+        assert_eq!(observed.epoch, Some(epoch));
+        let old = call(
+            port.clone(),
+            stream.clone(),
+            DurableRequest::Recover(offer(expired, 8, CHANGE)),
+        )
+        .await;
+        assert!(
+            matches!(old.result, Resolution::Retention(DeduplicationStop::RetentionExpired { through, recorded: None }) if through == expired)
+        );
+        let id = port.issue(&id).await.expect("existing issuance survives");
+        assert_eq!(id.get().generation(), issued);
+        let offered = CommandOffer::new(id, Bytes::from_static(CHANGE));
+        let wrote = call(port, stream.clone(), execute(offered.clone(), Retry::Once)).await;
+        let Resolution::Committed {
+            answer,
+            receipt_check: Ok(()),
+        } = wrote.result
+        else {
+            panic!("the first ordinary Entity command extends the legacy head");
+        };
+        assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 20));
+        let retained = answer.receipt;
+        drop(store);
+        let store = FjallStore::builder(directory.path())
+            .open()
+            .expect("legacy reopen")
+            .into_store();
+        disk_history(&store, &stream, &original, &retained).await;
+        let port = Mnesis::local(store, DiskModel::default());
+        let recovered = call(port, stream, DurableRequest::Recover(offered)).await;
+        assert!(
+            matches!(recovered.result, Resolution::Recovered(answer) if answer.receipt == retained)
+        );
     }
 }
 
@@ -1579,4 +1824,337 @@ fn durable_contracts_follow_their_payloads_thread_traits() {
     shared::<crate::durable::Outcome<u32>>();
     owned::<Response>();
     owned::<Answer<DurableRequest, Response>>();
+}
+
+#[derive(Clone, Copy)]
+enum ModelPanic {
+    Apply,
+    LosingReply,
+}
+
+impl ModelPanic {
+    fn result_encoding(self) -> ResultEncoding {
+        match self {
+            Self::Apply => ResultEncoding::Enabled,
+            Self::LosingReply => ResultEncoding::PanickingReply,
+        }
+    }
+
+    fn body(self) -> &'static [u8] {
+        match self {
+            Self::Apply => CHANGE,
+            Self::LosingReply => NO_OP,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Apply => "actual aggregate apply",
+            Self::LosingReply => "losing model reply disposal",
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_apply_and_losing_reply_panics_keep_the_confirmed_original_result() {
+    for fault in [ModelPanic::Apply, ModelPanic::LosingReply] {
+        let mut service = Service::new(fault.result_encoding(), Receipts::Record).await;
+        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+            .entities(Wallets, DurableEntity::new(service.port.clone()));
+        let app = app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            let original_offer = command(fault.body());
+            let call = wallet.call(&live, |reply| {
+                DurableCall::new(execute(original_offer.clone(), Retry::Once), reply)
+            });
+            let (answer, saved) =
+                tokio::join!(call, acknowledge_panicking_model(&mut service, fault));
+            original(
+                settle(answer.expect("definitive reply despite model panic")).result,
+                fault.body(),
+                0,
+                saved,
+            );
+            let recovered = wallet
+                .call(&live, |reply| {
+                    DurableCall::new(DurableRequest::Recover(original_offer.clone()), reply)
+                })
+                .await
+                .expect("recover independent of writer");
+            original(settle(recovered).result, fault.body(), 0, saved);
+            assert!(
+                matches!(service.lookup(&original_offer).await, CommandLookup::Recorded(record)
+                if super::inbox::receipt(record.receipt) == saved)
+            );
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+            assert_eq!(service.observe.decisions(), 1);
+            assert_eq!(live.shutdown(), Ok(()));
+        });
+        let Ok(ended) = timeout(DEADLINE, app)
+            .await
+            .expect("panic application settles")
+        else {
+            panic!("native application starts");
+        };
+        let (family, ()) = ended.into_parts().families;
+        let (_, family) = family.expect("family collects the model panic");
+        let (shutdown, _, _) = family.into_parts();
+        let crate::entity::EntityShutdown::Unsettled { mut failures, .. } = shutdown else {
+            panic!("native detached job retains its original panic");
+        };
+        assert_eq!(failures.len(), 1);
+        let payload = failures.pop().expect("the model panic").into_panic();
+        let panic = payload
+            .downcast::<Arc<crate::entity::durable::DurablePanic>>()
+            .expect("owned native panic");
+        panic.inspect(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            assert_eq!(message, Some(fault.message()));
+        });
+    }
+}
+
+async fn acknowledge_panicking_model(
+    service: &mut Service,
+    fault: ModelPanic,
+) -> CommandReceipt<Cursor> {
+    let Pending { write, ack } = service.pending().await;
+    let (native, saved) = match fault {
+        ModelPanic::Apply => {
+            let native = write.apply(service.raw.raw()).await;
+            let receipt = committed(&native);
+            super::super::APPLY_PANIC.with(|armed| armed.set(Some(())));
+            (native, receipt)
+        }
+        ModelPanic::LosingReply => {
+            let receipt = save_eventless(service, &write, NO_OP).await;
+            let native = write.apply(service.raw.raw()).await;
+            assert!(
+                matches!(&native, Ok(GuardedCommit::Checked(CommandCommit::Replayed(replayed))) if replayed.receipt == receipt)
+            );
+            (native, receipt)
+        }
+    };
+    assert!(ack.send(native).is_ok());
+    saved
+}
+
+#[tokio::test]
+async fn adoption_checks_the_attestation_and_rereads_after_the_original_compare_uncertainty() {
+    let raw = InMemoryStore::new().into_store();
+    let key = StreamKey::from_slice(b"legacy");
+    let id = entity("legacy");
+    let _position = raw
+        .raw()
+        .append(&key, None, PendingBatch::of(&event(1, b"1")))
+        .await
+        .expect("raw legacy append");
+    let mut backend = Observed::new(raw.clone());
+    backend.policy_reply = Acknowledgement::Lost;
+    let port = Mnesis::local(Store::new(backend), WalletModel::default());
+    let evidence = LegacyStream {
+        stream: key.clone(),
+        head: Some(Version::INITIAL),
+        epoch: None,
+        issuance: LegacyIssuance::NoPriorIssuer,
+    };
+    let wrong = LegacyStream {
+        stream: StreamKey::from_slice(b"other"),
+        ..evidence.clone()
+    };
+    assert!(
+        matches!(port.adopt_existing(&id, &wrong).await, Err(AdoptionError::WrongStream { selected, attested })
+        if selected == key && attested == wrong.stream)
+    );
+    let wrong_head = LegacyStream {
+        head: Version::new(2),
+        ..evidence.clone()
+    };
+    let wrong_epoch = LegacyStream {
+        epoch: Some(crate::durable::HostingEpoch::new(NonZeroU64::MIN)),
+        ..evidence.clone()
+    };
+    for wrong in [&wrong_head, &wrong_epoch] {
+        assert!(
+            matches!(port.adopt_existing(&id, wrong).await, Err(AdoptionError::Changed(actual))
+            if actual.head == evidence.head && actual.epoch == evidence.epoch && actual.policy.is_none())
+        );
+    }
+    assert!(
+        raw.raw()
+            .read_policy(&key, None)
+            .await
+            .expect("pre-adoption observation")
+            .policy
+            .is_none()
+    );
+    let Err(AdoptionError::Uncertain {
+        cause: Fault::LostPolicy,
+        observed: Ok(observed),
+    }) = port.adopt_existing(&id, &evidence).await
+    else {
+        panic!("the applied but unacknowledged CAS returns its original error and a fresh read");
+    };
+    assert_eq!(observed.head, evidence.head);
+    assert_eq!(observed.epoch, evidence.epoch);
+    let policy = observed
+        .policy
+        .as_ref()
+        .expect("native initial policy was installed");
+    assert_eq!(policy.revision.get(), 1);
+    assert_eq!(policy.issued_through, FIRST);
+    assert_eq!(policy.expired_through, None);
+    assert!(
+        matches!(port.adopt_existing(&id, &evidence).await, Err(AdoptionError::AlreadyInstalled(actual)) if actual == observed)
+    );
+    assert_eq!(
+        port.issue(&id)
+            .await
+            .expect("trust the reconciled read")
+            .get()
+            .generation(),
+        FIRST
+    );
+}
+
+#[tokio::test]
+async fn dropping_only_the_caller_after_backend_acceptance_keeps_the_real_commit() {
+    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+        .entities(Wallets, DurableEntity::new(service.port.clone()));
+    let result = timeout(
+        DEADLINE,
+        app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            let caller = wallet.clone();
+            let client = live.clone();
+            let waiting = tokio::spawn(async move {
+                caller
+                    .call(&client, |reply| {
+                        DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
+                    })
+                    .await
+            });
+            let Pending { write, ack } = service.pending().await;
+            waiting.abort();
+            assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+            let native = write.apply(service.raw.raw()).await;
+            let saved = committed(&native);
+            assert!(ack.send(native).is_ok());
+            let recovered = wallet
+                .call(&live, |reply| {
+                    DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
+                })
+                .await
+                .expect("same host recovers after caller cancellation");
+            original(settle(recovered).result, CHANGE, 0, saved);
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+            assert_eq!(service.observe.decisions(), 1);
+            assert_eq!(service.events().await, [Version::INITIAL]);
+            assert_eq!(live.shutdown(), Ok(()));
+        }),
+    )
+    .await
+    .expect("caller cancellation and native commit settle");
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn a_normal_fence_waits_behind_the_admitted_write_and_keeps_its_original_receipt() {
+    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+        .entities(Wallets, DurableEntity::new(service.port.clone()));
+    let result = timeout(
+        DEADLINE,
+        app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            let caller = wallet.clone();
+            let client = live.clone();
+            let waiting = tokio::spawn(async move {
+                settle(
+                    caller
+                        .call(&client, |reply| {
+                            DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
+                        })
+                        .await
+                        .expect("accepted writer answers"),
+                )
+            });
+            let Pending { write, ack } = service.pending().await;
+            let mut retiring = core::pin::pin!(live.retire_entity(Wallets, wallet.id()));
+            assert!(futures_util::poll!(retiring.as_mut()).is_pending());
+            assert!(matches!(
+                live.passivate_entity(Wallets, wallet.id()),
+                crate::entity::Passivation::AlreadyPassivating
+            ));
+            assert!(!waiting.is_finished());
+            assert_eq!(service.events().await, [] as [Version; 0]);
+            let native = write.apply(service.raw.raw()).await;
+            let saved = committed(&native);
+            assert!(ack.send(native).is_ok());
+            let (reported, fenced) = tokio::join!(waiting, retiring);
+            original(
+                reported.expect("the original caller joins").result,
+                CHANGE,
+                0,
+                saved,
+            );
+            assert!(matches!(fenced, Ok(RetirementMode::Graceful)));
+            assert!(
+                matches!(service.lookup(&command(CHANGE)).await, CommandLookup::Recorded(record)
+            if super::inbox::receipt(record.receipt) == saved)
+            );
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+            assert_eq!(live.shutdown(), Ok(()));
+        }),
+    )
+    .await
+    .expect("ordinary fence and native commit settle");
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn capacity_one_can_reenter_immediately_after_a_normal_durable_reply() {
+    let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+    let one = core::num::NonZeroUsize::MIN;
+    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+        .entity_family(
+            Wallets,
+            DurableEntity::new(service.port.clone()),
+            DirectoryConfig::default(),
+            EntityCapacity::new(one, one).expect("one resident and durable job"),
+        );
+    let result = timeout(
+        DEADLINE,
+        app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            for offered in [offer(FIRST, 8, NO_OP), offer(FIRST, 10, NO_OP)] {
+                let call = wallet.call(&live, |reply| {
+                    DurableCall::new(DurableRequest::execute(offered), reply)
+                });
+                let (answer, saved) = tokio::join!(call, async {
+                    let Pending { write, ack } = service.pending().await;
+                    let native = write.apply(service.raw.raw()).await;
+                    let saved = committed(&native);
+                    assert!(ack.send(native).is_ok());
+                    saved
+                });
+                original(
+                    settle(answer.expect("no Busy on a normal handoff")).result,
+                    NO_OP,
+                    0,
+                    saved,
+                );
+            }
+            assert_eq!(service.counts.transfers.load(Ordering::Relaxed), 1);
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 2);
+            assert_eq!(live.shutdown(), Ok(()));
+        }),
+    )
+    .await
+    .expect("normal reentry settles");
+    assert!(result.is_ok());
 }

@@ -908,7 +908,7 @@ where
     }
 }
 
-mod target_sealed {
+pub(crate) mod target_sealed {
     pub trait Sealed {}
 }
 

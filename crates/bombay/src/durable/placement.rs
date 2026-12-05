@@ -22,12 +22,39 @@ pub use crate::ports::identity::AuthorityTime;
 #[cfg(test)]
 mod tests;
 
+/// The exact scope and authenticated holder requesting a writer reservation.
+pub struct AssignmentRequest<'scope, Id> {
+    pub id: &'scope Id,
+    pub scope: &'scope PlacementScope,
+    pub family: &'scope ProtocolName,
+    pub holder: &'scope Holder,
+}
+
 /// The authority that reserves, observes and confirms an assigned writer.
 pub trait Assignments<Id>: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 
+    /// Resolve the family's stable actor row name without consulting live placement.
+    ///
+    /// # Errors
+    /// Returns the owner's error resolving its configured identity.
+    fn placement(
+        &self,
+        _id: &Id,
+    ) -> Result<Option<crate::ports::identity::ScopedActorId>, Self::Error> {
+        Ok(None)
+    }
+
     /// Reserve a successor for the authenticated scope selected by this identity.
-    fn reserve(&self, id: &Id) -> impl Future<Output = Result<Assignment, Self::Error>> + Send;
+    ///
+    /// The reservation owner must establish availability, candidate eligibility
+    /// and permission to take over this source before granting a reservation.
+    /// A frozen source can be replaced by the successor authorized for that
+    /// freeze. A reservation alone does not permit writing.
+    fn reserve(
+        &self,
+        request: AssignmentRequest<'_, Id>,
+    ) -> impl Future<Output = Result<Assignment, Self::Error>> + Send;
     fn observe(
         &self,
         claim: &PlacementClaim,
@@ -46,7 +73,10 @@ pub trait Assignments<Id>: Send + Sync + 'static {
 impl<Id: Sync> Assignments<Id> for Infallible {
     type Error = Infallible;
 
-    fn reserve(&self, _: &Id) -> impl Future<Output = Result<Assignment, Self::Error>> + Send {
+    fn reserve(
+        &self,
+        _: AssignmentRequest<'_, Id>,
+    ) -> impl Future<Output = Result<Assignment, Self::Error>> + Send {
         ready(Err(*self))
     }
 
@@ -74,6 +104,7 @@ pub struct Assignment {
     family: ProtocolName,
     target: PlacementGrant,
     proposed: Ownership,
+    now: AuthorityTime,
 }
 
 #[derive(Debug)]
@@ -143,6 +174,7 @@ impl Assignment {
             family,
             target,
             proposed,
+            now,
         })
     }
 
@@ -163,6 +195,20 @@ impl Assignment {
 
     pub(super) const fn family(&self) -> &ProtocolName {
         &self.family
+    }
+
+    pub(super) fn continuity(&self, health: PeerHealth) -> PeerHealth {
+        let target = self.target();
+        health
+            .observe_ownership(
+                &AuthorityView::Current {
+                    scope: &target.scope,
+                    ownership: &self.proposed,
+                    now: self.now,
+                },
+                SourceGate::Open(target),
+            )
+            .health
     }
 
     /// Consume the reservation after matching the inbox's acknowledged epoch.

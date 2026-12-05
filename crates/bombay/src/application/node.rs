@@ -13,6 +13,8 @@ use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
 use crate::capabilities::interpreters::NativeConstruction;
+#[cfg(feature = "durable")]
+use crate::entity::HostIdentity;
 use crate::entity::InstallEntityFamilies;
 use crate::local::settlement::CommitActions;
 use crate::ports::identity::{IdentityStartupError, RuntimeSessionId};
@@ -36,6 +38,17 @@ use std::error::Error;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use tokio::runtime::{Handle, TryCurrentError};
+
+#[cfg(feature = "durable")]
+fn entity_host(identity: &NodeIdentity) -> HostIdentity {
+    HostIdentity {
+        deployment: identity.deployment().clone(),
+        holder: crate::domain::placement::Holder {
+            node: identity.host().clone(),
+            runtime: identity.runtime().clone(),
+        },
+    }
+}
 
 type Panic = Box<dyn Any + Send>;
 
@@ -668,6 +681,8 @@ where
         WorkFuture: Future,
     {
         let (application, work) = self.take_application(work)?;
+        #[cfg(feature = "durable")]
+        let application = application.with_entity_host(self.identity.as_deref().map(entity_host));
         match application.execute_with_entities_invocation(
             ApplicationWorkPresence::Supplied((
                 work,
@@ -934,6 +949,8 @@ where
         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
     {
         let (application, work) = self.take_application(work)?;
+        #[cfg(feature = "durable")]
+        let application = application.with_entity_host(self.identity.as_deref().map(entity_host));
         if let Err(cause) = Handle::try_current() {
             self.application = Some(application);
             return Err(NodeExecutionRefusal::Host { work, cause });
@@ -1077,6 +1094,8 @@ where
         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
     {
         let (application, work) = self.take_application(None)?;
+        #[cfg(feature = "durable")]
+        let application = application.with_entity_host(self.identity.as_deref().map(entity_host));
         if let Err(cause) = Handle::try_current() {
             self.application = Some(application);
             return Err(NodeExecutionRefusal::Host { work, cause });

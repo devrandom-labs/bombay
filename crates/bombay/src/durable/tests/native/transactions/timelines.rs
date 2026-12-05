@@ -684,12 +684,9 @@ async fn check_native_head(
 }
 
 fn check_authority(case: &HeadCase, result: ResultKind) {
-    let ((
-        EpochAtWrite::Missing | EpochAtWrite::Later,
-        Resolution::Authority(AuthorityError::Stale { offered, current }),
-    )
+    let ((EpochAtWrite::Later, Resolution::Authority(AuthorityError::Stale { offered, current }))
     | (
-        EpochAtWrite::Earlier,
+        EpochAtWrite::Missing | EpochAtWrite::Earlier,
         Resolution::Authority(AuthorityError::EpochRegressed { offered, current }),
     )) = (case.auth, result)
     else {
@@ -780,4 +777,166 @@ async fn epoch_precedes_all_head_relations_including_record_only_writes() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn warm_execute_checks_head_and_epoch_before_a_duplicate_but_recovery_still_answers() {
+    for change in [WarmPoint::Regressed, WarmPoint::Stale] {
+        let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+        let mirror = restored(&service, 1, 0).await;
+        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
+            .entities(Wallets, DurableEntity::new(service.port.clone()));
+        let run = app.run_with(move |live| async move {
+            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+            let original_offer = command(CHANGE);
+            let first = wallet.call(&live, |reply| {
+                DurableCall::new(execute(original_offer.clone(), Retry::Once), reply)
+            });
+            let (first, saved) = tokio::join!(first, async {
+                let Pending { write, ack } = service.pending().await;
+                let stored = write.apply(service.raw.raw()).await;
+                let saved = committed(&stored);
+                assert_eq!(committed(&write.apply(mirror.raw()).await), saved);
+                assert!(ack.send(stored).is_ok());
+                saved
+            });
+            original(
+                settle(first.expect("initial Entity command")).result,
+                CHANGE,
+                0,
+                saved,
+            );
+            let next = wallet.call(&live, |reply| {
+                DurableCall::new(execute(offer(FIRST, 10, CHANGE), Retry::Once), reply)
+            });
+            let (next, ()) = tokio::join!(next, async {
+                let Pending { write, ack } = service.pending().await;
+                assert_eq!(write.expected, Some(Version::INITIAL));
+                assert!(ack.send(write.apply(service.raw.raw()).await).is_ok());
+            });
+            assert!(matches!(
+                settle(next.expect("second Entity command")).result,
+                Resolution::Committed { .. }
+            ));
+            check_warm_point(&service, &mirror, change).await;
+            let recovered = wallet
+                .call(&live, |reply| {
+                    DurableCall::new(DurableRequest::Recover(original_offer.clone()), reply)
+                })
+                .await
+                .expect("warm recovery");
+            original(settle(recovered).result, CHANGE, 0, saved);
+            if matches!(change, WarmPoint::Regressed) {
+                service.reads.next(ReadReply::Restored(mirror));
+            }
+            let duplicate = wallet
+                .call(&live, |reply| {
+                    DurableCall::new(execute(original_offer, Retry::Once), reply)
+                })
+                .await
+                .expect("warm duplicate");
+            assert_warm_refusal(change, settle(duplicate).result);
+            assert_eq!(service.observe.decisions(), 2);
+            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 2);
+            assert_eq!(service.events().await.len(), 2);
+            assert_eq!(live.shutdown(), Ok(()));
+        });
+        assert!(
+            timeout(DEADLINE, run)
+                .await
+                .expect("the warm Entity completes")
+                .is_ok()
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WarmPoint {
+    Regressed,
+    Stale,
+}
+
+async fn check_warm_point(service: &Service, mirror: &Store<InMemoryStore>, change: WarmPoint) {
+    match change {
+        WarmPoint::Regressed => service.reads.next(ReadReply::Restored(mirror.clone())),
+        WarmPoint::Stale => {
+            let advanced = service
+                .raw
+                .raw()
+                .transfer_authority(&service.stream, Some(NonZeroU64::MIN))
+                .await
+                .expect("independent successor");
+            assert_eq!(
+                advanced,
+                AuthorityChange::Advanced(NonZeroU64::MIN.saturating_add(1))
+            );
+        }
+    }
+}
+
+fn assert_warm_refusal(change: WarmPoint, result: ResultKind) {
+    match (change, result) {
+        (WarmPoint::Regressed, Resolution::Regressed { floor, actual }) => {
+            assert_eq!(floor, Version::new(2));
+            assert_eq!(actual, Some(Version::INITIAL));
+        }
+        (WarmPoint::Stale, Resolution::Authority(AuthorityError::Stale { offered, current })) => {
+            assert_eq!(offered.get(), NonZeroU64::MIN);
+            assert_eq!(current.map(HostingEpoch::get), NonZeroU64::new(2));
+        }
+        _ => panic!(
+            "a saved reply cannot hide stale authority or a regressed head on warm execution"
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_proven_conflict_without_a_returned_head_does_not_retry_or_report_regression() {
+    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    extend(service.raw.raw(), &service.stream, 0, 2).await;
+    let call = visit(
+        service.port.clone(),
+        service.id.clone(),
+        execute(
+            command(CHANGE),
+            Retry::OnConflict(NonZeroU8::new(2).expect("two attempts")),
+        ),
+    );
+    let (answer, ()) = tokio::time::timeout(DEADLINE, async {
+        tokio::join!(call, async {
+            let Pending { write, ack } = service.pending().await;
+            extend(service.raw.raw(), &service.stream, 2, 3).await;
+            let native = write.apply(service.raw.raw()).await;
+            let Err(AppendError::Conflict {
+                stream_id,
+                expected,
+                actual,
+            }) = native
+            else {
+                panic!("the native store refused the write")
+            };
+            assert_eq!(expected, Version::new(2));
+            assert_eq!(actual, Version::new(3));
+            assert!(
+                ack.send(Err(AppendError::Conflict {
+                    stream_id,
+                    expected,
+                    actual: None
+                }))
+                .is_ok()
+            );
+        })
+    })
+    .await
+    .expect("a conflict without returned head proof must settle without another write");
+    assert!(
+        matches!(answer.result, Resolution::Conflict { expected, actual: None, attempts: 1 } if expected == Version::new(2))
+    );
+    assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+    assert_eq!(service.observe.decisions(), 1);
+    assert!(matches!(
+        service.lookup(&command(CHANGE)).await,
+        CommandLookup::Missing
+    ));
+    assert_eq!(service.events().await.len(), 3);
 }

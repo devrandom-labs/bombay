@@ -127,6 +127,37 @@ pub(crate) enum ResultEncoding {
     Enabled,
     Forbidden,
     Unreadable,
+    PanickingReply,
+}
+
+pub(crate) struct WalletReply {
+    value: Box<Cell<u32>>,
+    panic_on_drop: Option<()>,
+}
+
+impl WalletReply {
+    pub(crate) fn new(value: u32) -> Self {
+        Self {
+            value: Box::new(Cell::new(value)),
+            panic_on_drop: None,
+        }
+    }
+
+    pub(crate) fn get(&self) -> u32 {
+        self.value.get()
+    }
+}
+
+impl AsRef<Cell<u32>> for WalletReply {
+    fn as_ref(&self) -> &Cell<u32> {
+        self.value.as_ref()
+    }
+}
+
+impl Drop for WalletReply {
+    fn drop(&mut self) {
+        assert!(self.panic_on_drop.is_none(), "losing model reply disposal");
+    }
 }
 
 impl<Identity> WalletFamily<Identity> {
@@ -149,7 +180,7 @@ impl<Identity> Default for WalletFamily<Identity> {
 impl<Identity: Id> Model for WalletFamily<Identity> {
     type Aggregate = Wallet<Identity>;
     type Command = Command;
-    type Reply = Box<Cell<u32>>;
+    type Reply = WalletReply;
     type Codec = Codec;
     type Metadata = ();
     type VerifyError = Infallible;
@@ -189,7 +220,9 @@ impl<Identity: Id> Model for WalletFamily<Identity> {
     }
 
     fn reply(&self, prior: &Counter, _: &[u8], _: Option<&Events<Increment>>) -> Self::Reply {
-        Box::new(Cell::new(prior.0 + 19))
+        let mut reply = WalletReply::new(prior.0 + 19);
+        reply.panic_on_drop = matches!(self.results, ResultEncoding::PanickingReply).then_some(());
+        reply
     }
 
     fn encode_result(
@@ -229,8 +262,8 @@ impl<Identity: Id> Model for WalletFamily<Identity> {
         };
         let value = u32::from_be_bytes(value.try_into().map_err(|_length| Malformed)?);
         match tag {
-            1 => Ok(Decision::Changed(Box::new(Cell::new(value)))),
-            2 => Ok(Decision::NoOp(Box::new(Cell::new(value)))),
+            1 => Ok(Decision::Changed(WalletReply::new(value))),
+            2 => Ok(Decision::NoOp(WalletReply::new(value))),
             3 if value == 13 => Ok(Decision::Rejected(Rejection(Box::new(value)))),
             _ => Err(Malformed),
         }

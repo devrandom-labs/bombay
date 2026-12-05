@@ -6,7 +6,6 @@ mod outbox;
 mod receipt;
 mod reminder;
 
-#[cfg(feature = "durable")]
 pub mod schema;
 
 pub use dedup::{
@@ -35,4 +34,8 @@ pub use reminder::{
     ReminderGeneration, ReminderHead, ReminderKey, ReminderLookup, ReminderMutation,
     ReminderPending, ReminderProgress, ReminderReceipt, ReminderRefusal, ReminderSchedule,
     ReminderScheduleMachine, ReminderStop, ReminderUpdate, ReplayLimitOutOfRange,
+};
+pub use schema::{
+    HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine, SchemaUpcaster,
+    SchemaVersion, StoredRecord, Upcast,
 };

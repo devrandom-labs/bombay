@@ -35,6 +35,60 @@ pub struct IdentityExportConfig {
     pub protocol: ProtocolName,
 }
 
+/// A protected durable export's configured labels differed from its fixed target.
+#[cfg(feature = "durable")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DurableExportMismatch {
+    #[error("the configured actor differs from the durable target")]
+    Actor,
+    #[error("the configured tenant differs from the durable target")]
+    Tenant,
+    #[error("the configured protocol differs from the durable target")]
+    Protocol,
+}
+
+#[cfg(feature = "durable")]
+impl IdentityExportConfig {
+    /// Derive the export's labels from an installed durable target.
+    #[must_use]
+    pub fn for_target<Definition: crate::entity::EntityDefinition>(
+        target: &crate::entity::durable::DurableTarget<Definition>,
+        key: String,
+        limits: ExportLimits,
+        json: json::Limits,
+    ) -> Self {
+        Self::durable(target.scope(), target.protocol(), key, limits, json)
+    }
+
+    /// Derive the labels for a route declared before native family installation.
+    #[must_use]
+    pub fn for_descriptor<Port: crate::entity::durable::DurablePort>(
+        target: &crate::entity::durable::DurableDescriptor<Port>,
+        key: String,
+        limits: ExportLimits,
+        json: json::Limits,
+    ) -> Self {
+        Self::durable(target.scope(), target.protocol(), key, limits, json)
+    }
+
+    fn durable(
+        scope: &crate::domain::placement::PlacementScope,
+        protocol: &ProtocolName,
+        key: String,
+        limits: ExportLimits,
+        json: json::Limits,
+    ) -> Self {
+        Self {
+            key,
+            limits,
+            json,
+            actor: scope.actor.clone(),
+            tenant: scope.tenant.clone(),
+            protocol: protocol.clone(),
+        }
+    }
+}
+
 /// Decode one bounded request and project its claimed binding.
 ///
 /// Decode and projection are separate from proof verification and authorization.
@@ -63,6 +117,8 @@ pub struct IdentityExportInputs<Provider, Policy, Codec> {
     codec: Codec,
     identity: Identity<Provider, Policy>,
     route: Option<ExportRoute>,
+    #[cfg(feature = "durable")]
+    durable_deployment: Option<DeploymentId>,
 }
 
 struct ExportRoute {
@@ -123,9 +179,46 @@ where
                 codec,
                 identity,
                 route: None,
+                #[cfg(feature = "durable")]
+                durable_deployment: None,
             },
             declarations,
         )
+    }
+
+    /// Declare a protected export for a fixed durable descriptor. Bind that
+    /// descriptor through the installed family before forwarding requests.
+    ///
+    /// # Errors
+    /// Returns the configured label that differs from the descriptor.
+    #[cfg(feature = "durable")]
+    pub fn with_durable_target<Port: crate::entity::durable::DurablePort>(
+        config: IdentityExportConfig,
+        target: &crate::entity::durable::DurableDescriptor<Port>,
+        declarations: Declarations,
+        codec: Codec,
+        identity: Identity<Provider, Policy>,
+    ) -> Result<Self, DurableExportMismatch> {
+        let scope = target.scope();
+        if config.actor != scope.actor {
+            return Err(DurableExportMismatch::Actor);
+        }
+        if config.tenant != scope.tenant {
+            return Err(DurableExportMismatch::Tenant);
+        }
+        if &config.protocol != target.protocol() {
+            return Err(DurableExportMismatch::Protocol);
+        }
+        Ok(Self::cold(
+            IdentityExportInputs {
+                config,
+                codec,
+                identity,
+                route: None,
+                durable_deployment: Some(scope.deployment.clone()),
+            },
+            declarations,
+        ))
     }
 }
 
@@ -201,6 +294,12 @@ where
         address: MailAddr,
     ) -> Result<(), ()> {
         let node = preflight.authenticated(&self.identity)?;
+        #[cfg(feature = "durable")]
+        if let Some(deployment) = &self.durable_deployment
+            && deployment != node.deployment()
+        {
+            return preflight.refuse(crate::ports::identity::IdentityStartupError::Deployment);
+        }
         self.route = Some(ExportRoute {
             deployment: node.deployment().clone(),
             target: ActorHost {

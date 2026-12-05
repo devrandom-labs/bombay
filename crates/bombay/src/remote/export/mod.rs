@@ -19,6 +19,8 @@ use core::marker::PhantomData;
 pub use declaration::{
     OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
 };
+#[cfg(feature = "durable")]
+pub use identity::DurableExportMismatch;
 pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
 pub use inputs::CallbackExportInputs;
 pub use request::{ExportPanics, ExportRefusals, ExportRequest, ReceivedPair, RequestParts};

@@ -1,6 +1,5 @@
 //! Protected receipt recovery through the native Node and Entity entry points.
 
-use core::convert::Infallible;
 use core::error::Error;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::Ordering;
@@ -18,10 +17,10 @@ use mnesis::Version;
 use mnesis_inmemory::{InMemoryAllPos, InMemoryStore};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
-    AuthorityChange, CommandCommit, CommandInbox, CommandReceipt, GuardedCommit, GuardedWrite,
-    PolicyInbox,
+    AuthorityChange, CommandCommit, CommandInbox, CommandOutcome, CommandReceipt, GuardedCommit,
+    GuardedWrite, PolicyInbox, PolicyRevision,
 };
-use mnesis_store::{PendingBatch, RawEventStore, Store, pending_envelope};
+use mnesis_store::{PendingBatch, RawEventStore, Store, StreamKey, pending_envelope};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -30,12 +29,12 @@ use zenoh::sample::Locality;
 
 use crate::actors::ActorExt;
 use crate::durable::placement::Ownership;
-use crate::durable::tests::native::assignment::Authority;
+use crate::durable::tests::native::assignment::{Authority, Gate};
 use crate::durable::tests::native::inbox::{Counts, Cursor, Observed};
-use crate::durable::tests::native::{FIRST, WalletModel, command, entity};
+use crate::durable::tests::native::{CHANGE, FIRST, WalletModel, WalletReply, command, entity};
 use crate::durable::{
-    Answer, Decision, DurableCall, DurableEntity, DurableProtocol, DurableRequest, Mnesis, Model,
-    Namespace, Resolution, ResultOf,
+    Answer, AssignedKeys, AuthorityError, Decision, DurableCall, DurableEntity, DurableProtocol,
+    DurableRequest, DurableTarget, Mnesis, Model, Namespace, Resolution, ResultOf, ScopeError,
 };
 use crate::entity::AdmissionFailure;
 use crate::local::reply::ApplicationCallResult;
@@ -56,15 +55,20 @@ const ENTITY: &str = "private-actor";
 const DEADLINE: Duration = Duration::from_secs(25);
 
 type Port = Mnesis<Observed, WalletModel, Authority>;
-type Answered = Answer<DurableRequest, ResultOf<Observed, WalletModel, Authority>>;
+type NativeResult = ResultOf<Observed, WalletModel, Authority>;
+type Answered = Answer<DurableRequest, NativeResult>;
 type Build = fn(Reply<Answered>) -> DurableCall<Port>;
 type Recovered = ApplicationCallResult<Answered, Build, AdmissionFailure<DurableCall<Port>>>;
 type Replies = MessageProtocol<MailAddr, Recovered>;
 type Forward = MessageProtocol<MailAddr, Forwarded>;
 
 struct Forwarded {
-    id: String,
     reply_to: EstablishedRecipient<Replies>,
+}
+
+struct Forwarding {
+    bridge: ExternalActor<Forward>,
+    target: DurableTarget<DurableEntity<Port, topology::Topology>>,
 }
 
 enum Command {
@@ -121,6 +125,7 @@ enum ReceiptReply<'bytes> {
         original: Cow<'bytes, [u8]>,
     },
     Missing,
+    Refused,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,6 +147,10 @@ fn recover(reply: Reply<Answered>) -> DurableCall<Port> {
     DurableCall::new(DurableRequest::Recover(command(b"original")), reply)
 }
 
+fn execute(reply: Reply<Answered>) -> DurableCall<Port> {
+    DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
+}
+
 fn encode(
     _: &VerifiedEvidence,
     reply: &User<MailAddr, Recovered>,
@@ -149,7 +158,7 @@ fn encode(
     let reply = match &reply.message {
         Ok(Answer::Outcome(crate::durable::Outcome {
             offer,
-            result: Resolution::Recovered(record),
+            result: Resolution::Recovered(record) | Resolution::Committed { answer: record, .. },
             ..
         })) => {
             assert!(matches!(&record.decision, Decision::Changed(value) if value.get() == 19));
@@ -161,6 +170,17 @@ fn encode(
         }
         Ok(Answer::Outcome(outcome)) if matches!(outcome.result, Resolution::Missing) => {
             ReceiptReply::Missing
+        }
+        Ok(Answer::Outcome(outcome))
+            if matches!(
+                &outcome.result,
+                Resolution::Authority(
+                    AuthorityError::WrongTarget { .. }
+                        | AuthorityError::Scope(ScopeError::Controller { .. })
+                )
+            ) =>
+        {
+            ReceiptReply::Refused
         }
         _ => {
             return Err(serde::ser::Error::custom(
@@ -188,17 +208,94 @@ fn set_issuer(
 enum Visit {
     BeforeRestart,
     AfterRestart,
+    Fresh,
+    WrongSession,
+    Remapped,
 }
 
 impl Visit {
+    fn operation(self) -> Action {
+        match self {
+            Self::Fresh | Self::WrongSession => Action::Increment,
+            Self::BeforeRestart | Self::AfterRestart | Self::Remapped => Action::Read,
+        }
+    }
+
+    fn check_native(
+        self,
+        seed: &Seed,
+        outcome: &Recovered,
+        runtime: &RuntimeSessionId,
+        host: &crate::ports::identity::NodeAid,
+    ) {
+        let Ok(Answer::Outcome(outcome)) = outcome else {
+            panic!("protected Entity outcome")
+        };
+        match self {
+            Self::BeforeRestart | Self::AfterRestart => {
+                assert!(
+                    matches!(&outcome.result, Resolution::Recovered(record) if record.receipt == seed.original)
+                );
+            }
+            Self::Fresh => {
+                assert!(
+                    matches!(&outcome.result, Resolution::Committed { answer, receipt_check: Ok(()) }
+                    if answer.receipt == seed.original)
+                );
+                let installed = seed
+                    .owner
+                    .installed_holder()
+                    .expect("real writer is installed");
+                assert_eq!(&installed.runtime, runtime);
+                assert_eq!(&installed.node, host);
+                assert_eq!(seed.counts.transfers.load(Ordering::Relaxed), 1);
+                assert_eq!(seed.counts.submits.load(Ordering::Relaxed), 1);
+            }
+            Self::WrongSession => {
+                assert_wrong_session(seed, outcome, runtime, host);
+            }
+            Self::Remapped => {
+                assert!(matches!(
+                    &outcome.result,
+                    Resolution::Authority(AuthorityError::Scope(ScopeError::Controller { .. }))
+                ));
+                seed.assert_recovery_counts(0);
+            }
+        }
+    }
+
     async fn select<'records>(
         self,
         peer: &zenoh::Session,
-        records: &'records [Record; 4],
+        records: &'records [Record; 6],
         authority: &Mutex<crate::ports::identity::AuthoritySnapshot>,
         constructed: &Cell<usize>,
         seed: &Seed,
     ) -> &'records Record {
+        if matches!(self, Self::Remapped) {
+            for record in [&records[0], &records[4], &records[5]] {
+                let replies = deliver_in(peer, KEY, record, Locality::Remote).await;
+                for reply in replies {
+                    if let Ok(sample) = reply.into_result() {
+                        let payload = sample.payload().to_bytes();
+                        assert!(!matches!(
+                            serde_json::from_slice::<ReceiptReply<'_>>(&payload),
+                            Ok(ReceiptReply::Recorded { .. })
+                        ));
+                    }
+                }
+                seed.assert_recovery_counts(0);
+            }
+            assert_eq!(constructed.get(), 0);
+            let mut map = seed
+                .namespace
+                .placement(&entity(ENTITY))
+                .expect("declared actor")
+                .actor;
+            map.controller = alternate_controller();
+            seed.owner.remap(map);
+            return &records[3];
+        }
         let Self::BeforeRestart = self else {
             return &records[3];
         };
@@ -218,7 +315,33 @@ impl Visit {
     }
 }
 
-fn assert_original(replies: Vec<QueryReply>, receipt: CommandReceipt<Cursor>) {
+fn assert_wrong_session(
+    seed: &Seed,
+    outcome: &NativeResult,
+    runtime: &RuntimeSessionId,
+    host: &crate::ports::identity::NodeAid,
+) {
+    let Resolution::Authority(AuthorityError::WrongTarget {
+        expected,
+        reservation,
+    }) = &outcome.result
+    else {
+        panic!("the native writer must refuse WrongTarget");
+    };
+    assert_eq!(&expected.runtime, runtime);
+    assert_eq!(&expected.node, host);
+    assert_ne!(&reservation.target().holder, expected);
+    assert!(seed.owner.installed_holder().is_none());
+    seed.assert_recovery_counts(1);
+}
+
+fn alternate_controller() -> crate::ports::identity::PrincipalAid {
+    "DGFsdGVybmF0ZS1pbnRlcm1lZGlhdGUAAAAAAAAAAAAA"
+        .parse()
+        .expect("independent controller")
+}
+
+fn assert_original(replies: Vec<QueryReply>, receipt: CommandReceipt<Cursor>, body: &[u8]) {
     let [reply]: [QueryReply; 1] = replies
         .try_into()
         .unwrap_or_else(|replies: Vec<QueryReply>| {
@@ -238,8 +361,27 @@ fn assert_original(replies: Vec<QueryReply>, receipt: CommandReceipt<Cursor>) {
         ReceiptReply::Recorded {
             version: receipt.version.map(Version::as_u64),
             position: receipt.position.map(WirePosition::from),
-            original: Cow::Borrowed(b"original"),
+            original: Cow::Borrowed(body),
         }
+    );
+}
+
+fn assert_refused(replies: Vec<QueryReply>) {
+    let [reply] =
+        <[QueryReply; 1]>::try_from(replies).unwrap_or_else(|_| panic!("one protected refusal"));
+    let sample = reply.into_result().expect("protected no-result reply");
+    let payload = sample.payload().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<ReceiptReply<'_>>(&payload).expect("typed refusal"),
+        ReceiptReply::Refused
+    );
+    assert_eq!(
+        sample
+            .attachment()
+            .expect("reply proof")
+            .to_bytes()
+            .as_ref(),
+        REPLY_PROOF
     );
 }
 
@@ -285,7 +427,9 @@ async fn visit(seed: &Seed, visit: Visit) {
     let runtime =
         RuntimeSessionId::try_from(node.runtime_id().into_boxed_str()).expect("native runtime ID");
     let mut template = request(&runtime, MailAddr::APPLICATION_ROOT);
-    template.scope.operation = Action::Read.operation();
+    let node_host = template.target.node.clone();
+    let operation = visit.operation();
+    template.scope.operation = operation.operation();
     template.scope.actor = seed
         .namespace
         .placement(&entity(ENTITY))
@@ -296,20 +440,33 @@ async fn visit(seed: &Seed, visit: Visit) {
     let mut wrong = template.clone();
     wrong.scope.actor.name =
         ActorName::try_from(Box::<str>::from("another-counter")).expect("actor name");
-    let records =
-        [(1, &wrong), (2, &template), (3, &template), (4, &template)].map(|(sequence, binding)| {
-            Record::new(
-                &Envelope {
-                    sequence,
-                    claimed: Action::Read,
-                    selected: Action::Read,
-                    marker: 0,
-                },
-                binding,
-                &scopes,
-                GrantRoute::Primary,
-            )
-        });
+    let mut wrong_controller = template.clone();
+    wrong_controller.scope.actor.controller = alternate_controller();
+    let mut wrong_deployment = template.clone();
+    wrong_deployment.deployment =
+        crate::ports::identity::DeploymentId::try_from(Box::<str>::from("another-deployment"))
+            .expect("deployment");
+    let records = [
+        (1, &wrong),
+        (2, &template),
+        (3, &template),
+        (4, &template),
+        (8, &wrong_controller),
+        (9, &wrong_deployment),
+    ]
+    .map(|(sequence, binding)| {
+        Record::new(
+            &Envelope {
+                sequence,
+                claimed: operation,
+                selected: operation,
+                marker: 0,
+            },
+            binding,
+            &scopes,
+            GrantRoute::Primary,
+        )
+    });
     let constructed = Cell::new(0);
     let decoded = Cell::new(0);
     let signed = RefCell::new(Vec::new());
@@ -330,33 +487,35 @@ async fn visit(seed: &Seed, visit: Visit) {
         },
     )
     .expect("the production identity interpreter accepts the recorded test provider");
-    let id = ENTITY;
+    let descriptor = seed
+        .port
+        .describe_target(ENTITY.to_owned())
+        .expect("immutable declared durable target");
     let constructed = &constructed;
-    let project = |input: Envelope| match input.selected {
-        Action::Read => Ok(move |reply_to| {
-            constructed.set(constructed.get() + 1);
-            Command::Recover(Forwarded {
-                id: id.to_owned(),
-                reply_to,
+    let project = |input: Envelope| match (visit.operation(), input.selected) {
+        (Action::Read, Action::Read) | (Action::Increment, Action::Increment) => {
+            Ok(move |reply_to| {
+                constructed.set(constructed.get() + 1);
+                Command::Recover(Forwarded { reply_to })
             })
-        }),
-        Action::Increment => Err(input),
+        }
+        _ => Err(input),
     };
-    let export = Export::with_identity(
-        IdentityExportConfig {
-            key: KEY.to_owned(),
-            limits: ExportLimits {
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
-                refusals: RefusalRetention::Retain,
-            },
-            json: limits(),
-            actor: template.scope.actor.clone(),
-            tenant: template.scope.tenant.clone(),
-            protocol: template.scope.protocol.clone(),
+    let config = IdentityExportConfig::for_descriptor(
+        &descriptor,
+        KEY.to_owned(),
+        ExportLimits {
+            queued_queries: maximum,
+            retained_queries: maximum,
+            retained_requests: maximum,
+            diagnostics: maximum,
+            refusals: RefusalRetention::Retain,
         },
+        limits(),
+    );
+    let export = Export::with_durable_target(
+        config,
+        &descriptor,
         reply::<_, Ingress, Replies, _, _>(project, encode)
             .with_operation(template.scope.operation.name.clone()),
         Codec {
@@ -364,9 +523,10 @@ async fn visit(seed: &Seed, visit: Visit) {
             decoded: &decoded,
         },
         identity,
-    );
+    )
+    .expect("export agrees with the declared Entity route");
 
-    let (publish, receiver) = oneshot::channel::<ExternalActor<Forward>>();
+    let (publish, receiver) = oneshot::channel::<Forwarding>();
     let mut node = node.exports(export, async move |live| {
         let bridge = live
             .external::<Forward>()
@@ -380,15 +540,21 @@ async fn visit(seed: &Seed, visit: Visit) {
         live.call_to(&target, move |reply| Command::Install { forward, reply })
             .await
             .expect("the ingress acknowledges its forwarding recipient");
-        let published = publish.send(bridge);
+        let bound = live.entities(Counters).bind_target(&descriptor)?;
+        let published = publish.send(Forwarding {
+            bridge,
+            target: bound,
+        });
         assert!(published.is_ok(), "Node Work receives the affine mailbox");
-        Ok::<_, Infallible>(target)
+        Ok::<_, crate::durable::ScopeError<crate::durable::tests::native::assignment::Refusal>>(
+            target,
+        )
     });
     let records = &records;
     let authority = &authority;
     let outcome = node
         .run_with(move |live| async move {
-            let mut bridge = receiver
+            let Forwarding { mut bridge, target } = receiver
                 .await
                 .expect("the completed binding hands off the mailbox");
             let peer = zenoh::open(
@@ -398,25 +564,27 @@ async fn visit(seed: &Seed, visit: Visit) {
             )
             .await
             .expect("the authenticated test peer connects");
-            let selected = visit.select(&peer, records, authority, constructed, seed).await;
+            let selected = visit
+                .select(&peer, records, authority, constructed, seed)
+                .await;
             let serve = async {
                 let User { message, .. } = bridge
                     .receive()
                     .await
                     .expect("the export forwards one authorized request");
-                let counter = live.entities(Counters).entity(message.id);
-                let recovered = counter.call(&live, recover as Build).await;
-                assert!(matches!(
-                    &recovered,
-                    Ok(Answer::Outcome(outcome))
-                        if matches!(&outcome.result, Resolution::Recovered(record) if record.receipt == original)
-                ));
+                let build = match visit.operation() {
+                    Action::Read => recover as Build,
+                    Action::Increment => execute as Build,
+                };
+                let recovered = target.call(&live, build).await;
+                visit.check_native(seed, &recovered, &runtime, &node_host);
                 match visit {
                     Visit::BeforeRestart => {
                         seed.assert_recovery_counts(1);
                         set_issuer(authority, selected, IssuerAuthority::Revoked);
                     }
                     Visit::AfterRestart => seed.assert_recovery_counts(2),
+                    Visit::Fresh | Visit::WrongSession | Visit::Remapped => {}
                 }
                 bridge.send(&message.reply_to, recovered).await
             };
@@ -427,7 +595,9 @@ async fn visit(seed: &Seed, visit: Visit) {
                     replies.is_empty(),
                     "the revoked reply cannot leave the Node"
                 ),
-                Visit::AfterRestart => assert_original(replies, original),
+                Visit::AfterRestart => assert_original(replies, original, b"original"),
+                Visit::Fresh => assert_original(replies, original, CHANGE),
+                Visit::WrongSession | Visit::Remapped => assert_refused(replies),
             }
             assert_eq!(constructed.get(), 1);
             peer.close().await.expect("test peer joins its close");
@@ -481,24 +651,7 @@ struct Retained {
 fn assert_retained(visit: Visit, retained: &[Retained]) {
     match visit {
         Visit::BeforeRestart => {
-            let [wrong, denied, revoked] = retained else {
-                panic!("the export keeps all three observations");
-            };
-            assert!(matches!(
-                &wrong.refusals.request,
-                Some(AuthorizationRefusal::Binding)
-            ));
-            assert!(wrong.publications.is_empty());
-            assert!(matches!(
-                &denied.refusals.request,
-                Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
-            ));
-            assert!(matches!(denied.publications.as_slice(), [Ok(())]));
-            assert!(matches!(
-                &revoked.refusals.reply,
-                Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
-            ));
-            assert!(revoked.publications.is_empty());
+            assert_revoked_publications(retained);
         }
         Visit::AfterRestart => {
             let [recovered] = retained else {
@@ -506,7 +659,53 @@ fn assert_retained(visit: Visit, retained: &[Retained]) {
             };
             assert!(matches!(recovered.publications.as_slice(), [Ok(())]));
         }
+        Visit::Fresh | Visit::WrongSession => {
+            let [only] = retained else {
+                panic!("one protected Execute")
+            };
+            assert!(matches!(only.publications.as_slice(), [Ok(())]));
+        }
+        Visit::Remapped => {
+            assert!(
+                retained
+                    .iter()
+                    .any(|request| matches!(request.publications.as_slice(), [Ok(())]))
+            );
+        }
     }
+}
+
+fn assert_revoked_publications(retained: &[Retained]) {
+    let [wrong, denied, revoked] = retained else {
+        panic!("the export keeps all three observations");
+    };
+    assert!(matches!(
+        &wrong.refusals.request,
+        Some(AuthorizationRefusal::Binding)
+    ));
+    assert!(wrong.publications.is_empty());
+    assert!(matches!(
+        &denied.refusals.request,
+        Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
+    ));
+    assert!(matches!(denied.publications.as_slice(), [Ok(())]));
+    assert!(matches!(
+        &revoked.refusals.reply,
+        Some(AuthorizationRefusal::Delegation(GrantRefusal::Revoked))
+    ));
+    assert!(revoked.publications.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_native_node_uses_its_live_session_and_fences_wrong_session_and_route() {
+    timeout(DEADLINE, async {
+        for case in [Visit::Fresh, Visit::WrongSession, Visit::Remapped] {
+            let seed = Seed::configured(case).await;
+            visit(&seed, case).await;
+        }
+    })
+    .await
+    .expect("actual protected Node traces complete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -517,6 +716,7 @@ async fn protected_node_recovers_original_receipt_after_reply_authority_is_revok
         assert_eq!(original.version, Some(Version::INITIAL));
         assert_eq!(original.position, Some(Cursor::at(InMemoryAllPos::INITIAL)));
         visit(&seed, Visit::BeforeRestart).await;
+        seed.owner.gate(Gate::Unavailable);
         visit(&seed, Visit::AfterRestart).await;
         seed.assert_recovery_counts(2);
     })
@@ -529,15 +729,21 @@ struct Seed {
     namespace: Namespace,
     original: CommandReceipt<Cursor>,
     counts: Arc<Counts>,
+    owner: Authority,
 }
 
 impl Seed {
     async fn new() -> Self {
+        Self::configured(Visit::BeforeRestart).await
+    }
+
+    async fn configured(visit: Visit) -> Self {
         let template = request(
             &RuntimeSessionId::try_from(Box::<str>::from("protected-recovery"))
                 .expect("fixture runtime"),
             MailAddr::APPLICATION_ROOT,
         );
+        let protocol = template.scope.protocol.clone();
         let namespace = Namespace::new(
             template.deployment,
             template.scope.tenant,
@@ -549,66 +755,46 @@ impl Seed {
         let raw = InMemoryStore::new().into_store();
         let observed = Observed::new(raw.clone());
         let counts = Arc::clone(&observed.counts);
-        let authority = Authority::new(ENTITY, "recovery", Ownership::Unassigned);
+        let authority = Authority::scoped(
+            ENTITY.as_bytes(),
+            namespace.placement(&id).expect("actual export scope"),
+            protocol,
+            "recovery",
+            Ownership::Unassigned,
+        );
+        let authority = match visit {
+            Visit::WrongSession => authority,
+            _ => authority.live(),
+        };
         let model = WalletModel::default();
         let result = model
-            .encode_result(&Decision::Changed(Box::new(Cell::new(19))))
+            .encode_result(&Decision::Changed(WalletReply::new(19)))
             .expect("original result");
         let port = Mnesis::assigned(
             Store::new(observed),
             model,
             namespace.clone(),
-            authority.holder.clone(),
-            authority,
+            authority.clone(),
+            AssignedKeys::Shared,
         );
         let revision = port
             .advance(&id, FIRST, None)
             .await
             .expect("persisted policy");
-        let epoch = NonZeroU64::MIN;
-        assert_eq!(
-            raw.raw()
-                .transfer_authority(&stream, None)
-                .await
-                .expect("original store epoch"),
-            AuthorityChange::Advanced(epoch)
-        );
-        let offer = command(b"original");
-        let first = pending_envelope(Version::INITIAL)
-            .event_type("increment")
-            .payload(Bytes::from_static(b"bad"))
-            .build()
-            .expect("unreadable application event");
-        let wrote = raw
-            .raw()
-            .commit_guarded(
-                &stream,
-                Some(revision),
-                GuardedWrite {
-                    key: crate::durable::ledger::key(&stream, &offer),
-                    epoch,
-                    expected: None,
-                    events: Some(PendingBatch::of(&first)),
-                    record: Some(
-                        crate::durable::command::record::encode(&offer, &result)
-                            .expect("original frame"),
-                    ),
-                },
-            )
-            .await
-            .expect("saved native result and corrupt application history");
-        let GuardedCommit::Checked(CommandCommit::Committed(original)) = wrote else {
-            panic!("the native inbox confirms the original result");
-        };
-        let original = CommandReceipt {
-            version: original.version,
-            position: original.position.map(Cursor::at),
+        let original = if matches!(visit.operation(), Action::Increment) {
+            CommandReceipt {
+                version: Some(Version::INITIAL),
+                position: Some(Cursor::at(InMemoryAllPos::INITIAL)),
+            }
+        } else {
+            retained_original(raw.raw(), &stream, revision, &result).await
         };
         Self {
             port,
             namespace,
             original,
             counts,
+            owner: authority,
         }
     }
 
@@ -618,4 +804,136 @@ impl Seed {
         assert_eq!(self.counts.transfers.load(Ordering::Relaxed), 0);
         assert_eq!(self.counts.submits.load(Ordering::Relaxed), 0);
     }
+}
+
+async fn retained_original(
+    raw: &InMemoryStore,
+    stream: &StreamKey,
+    revision: PolicyRevision,
+    result: &CommandOutcome,
+) -> CommandReceipt<Cursor> {
+    let epoch = NonZeroU64::MIN;
+    assert_eq!(
+        raw.transfer_authority(stream, None)
+            .await
+            .expect("original store epoch"),
+        AuthorityChange::Advanced(epoch)
+    );
+    let offer = command(b"original");
+    let first = pending_envelope(Version::INITIAL)
+        .event_type("increment")
+        .payload(Bytes::from_static(b"bad"))
+        .build()
+        .expect("unreadable application event");
+    let wrote = raw
+        .commit_guarded(
+            stream,
+            Some(revision),
+            GuardedWrite {
+                key: crate::durable::ledger::key(stream, &offer),
+                epoch,
+                expected: None,
+                events: Some(PendingBatch::of(&first)),
+                record: Some(
+                    crate::durable::command::record::encode(&offer, result)
+                        .expect("original frame"),
+                ),
+            },
+        )
+        .await
+        .expect("saved native result and corrupt application history");
+    let GuardedCommit::Checked(CommandCommit::Committed(original)) = wrote else {
+        panic!("the native inbox confirms the original result");
+    };
+    CommandReceipt {
+        version: original.version,
+        position: original.position.map(Cursor::at),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_live_nodes_with_one_cloned_port_use_their_own_authenticated_sessions() {
+    timeout(DEADLINE, async {
+        let seed = Seed::configured(Visit::Fresh).await;
+        let open = |port: Port| async move {
+            let app = Application::with_topology(Ingress { forward: None }.stop_on_shutdown(), topology::Topology::new())
+                .entities(Counters, DurableEntity::new(port));
+            let template = request(&RuntimeSessionId::try_from(Box::<str>::from("startup")).expect("template session"), MailAddr::APPLICATION_ROOT);
+            app.open_identity_node(configuration("tls/localhost:0", &EndpointRole::Receiver), IdentityDeployment {
+                mode: DeploymentMode::ExplicitTest, deployment: template.deployment, host: template.target.node, replay_sessions: NonZeroUsize::MIN,
+            }).await.unwrap_or_else(|_| panic!("native node opens"))
+        };
+        let (mut first, mut second) = tokio::join!(open(seed.port.clone()), open(seed.port.clone()));
+        let first_session = first.runtime_id();
+        let second_session = second.runtime_id();
+        assert_ne!(first_session, second_session);
+        let (ready, after_first) = oneshot::channel();
+        let (done, after_second) = oneshot::channel();
+        let owner = &seed.owner;
+        let (left, right) = tokio::join!(first.run_with(|live| async move {
+            let target = live.entities(Counters).entity(ENTITY.to_owned());
+            let result = target.call(&live, execute as Build).await.expect("first real writer");
+            assert!(matches!(result, Answer::Outcome(result) if matches!(result.result, Resolution::Committed { .. })));
+            assert_eq!(owner.installed_holder().expect("first holder").runtime.as_str(), first_session);
+            assert!(ready.send(()).is_ok());
+            after_second.await.expect("second runtime writes while first stays live");
+            live.shutdown().expect("stop first node");
+        }), second.run_with(|live| async move {
+            after_first.await.expect("first runtime written");
+            let target = live.entities(Counters).entity(ENTITY.to_owned());
+            let result = target.call(&live, |reply| DurableCall::new(DurableRequest::execute(crate::durable::tests::native::offer(FIRST, 10, CHANGE)), reply)).await.expect("second real writer");
+            assert!(matches!(result, Answer::Outcome(result) if matches!(result.result, Resolution::Committed { .. })));
+            assert_eq!(owner.installed_holder().expect("second holder").runtime.as_str(), second_session);
+            assert!(done.send(()).is_ok());
+            live.shutdown().expect("stop second node");
+        }));
+        assert!(left.is_ok());
+        assert!(right.is_ok());
+        assert_eq!(seed.counts.transfers.load(Ordering::Relaxed), 2);
+        assert_eq!(seed.counts.submits.load(Ordering::Relaxed), 2);
+    }).await.expect("both live Node sessions settle");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retained_hit_on_a_different_native_node_deployment_never_reads_the_store() {
+    let seed = Seed::new().await;
+    let target = seed
+        .port
+        .describe_target(ENTITY.to_owned())
+        .expect("retained target");
+    let template = request(
+        &RuntimeSessionId::try_from(Box::<str>::from("startup")).expect("template session"),
+        MailAddr::APPLICATION_ROOT,
+    );
+    let actual =
+        crate::ports::identity::DeploymentId::try_from(Box::<str>::from("wrong-native-deployment"))
+            .expect("valid different deployment");
+    let app = Application::with_topology(
+        Ingress { forward: None }.stop_on_shutdown(),
+        topology::Topology::new(),
+    )
+    .entities(Counters, DurableEntity::new(seed.port.clone()));
+    let mut node = app
+        .open_identity_node(
+            configuration("tls/localhost:0", &EndpointRole::Receiver),
+            IdentityDeployment {
+                mode: DeploymentMode::ExplicitTest,
+                deployment: actual.clone(),
+                host: template.target.node,
+                replay_sessions: NonZeroUsize::MIN,
+            },
+        )
+        .await
+        .expect("different real Node opens");
+    let expected = target.scope().deployment.clone();
+    let outcome = node.run_with(move |live| async move {
+        let target = live.entities(Counters).bind_target(&target).expect("correct declared family");
+        let reply = target.call(&live, recover as Build).await.expect("native pre-read refusal");
+        assert!(matches!(reply, Answer::Outcome(outcome)
+            if matches!(&outcome.result, Resolution::Authority(AuthorityError::WrongDeployment { expected: want, observed })
+                if want == &expected && observed == &actual)));
+        assert_eq!(live.shutdown(), Ok(()));
+    }).await;
+    assert!(outcome.is_ok());
+    seed.assert_recovery_counts(0);
 }

@@ -79,6 +79,8 @@ impl ApplicationScope {
             members: (),
             families: (),
             scope: Some(self),
+            #[cfg(feature = "durable")]
+            entity_host: None,
         }
     }
 }

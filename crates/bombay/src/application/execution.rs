@@ -12,6 +12,7 @@ use crate::capabilities::children::{
 };
 use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction};
 use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
+use crate::entity::EntityHost;
 use crate::entity::{
     DirectoryConfig, EntityApplicationFamilies, EntityCapacity, InstallEntityFamilies,
     InstalledEntityFamilies,
@@ -214,6 +215,8 @@ where
             Err(error) => return Err((self, work, error)),
         };
         let entity_executor = executor.clone();
+        #[cfg(feature = "durable")]
+        let identity = self.entity_host.clone();
         let (family_publications, received_families) =
             <Families::Installed as InstalledEntityFamilies>::shutdown_receiving();
         let (execution, receiving) = execute_application_with::<
@@ -305,9 +308,13 @@ where
                 let spaces = Arc::new(spaces);
                 let installed_families = families.install(
                     Arc::clone(&spaces),
-                    allocations,
-                    entity_executor,
-                    scope.mailbox_capacity,
+                    EntityHost {
+                        allocations,
+                        executor: entity_executor,
+                        mailbox_capacity: scope.mailbox_capacity,
+                        #[cfg(feature = "durable")]
+                        identity,
+                    },
                 );
                 let (work, publication) = original_work.into_not_invoked();
                 Ok((

@@ -192,6 +192,7 @@
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::SchemaUpcaster<'steps, Value, Error>::current",
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::SchemaUpcaster<'steps, Value, Error>::hydrate",
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::SchemaUpcaster<'steps, Value, Error>::oldest",
+    "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::SchemaVersion::get",
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::StoredRecord<'record>::bytes",
     "tests/layers/domain-durable/../../../crates/bombay/src/domain/durable/schema.rs::Upcast<Error>::target",
     "tests/layers/domain-wire/../../../crates/bombay/src/domain/wire/json.rs::Limits::standard",
