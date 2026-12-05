@@ -32,6 +32,11 @@ allow = [
   "CC0-1.0",
 ]
 confidence-threshold = 0.8
+# Transitive dependencies of the Fjall test adapter.
+exceptions = [
+  { crate = "varint-rs@2.2.1", allow = ["0BSD"] },
+  { crate = "xxhash-rust@0.8.21", allow = ["BSL-1.0"] },
+]
 
 [licenses.private]
 # The bombay-example-* crates under examples/ are workspace-local demo binaries
