@@ -5,9 +5,9 @@ use core::time::Duration;
 use std::io;
 use std::sync::Arc;
 
+use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore};
 use futures_util::TryStreamExt;
 use mnesis::Version;
-use mnesis_inmemory::{InMemoryAllPos, InMemoryStore};
 use mnesis_store::inbox::{CommandCommit, CommandReceipt, GuardedCommit, PolicyInbox};
 use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 use tokio::runtime::{Builder, Runtime};

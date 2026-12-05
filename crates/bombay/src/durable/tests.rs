@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use behavior::Never;
+use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use mnesis::{Aggregate, AggregateState, DomainEvent, Events, Handle, Message, Version};
-use mnesis_inmemory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,

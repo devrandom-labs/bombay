@@ -397,6 +397,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-durable-drivers"
+version = "0.0.0"
+dependencies = [
+ "mnesis-fjall",
+ "mnesis-inmemory",
+ "tempfile",
+]
+
+[[package]]
 name = "bombay-engine"
 version = "0.4.1"
 dependencies = [
@@ -540,6 +549,7 @@ dependencies = [
  "bombay-behavior-actors",
  "bombay-behavior-macros",
  "bombay-communication",
+ "bombay-durable-drivers",
  "bombay-engine",
  "bombay-macros",
  "bombay-timers",
@@ -554,15 +564,12 @@ dependencies = [
  "keri-events",
  "loom",
  "mnesis",
- "mnesis-fjall",
- "mnesis-inmemory",
  "mnesis-store",
  "parking_lot",
  "proptest",
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "tower",

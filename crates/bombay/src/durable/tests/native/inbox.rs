@@ -4,9 +4,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use futures_util::{Stream, TryStreamExt, stream};
 use mnesis::Version;
-use mnesis_inmemory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
     CommandReceipt, CommandWrite, GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox,

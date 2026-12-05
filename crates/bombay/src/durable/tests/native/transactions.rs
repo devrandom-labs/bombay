@@ -5,9 +5,9 @@ use core::num::{NonZeroU8, NonZeroU64};
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore};
 use futures_util::TryStreamExt;
 use mnesis::Version;
-use mnesis_inmemory::{InMemoryAllPos, InMemoryStore};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandLookup, CommandReceipt, GuardedCommit,
@@ -946,8 +946,8 @@ async fn cold_recovery_reads_retention_and_receipt_without_admission_or_corrupt_
 }
 
 mod fjall {
+    use bombay_durable_drivers::fjall::FjallStore;
     use futures_util::TryStreamExt;
-    use mnesis_fjall::FjallStore;
     use mnesis_store::inbox::{CommandInbox, CommandLookup};
     use mnesis_store::{PersistedEnvelope, RawEventStore};
 
@@ -994,7 +994,7 @@ mod fjall {
 
     #[tokio::test]
     async fn close_and_reopen_preserves_issued_generation_and_exact_receipt() {
-        let directory = tempfile::tempdir().expect("isolated Fjall path");
+        let directory = bombay_durable_drivers::tempdir().expect("isolated Fjall path");
         let stream = StreamKey::from_bytes(Bytes::from_static(b"existing/\xff\x00wallet"));
         let id = EntityId::new(stream.clone());
         let second = FIRST.checked_next().expect("generation two");
@@ -1209,7 +1209,7 @@ mod fjall {
 
     #[tokio::test]
     async fn adopts_a_raw_legacy_fjall_stream_with_attested_generation_and_expiry() {
-        let directory = tempfile::tempdir().expect("legacy Fjall path");
+        let directory = bombay_durable_drivers::tempdir().expect("legacy Fjall path");
         let stream = StreamKey::from_slice(b"legacy/\xff\x00wallet");
         let id = EntityId::new(stream.clone());
         let expired = FIRST.checked_next().expect("legacy cutoff");

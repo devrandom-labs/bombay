@@ -4,13 +4,13 @@ use core::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use bombay_durable_drivers::fjall::FjallStore;
+use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore};
 use futures_util::TryStreamExt;
 use mnesis::{
     Aggregate, AggregateRoot, AggregateState, DomainEvent, Events, Handle, KernelError, Message,
     Version,
 };
-use mnesis_fjall::FjallStore;
-use mnesis_inmemory::{InMemoryAllPos, InMemoryStore};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
@@ -557,7 +557,7 @@ async fn recorded_lookup_checks_the_original_even_when_mnesis_matches_the_finger
 
 #[tokio::test]
 async fn fjall_reopens_the_original_answer_and_its_last_event_cursor() {
-    let directory = tempfile::tempdir().expect("create a private Fjall database");
+    let directory = bombay_durable_drivers::tempdir().expect("create a private Fjall database");
     let open = || {
         FjallStore::builder(directory.path())
             .open()

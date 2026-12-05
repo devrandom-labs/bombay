@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use behavior::Never;
+use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore};
 use mnesis::Version;
-use mnesis_inmemory::{InMemoryAllPos, InMemoryStore};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandOutcome, CommandReceipt, GuardedCommit,

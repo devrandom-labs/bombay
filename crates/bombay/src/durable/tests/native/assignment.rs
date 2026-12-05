@@ -359,8 +359,8 @@ mod tests {
         Answer, AssignedKeys, AuthorityError, DurableCall, DurableEntity, DurableProtocol,
         DurableRequest, Mnesis, Resolution, ResultOf, Retry, TransferError,
     };
+    use bombay_durable_drivers::memory::InMemoryStore;
     use core::sync::atomic::Ordering;
-    use mnesis_inmemory::InMemoryStore;
     use mnesis_store::inbox::{AuthorityChange, CommandInbox, PolicyInbox};
     use mnesis_store::{RawEventStore, Store};
 
@@ -878,9 +878,9 @@ mod tests {
 
 #[cfg(test)]
 mod binary {
+    use bombay_durable_drivers::memory::InMemoryStore;
     use core::sync::atomic::Ordering;
     use mnesis::Version;
-    use mnesis_inmemory::InMemoryStore;
     use mnesis_store::bytes::Bytes;
     use mnesis_store::inbox::PolicyInbox;
     use mnesis_store::{PendingBatch, RawEventStore, Store, StreamKey, pending_envelope};
