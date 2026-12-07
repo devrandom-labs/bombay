@@ -1,3 +1,4 @@
+use application_support::current_thread_host;
 use behavior_actors::{
     Barrier, BarrierGeneration, BarrierMembership, BarrierMessage, BarrierReleased, Cache,
     CacheConfiguration, CacheMessage, CacheResult, Latch, LatchMessage, LatchReleased,
@@ -5,7 +6,6 @@ use behavior_actors::{
 use bombay::behavior::MessageProtocol;
 use bombay::prelude::*;
 use bombay::{ActorNotificationReceipts, ApplicationParts, WorkOutcome};
-use tokio::runtime::Builder;
 
 mod application_support;
 
@@ -18,10 +18,7 @@ fn cache_preserves_an_exact_external_customer() {
     let configuration = CacheConfiguration::new(2).expect("the cache capacity is positive");
     let cache = Cache::<MailAddr, u8, u16, EstablishedRecipient<CacheReplies>>::new(configuration);
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(cache.stop_on_shutdown()).run_with(|application| async move {
@@ -118,10 +115,7 @@ fn barrier_releases_two_exact_external_participants() {
         BarrierMembership::new(vec![1, 2]).expect("the barrier membership is distinct");
     let barrier = Barrier::<MailAddr, u8, EstablishedRecipient<BarrierReplies>>::new(membership);
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(barrier.stop_on_shutdown()).run_with(|application| async move {
@@ -221,10 +215,7 @@ type LatchReplies = MessageProtocol<MailAddr, LatchReleased>;
 
 #[test]
 fn latch_releases_exact_external_participants() {
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(

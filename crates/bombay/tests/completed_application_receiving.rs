@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::ActorCustody;
 use bombay::ActorNotificationReceipts;
 use bombay::RetirementOutcome;
@@ -388,10 +390,7 @@ fn actual_family_shutdown_survives_pure_root_startup_refusal() {
         DirectoryConfig::default(),
         capacity,
     );
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous refusal controller owns one enabled application host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,
@@ -831,10 +830,7 @@ fn assert_cancelled_account(
 
 #[test]
 fn borrowed_local_work_returns_non_send_output_after_root_join() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let borrowed = vec![71, 73];
     let output = Rc::new(vec![79, 83]);
     let original = Rc::downgrade(&output);
@@ -886,10 +882,7 @@ fn borrowed_local_work_returns_non_send_output_after_root_join() {
 
 #[test]
 fn unpolled_execution_returns_original_application_and_callable_for_real_retry() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let original = Rc::new(vec![89, 97]);
     let retained = Rc::downgrade(&original);
     let state = Arc::new(vec![31, 37]);
@@ -970,10 +963,7 @@ fn unpolled_execution_returns_original_application_and_callable_for_real_retry()
 
 #[test]
 fn startup_pending_drop_preserves_uninvoked_callable_and_exact_old_root() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let callable = Rc::new(vec![101, 103]);
     let retained = Rc::downgrade(&callable);
     runtime.block_on(async {
@@ -1050,10 +1040,7 @@ fn startup_pending_drop_preserves_uninvoked_callable_and_exact_old_root() {
 
 #[test]
 fn owning_execution_drop_releases_pending_local_work_before_join() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let work_value = Rc::new(vec![107, 109]);
     let retained = Rc::downgrade(&work_value);
     runtime.block_on(async {
@@ -1103,10 +1090,7 @@ fn owning_execution_drop_releases_pending_local_work_before_join() {
 
 #[test]
 fn result_surrender_releases_completed_output_without_cancelling_live_execution() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let output = Rc::new(vec![113, 127]);
     let retained = Rc::downgrade(&output);
     runtime.block_on(async {
@@ -1142,10 +1126,7 @@ fn result_surrender_releases_completed_output_without_cancelling_live_execution(
 
 #[test]
 fn completed_root_does_not_surrender_pending_application_work() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let output = Rc::new(vec![131, 137]);
     let retained = Rc::downgrade(&output);
     runtime.block_on(async {
@@ -1228,10 +1209,7 @@ fn missing_executor_returns_original_application_and_callable() {
     };
     let original_inputs_owned = retained.strong_count();
     let original_state_owned = state_retained.strong_count();
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual retry runtime builds");
+    let runtime = current_thread_host();
     runtime.block_on(async {
         let (execution, result) = application.execute_with(work).unwrap_or_else(|_| {
             panic!("the exact original input product retries in the entered executor")
@@ -1279,10 +1257,7 @@ fn missing_executor_returns_original_application_and_callable() {
     reason = "observe full startup refusal, original callable/native receiving error and real retry with complete joined root custody"
 )]
 fn startup_refusal_returns_exact_uninvoked_callable_and_full_rejected_root() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let callable = Rc::new(vec![151, 157]);
     let retained = Rc::downgrade(&callable);
     let root = Arc::new(vec![31, 37]);
@@ -1421,10 +1396,7 @@ fn startup_refusal_returns_exact_uninvoked_callable_and_full_rejected_root() {
 
 #[test]
 fn cancelled_borrowed_result_wait_preserves_same_receiver_and_completed_output() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let output = Rc::new(vec![163, 167]);
     let retained = Rc::downgrade(&output);
     runtime.block_on(async {
@@ -1512,10 +1484,7 @@ impl Drop for ReadyAccountWork {
 
 #[test]
 fn ready_output_survives_work_destructor_panic_and_actual_root_join() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let output = Rc::new(vec![173, 179]);
     let original_output = Rc::downgrade(&output);
     let payload = Arc::new(vec![181, 191]);
@@ -1702,10 +1671,7 @@ fn family_report_disposal_preserves_acquired_products(panic_payload: Option<Arc<
     );
     let mut returned = None;
     let caught = catch_unwind(AssertUnwindSafe(|| {
-        let application_host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the synchronous disposal controller owns one enabled application host");
+        let application_host = current_thread_host();
         let products = application_host
             .block_on(application.run_with(move |application| async move {
                 let requested = application.shutdown();
@@ -2150,10 +2116,7 @@ fn root_and_family_disposal_preserve_original_results(
         .expect("valid entity capacity"),
     );
     let outcome = {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the actual application host builds");
+        let runtime = current_thread_host();
         runtime
             .block_on(application.run_with(move |application| async move {
                 let requested = application.shutdown();
@@ -2406,10 +2369,7 @@ fn declaration_role_disposal_preserves_original_actors(original_fault: Option<Ar
         }
         .stop_on_shutdown(),
     );
-    let caller = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual caller runtime builds");
+    let caller = current_thread_host();
     let mut returned = None;
     let caught = catch_unwind(AssertUnwindSafe(|| {
         returned = Some(caller.block_on(application.run_with(move |_| async move {
@@ -2680,10 +2640,7 @@ fn declared_role_disposal_fault_preserves_original_actors() {
 
 #[test]
 fn unpolled_declared_execution_keeps_inputs_after_result_surrender() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let root = Arc::new(vec![31, 37]);
     let original_root = Arc::downgrade(&root);
     let child = Arc::new(vec![53, 59]);
@@ -2741,10 +2698,7 @@ fn unpolled_declared_execution_keeps_inputs_after_result_surrender() {
 )]
 #[test]
 fn declared_startup_refusal_returns_borrowed_non_send_callable() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let root = Arc::new(vec![31, 37]);
     let original_root = Arc::downgrade(&root);
     let child = Arc::new(vec![53, 59]);
@@ -2897,10 +2851,7 @@ fn declared_startup_refusal_returns_borrowed_non_send_callable() {
 )]
 #[test]
 fn declared_execution_returns_cold_partial_and_non_send_callable() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual runtime builds");
+    let runtime = current_thread_host();
     let root = Arc::new(vec![173, 179]);
     let original_root = Arc::downgrade(&root);
     let current = Arc::new(vec![181, 191]);
@@ -3255,10 +3206,7 @@ fn admitted_family_disposal_preserves_original_products(disposal_cause: Option<A
     );
     let mut returned = None;
     let caught = catch_unwind(AssertUnwindSafe(|| {
-        let application_host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the synchronous disposal controller owns one enabled application host");
+        let application_host = current_thread_host();
         let products = application_host
             .block_on(application.run_with::<_, _>(move |application| async move {
                 let accounts = application.entities(AccountsRole(selection));
@@ -3841,10 +3789,7 @@ fn selected_actor_host_survives_distinct_caller_polling_host() {
         .enable_all()
         .build()
         .expect("the selected actor host builds");
-    let caller_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the distinct caller host builds");
+    let caller_host = current_thread_host();
     let selected_id = actor_host.handle().id();
     let caller_id = caller_host.handle().id();
     let root = Arc::new(vec![31, 37]);
@@ -4123,14 +4068,8 @@ fn selected_actor_host_survives_distinct_caller_polling_host() {
     reason = "keep selected-host destruction, original uninvoked callable and exact task failure/control custody together before final discharge"
 )]
 fn destroyed_selected_host_preserves_uninvoked_work_and_untouched_control() {
-    let selected_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual selected host builds");
-    let caller_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the surviving caller host builds");
+    let selected_host = current_thread_host();
+    let caller_host = current_thread_host();
     let selected_id = selected_host.handle().id();
     let caller_id = caller_host.handle().id();
     let entered = selected_host.enter();
@@ -4314,10 +4253,7 @@ fn destroyed_selected_host_preserves_uninvoked_work_and_untouched_control() {
 
 #[test]
 fn owned_blocking_retains_ready_output_native_fault_and_joined_root() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the owning runtime builds");
+    let runtime = current_thread_host();
     let output = Rc::new(vec![173, 179]);
     let original_output = Rc::downgrade(&output);
     let root = Arc::new(vec![31, 37]);
@@ -4404,10 +4340,7 @@ fn owned_blocking_retains_ready_output_native_fault_and_joined_root() {
 
 #[test]
 fn owned_blocking_retains_unfinished_work_native_fault_and_joined_root() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the owning runtime builds");
+    let runtime = current_thread_host();
     let work_value = Rc::new(vec![107, 109]);
     let original_work = Rc::downgrade(&work_value);
     let root = Arc::new(vec![31, 37]);
@@ -4525,10 +4458,7 @@ impl ApplicationTopology<StopOnShutdown<ReceivingAccount>, ()> for UnwindingAcco
 
 #[test]
 fn host_setup_unwind_keeps_uninvoked_work_until_receiver_discharge() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the real live host builds");
+    let runtime = current_thread_host();
     let root = Arc::new(vec![31, 37]);
     let original_root = Arc::downgrade(&root);
     let cause = Arc::new(vec![347, 349]);
@@ -4623,10 +4553,7 @@ fn host_setup_unwind_keeps_uninvoked_work_until_receiver_discharge() {
     reason = "keep native host-setup cause identity, original uninvoked callable and real retry/disposal observations in one controller"
 )]
 fn host_setup_unwind_returns_original_uninvoked_work_for_real_retry() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the original live host builds");
+    let runtime = current_thread_host();
     let root = Arc::new(vec![31, 37]);
     let original_root = Arc::downgrade(&root);
     let cause = Arc::new(vec![401, 409]);
@@ -4779,10 +4706,7 @@ fn host_setup_unwind_returns_original_uninvoked_work_for_real_retry() {
     reason = "keep original prepared actor/spaces, native cause and uninvoked callable custody through the real same-input retry and final discharge"
 )]
 fn host_setup_unwind_preserves_prepared_inputs_for_same_actor_retry() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the original live host builds");
+    let runtime = current_thread_host();
     let root = Arc::new(vec![31, 37]);
     let original_root = Arc::downgrade(&root);
     let original_root_allocation = Arc::as_ptr(&root);
@@ -4945,6 +4869,7 @@ fn host_setup_unwind_preserves_prepared_inputs_for_same_actor_retry() {
 }
 
 mod family_cleanup {
+    use crate::application_support::current_thread_host;
     use bombay::ActorCustody;
     use bombay::RetirementOutcome;
     use bombay::RootRetirement;
@@ -4974,7 +4899,7 @@ mod family_cleanup {
         ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, Application,
         ApplicationCleanupError, ApplicationParts, Completion, MailAddr, WorkOutcome,
     };
-    use tokio::runtime::{Builder, Handle};
+    use tokio::runtime::Handle;
     use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
     struct ReceivingAccount {
@@ -5324,10 +5249,7 @@ mod family_cleanup {
         let (host_publication, selected_host) = oneshot::channel();
         let (host_shutdown, shutdown_requested) = oneshot::channel();
         let host_thread = thread::spawn(move || {
-            let runtime = Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("the selected live host builds");
+            let runtime = current_thread_host();
             runtime.block_on(async move {
                 let published = host_publication.send(Handle::current());
                 if published.is_ok() {
@@ -5642,10 +5564,7 @@ mod family_cleanup {
         let (host_publication, selected_host) = oneshot::channel();
         let (host_shutdown, shutdown_requested) = oneshot::channel();
         let host_thread = thread::spawn(move || {
-            let runtime = Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("the selected live host builds");
+            let runtime = current_thread_host();
             runtime.block_on(async move {
                 let published = host_publication.send(Handle::current());
                 if published.is_ok() {
@@ -5784,10 +5703,7 @@ mod family_cleanup {
 
 #[test]
 fn supplied_ready_unit_has_its_bare_original_output() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual host builds");
+    let runtime = current_thread_host();
     runtime.block_on(async {
         let application = paired_account(Arc::new(vec![31, 37]));
         let (execution, receiving) = application
@@ -5827,10 +5743,7 @@ fn supplied_ready_unit_has_its_bare_original_output() {
 
 #[test]
 fn supplied_ready_work_error_has_its_bare_original_output() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual host builds");
+    let runtime = current_thread_host();
     runtime.block_on(async {
         let application = paired_account(Arc::new(vec![31, 37]));
         let (execution, receiving) = application
@@ -5871,10 +5784,7 @@ fn supplied_ready_work_error_has_its_bare_original_output() {
 
 #[test]
 fn supplied_ready_local_rc_has_its_bare_original_output() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual host builds");
+    let runtime = current_thread_host();
     let original = Rc::new(vec![71, 73]);
     let output_owner = &original;
     runtime.block_on(async {
@@ -5919,10 +5829,7 @@ fn supplied_ready_local_rc_has_its_bare_original_output() {
 
 #[test]
 fn supplied_ready_borrowed_has_its_bare_original_output() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual host builds");
+    let runtime = current_thread_host();
     let values = [79, 83];
     let borrowed = values.as_slice();
     runtime.block_on(async {
@@ -5965,10 +5872,7 @@ fn supplied_ready_borrowed_has_its_bare_original_output() {
 
 #[test]
 fn supplied_ready_user_none_has_its_bare_original_output() {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the actual host builds");
+    let runtime = current_thread_host();
     runtime.block_on(async {
         let application = paired_account(Arc::new(vec![31, 37]));
         let (execution, receiving) = application

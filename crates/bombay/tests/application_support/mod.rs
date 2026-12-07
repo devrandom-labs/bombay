@@ -1,3 +1,11 @@
+mod host;
+
+#[allow(
+    unused_imports,
+    reason = "integration tests compile their shared support independently"
+)]
+pub(crate) use host::current_thread_host;
+
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
 

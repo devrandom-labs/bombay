@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::behavior::{
     BehaviorBase, ClassifySettlement, EstablishedDelivery, MessageProtocol, NoSends,
@@ -8,7 +10,7 @@ use bombay::{
     ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
 };
 use core::ops::AsyncFn;
-use tokio::{runtime::Builder, sync::oneshot};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Copy)]
 enum ProviderAvailability {
@@ -250,10 +252,7 @@ where
         AdmissionCase::Stale,
         AdmissionCase::Unavailable,
     ] {
-        let host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the explicit fixture host");
+        let host = current_thread_host();
         let provider = &provider;
         let received = host
             .block_on(

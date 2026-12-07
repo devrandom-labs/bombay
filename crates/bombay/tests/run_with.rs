@@ -1,3 +1,4 @@
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use core::time::Duration;
 
@@ -467,10 +468,7 @@ async fn boundary_owned_error_remains_an_unaggregated_output() {
 #[test]
 fn run_is_the_unit_boundary_specialization() {
     let terminal = {
-        let executor = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the caller constructs its explicit current-thread host");
+        let executor = current_thread_host();
         let application_outcome = executor
             .block_on(Application::new(StopsDuringInitialization.stop_on_shutdown()).run())
             .unwrap_or_else(|(application, error)| {
@@ -503,10 +501,7 @@ fn run_is_the_unit_boundary_specialization() {
     };
     assert_completed_root(terminal, None);
     let terminal: ApplicationTerminal<_> = {
-        let caller = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the second caller constructs its explicit current-thread host");
+        let caller = current_thread_host();
         let returned = caller
             .block_on(
                 Application::new(StopsDuringInitialization.stop_on_shutdown())

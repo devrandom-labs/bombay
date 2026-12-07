@@ -1,10 +1,11 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
 use core::time::Duration;
-use tokio::runtime::Builder;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -153,10 +154,7 @@ fn fixed_supervisor_executes_activation_and_retires_its_proxy_tree() {
     let (activation_sender, activation_received) = oneshot::channel();
     let supervisor = prepared_supervisor(activation_sender);
     let spaces = supervisor_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(

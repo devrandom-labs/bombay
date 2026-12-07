@@ -1,11 +1,11 @@
 //! Run one bounded FIFO pool through Bombay's concrete local application.
 //! The pool owns admission, assignment, completion, and orderly worker drain.
 
+use crate::application_support::current_thread_host;
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::WorkOutcome;
-use tokio::runtime::Builder;
 
 use super::search_worker::{SearchJob, SearchResult, SearchWorker};
 use bombay::behavior::MessageProtocol;
@@ -57,10 +57,7 @@ fn run_search_pool() {
         .unwrap_or_else(|_| panic!("the declared search worker is prepared"))
     };
     let spaces = search_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: application_outcome,
         root_report: _root_report,

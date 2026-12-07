@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 #[cfg(feature = "remote")]
 use bombay::CompletedWork;
 use bombay::RetirementOutcome;
@@ -14,7 +16,6 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::runtime::Builder;
 
 use behavior_actors::diagnostic::{DiagnosticAccepted, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -257,10 +258,7 @@ fn coordinated_recovery_prepares_replacement_roles_in_declaration_order() {
         None,
     );
     let spaces = supervisor_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(
@@ -454,10 +452,7 @@ fn coordinated_recovery_rejects_the_second_role_after_preparing_the_first() {
         None,
     );
     let spaces = supervisor_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host.block_on(Application::with_topology(
         supervisor.stop_on_shutdown(),
         spaces,
@@ -725,7 +720,7 @@ fn joined_root_retirement_waits_for_owned_preparation_while_another_application_
         }),
     );
     let spaces = supervisor_application::Topology::new();
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let outcome = host
         .block_on(
             Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(
@@ -1171,7 +1166,7 @@ fn joined_child_retirement_waits_for_owned_preparation_while_parent_and_sibling_
         established: Vec::new(),
     };
     let spaces = preparation_application::Topology::new();
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let originals = host
         .block_on(
             Application::with_topology(owner.stop_on_shutdown(), spaces).run_with(
@@ -1518,7 +1513,7 @@ fn export_clients_preserve_root_sibling_nested_and_closed_actor_ownership() {
         creations: Vec::new(),
         established: Vec::new(),
     };
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,

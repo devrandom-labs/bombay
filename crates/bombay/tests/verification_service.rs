@@ -5,6 +5,8 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::behavior::{
     BehaviorSettlements, EstablishedDelivery, MessageProtocol, NoSends, Step, User,
@@ -14,7 +16,7 @@ use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts, SendErro
 use core::ops::AsyncFn;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::{runtime::Builder, sync::oneshot};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -865,7 +867,7 @@ async fn run_counter(
 
 #[test]
 fn record_service_preserves_typed_verification_and_processing() {
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let mut startup = Vec::new();
     let received = host.block_on(run_counter(
         DeploymentMode::ExplicitTest,
@@ -1024,7 +1026,7 @@ async fn run_arithmetic(
 
 #[test]
 fn scheduled_service_preserves_typed_verification_and_processing() {
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let mut startup = Vec::new();
     let arithmetic = Arithmetic {
         product: 3,
@@ -1052,7 +1054,7 @@ fn scheduled_service_preserves_typed_verification_and_processing() {
 
 #[test]
 fn production_refuses_fake_or_missing_provider_before_application_export() {
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     for (mode, profile, expected) in [
         (
             DeploymentMode::ProductionRequired,

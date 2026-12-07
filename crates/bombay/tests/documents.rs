@@ -1,11 +1,14 @@
 //! Complete initialization and retirement laws for the actual heterogeneous document system.
 
+mod application_support;
+
 mod documents {
     //! For learning a parent-owned application topology with two heterogeneous
     //! named children, same-action child delivery, and creation-dependent phased
     //! shutdown. Behavior owns the closed roles and routes, Behavior Actors owns
     //! the shutdown plan, and Bombay only interprets and retains the result.
 
+    use crate::application_support::current_thread_host;
     use bombay::RetirementOutcome;
     use bombay::WorkOutcome;
     use bombay::behavior::{
@@ -13,7 +16,6 @@ mod documents {
     };
     use bombay::lifecycle::shutdown_after_children;
     use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
-    use tokio::runtime::Builder;
 
     const INDEXER_NONCE: u64 = 0;
     const JOURNAL_NONCE: u64 = 1;
@@ -26,10 +28,7 @@ mod documents {
             .shutdown_phase(DocumentSystemChild::Indexer)
             .shutdown_phase(DocumentSystemChild::Journal)
             .finish();
-        let application_host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("the synchronous caller owns its explicit current-thread host");
+        let application_host = current_thread_host();
         let application_outcome = application_host
             .block_on(
                 Application::with_topology(application, document_application::Topology::new())

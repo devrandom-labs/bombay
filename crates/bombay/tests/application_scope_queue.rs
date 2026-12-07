@@ -1,5 +1,7 @@
 //! A work queue admits affine payloads through pre-root exact endpoints.
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::ApplicationScope;
 use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
@@ -16,7 +18,6 @@ use core::task::Poll;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::ptr;
 use std::sync::{Mutex, PoisonError};
-use tokio::runtime::Builder;
 
 type Assignments = MessageProtocol<MailAddr, Box<String>>;
 type Admissions = MessageProtocol<MailAddr, WorkQueueOutcome<Box<String>>>;
@@ -92,10 +93,7 @@ fn work_queue_preserves_exact_dispatch_and_full_rejection_through_shutdown() {
     let waiting_pointer = ptr::from_ref(waiting.as_ref());
     let rejected = Box::new(String::from("rejected"));
     let rejected_pointer = ptr::from_ref(rejected.as_ref());
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("caller host");
+    let host = current_thread_host();
     let unstarted = scope
         .with_root(root)
         .execute_with(|application| async move {
@@ -256,10 +254,7 @@ fn prepared_setup_rejection_keeps_early_endpoints_and_namespace_for_retry() {
     };
     let value = Box::new(String::from("original retry payload"));
     let pointer = ptr::from_ref(value.as_ref());
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("caller host");
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,
