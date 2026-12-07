@@ -16,13 +16,13 @@ Today the harness measures itself from text that it writes (`run.history`, a fol
   - events `api_request`, `tool_decision`, `tool_result`, `user_prompt`, `assistant_response`, `hook_execution_start`, `hook_execution_complete`, and others;
   - spans `claude_code.interaction`, `claude_code.llm_request`, `claude_code.tool`, `claude_code.tool.execution`, `claude_code.tool.blocked_on_user`.
 - Each metric point also carried `user.email`, `user.id`, `user.account_uuid`, `user.account_id` and `organization.id`. These are personal data and must not be kept.
-- From the documentation, not yet proved here: a session `claude -p` and a Codex session join a parent trace through the environment variable `TRACEPARENT`; Codex exports through the table `[otel]` of its configuration (`exporter`, `trace_exporter`, `metrics_exporter`, `span_attributes`), with metrics such as `codex.turn.token_usage` and events such as `codex.tool_result`. Sources: the page "monitoring usage" of the Claude Code documentation; `codex-rs/otel` in the Codex repository.
+- From the documentation, not yet proved here: `claude -p` and `agy` sessions can join a parent trace through `TRACEPARENT` and OpenTelemetry exporters. Source: the page "monitoring usage" of the Claude Code documentation.
 
 ## Design
 
 Concepts, one name each:
 
-- **Session**: one run of an agent program (Codex or Claude Code) that the harness started. It has a role: `lead`, `review`, `owner`.
+- **Session**: one run of an agent program (Claude Code or Antigravity) that the harness started. It has a role: `lead`, `review`, `owner`.
 - **Step trace**: one trace for one step of a card. The span of the supervisor is the parent; the session, the wait for the merge turn, the gate and the parts of the gate are its children.
 - **Harness attributes**: `harness.lane`, `harness.card`, `harness.step`, `harness.role`, `harness.machine`. The supervisor sets them, because it knows them; a session never sets them. Every other name comes from the OpenTelemetry semantic conventions for generative AI (`gen_ai.*`) and for CI/CD (`cicd.pipeline.*`) where one exists. The harness invents no second name for a thing that has one.
 - **Telemetry record**: the files `metrics.jsonl`, `logs.jsonl` and `traces.jsonl` in `<state folder>/telemetry/`, in the OTLP JSON form, one line for each batch.
@@ -54,10 +54,10 @@ Looked at and not taken: a metrics, a log and a trace server (three services to 
 
 ## Steps
 
-- 0. Review the section above under the [design review rule](../../../../AGENTS.md#design-review) (one read-only Codex pass, then Claude). An open High or Medium finding holds step 2.
+- 0. Review the section above under the [design review rule](../../../../AGENTS.md#steps-reviews--merge) (Claude Opus + Gemini Carbon High). An open High or Medium finding holds step 2.
 - 1. The packages `opentelemetry-collector-contrib`, `otel-cli` and `duckdb` are in the development shell and in the inputs of the architecture tests ([#779](https://github.com/labcast/labcast-server/issues/779), a card of the Nix lane).
 - 2. The collector and the queries. `architecture/telemetry/collector.yaml`; `architecture/telemetry.sh start|status|stop <state folder>` (one process, the form of `architecture/host-series.sh`); `architecture/telemetry/q.sh <state folder> sessions | cost-by-card | tool-failures | slow-tools`; a test with fixture files; lines in the registry; `architecture/harness.sh up` starts it. Acceptance: one session `claude -p` with the harness attributes is a row of `q.sh sessions` with its tokens and its cost, and no personal attribute is in the record.
-- 3. Codex sessions export. The exact `[otel]` settings come from the Codex repository of the installed version; they are given on the command line of the lead, not in a file of one machine. Acceptance: one session `codex exec` is a row of `q.sh sessions`.
+- 3. Antigravity (`agy`) sessions export or wrap spans through `otel-cli` alongside `budget.sh` ledger rows. Acceptance: one `agy` review session is a row of `q.sh sessions`.
 - 4. The supervisor gives each session the harness attributes and the export settings when the collector answers. One behaviour of `architecture/run.sh`, its own step and review. Acceptance: the sessions of one real step of a lane carry the lane, the card and the step.
 - 5. Spans of the supervisor through `otel-cli`: the step, the wait for the merge turn, the gate and its parts; `TRACEPARENT` goes to the session. Acceptance: one trace holds one real step with its session and its gate.
 - 6. The measure reads the record: tokens and cost for each merged step, sessions with failed tool calls, the slowest parts of the gates. The facts by card load into the graph. The report of the harness owner gets the cost of a merged step beside the quality numbers.

@@ -74,6 +74,18 @@ expect 'authentication or sign-in required' "$REPLY"
 BUDGET_NOW=2000300 expect_code 75 "$BASH" "$budget" reserve claude lane:runtime
 "$BASH" "$budget" clear claude
 
+printf 'Not logged in · Please run /login\n' > "$work/claude-dot-auth.log"
+BUDGET_NOW=2000400 HARNESS_AUTH_COOLDOWN_SECONDS=7200 \
+  expect_code 0 "$BASH" "$budget" detect-quota claude "$work/claude-dot-auth.log"
+expect 'authentication or sign-in required' "$REPLY"
+"$BASH" "$budget" clear claude
+
+printf 'Claude AI usage limit reached|1796699999\n' > "$work/claude-legacy-limit.log"
+BUDGET_NOW=2000500 HARNESS_QUOTA_COOLDOWN_SECONDS=3600 \
+  expect_code 0 "$BASH" "$budget" detect-quota claude "$work/claude-legacy-limit.log"
+expect 'provider quota or rate limit reached' "$REPLY"
+"$BASH" "$budget" clear claude
+
 printf 'ordinary compile error in cargo test\nHTTP/1.1 429 Too Many Requests\nchecking usage limit in axum handler\nuser is not logged in to application\n' > "$work/normal.log"
 expect_code 1 "$BASH" "$budget" detect-quota claude "$work/normal.log"
 
@@ -233,6 +245,7 @@ grep -Fq 'the lead could not start 2 times in a row' "$work/run6.out"
 # 6. Two-supervisor mutual exclusion and fd-7 non-inheritance under HARNESS_MAX_ACTIVE_LANES=1.
 repo_b=$work/repo-b
 git clone -q "$repo_dir" "$repo_b"
+export REPO_B_STATUS=$repo_b/.cache/run.status
 cat > "$work/bin/serial-lead" <<'STUB'
 #!/usr/bin/env bash
 # fd 7 (active-lane.control) must never be inherited by the lead or its children.
@@ -241,11 +254,16 @@ if [ -e /dev/fd/7 ]; then
   exit 9
 fi
 # Detached background child must not hold active-lane.control after lead exits.
-(sleep 4) >/dev/null 2>&1 &
+(sleep 10) >/dev/null 2>&1 &
 printf 'enter\t%s\n' "$LANE_TAG" >> "$WORK_CALLS"
 if [ "$LANE_TAG" = first ]; then
   touch "$WORK_FIRST_IN"
-  sleep 0.5
+  for ((w = 0; w < 500; w++)); do
+    if [ -r "$REPO_B_STATUS" ] && grep -Fxq 'waiting for the active-lane slot' "$REPO_B_STATUS"; then
+      break
+    fi
+    sleep 0.02
+  done
 fi
 printf 'exit\t%s\n' "$LANE_TAG" >> "$WORK_CALLS"
 while [ "$#" -gt 0 ]; do
@@ -268,7 +286,7 @@ rm -f "$WORK_FIRST_IN"
     "$BASH" "$supervisor" runtime --once > "$work/serial1.out" 2>&1
 ) &
 p1=$!
-for ((i = 0; i < 100; i++)); do [ -e "$WORK_FIRST_IN" ] && break; sleep 0.02; done
+for ((i = 0; i < 500; i++)); do [ -e "$WORK_FIRST_IN" ] && break; sleep 0.02; done
 [ -e "$WORK_FIRST_IN" ]
 started_second=$(date +%s)
 (
@@ -281,7 +299,7 @@ ended_second=$(date +%s)
 wait "$p1"
 expect $'enter\tfirst\nexit\tfirst\nenter\tsecond\nexit\tsecond' "$(cat "$WORK_CALLS")"
 grep -Fq 'waiting for the active-lane slot' "$work/serial2.out"
-# Second supervisor must finish well before the 4-second detached child of lead 1.
-[ "$((ended_second - started_second))" -lt 3 ]
+# Second supervisor must finish well before the 10-second detached child of lead 1.
+[ "$((ended_second - started_second))" -lt 6 ]
 
 echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization and bounded batches pass'

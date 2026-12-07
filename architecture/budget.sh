@@ -180,10 +180,10 @@ detect_quota() {
   valid_provider "$provider" || return $?
   [ -r "$log_file" ] || return 1
   tail_text=$(tail -n 40 "$log_file" 2>/dev/null) || return 1
-  if grep -iEq '^(Authentication required\.|Waiting for authentication)|Not logged in\. Please run /login|Please visit the URL to log in|OAuth token has expired' <<< "$tail_text"; then
+  if grep -iEq '^(Authentication required\.|Waiting for authentication)|(Not logged in|Invalid API key).{1,4}Please run /login|Please visit the URL to log in|OAuth token has expired' <<< "$tail_text"; then
     seconds=${HARNESS_AUTH_COOLDOWN_SECONDS:-14400}
     reason='authentication or sign-in required'
-  elif grep -iEq 'AGY_ERROR:.*(RESOURCE_EXHAUSTED|429)|"status"[[:space:]]*:[[:space:]]*"RESOURCE_EXHAUSTED"|"error_code"[[:space:]]*:[[:space:]]*429|API Error:.*(rate_limit_error|429)|"type"[[:space:]]*:[[:space:]]*"rate_limit_error"|You'\''ve hit your limit|hit your usage limit|out of extra usage|Quota exceeded for' <<< "$tail_text"; then
+  elif grep -iEq 'AGY_ERROR:.*(RESOURCE_EXHAUSTED|429)|"status"[[:space:]]*:[[:space:]]*"RESOURCE_EXHAUSTED"|"error_code"[[:space:]]*:[[:space:]]*429|API Error:.*(rate_limit_error|429)|"type"[[:space:]]*:[[:space:]]*"rate_limit_error"|You'\''ve hit your limit|hit your usage limit|^Claude AI usage limit reached|out of extra usage|Quota exceeded for' <<< "$tail_text"; then
     seconds=${HARNESS_QUOTA_COOLDOWN_SECONDS:-7200}
     reason='provider quota or rate limit reached'
   else
