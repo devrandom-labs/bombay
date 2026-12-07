@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.7.0...bombay-rs-v0.8.0) - 2026-12-05
+
+### Fixed
+
+- *(deps)* [**breaking**] register Behavior 0.34 for early startup reports ([#674](https://github.com/devrandom-labs/bombay/pull/674))
+- *(deps)* [**breaking**] register Behavior 0.33 for cancellation during worker startup ([#672](https://github.com/devrandom-labs/bombay/pull/672))
+
+### Other
+
+- Host durable Bombay Entities with the native Mnesis command inbox ([#677](https://github.com/devrandom-labs/bombay/pull/677))
+- *(deps)* register Mnesis 0.7 for policy-guarded durable commands ([#676](https://github.com/devrandom-labs/bombay/pull/676))
+
 ### Changed
 
 - **Breaking:** Bombay now exposes Behavior and Actors 0.34. Update direct
