@@ -8,8 +8,21 @@
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
-# shellcheck source=architecture/start-common.sh
-. "$architecture/start-common.sh"
+if [ -n "${HARNESS_STATE:-}" ]; then
+  # shellcheck source=architecture/project.env
+  . "$architecture/project.env"
+  harness_state=$HARNESS_STATE
+  create_state() ( umask 077; mkdir -p -- "$harness_state"; )
+  process_alive() {
+    local status
+    [[ $1 =~ ^[1-9][0-9]*$ ]] &&
+      status=$(ps -p "$1" -o stat= 2>/dev/null) &&
+      [[ $status =~ ^[[:space:]]*[^Z[:space:]] ]]
+  }
+else
+  # shellcheck source=architecture/start-common.sh
+  . "$architecture/start-common.sh"
+fi
 
 now_epoch() {
   if [ -n "${BUDGET_NOW:-}" ]; then
