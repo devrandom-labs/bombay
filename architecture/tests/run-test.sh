@@ -3562,7 +3562,19 @@ RUN_OPEN=false run_case "$name" 1 'later 20 r|blocked b|blocked a' \
 sessions "$name" 3; order 1 2 1
 [ "$(cat "$dir/sleeps")" = "$(printf '900\n300')" ] || fail "$name: timed polling gained a Checks limit"
 
-name="seven Checks waits do not add waits or park the card"
+name="Checks waits park after RUN_MAX_CHECKS_WAITS default (2) to stop flake-watch token burn"
+checks_fixture
+script='later checks qualification|blocked b|later checks qualification|later checks qualification'
+for poll in 1 2 3; do
+  printf 'echo '\''[{"databaseId":%s,"conclusion":"success","event":"schedule"}]'\'' > runs.json\n' "$((5000 + poll))" > "poll.$poll"
+done
+RUN_OPEN=false run_case "$name" 1 "$script" RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json \
+  RUN_NOW="bash $work/now.sh" RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
+sessions "$name" 4
+expect "$name" 'parked #1: waited 2 Checks runs without reproduction: qualification$'
+[ "$(grep -c 'set aside #1 until the next Checks run' "$dir/.cache/run.history")" -eq 2 ] || fail "$name: did not park on the third Checks wait"
+
+name="seven Checks waits do not park when RUN_MAX_CHECKS_WAITS=0"
 checks_fixture
 script='later checks qualification|blocked b'
 for poll in 1 2 3 4 5 6 7; do
@@ -3571,12 +3583,40 @@ for poll in 1 2 3 4 5 6 7; do
 done
 # Six ordinary waits after seven Checks waits prove that the latter left zero.
 script="$script|waiting 0 counted|waiting 0 counted|waiting 0 counted|waiting 0 counted|waiting 0 counted|waiting 0 counted|blocked a"
-RUN_OPEN=false run_case "$name" 1 "$script" RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json \
+RUN_OPEN=false run_case "$name" 1 "$script" RUN_MAX_CHECKS_WAITS=0 RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json \
   RUN_NOW="bash $work/now.sh" RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
 sessions "$name" 15
 expect "$name" 'parked #1: blocked a$'
 [ "$(grep -c 'set aside #1 until the next Checks run' "$dir/.cache/run.history")" -eq 7 ] || fail "$name: did not exercise seven Checks waits"
 ! grep -q 'waited six times' "$dir/out" || fail "$name: Checks waits raised the wait count"
+
+name="PR-pending set-aside re-parks in 0 tokens while CI is pending and wakes on failure"
+cat > "$work/pr-gh.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-} ${2:-}" != "pr view" ]; then
+  exec bash "${RUN_TEST_LAND_GH:?}" "$@"
+fi
+count_file="${PR_POLL_COUNT:?}"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+if [ "$n" -eq 1 ]; then
+  echo '{"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":null}]}'
+else
+  echo '{"state":"OPEN","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}'
+fi
+SH
+chmod +x "$work/pr-gh.sh"
+rm -f "$work/pr-poll-count"
+RUN_OPEN=false run_case "$name" 1 'later 1 PR #999 CI pending, auto-merge armed|blocked b|blocked repaired' \
+  RUN_GH="bash $work/pr-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" PR_POLL_COUNT="$work/pr-poll-count" \
+  RUN_NOW="bash $work/now.sh" RUN_CLOCK=60 RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
+sessions "$name" 3
+expect "$name" '#1 PR #999 CI still pending; waiting 10 more minutes \(0 tokens\)'
+expect "$name" 'parked #1: blocked repaired$'
+[ "$(cat "$work/pr-poll-count")" -eq 2 ] || fail "$name: expected 2 zero-token PR polls"
 
 name="seven timed later waits still park the card"
 RUN_OPEN=false run_case "$name" 1 'later 1 r|blocked b|later 1 r|later 1 r|later 1 r|later 1 r|later 1 r|later 1 r' \
