@@ -99,7 +99,33 @@ expect 0 "a small step passes"
 
 branch; lines 2000 test >> app/tests/large.rs
 git add . && git commit --quiet --message large
-expect 0 "a large step passes" '^step: 2000 changed Rust lines, 0 added production lines$'
+expect 1 "large test addition above threshold without Reuse fails" 'error\[test-reuse-note\]'
+git commit --quiet --allow-empty --message $'reuse\n\nReuse: ClusterSimulator'
+expect 0 "large test addition with concrete Reuse trailer passes" '^step: 2000 changed Rust lines, 0 added production lines$'
+
+branch
+cat > app/tests/heavy.rs <<'RUST'
+#[test]
+fn live_harness() {
+    // tokio::runtime::Builder comment alone does not trigger
+    let _ = tokio::runtime::Builder::new_current_thread();
+}
+RUST
+git add . && git commit --quiet --message heavy
+expect 1 "rising heavy live-harness call in test fails without TestLayer" 'error\[test-heavy-harness\]'
+git commit --quiet --allow-empty --message $'layer\n\nTestLayer: exercises live Tokio multi-thread shutdown'
+expect 0 "rising heavy live-harness call in test passes with TestLayer"
+
+branch
+cat > app/tests/heavy_comment.rs <<'RUST'
+#[test]
+fn comment_only() {
+    // Prefer ClusterSimulator over tokio::runtime::Builder or zenoh::open
+    assert_eq!(1, 1);
+}
+RUST
+git add . && git commit --quiet --message heavy-comment
+expect 0 "comment mentioning heavy harness does not trigger test-heavy-harness"
 
 branch; git mv app/src/main.rs app/src/moved.rs; lines 500 doc >> notes.md
 git add . && git commit --quiet --message move

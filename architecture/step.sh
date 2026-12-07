@@ -7,6 +7,7 @@ set -euo pipefail
 
 base=${STEP_BASE:-origin/main}
 note=80
+test_note=200
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 
 if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
@@ -14,11 +15,30 @@ if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
   exit 0
 fi
 
+test_path() {
+  [[ $1 =~ ^(apps|crates)/(.*/)?(external_)?tests/.*[.]rs$ || $1 =~ ^(apps|crates)/(.*/)?tests[.]rs$ || $1 =~ ^app/tests/.*[.]rs$ || ($1 =~ ^tests/.*[.]rs$ && ! $1 =~ ^tests/[^/]*-fuzz/) ]]
+}
+
 # -M counts only the edited lines of a moved file. A binary file counts 0.
 count() { git diff --numstat -M "$base...HEAD" -- "$@" | awk -v column="$column" '
   { total += $1 * (column != "deleted") + $2 * (column != "added") } END { print total + 0 }'; }
+count_added_tests() {
+  local total=0 entry add _ path
+  while IFS= read -rd '' entry; do
+    IFS=$'\t' read -r add _ path <<< "$entry"
+    if [[ -z $path ]]; then
+      IFS= read -rd '' _
+      IFS= read -rd '' path
+    fi
+    if [[ $add =~ ^[0-9]+$ ]] && test_path "$path"; then
+      total=$((total + add))
+    fi
+  done < <(git diff --numstat -M -z "$base...HEAD" -- ':(glob)**/*.rs')
+  printf '%s\n' "$total"
+}
 column=both changed=$(count ':(glob)**/*.rs')
 column=added added=$(count ':(glob)**/src/**/*.rs')
+added_tests=$(count_added_tests)
 
 lanes=$(git diff --name-only "$base...HEAD" | awk -F/ '
   $1 == "apps" && ($2 == "server" || $2 == "studio") && !seen[$2]++ { count++ }
@@ -69,18 +89,28 @@ new_prod_modules=$(git diff -M --diff-filter=A --name-only "$base...HEAD" |
   ')
 
 # shellcheck disable=SC2016 # $0 in awk programs refers to the current input record.
-if [ "$added" -gt "$note" ] || [ -n "$new_prod_modules" ]; then
+if [ "$added" -gt "$note" ] || [ -n "$new_prod_modules" ] || [ "$added_tests" -gt "$test_note" ]; then
   reuse_lines=$(git log --format='%(trailers:key=Reuse,valueonly,unfold)' "$base..HEAD")
   if ! grep -q '[^[:space:]]' <<< "$reuse_lines"; then
     if [ -n "$new_prod_modules" ]; then
       echo "error[reuse-note]: this branch adds new production module(s) without a reuse note: $(tr '\n' ' ' <<< "$new_prod_modules")"
-    else
+      echo "note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse."
+      echo "      Fix: search devrandom-labs crates (cesr-rs, keri-events, keri-rs, mnesis*, bombay-*),"
+      echo "           maintained crates.io crates, and existing workspace primitives before writing code."
+      echo "      Then add a Git trailer: Reuse: <crate/item used, or checked crates for any gap>"
+    elif [ "$added" -gt "$note" ]; then
       echo "error[reuse-note]: this branch adds $added production lines without a reuse note."
+      echo "note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse."
+      echo "      Fix: search devrandom-labs crates (cesr-rs, keri-events, keri-rs, mnesis*, bombay-*),"
+      echo "           maintained crates.io crates, and existing workspace primitives before writing code."
+      echo "      Then add a Git trailer: Reuse: <crate/item used, or checked crates for any gap>"
+    else
+      echo "error[test-reuse-note]: this branch adds $added_tests test lines without a Reuse trailer."
+      echo "note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse."
+      echo "      Fix: test pure state/protocol invariants at Layer 0-2b (sans-IO, ClusterSimulator, CapabilityHost)"
+      echo "           and reuse shared test fixtures instead of hand-rolling new harnesses."
+      echo "      Then add a Git trailer: Reuse: <fixture/ClusterSimulator/CapabilityHost/crate used>"
     fi
-    echo "note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse."
-    echo "      Fix: search devrandom-labs crates (cesr-rs, keri-events, keri-rs, mnesis*, bombay-*),"
-    echo "           maintained crates.io crates, and existing workspace primitives before writing code."
-    echo "      Then add a Git trailer: Reuse: <crate/item used, or checked crates for any gap>"
     failed=1
   else
     # Known crates come from the resolved dependency graph (Cargo.lock [[package]]
@@ -220,10 +250,6 @@ hook_source() {
   git cat-file blob "$1" | bash "$here/design/deignore.sh" --normalize-comment-nul
 }
 
-test_path() {
-  [[ $1 =~ ^(apps|crates)/(.*/)?(external_)?tests/.*[.]rs$ || $1 =~ ^(apps|crates)/(.*/)?tests[.]rs$ || ($1 =~ ^tests/.*[.]rs$ && ! $1 =~ ^tests/[^/]*-fuzz/) ]]
-}
-
 production_path() {
   [[ $1 =~ ^(apps|crates)/(.*/)?src/.*[.]rs$ ]] &&
     [[ ! $1 =~ (^|/)(tests|fuzz|benches|_entities)/ && ! $1 =~ (^|/)(test|tests)[.]rs$ ]]
@@ -233,6 +259,11 @@ unreachable_count() {
   hook_source "$1" |
     ast-grep scan --stdin --rule "$here/step-rules/unreachable.yml" --json=stream |
     awk 'END { print NR + 0 }'
+}
+
+heavy_harness_count() {
+  git cat-file blob "$1" |
+    awk '!/^[[:space:]]*\/\// && /(tokio::runtime::Builder|zenoh::open|TcpListener::bind|rcgen::)/ { count++ } END { print count + 0 }'
 }
 
 changed_ranges() {
@@ -345,6 +376,7 @@ design_findings() {
     work=
     trap 'if [[ -n $work ]]; then rm -rf -- "$work"; fi' EXIT
     base_count=0 head_count=0
+    base_heavy=0 head_heavy=0
     while IFS= read -rd '' entry && IFS= read -rd '' old_path; do
       read -r old_mode new_mode old_blob new_blob status <<< "${entry#:}"
       path=$old_path
@@ -353,10 +385,14 @@ design_findings() {
       if [[ $old_mode == 100* ]] && test_path "$old_path"; then
         count=$(unreachable_count "$old_blob")
         base_count=$((base_count + count))
+        count=$(heavy_harness_count "$old_blob")
+        base_heavy=$((base_heavy + count))
       fi
       if [[ $new_mode == 100* ]] && test_path "$path"; then
         count=$(unreachable_count "$new_blob")
         head_count=$((head_count + count))
+        count=$(heavy_harness_count "$new_blob")
+        head_heavy=$((head_heavy + count))
       fi
       if [[ $new_mode == 100* && $old_blob != "$new_blob" ]] && production_path "$path"; then
         ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
@@ -372,6 +408,17 @@ design_findings() {
     if (( head_count > base_count )); then
       printf 'error[test-unreachable]: test unreachable!() calls rose from %s to %s in changed test files\n' "$base_count" "$head_count"
       echo 'note: See bombay.md, Tests. Use a stateful fake or assert the expected variant.'
+    fi
+    if (( head_heavy > base_heavy )); then
+      layer_reasons=$(git log --format='%(trailers:key=TestLayer,valueonly,unfold)' "$base..HEAD")
+      if ! grep -q '[^[:space:]]' <<< "$layer_reasons"; then
+        printf 'error[test-heavy-harness]: heavy live-harness calls (tokio::runtime::Builder / zenoh::open / TcpListener::bind / rcgen::) rose from %s to %s in changed test files\n' "$base_heavy" "$head_heavy"
+        echo 'note: Source: AGENTS.md, Workflow, Zero Hand-Rolling & First-Party Crate Reuse.'
+        echo '      Fix: test state/protocol invariants at Layer 0-2b (sans-IO, ClusterSimulator, CapabilityHost)'
+        echo '           or reuse a shared test fixture instead of hand-rolling a live runtime/transport harness.'
+        echo '      If live runtime/transport/TLS plumbing is genuinely required here, add a Git trailer:'
+        echo '      TestLayer: <why Layer 0-2b or a shared fixture cannot prove this>'
+      fi
     fi
   )
 }
