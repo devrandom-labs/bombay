@@ -457,12 +457,12 @@ dependencies = [
 name = "bombay-example-durable-entity"
 version = "0.1.0"
 dependencies = [
- "bombay-durable-drivers",
  "bombay-rs",
  "mnesis",
  "mnesis-fjall",
  "mnesis-store",
  "serde",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
@@ -601,6 +601,7 @@ dependencies = [
  "bombay-behavior-actors",
  "bombay-behavior-macros",
  "bombay-communication",
+ "bombay-durable-drivers",
  "bombay-engine",
  "bombay-macros",
  "bombay-timers",

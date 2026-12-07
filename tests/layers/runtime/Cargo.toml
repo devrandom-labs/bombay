@@ -36,6 +36,9 @@ triomphe = { workspace = true }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }
+# Anchors the durable driver feature for workspace-wide graphs: a package enabling `bombay-rs/durable`
+# through a normal edge otherwise leaves the driver crate without its optional dependencies.
+bombay-durable-drivers = { path = "../../durable-drivers", features = ["durable"] }
 mnesis-fjall = { workspace = true }
 mnesis-inmemory = { workspace = true }
 proptest = { workspace = true }
