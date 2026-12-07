@@ -595,6 +595,7 @@ run_case() {
   local got=0 started=$EPOCHREALTIME
   env RUN_TEST_NAME="$name" RUN_GH="bash $work/land.sh" STUB_DIR="$dir" STEP_LEAD="bash $work/lead.sh" RUN_ITEMS="$work/items.json" RUN_SYNC=0 \
     RUN_RETRY_WAIT=0 RUN_CLOCK=1 RUN_QUICK=0 RUN_CLEAN=true STEP_FREE=0 RUN_REVIEW=0 \
+    RUN_MAX_STEPS=0 RUN_RETRIES=36 HARNESS_MAX_ACTIVE_LANES=0 \
     RUN_GATE="bash $work/gate.sh" RUN_TEST_EVIDENCE="${checks_evidence:-0}" \
     RUN_NOTIFY="bash $work/notify.sh" RUN_FREE="bash $work/disk.sh" "$@" \
     ${guard[@]+"${guard[@]}"} bash "${SUPERVISOR:-$supervisor}" "${LANE:-studio}" ${ONCE:-} > out 2>&1 || got=$?
@@ -884,9 +885,14 @@ reviews() { grep -c "weekly design review of the studio lane" "$dir/prompts" || 
 # run_case, so these cases need `timeout`.
 if command -v timeout > /dev/null; then
 
-# This case leaves RUN_REVIEW empty: the review is on unless it is turned off.
-name="the first session of a week is the design review, and only that one"
-run_case "$name" 1 'reviewed 2|merged pr 1|blocked a|blocked b' RUN_REVIEW= RUN_WEEK=2026-46
+# Weekly design review is off by default and runs when RUN_REVIEW=1.
+name="leaving RUN_REVIEW empty keeps the weekly design review off by default"
+run_case "$name" 1 'merged pr 1|blocked a|blocked b' RUN_REVIEW= RUN_WEEK=2026-46
+sessions "$name" 3
+[ "$(reviews)" -eq 0 ] || fail "$name: $(reviews) unexpected review sessions"
+
+name="the first session of a week when RUN_REVIEW=1 is the design review, and only that one"
+run_case "$name" 1 'reviewed 2|merged pr 1|blocked a|blocked b' RUN_REVIEW=1 RUN_WEEK=2026-46
 sessions "$name" 4
 [ "$(reviews)" -eq 1 ] || fail "$name: $(reviews) review sessions"
 sed -n 1p "$dir/prompts" | grep -q "weekly design review" || fail "$name: the review was not the first session"

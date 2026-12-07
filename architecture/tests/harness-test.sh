@@ -154,7 +154,6 @@ ok       tools ast-grep: $fixture/probe/ast-grep
 ok       tools nix: $fixture/probe/nix
 ok       tools just: $fixture/probe/just
 ok       tools oxigraph: $fixture/probe/oxigraph
-ok       tools codex: $fixture/probe/codex
 ok       tools claude: $fixture/probe/claude
 ok       tools agy: $fixture/probe/agy
 ok       github: example/harness
@@ -192,10 +191,10 @@ missing() {
 }
 
 # Assign the substitutions first so Bash 3.2 also respects the replacement quotes.
-for name in git gh jq ast-grep nix just oxigraph codex agy; do
+for name in git gh jq ast-grep nix just oxigraph agy; do
   mv "$fixture/probe/$name" "$fixture/removed"
   hint=$nix_hint
-  case "$name" in codex|agy) hint='install the program and sign in' ;; esac
+  case "$name" in agy) hint='install the program and sign in' ;; esac
   line=$(grep -F "ok       tools $name: " <<< "$ready")
   replacement="MISSING  tools $name: not on PATH -> $hint"
   expected=${ready/$line/"$replacement"}
@@ -208,6 +207,12 @@ for name in git gh jq ast-grep nix just oxigraph codex agy; do
   missing "$count" "$expected" probe doctor
   mv "$fixture/removed" "$fixture/probe/$name"
 done
+# Doctor must not require codex now that Codex is retired.
+mv "$fixture/probe/codex" "$fixture/removed"
+invoke 0 probe doctor
+expect "$ready" "$actual"
+mv "$fixture/removed" "$fixture/probe/codex"
+
 line="ok       tools jq: jq-1.8.2 ($fixture/probe/jq)"
 replacement="MISSING  tools jq: jq-1.7.1; need jq 1.8 or newer -> $nix_hint"
 expected=${ready/$line/"$replacement"}
@@ -217,19 +222,19 @@ FAILED_PART=github missing 1 "$expected" probe doctor
 expected=${ready/$board_ok/"$board_missing"}
 FAILED_PART=board missing 1 "$expected" probe doctor
 lead_ok='ok       lead: bash fixture lead (from STEP_LEAD)'
-lead_default='ok       lead: codex exec -m gpt-6.2-sol -s danger-full-access (from architecture/project.env)'
+lead_default='ok       lead: claude -p --model sonnet --strict-mcp-config --permission-mode auto (from architecture/project.env)'
 unset STEP_LEAD
 invoke 0 probe doctor
 expected=${ready/$lead_ok/"$lead_default"}
 expect "$expected" "$actual"
-mv "$fixture/probe/codex" "$fixture/removed"
-lead_missing='MISSING  lead: codex not on PATH (from architecture/project.env) -> install the program and sign in'
-codex_ok="ok       tools codex: $fixture/probe/codex"
-codex_missing='MISSING  tools codex: not on PATH -> install the program and sign in'
-without_codex=${ready/$codex_ok/"$codex_missing"}
-expected=${without_codex/$lead_ok/"$lead_missing"}
+mv "$fixture/probe/claude" "$fixture/removed"
+lead_missing='MISSING  lead: claude not on PATH (from architecture/project.env) -> install the program and sign in'
+claude_ok="ok       tools claude: $fixture/probe/claude"
+claude_missing='MISSING  tools claude: not on PATH -> install the program and sign in'
+without_claude=${ready/$claude_ok/"$claude_missing"}
+expected=${without_claude/$lead_ok/"$lead_missing"}
 missing 2 "$expected" probe doctor
-mv "$fixture/removed" "$fixture/probe/codex"
+mv "$fixture/removed" "$fixture/probe/claude"
 lead_missing='MISSING  lead: unknown-lead not on PATH (from STEP_LEAD) -> install the program and sign in'
 expected=${ready/$lead_ok/"$lead_missing"}
 STEP_LEAD='unknown-lead --option' missing 1 "$expected" probe doctor
@@ -250,17 +255,17 @@ mv "$fixture/probe/claude" "$fixture/removed-claude"
 expected=${ready/$claude_ok/"$claude_missing"}
 HARNESS_OWNER_CLI=agy missing 1 "$expected" probe doctor
 
-# HARNESS_OWNER_CLI=claude needs claude and its own files, and not agy.
+# HARNESS_OWNER_CLI=claude, on-change, and bash need claude and its own files, and not agy.
 claude_ready=${ready/"$agy_ok"$'\n'/}
 claude_ready=${claude_ready/"$agent_ok"$'\n'/}
 mv "$fixture/probe/agy" "$fixture/removed-agy"
 expected=${claude_ready/$claude_ok/"$claude_missing"}
 HARNESS_OWNER_CLI=claude missing 1 "$expected" probe doctor
 mv "$fixture/removed-claude" "$fixture/probe/claude"
-HARNESS_OWNER_CLI=claude invoke 0 probe doctor
-expect "$claude_ready" "$actual"
-HARNESS_OWNER_CLI='' invoke 0 probe doctor
-expect "$claude_ready" "$actual"
+for mode in claude on-change bash ''; do
+  HARNESS_OWNER_CLI=$mode invoke 0 probe doctor
+  expect "$claude_ready" "$actual"
+done
 claude_agent_missing='MISSING  agent: harness-owner or owner settings missing -> git restore -- .claude/agents/harness-owner.md architecture/owner/settings.json'
 for file in .claude/agents/harness-owner.md architecture/owner/settings.json; do
   mv "$checkout/$file" "$fixture/removed"
@@ -276,7 +281,7 @@ for file in .agents/agents/harness-owner.md .agents/hooks.json architecture/owne
 done
 mv "$fixture/removed-agy" "$fixture/probe/agy"
 
-bad_owner='MISSING  owner: HARNESS_OWNER_CLI must be auto, agy or claude (got unknown) -> export HARNESS_OWNER_CLI=auto'
+bad_owner='MISSING  owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude (got unknown) -> export HARNESS_OWNER_CLI=on-change'
 expected=${claude_ready/$claude_ok/"$bad_owner"}
 HARNESS_OWNER_CLI=unknown missing 1 "$expected" probe doctor
 

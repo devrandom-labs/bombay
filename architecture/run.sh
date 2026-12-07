@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Supervisor of the automatic run of one lane (.agents/project.md, Automatic run).
 #
-#   bash architecture/run.sh <lane>          work through the ready cards
-#   bash architecture/run.sh <lane> --once   one session, then stop
+#   bash architecture/run.sh <lane>                  work a bounded batch (3 steps)
+#   bash architecture/run.sh <lane> --once           one session, then stop
+#   bash architecture/run.sh <lane> --max-steps <N>  stop after N merged/planned steps (0 = unbounded)
 #
 # It selects a ready open-change owner before the first ready card of the backlog.
 # It brings main in, starts a fresh lead with a time limit and acts on the lead's
@@ -47,16 +48,19 @@
 # STEP_FREE     free GiB that a session needs               (15)
 # RUN_FULL      free GiB below which the disk counts as full after a session (2)
 # RUN_RETRY_WAIT seconds between tries when the lead, GitHub or the disk is unusable (600)
-# RUN_RETRIES   such tries in a row before the run stops for the lead or GitHub (36)
-# RUN_REVIEW    0 turns the weekly design review off; the Nix lane has none (1)
+# RUN_RETRIES   such tries in a row before the run stops for the lead or GitHub (2)
+# RUN_MAX_STEPS merged or planned steps before the run exits cleanly; 0 = unbounded (3)
+# RUN_REVIEW    1 enables the weekly design review; 0 turns it off; the Nix lane has none (0)
+# HARNESS_MAX_ACTIVE_LANES 1 serializes active lead sessions across lanes; 0 disables (1)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
 # The test also sets RUN_ITEMS, RUN_SYNC, RUN_QUICK, RUN_CLOCK, RUN_CLEAN,
 # RUN_FREE, RUN_OPEN, RUN_BRANCH, RUN_NOW, RUN_CHECKS, RUN_WEEK, RUN_GATE,
 # RUN_PUSH (git) and RUN_GH (gh).
 set -uo pipefail
 
-lane=${1:?usage: run.sh <lane> [--once]}
-once=${2:-}
+lane=${1:?usage: run.sh <lane> [--once | --max-steps <count>]}
+once=""
+cli_max_steps=""
 gate_turn=0
 if [ "$lane" = gate ]; then
   # Private entry from gate.sh. Keep its PID, streams and foreground group.
@@ -65,15 +69,35 @@ fi
 if [ "$lane" = turn ] && [ "$#" -lt 2 ]; then
   echo 'usage: run.sh turn <command> [arguments...]'; exit 2
 fi
+if [ "$lane" != turn ]; then
+  shift
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      '') ;;
+      --once) once=--once ;;
+      --max-steps)
+        [ "$#" -ge 2 ] && [[ $2 =~ ^(0|[1-9][0-9]{0,5})$ ]] || {
+          echo 'usage: run.sh <lane> [--once | --max-steps <count>]'; exit 2
+        }
+        cli_max_steps=$2
+        shift
+        ;;
+      *) echo 'usage: run.sh <lane> [--once | --max-steps <count>]'; exit 2 ;;
+    esac
+    shift
+  done
+fi
 supervisor_sum=$(cksum < "$0") rejected_sums="|"
 # The lanes that the run works (.agents/project.md, Automatic run). The weekly
-# design review is for the Server lane and the Studio lane (AGENTS.md, Design
-# review): its procedure reads Rust code.
+# design review is off by default in unattended runs (RUN_REVIEW=0) and runs
+# only when explicitly enabled.
 root=$(cd "$(dirname "$0")/.." && pwd)
 supervisor_path=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
 if [ -f "$root/architecture/project.env" ]; then . "$root/architecture/project.env"; fi
 case "$lane" in
-  runtime | domain | adapters | store | identity | network | server | studio) review=${RUN_REVIEW:-1} ;;
+  runtime | domain | adapters | store | identity | network | server | studio)
+    review=${RUN_REVIEW:-0}
+    ;;
   nix) review=0 ;;
   turn) ;;
   *) echo "run: unknown lane $lane; choose from ${HARNESS_LANES:-runtime domain adapters nix}"; exit 2 ;;
@@ -83,7 +107,23 @@ assignee=${HARNESS_ASSIGNEE:-}
 ready_label=ready-again
 limit=${STEP_LIMIT:-120} gate_limit=${RUN_GATE_LIMIT:-360} free=${STEP_FREE:-15}
 checks_limit=2160
-retry_wait=${RUN_RETRY_WAIT:-600} retries=${RUN_RETRIES:-36} full_at=${RUN_FULL:-2}
+retries=${RUN_RETRIES:-2}
+if [ -n "$cli_max_steps" ]; then max_steps=$cli_max_steps
+else max_steps=${RUN_MAX_STEPS:-3}; fi
+if ! [[ $max_steps =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+  echo 'run: RUN_MAX_STEPS must be a nonnegative integer'
+  exit 2
+fi
+max_active_lanes=${HARNESS_MAX_ACTIVE_LANES:-1}
+case "$max_active_lanes" in
+  0|1) ;;
+  *) echo 'run: HARNESS_MAX_ACTIVE_LANES must be 0 or 1'; exit 2 ;;
+esac
+if [ "$lane" != turn ] && [ -z "${HARNESS_STATE:-}" ] && [ -f "$root/architecture/owner/where.sh" ]; then
+  harness_state_resolved=$(architecture="$root/architecture"; . "$root/architecture/owner/where.sh" 2>/dev/null && printf '%s' "$harness_state") || harness_state_resolved=""
+  if [ -n "$harness_state_resolved" ]; then HARNESS_STATE=$harness_state_resolved; fi
+fi
+retry_wait=${RUN_RETRY_WAIT:-600} full_at=${RUN_FULL:-2}
 quick=${RUN_QUICK:-120} sync=${RUN_SYNC:-1} unit=${RUN_CLOCK:-60}
 turn=${RUN_TURN:-${XDG_CACHE_HOME:-$HOME/.cache}/${HARNESS_CACHE_NAME:-bombay}/turn.lock}
 while [[ $turn == */ && $turn != / ]]; do turn=${turn%/}; done
@@ -119,7 +159,7 @@ if [ "$lane" != turn ]; then
   fi
   if [ -z "${STEP_LEAD:-}" ]; then
     say "STEP_LEAD is not set. Set the lead command first, for example:"
-    say '  export STEP_LEAD="codex exec -m gpt-6.2-sol -s <your access level>"'
+    say '  export STEP_LEAD="claude -p --model sonnet --strict-mcp-config --permission-mode auto"'
     exit 2
   fi
   if [ -z "${RUN_ITEMS:-}" ]; then
@@ -630,23 +670,114 @@ park() { # card line, reason
   notify "parked ${1%%$'\t'*}: $2"
 }
 
+lead_provider() {
+  local first
+  read -r first _ <<< "$STEP_LEAD"
+  case "${first##*/}" in
+    claude) echo claude ;;
+    agy|antigravity) echo agy ;;
+    *) echo custom ;;
+  esac
+}
+
+active_lane_held=0
+acquire_active_lane() {
+  [ "${max_active_lanes:-0}" = 1 ] || return 0
+  [ -n "${HARNESS_STATE:-}" ] || return 0
+  (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
+  exec 7>> "$HARNESS_STATE/active-lane.control" || return 0
+  active_lane_held=1
+  if [[ ${OSTYPE:-} == darwin* ]]; then
+    if ! /usr/bin/lockf -s -t 0 7 2>/dev/null; then
+      say "waiting for the active-lane slot"
+      echo "waiting for the active-lane slot" > "$status"
+      /usr/bin/lockf -s 7
+    fi
+  else
+    if ! flock -n -x 7 2>/dev/null; then
+      say "waiting for the active-lane slot"
+      echo "waiting for the active-lane slot" > "$status"
+      flock -x 7
+    fi
+  fi
+}
+
+release_active_lane() {
+  if [ "${active_lane_held:-0}" = 1 ]; then
+    exec 7>&-
+    active_lane_held=0
+  fi
+}
+
+post_merge_cleanup() {
+  local target_mib
+  if [ -d target ] && [ ! -L target ] && [ -f target/.rustc_info.json ]; then
+    target_mib=$(du -sm target 2> /dev/null | awk 'NR == 1 { print $1 + 0 }') || target_mib=0
+    if [ "${target_mib:-0}" -gt "${HARNESS_MAX_TARGET_MIB:-4096}" ]; then
+      rm -rf target/debug/incremental target/release/incremental 2> /dev/null || true
+    fi
+  fi
+}
+
+check_batch_limit() {
+  local message
+  if [ "$max_steps" -gt 0 ] && [ "$done_steps" -ge "$max_steps" ]; then
+    release_active_lane
+    summary
+    message="ended: completed bounded batch of $done_steps steps (limit $max_steps)"
+    note "$message"; notify "$message"; say "$message"
+    exit 0
+  fi
+}
+
 # One session of the lead on a card. Sets `result` and `seconds`.
 # The prompt is the next step of the card, unless a third argument gives another.
 session() { # card line or a label, note for the lead, prompt
-  local number=${1%%$'\t'*} started=$SECONDS cap=()
+  local number=${1%%$'\t'*} started=$SECONDS cap=() provider quota_reason code
   local prompt=${3:-"Lead the next step of card $number in the $lane lane. Follow the automatic run in .agents/project.md.$2"}
+  provider=$(lead_provider)
+  acquire_active_lane
+  if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ]; then
+    code=0
+    HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$provider" "lane:$lane:$number" 2> .cache/budget.err || code=$?
+    if [ "$code" -ne 0 ]; then
+      release_active_lane
+      stop "$(tail -n 1 .cache/budget.err 2> /dev/null || echo "daily $provider budget or cooldown active")" "$([ "$code" -eq 75 ] && echo 0 || echo "$code")"
+    fi
+  fi
   rm -f .cache/step
   if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$((limit * unit))"); fi
   say "session on ${1//$'\t'/ }"
   note "session on $number"
-  # shellcheck disable=SC2086
-  ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1
-  local code=$?
+  case "$provider" in
+    claude)
+      # shellcheck disable=SC2086
+      ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+      code=$?
+      cp .cache/step.log .cache/step 2> /dev/null || true
+      ;;
+    agy)
+      # shellcheck disable=SC2086
+      ${cap[@]+"${cap[@]}"} $STEP_LEAD -p "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+      code=$?
+      cp .cache/step.log .cache/step 2> /dev/null || true
+      ;;
+    *)
+      # shellcheck disable=SC2086
+      ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+      code=$?
+      ;;
+  esac
+  release_active_lane
   seconds=$((SECONDS - started))
   result=$(tail -n 15 .cache/step 2> /dev/null | grep -E '^STEP (merged|planned|waiting|later|blocked|failed|reviewed|gate)' | tail -n 1)
   wrote=1
   if [ -z "$result" ]; then
     wrote=0
+    if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ] &&
+       quota_reason=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-quota "$provider" .cache/step.log 2> /dev/null); then
+      stop "$provider $quota_reason (cooldown recorded)" 2
+    fi
     if [ "$code" -eq 124 ]; then result="STEP failed the session reached its limit of $limit minutes"
     else result="STEP failed the lead wrote no result line"; fi
   fi
@@ -924,7 +1055,7 @@ sync_main() {
         # Configuration and script identity are rebuilt; pass values are
         # recomputed, pending gates follow their cards, and weekly review
         # state stays in .cache/design-review.
-        if declare -p parked parked_lines parked_behind parked_text done_steps aside_ends aside_runs saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
+        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
           > .cache/run.state; then
           say "started again with the supervisor of main"
           note "started again with the supervisor of main"
@@ -1118,6 +1249,8 @@ while true; do
   if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then full_gate; fi
   if [ -n "$land_head" ] && land_step; then
     release_turn
+    post_merge_cleanup
+    check_batch_limit
     continue
   fi
   release_turn
@@ -1137,7 +1270,8 @@ while true; do
   fi
   case "$result" in
     "STEP merged"*)
-      merged_step ;;
+      merged_step
+      post_merge_cleanup ;;
     "STEP planned"*)
       down=0
       if [ "$last_result" = planned ]; then park "$card" "planned twice without a step"
@@ -1210,4 +1344,5 @@ while true; do
       fi ;;
   esac
   [ "$once" != --once ] || { summary; exit 0; }
+  check_batch_limit
 done

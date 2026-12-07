@@ -13,7 +13,7 @@ architecture=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 script=$architecture/owner/session.sh
 settings=$harness_main/architecture/owner/settings.json
 agy_settings=$harness_main/architecture/owner/agy-settings.json
-owner_cli=${HARNESS_OWNER_CLI:-auto}
+owner_cli=${HARNESS_OWNER_CLI:-on-change}
 owner_model=${HARNESS_OWNER_MODEL:-gemini-4-carbon-high}
 lock=$harness_state/owner.lock
 history=$harness_state/owner.history
@@ -21,6 +21,7 @@ logs=$harness_state/owner-checks
 loop_file=$harness_state/owner-loop.pid
 next_file=$harness_state/owner-loop.next
 reservation=$harness_state/owner-agy.last
+fingerprint_file=$harness_state/owner-check.fingerprint
 child='' child_signal=KILL watch='' timeout_note='' active_log='' check_started=''
 claim_dir=$harness_state/owner.claim
 held_signal=''
@@ -177,8 +178,8 @@ take_session() {
 
 valid_runner() {
   case "$owner_cli" in
-    auto|agy|claude) return 0 ;;
-    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be auto, agy or claude' ;;
+    bash|on-change|auto|agy|claude) return 0 ;;
+    *) fail_start 2 'owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude' ;;
   esac
 }
 
@@ -236,7 +237,7 @@ release_signals() {
 talk() {
   local code=0 arg skip_value=false model=() permission=()
   valid_runner || return
-  if [ "$owner_cli" = auto ]; then owner_cli=claude; fi
+  if [ "$owner_cli" = auto ] || [ "$owner_cli" = on-change ] || [ "$owner_cli" = bash ]; then owner_cli=claude; fi
   if [ "$owner_cli" = agy ]; then
     command -v agy >/dev/null || { fail_start 127 'owner: agy is not on PATH'; return; }
     check_agy_files || return
@@ -330,9 +331,58 @@ check_runner() {
   if [ "$owner_cli" = agy ]; then check_agy_files; else check_claude_files; fi
 }
 
+report_fingerprint() {
+  awk '
+    /^== host ==$/ { skip = 1; next }
+    /^== tool: owner-loop / { skip = 1; next }
+    /^== / { skip = 0; print; next }
+    skip { next }
+    /^window: / { next }
+    /^[[:space:]]*age: / { next }
+    /MISSING  state:/ { print "MISSING state"; next }
+    /ok       state:/ { print "ok state"; next }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      gsub(/[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?Z?/, "<time>", line)
+      gsub(/age [0-9]+m( > [0-9]+m)?/, "age <m>", line)
+      gsub(/\] [0-9]+m /, "] <m> ", line)
+      gsub(/[0-9]+(\.[0-9]+)? GiB free/, "<gib> GiB free", line)
+      gsub(/[0-9]+h( [0-9]+m)?( ago)?/, "<age>", line)
+      gsub(/[0-9]+m ago/, "<age>", line)
+      gsub(/process [0-9]+/, "process <pid>", line)
+      print line
+    }
+  ' | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{ print $1 }'
+}
+
+save_fingerprint() {
+  local tmp
+  tmp=$(mktemp "$harness_state/.fp.XXXXXX") || return 0
+  if printf '%s\n' "$1" > "$tmp" && mv -f -- "$tmp" "$fingerprint_file"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+}
+
+prepare_agy_permission() {
+  if ! [[ $owner_model =~ [^[:space:]] ]]; then
+    fail_start 2 'owner: HARNESS_OWNER_MODEL must be non-empty'
+    return
+  fi
+  permission=(--dangerously-skip-permissions)
+  if [ -n "${OWNER_PERMISSION_MODE:-}" ]; then
+    if ! [[ $OWNER_PERMISSION_MODE =~ [^[:space:]] ]]; then
+      fail_start 2 'owner: OWNER_PERMISSION_MODE must be non-empty'
+      return
+    fi
+    permission=(--mode "$OWNER_PERMISSION_MODE")
+  fi
+}
+
 check() {
   local stamp log limit=${OWNER_CHECK_LOG_LIMIT:-50} permission=()
-  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode
+  local minutes=${OWNER_CHECK_MINUTES:-60} seconds code=0 result mode fp prev_fp=''
   local prompt='Run one harness check and stop.'
   valid_runner || return
   # A loop started on an older revision can still export agy. Apply the
@@ -346,21 +396,14 @@ check() {
   fi
   check_started=$(date +%s) || { fail_start 1 'owner: cannot read the clock'; return; }
   if [ "$mode" = auto ]; then automatic_check; fi
-  if [ "$owner_cli" = agy ]; then
-    if ! [[ $owner_model =~ [^[:space:]] ]]; then
-      fail_start 2 'owner: HARNESS_OWNER_MODEL must be non-empty'
-      return
-    fi
-    permission=(--dangerously-skip-permissions)
-    if [ -n "${OWNER_PERMISSION_MODE:-}" ]; then
-      if ! [[ $OWNER_PERMISSION_MODE =~ [^[:space:]] ]]; then
-        fail_start 2 'owner: OWNER_PERMISSION_MODE must be non-empty'
-        return
-      fi
-      permission=(--mode "$OWNER_PERMISSION_MODE")
-    fi
+  if [ "$mode" = on-change ]; then
+    owner_cli=claude
+    check_runner || return
+    owner_cli=bash
+  elif [ "$mode" != bash ]; then
+    if [ "$owner_cli" = agy ]; then prepare_agy_permission || return; fi
+    check_runner || return
   fi
-  check_runner || return
   mkdir -p -- "$logs" || { fail_start 1 "owner: cannot create $logs"; return; }
   stamp=$check_started
   while :; do
@@ -416,24 +459,74 @@ check() {
   if [[ $summary =~ $counts ]] &&
     (( BASH_REMATCH[2] == BASH_REMATCH[4] + BASH_REMATCH[5] &&
        BASH_REMATCH[3] == BASH_REMATCH[2] + BASH_REMATCH[7] )); then
-    set -m
-    hold_signals
-    child_signal=KILL
-    if [ "$owner_cli" = agy ]; then
-      HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-        agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-        "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
+    fp=$(report_fingerprint < "$HARNESS_OWNER_REPORT") || fp=''
+    if [ -r "$fingerprint_file" ]; then IFS= read -r prev_fp < "$fingerprint_file" || prev_fp=''; fi
+    if [ "$mode" = bash ]; then
+      if [ -n "$fp" ]; then save_fingerprint "$fp"; fi
+      printf 'owner: runner bash\nowner check (0-token bash): %s\n' "$summary" >> "$log"
+    elif [ "$mode" = on-change ] && grep -Fq 'MISSING  state:' "$HARNESS_OWNER_REPORT"; then
+      if [ -n "$fp" ]; then save_fingerprint "$fp"; fi
+      printf 'owner: runner bash\nowner check (0-token bash, disk below floor): %s\n' "$summary" >> "$log"
+    elif [ "$mode" = on-change ] && [ -n "$fp" ] && [ "$fp" = "$prev_fp" ]; then
+      printf 'owner: runner bash\nowner check (0-token bash, unchanged): %s\n' "$summary" >> "$log"
     else
-      HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-        claude -p --model sonnet --agent harness-owner --settings "$settings" \
-        --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
-        </dev/null >> "$log" 2>&1 &
+      if [ "$mode" = on-change ]; then
+        automatic_check
+        if [ "$owner_cli" = agy ]; then
+          if { [ ! -f "$architecture/budget.sh" ] ||
+               HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve agy owner-check "$owner_model" 2>> "$log"; } &&
+             reserve_gemini && prepare_agy_permission; then
+            prompt='Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.'
+            if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then
+              kill -KILL -- "-$watch" 2>/dev/null || true
+              wait "$watch" 2>/dev/null || true
+              set -m
+              (
+                sleep 900 || exit 1
+                : > "$timeout_note"
+                kill -ALRM "$$"
+              ) &
+              watch=$!
+              set +m
+            fi
+          else
+            owner_cli=claude
+          fi
+        fi
+        if [ "$owner_cli" = claude ] && [ -f "$architecture/budget.sh" ] &&
+           ! HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve claude owner-check sonnet 2>> "$log"; then
+          owner_cli=bash
+        fi
+        printf 'owner: runner %s\n' "$owner_cli" >> "$log"
+      fi
+      if [ "$owner_cli" = bash ]; then
+        printf 'owner check (0-token bash, budget cap): %s\n' "$summary" >> "$log"
+      else
+        set -m
+        hold_signals
+        child_signal=KILL
+        if [ "$owner_cli" = agy ]; then
+          HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+            agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+            "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
+        else
+          HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+            claude -p --model sonnet --strict-mcp-config --agent harness-owner --settings "$settings" \
+            --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
+            </dev/null >> "$log" 2>&1 &
+        fi
+        child=$!
+        release_signals
+        set +m
+        wait "$child" 2>/dev/null || code=$?
+        child=''
+        if [ "$code" = 0 ] && [ "$mode" = on-change ] && [ ! -f "$timeout_note" ] && [ -n "$fp" ]; then
+          save_fingerprint "$fp"
+        elif [ "$code" != 0 ] && [ -f "$architecture/budget.sh" ]; then
+          HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" detect-quota "$owner_cli" "$log" >/dev/null 2>&1 || true
+        fi
+      fi
     fi
-    child=$!
-    release_signals
-    set +m
-    wait "$child" 2>/dev/null || code=$?
-    child=''
   else
     printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT" >> "$log"
     code=1

@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# Usage: budget.sh status [<state folder>], budget.sh reserve <provider> <role> [model],
+#        budget.sh cooldown <provider> <seconds> <reason>,
+#        budget.sh detect-quota <provider> <log file>, budget.sh clear <provider>
+# Rolling 24-hour session budget and quota/authentication circuit-breaker for
+# Claude Code (claude) and Google Antigravity (agy). Prevents runaway loops from
+# draining subscription pools.
+set -euo pipefail
+unset CDPATH
+architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
+if [ -n "${HARNESS_STATE:-}" ]; then
+  # shellcheck source=architecture/project.env
+  . "$architecture/project.env"
+  harness_state=$HARNESS_STATE
+  create_state() ( umask 077; mkdir -p -- "$harness_state"; )
+  process_alive() {
+    local status
+    [[ $1 =~ ^[1-9][0-9]*$ ]] &&
+      status=$(ps -p "$1" -o stat= 2>/dev/null) &&
+      [[ $status =~ ^[[:space:]]*[^Z[:space:]] ]]
+  }
+else
+  # shellcheck source=architecture/start-common.sh
+  . "$architecture/start-common.sh"
+fi
+
+now_epoch() {
+  if [ -n "${BUDGET_NOW:-}" ]; then
+    printf '%s\n' "$BUDGET_NOW"
+  else
+    date +%s
+  fi
+}
+
+format_epoch() {
+  date -d "@$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -r "$1" '+%Y-%m-%d %H:%M:%S'
+}
+
+provider_limit() {
+  local limit
+  case "$1" in
+    claude) limit=${HARNESS_CLAUDE_DAILY_LIMIT:-24} ;;
+    agy) limit=${HARNESS_AGY_DAILY_LIMIT:-12} ;;
+    *) echo "budget: unknown provider $1 (expected claude or agy)" >&2; return 2 ;;
+  esac
+  if ! [[ $limit =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+    echo "budget: daily limit for $1 must be a nonnegative integer (got $limit)" >&2
+    return 2
+  fi
+  printf '%s\n' "$limit"
+}
+
+valid_provider() {
+  case "${1:-}" in
+    claude|agy) return 0 ;;
+    *) echo "budget: provider must be claude or agy (got ${1:-empty})" >&2; return 2 ;;
+  esac
+}
+
+active_cooldown() {
+  local state_dir=$1 provider=$2 now=$3 file until reason
+  file=$state_dir/budget-$provider.cooldown
+  [ -r "$file" ] || return 1
+  IFS=$'\t' read -r until reason < "$file" || return 1
+  [[ $until =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  if [ "$until" -gt "$now" ]; then
+    printf '%s\t%s\n' "$until" "${reason:-quota cooldown}"
+    return 0
+  fi
+  return 1
+}
+
+count_recent() {
+  local file=$1 provider=$2 cutoff=$3
+  [ -r "$file" ] || { echo 0; return 0; }
+  awk -F '\t' -v p="$provider" -v cutoff="$cutoff" '
+    $1 ~ /^[0-9]+$/ && ($1 + 0) > cutoff && $2 == p { n++ }
+    END { print n + 0 }
+  ' "$file"
+}
+
+prune_ledger() {
+  local state_dir=$1 cutoff=$2 ledger tmp
+  ledger=$state_dir/budget.tsv
+  [ -f "$ledger" ] || return 0
+  tmp=$(mktemp "$state_dir/.budget.XXXXXX") || return 1
+  if awk -F '\t' -v cutoff="$cutoff" '$1 ~ /^[0-9]+$/ && ($1 + 0) > cutoff { print }' "$ledger" > "$tmp" &&
+     mv -f -- "$tmp" "$ledger"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+write_cooldown_unlocked() {
+  local state_dir=$1 provider=$2 until=$3 reason=$4 tmp
+  reason=${reason//$'\t'/ }
+  reason=${reason//$'\n'/ }
+  tmp=$(mktemp "$state_dir/.cooldown.XXXXXX") || return 1
+  if printf '%s\t%s\n' "$until" "${reason:0:180}" > "$tmp" &&
+     mv -f -- "$tmp" "$state_dir/budget-$provider.cooldown"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+status_report() {
+  local state_dir=$1 now cutoff provider limit used cool until reason
+  now=$(now_epoch)
+  cutoff=$((now - 86400))
+  for provider in claude agy; do
+    limit=$(provider_limit "$provider") || return $?
+    used=$(count_recent "$state_dir/budget.tsv" "$provider" "$cutoff")
+    if cool=$(active_cooldown "$state_dir" "$provider" "$now"); then
+      IFS=$'\t' read -r until reason <<< "$cool"
+      printf '%s: %s/%s in 24h (cooldown until %s: %s)\n' \
+        "$provider" "$used" "$limit" "$(format_epoch "$until")" "$reason"
+    elif [ "$limit" -eq 0 ]; then
+      printf '%s: %s/%s in 24h (disabled)\n' "$provider" "$used" "$limit"
+    elif [ "$used" -ge "$limit" ]; then
+      printf '%s: %s/%s in 24h (limit reached)\n' "$provider" "$used" "$limit"
+    else
+      printf '%s: %s/%s in 24h (ok)\n' "$provider" "$used" "$limit"
+    fi
+  done
+}
+
+budget_lock_dir=''
+acquire_budget_lock() {
+  local dir=$harness_state/budget.lock attempt=0 holder=''
+  while ! mkdir -- "$dir" 2>/dev/null; do
+    if [ -r "$dir/pid" ] && IFS= read -r holder < "$dir/pid" && [ -n "$holder" ]; then
+      if ! process_alive "$holder"; then
+        rm -rf -- "$dir" 2>/dev/null || true
+        continue
+      fi
+    elif [ "$attempt" -ge 40 ]; then
+      rm -rf -- "$dir" 2>/dev/null || true
+      continue
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 200 ]; then
+      echo 'budget: timed out waiting for budget lock' >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  budget_lock_dir=$dir
+  trap 'release_budget_lock' EXIT
+  printf '%s\n' "$$" > "$dir/pid"
+}
+
+release_budget_lock() {
+  if [ -n "$budget_lock_dir" ]; then
+    rm -rf -- "$budget_lock_dir" 2>/dev/null || true
+    budget_lock_dir=''
+  fi
+}
+
+reserve_slot() {
+  local provider=$1 role=$2 model=${3:--} limit now cutoff used cool until reason
+  valid_provider "$provider" || return $?
+  if ! [[ $role =~ [^[:space:]] ]]; then
+    echo 'budget: role must be non-empty' >&2
+    return 2
+  fi
+  limit=$(provider_limit "$provider") || return $?
+  create_state
+  acquire_budget_lock
+  now=$(now_epoch)
+  cutoff=$((now - 86400))
+  prune_ledger "$harness_state" "$cutoff"
+  if cool=$(active_cooldown "$harness_state" "$provider" "$now"); then
+    IFS=$'\t' read -r until reason <<< "$cool"
+    printf 'budget: %s cooling down until %s: %s\n' \
+      "$provider" "$(format_epoch "$until")" "$reason" >&2
+    return 75
+  fi
+  rm -f -- "$harness_state/budget-$provider.cooldown"
+  if [ "$limit" -eq 0 ]; then
+    printf 'budget: %s is disabled (daily limit 0)\n' "$provider" >&2
+    return 75
+  fi
+  used=$(count_recent "$harness_state/budget.tsv" "$provider" "$cutoff")
+  if [ "$used" -ge "$limit" ]; then
+    printf 'budget: %s reached rolling 24h limit (%s/%s)\n' "$provider" "$used" "$limit" >&2
+    return 75
+  fi
+  role=${role//$'\t'/ }
+  model=${model//$'\t'/ }
+  printf '%s\t%s\t%s\t%s\n' "$now" "$provider" "$role" "$model" >> "$harness_state/budget.tsv"
+}
+
+set_cooldown() {
+  local provider=$1 seconds=$2 reason=$3 now
+  valid_provider "$provider" || return $?
+  if ! [[ $seconds =~ ^[1-9][0-9]{0,7}$ ]]; then
+    echo 'budget: cooldown seconds must be a positive integer' >&2
+    return 2
+  fi
+  if ! [[ $reason =~ [^[:space:]] ]]; then
+    echo 'budget: cooldown reason must be non-empty' >&2
+    return 2
+  fi
+  create_state
+  acquire_budget_lock
+  now=$(now_epoch)
+  write_cooldown_unlocked "$harness_state" "$provider" "$((now + seconds))" "$reason"
+}
+
+clear_cooldown() {
+  local provider=$1
+  valid_provider "$provider" || return $?
+  [ -d "$harness_state" ] || return 0
+  acquire_budget_lock
+  rm -f -- "$harness_state/budget-$provider.cooldown"
+}
+
+detect_quota() {
+  local provider=$1 log_file=$2 seconds reason tail_text
+  valid_provider "$provider" || return $?
+  [ -r "$log_file" ] || return 1
+  tail_text=$(tail -n 40 "$log_file" 2>/dev/null) || return 1
+  if grep -iEq '^(Authentication required\.|Waiting for authentication)|(Not logged in|Invalid API key).{1,4}Please run /login|Please visit the URL to log in|OAuth token has expired' <<< "$tail_text"; then
+    seconds=${HARNESS_AUTH_COOLDOWN_SECONDS:-14400}
+    reason='authentication or sign-in required'
+  elif grep -iEq 'AGY_ERROR:.*(RESOURCE_EXHAUSTED|429)|"status"[[:space:]]*:[[:space:]]*"RESOURCE_EXHAUSTED"|"error_code"[[:space:]]*:[[:space:]]*429|API Error:.*(rate_limit_error|429)|"type"[[:space:]]*:[[:space:]]*"rate_limit_error"|You'\''ve hit your limit|hit your usage limit|^Claude AI usage limit reached|out of extra usage|Quota exceeded for' <<< "$tail_text"; then
+    seconds=${HARNESS_QUOTA_COOLDOWN_SECONDS:-7200}
+    reason='provider quota or rate limit reached'
+  else
+    return 1
+  fi
+  if ! [[ $seconds =~ ^[1-9][0-9]{0,7}$ ]]; then seconds=7200; fi
+  set_cooldown "$provider" "$seconds" "$reason"
+  printf '%s\n' "$reason"
+  return 0
+}
+
+usage() {
+  echo 'usage: budget.sh status [<state folder>], reserve <provider> <role> [model], cooldown <provider> <seconds> <reason>, detect-quota <provider> <log file>, or clear <provider>' >&2
+  exit 2
+}
+
+umask 077
+case "${1:-}" in
+  status)
+    [ "$#" -le 2 ] || usage
+    status_report "${2:-$harness_state}"
+    ;;
+  reserve)
+    [ "$#" -ge 3 ] && [ "$#" -le 4 ] || usage
+    reserve_slot "$2" "$3" "${4:--}"
+    ;;
+  cooldown)
+    [ "$#" -eq 4 ] || usage
+    set_cooldown "$2" "$3" "$4"
+    ;;
+  clear)
+    [ "$#" -eq 2 ] || usage
+    clear_cooldown "$2"
+    ;;
+  detect-quota)
+    [ "$#" -eq 3 ] || usage
+    detect_quota "$2" "$3"
+    ;;
+  *) usage ;;
+esac

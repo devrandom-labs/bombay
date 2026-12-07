@@ -168,10 +168,11 @@ when you change a tool.
 
 A harness step follows the step rules of AGENTS.md as any other step does.
 
-- A tool of the harness is born in the repository: a specification, Codex in a
-  clone, a test with exact output, an independent review, the gate. The state
-  folder of a machine holds records, snapshots, logs and clones. A script that
-  runs a second time does not stay there.
+- A tool of the harness is born in the repository: a specification, an author
+  session (`claude` or `agy`) in a clone, a test with exact output, an
+  independent cross-family review, the gate. The state folder of a machine holds
+  records, snapshots, logs and clones. A script that runs a second time does not
+  stay there.
 - No tool holds a path of one machine or the name of one person. The values of
   the project are in `architecture/project.env`; a second project changes that
   file and nothing else.
@@ -186,12 +187,14 @@ A harness step follows the step rules of AGENTS.md as any other step does.
   card a lane can only wait for a fixed time.
 - Work in a clone of the repository, never in a lane's worktree. Keep the clone
   where a restart of the machine does not remove it.
-- Codex writes the code and the tests. The owner writes the specification and
-  the rule text. One behaviour for each step.
+- An author session (`claude` or `agy`) writes the code and the tests in the
+  owner clone; the other model family runs the independent read-only review.
+  One behaviour for each step.
 - The specification lists what must hold, with the source of each basis. An
   accepted limit is written as the lead's decision, not hidden.
-- Before the last review round, run one read-only adversarial pass by Codex
-  with the same specification. Judge each point: repair it, or record why not.
+- Before the last review round, run one read-only adversarial pass from the
+  opposite model family (`claude` or `agy`) with the same specification. Judge
+  each point: repair it, or record why not.
 - Give the reviewer the patch, the base files, the measured results as facts
   (failures included) and the list of mutations. Leave out conclusions.
 - Prove a harness test in each environment that runs it: the Nix build on each

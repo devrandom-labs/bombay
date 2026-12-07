@@ -28,8 +28,8 @@ unless you have a concrete conflict or new evidence (AGENTS.md, Authority).
 
 Signals show where to read. They are not findings. Run the commands below from
 the repository root and pass their output to the cheap worker of the
-[bindings](../../project.md#models) to format one table, or let the read-only
-Codex worker run them directly. `S` is the scope's source directory, such as
+[bindings](../../project.md#models) to format one table, or run them directly in
+the review shell. `S` is the scope's source directory, such as
 `crates/bombay-runtime/src`.
 
 Keep measurable design rules in automated fitness functions. Use coupling
@@ -172,8 +172,8 @@ result line that the bindings give for a review.
    worker and both judges read the code only in that folder.
 3. **Signals and alternatives.** Run the signals of each scope on that folder
    (the churn signal reads `origin/main`) and pass their output to the cheap
-   worker of the [bindings](../../project.md#models), or let the read-only
-   Codex worker run them directly. Then, for each main responsibility of the
+   worker of the [bindings](../../project.md#models), or run them directly in
+   the review shell. Then, for each main responsibility of the
    scope (five at most), the cheap worker searches the web and lists the other
    ways to do that work: the standard library, the accepted stack, maintained
    crates, a known algorithm or a protocol. Each entry has a primary source
