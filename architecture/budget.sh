@@ -113,6 +113,38 @@ status_report() {
   done
 }
 
+budget_lock_dir=''
+acquire_budget_lock() {
+  local dir=$harness_state/budget.lock attempt=0 holder=''
+  while ! mkdir -- "$dir" 2>/dev/null; do
+    if [ -r "$dir/pid" ] && IFS= read -r holder < "$dir/pid" && [ -n "$holder" ]; then
+      if ! process_alive "$holder"; then
+        rm -rf -- "$dir" 2>/dev/null || true
+        continue
+      fi
+    elif [ "$attempt" -ge 40 ]; then
+      rm -rf -- "$dir" 2>/dev/null || true
+      continue
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 200 ]; then
+      echo 'budget: timed out waiting for budget lock' >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  budget_lock_dir=$dir
+  trap 'release_budget_lock' EXIT
+  printf '%s\n' "$$" > "$dir/pid"
+}
+
+release_budget_lock() {
+  if [ -n "$budget_lock_dir" ]; then
+    rm -rf -- "$budget_lock_dir" 2>/dev/null || true
+    budget_lock_dir=''
+  fi
+}
+
 reserve_slot() {
   local provider=$1 role=$2 model=${3:--} limit now cutoff used cool until reason
   valid_provider "$provider" || return $?
@@ -122,8 +154,7 @@ reserve_slot() {
   fi
   limit=$(provider_limit "$provider") || return $?
   create_state
-  exec 8>> "$harness_state/budget.control"
-  control_lock 8
+  acquire_budget_lock
   now=$(now_epoch)
   cutoff=$((now - 86400))
   prune_ledger "$harness_state" "$cutoff"
@@ -160,8 +191,7 @@ set_cooldown() {
     return 2
   fi
   create_state
-  exec 8>> "$harness_state/budget.control"
-  control_lock 8
+  acquire_budget_lock
   now=$(now_epoch)
   write_cooldown_unlocked "$harness_state" "$provider" "$((now + seconds))" "$reason"
 }
@@ -170,8 +200,7 @@ clear_cooldown() {
   local provider=$1
   valid_provider "$provider" || return $?
   [ -d "$harness_state" ] || return 0
-  exec 8>> "$harness_state/budget.control"
-  control_lock 8
+  acquire_budget_lock
   rm -f -- "$harness_state/budget-$provider.cooldown"
 }
 
