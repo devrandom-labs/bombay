@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "budget-test: failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+
+root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+work=$(cd -- "$work" && pwd -P)
+export HOME=$work/home XDG_STATE_HOME=$work/xdg XDG_CACHE_HOME=$work/cache
+mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$work/bin"
+state=$work/state
+export HARNESS_STATE=$state
+
+budget=$root/architecture/budget.sh
+supervisor=$root/architecture/run.sh
+
+expect() {
+  diff -u <(printf '%s\n' "$1") <(printf '%s\n' "$2")
+}
+
+expect_code() {
+  local expected=$1 code=0 actual
+  shift
+  actual=$("$@" 2>&1) || code=$?
+  if [ "$code" != "$expected" ]; then
+    printf 'budget-test: expected exit %s, got %s from %s:\n%s\n' "$expected" "$code" "$*" "$actual" >&2
+    exit 1
+  fi
+  REPLY=$actual
+}
+
+# 1. Status on an absent state directory writes nothing and reports defaults.
+unset HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT
+expect $'claude: 0/24 in 24h (ok)\nagy: 0/12 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
+[ ! -e "$state" ]
+
+# 2. Rolling 24-hour reservation limits and expiry.
+export HARNESS_CLAUDE_DAILY_LIMIT=2 HARNESS_AGY_DAILY_LIMIT=1
+BUDGET_NOW=1000000 expect_code 0 "$BASH" "$budget" reserve agy r2-review gemini-4-neon-high
+BUDGET_NOW=1000010 expect_code 75 "$BASH" "$budget" reserve agy r3-council gemini-4-neon-high
+expect 'budget: agy reached rolling 24h limit (1/1)' "$REPLY"
+
+BUDGET_NOW=1000020 expect_code 0 "$BASH" "$budget" reserve claude lane:runtime sonnet
+BUDGET_NOW=1000030 expect_code 0 "$BASH" "$budget" reserve claude lane:adapters sonnet
+BUDGET_NOW=1000040 expect_code 75 "$BASH" "$budget" reserve claude lane:domain sonnet
+expect 'budget: claude reached rolling 24h limit (2/2)' "$REPLY"
+expect $'claude: 2/2 in 24h (limit reached)\nagy: 1/1 in 24h (limit reached)' \
+  "$(BUDGET_NOW=1000040 "$BASH" "$budget" status "$state")"
+
+# After 24 hours + 1 second, the first agy reservation ages out and reopens.
+BUDGET_NOW=1086401 expect_code 0 "$BASH" "$budget" reserve agy design-review gemini-4-carbon-high
+expect $'claude: 2/2 in 24h (limit reached)\nagy: 1/1 in 24h (limit reached)' \
+  "$(BUDGET_NOW=1086401 "$BASH" "$budget" status "$state")"
+
+# Disabled provider (limit 0) refuses immediately.
+HARNESS_AGY_DAILY_LIMIT=0 BUDGET_NOW=1086402 expect_code 75 "$BASH" "$budget" reserve agy manual
+expect 'budget: agy is disabled (daily limit 0)' "$REPLY"
+
+# 3. Quota/429 and sign-in detection record cooldowns and block further retries.
+export HARNESS_CLAUDE_DAILY_LIMIT=10 HARNESS_AGY_DAILY_LIMIT=10
+printf 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}\n' > "$work/agy-429.log"
+BUDGET_NOW=2000000 HARNESS_QUOTA_COOLDOWN_SECONDS=3600 \
+  expect_code 0 "$BASH" "$budget" detect-quota agy "$work/agy-429.log"
+expect 'provider quota or rate limit reached' "$REPLY"
+BUDGET_NOW=2000100 expect_code 75 "$BASH" "$budget" reserve agy r2-review
+[[ $REPLY == 'budget: agy cooling down until '*': provider quota or rate limit reached' ]]
+"$BASH" "$budget" clear agy
+BUDGET_NOW=2000100 expect_code 0 "$BASH" "$budget" reserve agy r2-review
+
+printf 'Authentication required. Please visit the URL to log in:\n' > "$work/auth.log"
+BUDGET_NOW=2000200 HARNESS_AUTH_COOLDOWN_SECONDS=7200 \
+  expect_code 0 "$BASH" "$budget" detect-quota claude "$work/auth.log"
+expect 'authentication or sign-in required' "$REPLY"
+BUDGET_NOW=2000300 expect_code 75 "$BASH" "$budget" reserve claude lane:runtime
+"$BASH" "$budget" clear claude
+
+printf 'ordinary compile error in cargo test\n' > "$work/normal.log"
+expect_code 1 "$BASH" "$budget" detect-quota claude "$work/normal.log"
+
+# 4. End-to-end run.sh verification: claude lead, agy lead, --max-steps cap, and quota stop.
+repo_dir=$work/repo
+git init -q -b main "$repo_dir"
+git -C "$repo_dir" config user.name Fixture
+git -C "$repo_dir" config user.email fixture@example.invalid
+printf 'base\n' > "$repo_dir/file"
+git -C "$repo_dir" add file
+git -C "$repo_dir" commit -qm base
+
+cat > "$work/items.json" <<'JSON'
+{
+  "items": [
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":1,"title":"Card one","assignees":["joeldsouzax"],"labels":[],"content":{"number":101,"body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":2,"title":"Card two","assignees":["joeldsouzax"],"labels":[],"content":{"number":102,"body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":3,"title":"Card three","assignees":["joeldsouzax"],"labels":[],"content":{"number":103,"body":""}}
+  ]
+}
+JSON
+
+cat > "$work/bin/claude" <<'STUB'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "budget-test: failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+printf 'claude:%s\n' "$*" >> "$WORK_CALLS"
+if [ "${MOCK_QUOTA:-0}" = 1 ]; then
+  echo "You've hit your limit for this window." >&2
+  exit 1
+fi
+count=$(wc -l < "$WORK_CALLS" | awk '{print $1}')
+if [ "$count" -eq 1 ]; then
+  printf 'done turn %s\nSTEP merged #91\n' "$count"
+else
+  printf 'done turn %s\nSTEP planned\n' "$count"
+fi
+STUB
+chmod +x "$work/bin/claude"
+
+cat > "$work/bin/agy" <<'STUB'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+trap 'printf "budget-test: failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+printf 'agy:%s\n' "$*" >> "$WORK_CALLS"
+printf 'agy turn complete\nSTEP merged #99\n'
+STUB
+chmod +x "$work/bin/agy"
+
+export PATH="$work/bin:$PATH"
+export WORK_CALLS=$work/calls
+export RUN_TURN=$work/turn.lock
+
+# 4a. claude lead uses `-- <prompt>` and stops cleanly at --max-steps 2.
+rm -rf -- "$state" "$WORK_CALLS" "$repo_dir/.cache"
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  HARNESS_STATE=$state HARNESS_CLAUDE_DAILY_LIMIT=10 \
+    STEP_LEAD='claude -p --model sonnet --strict-mcp-config' \
+    RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_REVIEW=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --max-steps 2 > "$work/run1.out" 2>&1
+)
+grep -Fq 'claude:-p --model sonnet --strict-mcp-config -- Lead the next step of card #101' "$WORK_CALLS"
+grep -Fq 'steps merged or planned in this run: 2' "$work/run1.out"
+grep -Fq 'ended: completed bounded batch of 2 steps (limit 2)' "$work/run1.out"
+expect 2 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+
+# 4b. agy lead uses `-p <prompt>` with --once.
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  HARNESS_STATE=$state HARNESS_AGY_DAILY_LIMIT=10 \
+    STEP_LEAD='agy --disable-slash-commands --model gemini-4-neon-high' \
+    RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_REVIEW=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/run2.out" 2>&1
+)
+grep -Fq 'agy:--disable-slash-commands --model gemini-4-neon-high -p Lead the next step of card #101' "$WORK_CALLS"
+grep -Fq 'steps merged or planned in this run: 1' "$work/run2.out"
+
+# 4c. Quota error trips cooldown immediately on first failure instead of retrying.
+: > "$WORK_CALLS"
+code=0
+(
+  cd "$repo_dir"
+  MOCK_QUOTA=1 HARNESS_STATE=$state HARNESS_CLAUDE_DAILY_LIMIT=10 \
+    STEP_LEAD='claude -p --model sonnet' \
+    RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_REVIEW=0 RUN_RETRIES=5 RUN_RETRY_WAIT=0 RUN_QUICK=999 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime > "$work/run3.out" 2>&1
+) || code=$?
+expect 2 "$code"
+expect 1 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+grep -Fq 'run: claude provider quota or rate limit reached (cooldown recorded)' "$work/run3.out"
+
+# 4d. Subsequent run while in cooldown exits 0 immediately without invoking claude.
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  HARNESS_STATE=$state HARNESS_CLAUDE_DAILY_LIMIT=10 \
+    STEP_LEAD='claude -p --model sonnet' \
+    RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_REVIEW=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime > "$work/run4.out" 2>&1
+)
+expect 0 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+grep -Fq 'cooling down until' "$work/run4.out"
+
+echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads and bounded batches pass'

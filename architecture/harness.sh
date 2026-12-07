@@ -27,7 +27,7 @@ missing_part() {
 check_tool() {
   local name=$1 path hint version
   case "$name" in
-    codex|claude|agy) hint='install the program and sign in' ;;
+    claude|agy) hint='install the program and sign in' ;;
     *) hint='run this from the Nix shell of the repository (nix develop, or direnv allow)' ;;
   esac
   if ! path=$(command -v "$name"); then
@@ -107,12 +107,12 @@ doctor() {
   local missing=0 name stopped lanes
   role_line
   [ "$harness_role" = owner ] || return 0
-  for name in git gh jq ast-grep nix just oxigraph codex; do check_tool "$name"; done
+  for name in git gh jq ast-grep nix just oxigraph; do check_tool "$name"; done
   case "$HARNESS_OWNER_CLI" in
     agy) check_tool claude; check_tool agy ;;
-    auto|claude) check_tool claude ;;
-    *) missing_part owner "HARNESS_OWNER_CLI must be auto, agy or claude (got $HARNESS_OWNER_CLI)" \
-         'export HARNESS_OWNER_CLI=auto' ;;
+    auto|on-change|claude|bash) check_tool claude ;;
+    *) missing_part owner "HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude (got $HARNESS_OWNER_CLI)" \
+         'export HARNESS_OWNER_CLI=on-change' ;;
   esac
   check_github
   check_lead

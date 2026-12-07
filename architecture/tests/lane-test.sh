@@ -448,7 +448,7 @@ wait "$second_start"
 expect 'server: started in the background.' "$(grep '^server:' "$fixture/first-start")"
 expect 'server already runs.' "$(head -n 1 "$fixture/second-start")"
 expect 2 "$(awk 'END {print NR}' "$fixture/launches")"
-expect "$(printf '%s\tserver\t%s\tcodex exec -m gpt-6.2-sol -s danger-full-access\tfixture-active-token' \
+expect "$(printf '%s\tserver\t%s\tclaude -p --model sonnet --strict-mcp-config --permission-mode auto\tfixture-active-token' \
   "$worktrees/server/architecture/run.sh" "$worktrees/server")" "$(tail -n 1 "$fixture/launches")"
 [ ! -e "$worktrees/server/.cache/run.stopped" ]
 new_pid=$(cat "$worktrees/server/.cache/run.pid")

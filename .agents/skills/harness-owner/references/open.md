@@ -13,14 +13,17 @@ A decision is on the card that it changes. These hold for every card:
 
 - Joel approved routine restarts of eligible ended lanes and removal of verified
   completed Bombay worktrees and unused owned build outputs after checking for
-  consumers. Keep the canonical lanes, active work, evidence, Codex session
-  history, other projects and shared caches intact. Older owner questions are
+  consumers. Keep the canonical lanes, active work, evidence, other projects and
+  shared caches intact. OpenAI Codex is retired; `architecture/budget.sh`,
+  `--max-steps 3`, `HARNESS_MAX_ACTIVE_LANES=1`, and 0-token `on-change` checks
+  pace Claude Code and Antigravity usage (#680). Older owner questions are
   history. [Decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852).
 - When approved cleanup cannot reach the disk floor, leave the running
   supervisors to retry. Finish the check by reporting free space, which
-  supervisors are retrying, the standing approval for eligible restarts and
-  owned cleanup, and the protected Codex history. This wait requires no
-  question for Joel or wider cleanup. Use the completed report for this run.
+  supervisors are retrying, and the standing approval for eligible restarts and
+  owned cleanup. This wait requires no question for Joel or wider cleanup, and
+  unattended `on-change` checks stay 0-token pure bash while disk is below the
+  floor. Use the completed report for this run.
 - Joel's decision principles: [docs/arch/principles.md](../../../../docs/arch/principles.md).
 - Start the harness owner through `architecture/owner/session.sh`.
   In Claude Code, `claude --agent claude` gives an ordinary session.

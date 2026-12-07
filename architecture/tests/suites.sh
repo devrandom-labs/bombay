@@ -27,6 +27,7 @@ suites=(
   owner-check
   owner-session
   harness
+  budget
   owner-registry
   host-series
   diagnostics

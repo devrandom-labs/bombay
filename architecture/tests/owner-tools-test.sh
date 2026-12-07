@@ -332,6 +332,7 @@ trybuild-group|on-demand|Every Trybuild test is in the one-at-a-time Nextest gro
 release-dep|on-demand|A card stops waiting for the whole of another card|architecture/cards/release-dep.sh <card> <dependency> <new text line> <note file>
 new-card|on-demand|Make a card with the board fields that make it selectable|architecture/cards/new.sh <title> <body file> <workstream> <sequence> [--phase <phase>]
 harness|on-demand|Check the machine and start or show the harness|architecture/harness.sh up|status|doctor
+budget|on-demand|Report or reserve rolling 24h Claude and Antigravity session budgets|architecture/budget.sh status|reserve|cooldown|detect-quota|clear
 lane|on-demand|Start, stop or show a lane|architecture/lane.sh start|stop <lane>|status
 session|on-demand|Run the owner session or control its check loop|architecture/owner/session.sh talk|check|loop start|status|stop
 land|on-demand|Land an accepted harness step under the merge turn|architecture/land.sh [--dry-run] <clone> <branch> <title> <body file>

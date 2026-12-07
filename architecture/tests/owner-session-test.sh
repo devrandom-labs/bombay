@@ -5,6 +5,7 @@ set -euo pipefail
 fixture_init
 fixture_session_commands
 fixture_copy architecture/owner/session.sh
+fixture_copy architecture/budget.sh
 cat > "$checkout/architecture/owner/check.sh" <<'MEASURE'
 printf 'tool: doctor\n'
 if [ "${FIXTURE_HOLD_MEASURE:-0}" = 1 ]; then
@@ -613,7 +614,7 @@ claude_talk_args() {
 }
 claude_check_args() {
   printf 'cwd=<%s> stdin=<EOF>\n' "$checkout"
-  printf 'arg=<%s>\n' -p --model sonnet --agent harness-owner --settings "$settings" \
+  printf 'arg=<%s>\n' -p --model sonnet --strict-mcp-config --agent harness-owner --settings "$settings" \
     --permission-mode "$1" 'Run one harness check and stop.'
 }
 saved_agy=$(cat "$fixture/agy-args")
@@ -698,7 +699,7 @@ rm "$fixture/clock" "$state/owner-agy.last"
 
 for action in talk check; do
   HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" "$action" </dev/null
-  expect 'owner: HARNESS_OWNER_CLI must be auto, agy or claude' "$actual"
+  expect 'owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude' "$actual"
   HARNESS_OWNER_CLI=agy FIXTURE_NO_AGY=1 invoke 127 "$BASH" "$session" "$action" </dev/null
   expect 'owner: agy is not on PATH' "$actual"
   [ ! -e "$state/owner.lock" ]
@@ -707,7 +708,7 @@ for action in talk check; do
   [ ! -e "$state/owner.lock" ]
 done
 HARNESS_OWNER_CLI=unknown invoke 2 "$BASH" "$session" loop start
-expect 'owner: HARNESS_OWNER_CLI must be auto, agy or claude' "$actual"
+expect 'owner: HARNESS_OWNER_CLI must be bash, on-change, auto, agy or claude' "$actual"
 [ ! -e "$state/owner-loop.pid" ]
 HARNESS_OWNER_CLI=agy HARNESS_OWNER_MODEL=$' \t' invoke 2 "$BASH" "$session" check
 expect 'owner: HARNESS_OWNER_MODEL must be non-empty' "$actual"
@@ -843,4 +844,36 @@ expect 'check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (
 expect "$(claude_check_args auto)" "$(cat "$fixture/claude-cli-args")"
 expect 'owner loop stopped' "$("$BASH" "$session" loop stop)"
 await fixture_dead "$loop"
+
+# 0-token bash and on-change modes avoid LLM calls when unchanged or disk-stalled.
+runs_before=$(awk 'END { print NR }' "$fixture/claude-lock-kinds")
+FIXTURE_NO_CLAUDE=1 FIXTURE_NO_AGY=1 HARNESS_OWNER_CLI=bash invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash): check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 =='
+expect "$runs_before" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+# Second on-change check with identical report fingerprint invokes 0 LLMs.
+HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash, unchanged): check: measure ok; tools == tools run: 12 of 12; passed: 11; failed: 1 (doctor); absent: 0 =='
+expect "$runs_before" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+# When disk is below floor in report, on-change still invokes 0 LLMs even if report changed.
+cat > "$checkout/architecture/owner/check.sh" <<'DISK_STALL'
+printf 'MISSING  state: /state (6 GiB free) -> make space; a session needs 15 GiB\n'
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 10; failed: 2 (open-prs doctor); absent: 0 ==\n'
+exit 1
+DISK_STALL
+HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash, disk below floor): check: measure ok; tools == tools run: 12 of 12; passed: 10; failed: 2 (open-prs doctor); absent: 0 =='
+expect "$runs_before" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+# When actionable report state changes on a healthy disk, on-change runs one LLM check.
+printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
+cat > "$checkout/architecture/owner/check.sh" <<'HEALTHY_CHANGE'
+printf 'ok       state: /state (90 GiB free)\n'
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+HEALTHY_CHANGE
+HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'Claude check output'
+expect "$((runs_before + 1))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+rm -f "$fixture/clock"
 echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'
