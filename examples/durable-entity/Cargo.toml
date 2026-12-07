@@ -1,0 +1,21 @@
+[package]
+name = "bombay-example-durable-entity"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bombay-rs = { path = "../../crates/bombay", features = ["durable"] }
+mnesis = { workspace = true, features = ["derive"] }
+mnesis-fjall = { workspace = true }
+mnesis-store = { workspace = true, features = ["json"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

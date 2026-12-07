@@ -6,6 +6,7 @@ members = [
     "examples/application-topology",
     "examples/axum",
     "examples/counter",
+    "examples/durable-entity",
     "examples/entity",
     "examples/remote-counter",
     "examples/supervision",

@@ -1,6 +1,11 @@
 # cargo-deny configuration. Both `.github/workflows/deny.yml` (`Deny check`) and
 # `flake.nix` (`checks.${system}.cargo-deny`) enforce this policy.
 
+[graph]
+# Resolve every feature: a downstream package enabling `bombay-rs/durable` makes the default-feature
+# graph reference a dev-dependency feature that cargo-deny's graph builder cannot locate.
+all-features = true
+
 [advisories]
 version = 2
 yanked = "deny"
