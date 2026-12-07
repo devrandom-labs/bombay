@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Supervisor of the automatic run of one lane (.agents/project.md, Automatic run).
 #
-#   bash architecture/run.sh <lane>          work through the ready cards
-#   bash architecture/run.sh <lane> --once   one session, then stop
+#   bash architecture/run.sh <lane>                  work a bounded batch (3 steps)
+#   bash architecture/run.sh <lane> --once           one session, then stop
+#   bash architecture/run.sh <lane> --max-steps <N>  stop after N merged/planned steps (0 = unbounded)
 #
 # It selects a ready open-change owner before the first ready card of the backlog.
 # It brings main in, starts a fresh lead with a time limit and acts on the lead's
@@ -47,8 +48,10 @@
 # STEP_FREE     free GiB that a session needs               (15)
 # RUN_FULL      free GiB below which the disk counts as full after a session (2)
 # RUN_RETRY_WAIT seconds between tries when the lead, GitHub or the disk is unusable (600)
-# RUN_RETRIES   such tries in a row before the run stops for the lead or GitHub (36)
-# RUN_REVIEW    0 turns the weekly design review off; the Nix lane has none (1)
+# RUN_RETRIES   such tries in a row before the run stops for the lead or GitHub (2)
+# RUN_MAX_STEPS merged or planned steps before the run exits cleanly; 0 = unbounded (3)
+# RUN_REVIEW    1 enables the weekly design review; 0 turns it off; the Nix lane has none (0)
+# HARNESS_MAX_ACTIVE_LANES 1 serializes active lead sessions across lanes; 0 disables (1)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
 # The test also sets RUN_ITEMS, RUN_SYNC, RUN_QUICK, RUN_CLOCK, RUN_CLEAN,
 # RUN_FREE, RUN_OPEN, RUN_BRANCH, RUN_NOW, RUN_CHECKS, RUN_WEEK, RUN_GATE,
@@ -93,9 +96,7 @@ supervisor_path=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
 if [ -f "$root/architecture/project.env" ]; then . "$root/architecture/project.env"; fi
 case "$lane" in
   runtime | domain | adapters | store | identity | network | server | studio)
-    if [ -n "${RUN_REVIEW+x}" ]; then review=${RUN_REVIEW:-1}
-    elif [ -z "${RUN_ITEMS:-}" ]; then review=0
-    else review=1; fi
+    review=${RUN_REVIEW:-0}
     ;;
   nix) review=0 ;;
   turn) ;;
@@ -106,16 +107,21 @@ assignee=${HARNESS_ASSIGNEE:-}
 ready_label=ready-again
 limit=${STEP_LIMIT:-120} gate_limit=${RUN_GATE_LIMIT:-360} free=${STEP_FREE:-15}
 checks_limit=2160
-if [ -n "${RUN_RETRIES+x}" ]; then retries=${RUN_RETRIES:-2}
-elif [ -z "${RUN_ITEMS:-}" ]; then retries=2
-else retries=36; fi
+retries=${RUN_RETRIES:-2}
 if [ -n "$cli_max_steps" ]; then max_steps=$cli_max_steps
-elif [ -n "${RUN_MAX_STEPS+x}" ]; then max_steps=${RUN_MAX_STEPS:-0}
-elif [ -z "${RUN_ITEMS:-}" ]; then max_steps=3
-else max_steps=0; fi
+else max_steps=${RUN_MAX_STEPS:-3}; fi
 if ! [[ $max_steps =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
   echo 'run: RUN_MAX_STEPS must be a nonnegative integer'
   exit 2
+fi
+max_active_lanes=${HARNESS_MAX_ACTIVE_LANES:-1}
+case "$max_active_lanes" in
+  0|1) ;;
+  *) echo 'run: HARNESS_MAX_ACTIVE_LANES must be 0 or 1'; exit 2 ;;
+esac
+if [ "$lane" != turn ] && [ -z "${HARNESS_STATE:-}" ] && [ -f "$root/architecture/owner/where.sh" ]; then
+  harness_state_resolved=$(architecture="$root/architecture"; . "$root/architecture/owner/where.sh" 2>/dev/null && printf '%s' "$harness_state") || harness_state_resolved=""
+  if [ -n "$harness_state_resolved" ]; then HARNESS_STATE=$harness_state_resolved; fi
 fi
 retry_wait=${RUN_RETRY_WAIT:-600} full_at=${RUN_FULL:-2}
 quick=${RUN_QUICK:-120} sync=${RUN_SYNC:-1} unit=${RUN_CLOCK:-60}
@@ -676,12 +682,24 @@ lead_provider() {
 
 active_lane_held=0
 acquire_active_lane() {
-  [ "${HARNESS_MAX_ACTIVE_LANES:-0}" = 1 ] || return 0
-  [ -n "${HARNESS_STATE:-}" ] && [ -d "${HARNESS_STATE:-}" ] || return 0
+  [ "${max_active_lanes:-0}" = 1 ] || return 0
+  [ -n "${HARNESS_STATE:-}" ] || return 0
+  (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
   exec 7>> "$HARNESS_STATE/active-lane.control" || return 0
   active_lane_held=1
-  if [[ ${OSTYPE:-} == darwin* ]]; then /usr/bin/lockf -s 7
-  else flock -x 7; fi
+  if [[ ${OSTYPE:-} == darwin* ]]; then
+    if ! /usr/bin/lockf -s -t 0 7 2>/dev/null; then
+      say "waiting for the active-lane slot"
+      echo "waiting for the active-lane slot" > "$status"
+      /usr/bin/lockf -s 7
+    fi
+  else
+    if ! flock -n -x 7 2>/dev/null; then
+      say "waiting for the active-lane slot"
+      echo "waiting for the active-lane slot" > "$status"
+      flock -x 7
+    fi
+  fi
 }
 
 release_active_lane() {
@@ -693,10 +711,6 @@ release_active_lane() {
 
 post_merge_cleanup() {
   local target_mib
-  [ -z "${RUN_ITEMS:-}" ] || return 0
-  if [ -z "$(git status --porcelain 2> /dev/null)" ] && git rev-parse --verify origin/main > /dev/null 2>&1; then
-    git checkout -q --detach origin/main 2> /dev/null || true
-  fi
   if [ -d target ] && [ ! -L target ] && [ -f target/.rustc_info.json ]; then
     target_mib=$(du -sm target 2> /dev/null | awk 'NR == 1 { print $1 + 0 }') || target_mib=0
     if [ "${target_mib:-0}" -gt "${HARNESS_MAX_TARGET_MIB:-4096}" ]; then
@@ -738,19 +752,19 @@ session() { # card line or a label, note for the lead, prompt
   case "$provider" in
     claude)
       # shellcheck disable=SC2086
-      ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1
+      ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
       code=$?
       cp .cache/step.log .cache/step 2> /dev/null || true
       ;;
     agy)
       # shellcheck disable=SC2086
-      ${cap[@]+"${cap[@]}"} $STEP_LEAD -p "$prompt" < /dev/null > .cache/step.log 2>&1
+      ${cap[@]+"${cap[@]}"} $STEP_LEAD -p "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
       code=$?
       cp .cache/step.log .cache/step 2> /dev/null || true
       ;;
     *)
       # shellcheck disable=SC2086
-      ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1
+      ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
       code=$?
       ;;
   esac
@@ -859,7 +873,7 @@ land_call() {
     return 1
   fi
 }
-merged_step() { down=0 done_steps=$((done_steps + 1)) last_result="" repeats=0 waits=0 disk_fails=0; post_merge_cleanup; }
+merged_step() { down=0 done_steps=$((done_steps + 1)) last_result="" repeats=0 waits=0 disk_fails=0; }
 pr_number() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 # Both distances allow only clean merges of main after the reviewed commit.
 main_merges() {
@@ -1235,6 +1249,7 @@ while true; do
   if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then full_gate; fi
   if [ -n "$land_head" ] && land_step; then
     release_turn
+    post_merge_cleanup
     check_batch_limit
     continue
   fi
@@ -1255,7 +1270,8 @@ while true; do
   fi
   case "$result" in
     "STEP merged"*)
-      merged_step ;;
+      merged_step
+      post_merge_cleanup ;;
     "STEP planned"*)
       down=0
       if [ "$last_result" = planned ]; then park "$card" "planned twice without a step"

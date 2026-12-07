@@ -74,7 +74,7 @@ expect 'authentication or sign-in required' "$REPLY"
 BUDGET_NOW=2000300 expect_code 75 "$BASH" "$budget" reserve claude lane:runtime
 "$BASH" "$budget" clear claude
 
-printf 'ordinary compile error in cargo test\n' > "$work/normal.log"
+printf 'ordinary compile error in cargo test\nHTTP/1.1 429 Too Many Requests\nchecking usage limit in axum handler\nuser is not logged in to application\n' > "$work/normal.log"
 expect_code 1 "$BASH" "$budget" detect-quota claude "$work/normal.log"
 
 # 4. End-to-end run.sh verification: claude lead, agy lead, --max-steps cap, and quota stop.
@@ -106,8 +106,8 @@ if [ "${MOCK_QUOTA:-0}" = 1 ]; then
   exit 1
 fi
 count=$(wc -l < "$WORK_CALLS" | awk '{print $1}')
-if [ "$count" -eq 1 ]; then
-  printf 'done turn %s\nSTEP merged #91\n' "$count"
+if [ "${MOCK_RESULT:-}" = merged ] || [ "$count" -eq 1 ]; then
+  printf 'done turn %s\nSTEP merged #9%s\n' "$count" "$count"
 else
   printf 'done turn %s\nSTEP planned\n' "$count"
 fi
@@ -179,5 +179,109 @@ grep -Fq 'run: claude provider quota or rate limit reached (cooldown recorded)' 
 )
 expect 0 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
 grep -Fq 'cooling down until' "$work/run4.out"
+"$BASH" "$budget" clear claude
 
-echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads and bounded batches pass'
+# 5. Shipped plain production defaults (without setting RUN_MAX_STEPS, RUN_RETRIES, or RUN_REVIEW):
+#    max_steps=3, review=0 (no weekly review prompt), retries=2, and post_merge_cleanup prunes target/*/incremental.
+cat > "$work/four-items.json" <<'JSON'
+{
+  "items": [
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":1,"title":"Card 1","assignees":["joeldsouzax"],"labels":[],"content":{"number":201,"body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":2,"title":"Card 2","assignees":["joeldsouzax"],"labels":[],"content":{"number":202,"body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":3,"title":"Card 3","assignees":["joeldsouzax"],"labels":[],"content":{"number":203,"body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":4,"title":"Card 4","assignees":["joeldsouzax"],"labels":[],"content":{"number":204,"body":""}}
+  ]
+}
+JSON
+mkdir -p "$repo_dir/target/debug/incremental/crate_a"
+printf '{}\n' > "$repo_dir/target/.rustc_info.json"
+dd if=/dev/zero of="$repo_dir/target/debug/incremental/crate_a/blob" bs=1048576 count=2 2>/dev/null
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  unset RUN_MAX_STEPS RUN_RETRIES RUN_REVIEW
+  MOCK_RESULT=merged HARNESS_STATE=$state HARNESS_CLAUDE_DAILY_LIMIT=20 HARNESS_MAX_TARGET_MIB=1 \
+    STEP_LEAD='claude -p --model sonnet' \
+    RUN_ITEMS="$work/four-items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime > "$work/run5.out" 2>&1
+)
+expect 3 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+if grep -Fq 'weekly design review' "$WORK_CALLS"; then exit 1; fi
+grep -Fq 'ended: completed bounded batch of 3 steps (limit 3)' "$work/run5.out"
+[ ! -e "$repo_dir/target/debug/incremental" ]
+
+# Plain default RUN_RETRIES=2 stops after 2 dead-lead attempts.
+cat > "$work/bin/dead-lead" <<'STUB'
+#!/usr/bin/env bash
+echo dead >> "$WORK_CALLS"
+exit 1
+STUB
+chmod +x "$work/bin/dead-lead"
+: > "$WORK_CALLS"
+code=0
+(
+  cd "$repo_dir"
+  unset RUN_MAX_STEPS RUN_RETRIES RUN_REVIEW
+  HARNESS_STATE=$state STEP_LEAD='dead-lead' \
+    RUN_ITEMS="$work/four-items.json" RUN_SYNC=0 STEP_FREE=0 RUN_RETRY_WAIT=0 RUN_QUICK=999 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime > "$work/run6.out" 2>&1
+) || code=$?
+expect 2 "$code"
+expect 2 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+grep -Fq 'the lead could not start 2 times in a row' "$work/run6.out"
+
+# 6. Two-supervisor mutual exclusion and fd-7 non-inheritance under HARNESS_MAX_ACTIVE_LANES=1.
+repo_b=$work/repo-b
+git clone -q "$repo_dir" "$repo_b"
+cat > "$work/bin/serial-lead" <<'STUB'
+#!/usr/bin/env bash
+# fd 7 (active-lane.control) must never be inherited by the lead or its children.
+if [ -e /dev/fd/7 ]; then
+  echo "fd7-leaked" >> "$WORK_CALLS"
+  exit 9
+fi
+# Detached background child must not hold active-lane.control after lead exits.
+(sleep 4) >/dev/null 2>&1 &
+printf 'enter\t%s\n' "$LANE_TAG" >> "$WORK_CALLS"
+if [ "$LANE_TAG" = first ]; then
+  touch "$WORK_FIRST_IN"
+  sleep 0.5
+fi
+printf 'exit\t%s\n' "$LANE_TAG" >> "$WORK_CALLS"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then
+    printf 'STEP planned\n' > "$2"
+    exit 0
+  fi
+  shift
+done
+exit 1
+STUB
+chmod +x "$work/bin/serial-lead"
+export WORK_FIRST_IN=$work/first-in
+rm -f "$WORK_FIRST_IN"
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  LANE_TAG=first HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=1 \
+    STEP_LEAD='serial-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/serial1.out" 2>&1
+) &
+p1=$!
+for ((i = 0; i < 100; i++)); do [ -e "$WORK_FIRST_IN" ] && break; sleep 0.02; done
+[ -e "$WORK_FIRST_IN" ]
+started_second=$(date +%s)
+(
+  cd "$repo_b"
+  LANE_TAG=second HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=1 \
+    STEP_LEAD='serial-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/serial2.out" 2>&1
+)
+ended_second=$(date +%s)
+wait "$p1"
+expect $'enter\tfirst\nexit\tfirst\nenter\tsecond\nexit\tsecond' "$(cat "$WORK_CALLS")"
+grep -Fq 'waiting for the active-lane slot' "$work/serial2.out"
+# Second supervisor must finish well before the 4-second detached child of lead 1.
+[ "$((ended_second - started_second))" -lt 3 ]
+
+echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization and bounded batches pass'

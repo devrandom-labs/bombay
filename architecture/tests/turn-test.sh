@@ -533,6 +533,7 @@ start() {
   ( cd "$TEST_ROOT/$id"
     exec env ID="$id" STEP_LEAD="bash $work/lead" \
       RUN_ITEMS="$TEST_ROOT/$id/items.json" RUN_SYNC=1 RUN_REVIEW=0 STEP_FREE=0 RUN_FULL=0 \
+      RUN_MAX_STEPS=0 RUN_RETRIES=36 HARNESS_MAX_ACTIVE_LANES=0 \
       RUN_NOW="bash $work/now" RUN_GATE="bash $work/gate" RUN_NOTIFY="bash $work/notify" \
       RUN_PUSH="bash $work/land" RUN_GH="bash $work/land" RUN_CHECKS="bash $work/checks" \
       RUN_TURN_PS="sh $work/ps" RUN_RETRY_WAIT=0 RUN_QUICK=0 "$@" \

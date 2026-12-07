@@ -333,18 +333,24 @@ check_runner() {
 
 report_fingerprint() {
   awk '
-    /^check: main is at / { print; next }
-    /^== / { print; next }
-    /^check: measure / { print; next }
+    /^== host ==$/ { skip = 1; next }
+    /^== tool: owner-loop / { skip = 1; next }
+    /^== / { skip = 0; print; next }
+    skip { next }
+    /^window: / { next }
+    /^[[:space:]]*age: / { next }
     /MISSING  state:/ { print "MISSING state"; next }
     /ok       state:/ { print "ok state"; next }
     {
       line = $0
+      sub(/\r$/, "", line)
       gsub(/[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}(:[0-9]{2})?Z?/, "<time>", line)
+      gsub(/age [0-9]+m( > [0-9]+m)?/, "age <m>", line)
+      gsub(/\] [0-9]+m /, "] <m> ", line)
+      gsub(/[0-9]+(\.[0-9]+)? GiB free/, "<gib> GiB free", line)
       gsub(/[0-9]+h( [0-9]+m)?( ago)?/, "<age>", line)
       gsub(/[0-9]+m ago/, "<age>", line)
       gsub(/process [0-9]+/, "process <pid>", line)
-      gsub(/next check: .*/, "next check: <next>", line)
       print line
     }
   ' | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{ print $1 }'
@@ -465,17 +471,30 @@ check() {
       printf 'owner: runner bash\nowner check (0-token bash, unchanged): %s\n' "$summary" >> "$log"
     else
       if [ "$mode" = on-change ]; then
-        if [ -n "$fp" ]; then save_fingerprint "$fp"; fi
         automatic_check
         if [ "$owner_cli" = agy ]; then
-          if reserve_gemini && prepare_agy_permission; then
+          if { [ ! -f "$architecture/budget.sh" ] ||
+               HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve agy owner-check "$owner_model" 2>> "$log"; } &&
+             reserve_gemini && prepare_agy_permission; then
             prompt='Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.'
+            if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then
+              kill -KILL -- "-$watch" 2>/dev/null || true
+              wait "$watch" 2>/dev/null || true
+              set -m
+              (
+                sleep 900 || exit 1
+                : > "$timeout_note"
+                kill -ALRM "$$"
+              ) &
+              watch=$!
+              set +m
+            fi
           else
             owner_cli=claude
           fi
         fi
-        if [ -f "$architecture/budget.sh" ] &&
-           ! HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve "$owner_cli" owner-check "$owner_model" 2>> "$log"; then
+        if [ "$owner_cli" = claude ] && [ -f "$architecture/budget.sh" ] &&
+           ! HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" reserve claude owner-check sonnet 2>> "$log"; then
           owner_cli=bash
         fi
         printf 'owner: runner %s\n' "$owner_cli" >> "$log"
@@ -501,7 +520,9 @@ check() {
         set +m
         wait "$child" 2>/dev/null || code=$?
         child=''
-        if [ "$code" != 0 ] && [ -f "$architecture/budget.sh" ]; then
+        if [ "$code" = 0 ] && [ "$mode" = on-change ] && [ ! -f "$timeout_note" ] && [ -n "$fp" ]; then
+          save_fingerprint "$fp"
+        elif [ "$code" != 0 ] && [ -f "$architecture/budget.sh" ]; then
           HARNESS_STATE="$harness_state" "$BASH" "$architecture/budget.sh" detect-quota "$owner_cli" "$log" >/dev/null 2>&1 || true
         fi
       fi

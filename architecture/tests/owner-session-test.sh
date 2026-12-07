@@ -869,11 +869,50 @@ expect "$runs_before" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
 # When actionable report state changes on a healthy disk, on-change runs one LLM check.
 printf '%s\n' "$((cutover - 1))" > "$fixture/clock"
 cat > "$checkout/architecture/owner/check.sh" <<'HEALTHY_CHANGE'
-printf 'ok       state: /state (90 GiB free)\n'
+printf '== main ==\ncheck: main is at 2251f6ad\n== measure ==\nwindow: 2026-12-07 06:36 to 2026-12-07 08:36 (2 hours)\n'
+printf '== board ==\nPhase 1 task cards Merged: 75 of 100\n'
+printf '== open pull requests ==\n  #675 STALLED [failed checks; age 3456m > 120m] 3456m fix(deps): zenoh\n'
+printf '== Latest completed Checks run of main ==\n  47645810924 schedule completed success 2026-12-06T11:48:57Z 2251f6ad\n  age: 19h 48m\n  main commits since run: 0\n'
+printf '== host ==\n  free disk: 90.4 GiB\n  Pages free 1.2 GiB\nvm.swapusage: total = 11264.00M  used = 10254.19M  free = 1009.81M\n 08:39:26  up 13 days 22:08, 15 users, load average: 2.84, 3.18, 3.21\n'
+printf '== tools ==\n== tool: doctor — The machine can start the harness ==\n  ok       state: /state (90 GiB free)\n'
+printf '== tool: owner-loop — The owner check loop is running ==\n  owner loop is running (process 39419)\n  next check: 2026-12-07 10:35:45\n'
 printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
 HEALTHY_CHANGE
 HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
 expect_history ok 'Claude check output'
 expect "$((runs_before + 1))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+# H1: Fluctuating host memory/swap/load, PR minute ages, CI age, and loop PID/next-check must count as unchanged.
+cat > "$checkout/architecture/owner/check.sh" <<'HOST_NOISE_ONLY'
+printf '== main ==\ncheck: main is at 2251f6ad\n== measure ==\nwindow: 2026-12-07 08:36 to 2026-12-07 10:36 (2 hours)\n'
+printf '== board ==\nPhase 1 task cards Merged: 75 of 100\n'
+printf '== open pull requests ==\n  #675 STALLED [failed checks; age 3574m > 120m] 3574m fix(deps): zenoh\n'
+printf '== Latest completed Checks run of main ==\n  47645810924 schedule completed success 2026-12-06T11:48:57Z 2251f6ad\n  age: 21h 47m\n  main commits since run: 0\n'
+printf '== host ==\n  free disk: 88.1 GiB\n  Pages free 0.3 GiB\nvm.swapusage: total = 11264.00M  used = 10386.00M  free = 878.00M\n 10:36:17  up 14 days  0:05, 15 users, load average: 3.61, 3.29, 3.12\n'
+printf '== tools ==\n== tool: doctor — The machine can start the harness ==\n  ok       state: /state (88 GiB free)\n'
+printf '== tool: owner-loop — The owner check loop is running ==\n  owner loop is running (process 41002)\n  next check: 2026-12-07 12:35:45\n'
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+HOST_NOISE_ONLY
+HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash, unchanged): check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 =='
+expect "$((runs_before + 1))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+# M1: A budget-capped check must NOT save the new fingerprint, so the pending change runs once capacity reopens.
+cat > "$checkout/architecture/owner/check.sh" <<'BOARD_MOVED'
+printf '== main ==\ncheck: main is at 9999beef\n== board ==\nPhase 1 task cards Merged: 76 of 100\n'
+printf '== tools ==\n== tool: doctor — The machine can start the harness ==\n  ok       state: /state (88 GiB free)\n'
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+BOARD_MOVED
+HARNESS_CLAUDE_DAILY_LIMIT=0 HARNESS_AGY_DAILY_LIMIT=0 HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash, budget cap): check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 =='
+expect "$((runs_before + 1))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+HARNESS_CLAUDE_DAILY_LIMIT=10 HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'Claude check output'
+expect "$((runs_before + 2))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+HARNESS_CLAUDE_DAILY_LIMIT=10 HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
+expect_history ok 'owner check (0-token bash, unchanged): check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 =='
+expect "$((runs_before + 2))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
 rm -f "$fixture/clock"
 echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'
