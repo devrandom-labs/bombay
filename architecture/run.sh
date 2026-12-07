@@ -50,6 +50,7 @@
 # RUN_RETRY_WAIT seconds between tries when the lead, GitHub or the disk is unusable (600)
 # RUN_RETRIES   such tries in a row before the run stops for the lead or GitHub (2)
 # RUN_MAX_STEPS merged or planned steps before the run exits cleanly; 0 = unbounded (3)
+# RUN_MAX_CHECKS_WAITS consecutive STEP later checks waits per card before parking; 0 = unbounded (2)
 # RUN_REVIEW    1 enables the weekly design review; 0 turns it off; the Nix lane has none (0)
 # HARNESS_MAX_ACTIVE_LANES 1 serializes active lead sessions across lanes; 0 disables (1)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
@@ -114,6 +115,11 @@ if ! [[ $max_steps =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
   echo 'run: RUN_MAX_STEPS must be a nonnegative integer'
   exit 2
 fi
+max_checks_waits=${RUN_MAX_CHECKS_WAITS:-2}
+if ! [[ $max_checks_waits =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+  echo 'run: RUN_MAX_CHECKS_WAITS must be a nonnegative integer'
+  exit 2
+fi
 max_active_lanes=${HARNESS_MAX_ACTIVE_LANES:-1}
 case "$max_active_lanes" in
   0|1) ;;
@@ -169,7 +175,7 @@ if [ "$lane" != turn ]; then
 fi
 
 parked="" parked_lines="" done_steps=0
-saved_counts=() aside_ends=() aside_runs=() parked_behind=() parked_text=()
+saved_counts=() aside_ends=() aside_runs=() aside_prs=() checks_waits=() parked_behind=() parked_text=()
 blocker_pattern='blocked[[:space:]]+#([1-9][0-9]*)([[:space:][:punct:]]|$)'
 summary() {
   say "steps merged or planned in this run: $done_steps"
@@ -295,20 +301,50 @@ checks_failed() {
   if [[ "$checks_latest" != *$'\t'success ]]; then red=${checks_latest%%$'\t'*}; fi
 }
 
+# 0-token GitHub check for an open PR whose card was set aside awaiting CI.
+pr_checks_state() {
+  local pr=$1 json
+  json=$(${RUN_GH:-gh} pr view "$pr" --repo "$repo" --json state,statusCheckRollup 2> /dev/null) || return 1
+  jq -r '
+    if .state == "MERGED" then "merged"
+    elif .state != "OPEN" then "closed"
+    else
+      ([.statusCheckRollup[]? | select(.conclusion == "FAILURE" or .conclusion == "TIMED_OUT" or .conclusion == "ACTION_REQUIRED" or .conclusion == "STARTUP_FAILURE")] | length) as $fail |
+      ([.statusCheckRollup[]? | select((.status // "") != "COMPLETED" or .conclusion == null or .conclusion == "")] | length) as $pending |
+      if $fail > 0 then "failed"
+      elif $pending > 0 then "pending"
+      else "ready"
+      end
+    end
+  ' <<< "$json" 2> /dev/null
+}
+
 # Keep deadlines numeric so an older supervisor can read them as timed waits.
 # End an eligible wait once, including its run id and any deadline note.
 aside_over() {
-  local number=$1 message
+  local number=$1 message pr pr_state
   if [ "${aside_runs[number]+set}" = set ] && checks_run \
     && [ "${checks_latest%%$'\t'*}" != "${aside_runs[number]}" ]; then
     : # A new run ends the wait without a deadline note.
   elif [ "$(now)" -lt "${aside_ends[number]}" ]; then
     return 1
+  elif [ "${aside_prs[number]+set}" = set ]; then
+    pr=${aside_prs[number]}
+    pr_state=$(pr_checks_state "$pr") || pr_state=""
+    if [ "$pr_state" = pending ]; then
+      aside_ends[number]=$(($(now) + 10 * unit))
+      message="#$number PR #$pr CI still pending; waiting 10 more minutes (0 tokens)"
+      say "$message"; note "$message"
+      return 1
+    elif [ "$pr_state" = merged ]; then
+      message="#$number PR #$pr already merged (0 tokens)"
+      say "$message"; note "$message"
+    fi
   elif [ "${aside_runs[number]+set}" = set ]; then
     message="#$number waited $checks_limit minutes for a Checks run; none ended"
     say "$message"; note "$message"
   fi
-  unset 'aside_ends[number]' 'aside_runs[number]'
+  unset 'aside_ends[number]' 'aside_runs[number]' 'aside_prs[number]'
 }
 
 free_gib() {
@@ -873,7 +909,7 @@ land_call() {
     return 1
   fi
 }
-merged_step() { down=0 done_steps=$((done_steps + 1)) last_result="" repeats=0 waits=0 disk_fails=0; }
+merged_step() { down=0 done_steps=$((done_steps + 1)) last_result="" repeats=0 waits=0 disk_fails=0; if [ -n "${number:-}" ]; then unset 'checks_waits[number]' 'aside_prs[number]'; fi; }
 pr_number() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
 # Both distances allow only clean merges of main after the reviewed commit.
 main_merges() {
@@ -1055,7 +1091,7 @@ sync_main() {
         # Configuration and script identity are rebuilt; pass values are
         # recomputed, pending gates follow their cards, and weekly review
         # state stays in .cache/design-review.
-        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
+        if declare -p parked parked_lines parked_behind parked_text done_steps max_steps aside_ends aside_runs aside_prs checks_waits saved_counts last last_result repeats waits disk_fails slept down rejected_sums gate_requests gate_results last_passed_requests gate_branches merged_notes \
           > .cache/run.state; then
           say "started again with the supervisor of main"
           note "started again with the supervisor of main"
@@ -1299,10 +1335,15 @@ while true; do
       fi
       # Reuse this pass's read: a Checks run ending during the session returns the card next pass.
       if [ "$set_aside" = 1 ] && [ "$kind" = checks ] && checks_run; then
-        aside_ends[number]=$(($(now) + checks_limit * unit))
-        aside_runs[number]=${checks_latest%%$'\t'*}
-        say "set aside #$number until the next Checks run: $rest"
-        note "set aside #$number until the next Checks run: $rest"
+        checks_waits[number]=$((${checks_waits[number]:-0} + 1))
+        if [ "$max_checks_waits" -gt 0 ] && [ "${checks_waits[number]}" -gt "$max_checks_waits" ]; then
+          park "$card" "waited $max_checks_waits Checks runs without reproduction: $rest"
+        else
+          aside_ends[number]=$(($(now) + checks_limit * unit))
+          aside_runs[number]=${checks_latest%%$'\t'*}
+          say "set aside #$number until the next Checks run: $rest"
+          note "set aside #$number until the next Checks run: $rest"
+        fi
       else
         if [ "$set_aside" = 1 ] && [ "$kind" = checks ]; then
           say "the Checks runs could not be read; using STEP later 120 $rest"
@@ -1317,6 +1358,9 @@ while true; do
         if [ "$waits" -gt 6 ]; then park "$card" "waited six times: ${result#STEP * }"
         elif [ "$set_aside" = 1 ]; then
           aside_ends[number]=$(($(now) + kind * unit))
+          if [[ "$rest" =~ PR[[:space:]]+#([0-9]+) ]]; then
+            aside_prs[number]=${BASH_REMATCH[1]}
+          fi
           say "set aside #$number for $kind minutes: $rest"
           note "set aside #$number for $kind minutes: $rest"
         else
