@@ -125,6 +125,11 @@ case "$max_active_lanes" in
   0|1) ;;
   *) echo 'run: HARNESS_MAX_ACTIVE_LANES must be 0 or 1'; exit 2 ;;
 esac
+# Cap Cargo/rustc linker parallelism, test runtime threads, and debuginfo size so
+# lane sessions cannot exhaust unified memory or starve macOS swap on disk.
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${HARNESS_CARGO_JOBS:-4}}
+export RUST_TEST_THREADS=${RUST_TEST_THREADS:-${HARNESS_RUST_TEST_THREADS:-4}}
+export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}
 if [ "$lane" != turn ] && [ -z "${HARNESS_STATE:-}" ] && [ -f "$root/architecture/owner/where.sh" ]; then
   harness_state_resolved=$(architecture="$root/architecture"; . "$root/architecture/owner/where.sh" 2>/dev/null && printf '%s' "$harness_state") || harness_state_resolved=""
   if [ -n "$harness_state_resolved" ]; then HARNESS_STATE=$harness_state_resolved; fi
@@ -746,11 +751,17 @@ release_active_lane() {
 }
 
 post_merge_cleanup() {
-  local target_mib
+  local target_mib cap_mib=${HARNESS_MAX_TARGET_MIB:-4096}
   if [ -d target ] && [ ! -L target ] && [ -f target/.rustc_info.json ]; then
     target_mib=$(du -sm target 2> /dev/null | awk 'NR == 1 { print $1 + 0 }') || target_mib=0
-    if [ "${target_mib:-0}" -gt "${HARNESS_MAX_TARGET_MIB:-4096}" ]; then
+    if [ "${target_mib:-0}" -gt "$cap_mib" ]; then
       rm -rf target/debug/incremental target/release/incremental 2> /dev/null || true
+      find target/debug/deps target/release/deps -maxdepth 1 -type f -perm -111 \
+        ! -name '*.so' ! -name '*.dylib' ! -name '*.dll' -delete 2> /dev/null || true
+      target_mib=$(du -sm target 2> /dev/null | awk 'NR == 1 { print $1 + 0 }') || target_mib=0
+      if [ "${target_mib:-0}" -gt "$((cap_mib * 2))" ]; then
+        rm -rf target/debug target/release 2> /dev/null || true
+      fi
     fi
   fi
 }
@@ -805,6 +816,7 @@ session() { # card line or a label, note for the lead, prompt
       ;;
   esac
   release_active_lane
+  post_merge_cleanup
   seconds=$((SECONDS - started))
   result=$(tail -n 15 .cache/step 2> /dev/null | grep -E '^STEP (merged|planned|waiting|later|blocked|failed|reviewed|gate)' | tail -n 1)
   wrote=1
