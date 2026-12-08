@@ -77,6 +77,7 @@ pub mod remote {
     pub use crate::application::node::{
         IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeOpenError, NodeParts,
     };
+    pub use crate::domain::wire::key;
     pub use crate::remote_adapter::{
         Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientError, ClientLimits,
         ClientProtocol, ConnectionEndpoints, CredentialSource, Export, ExportClientError,
