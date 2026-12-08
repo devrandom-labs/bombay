@@ -15,7 +15,7 @@ use crate::entity::{Entities, EntityDefinition, EntityId};
 use crate::interface::ApplicationHandle;
 use crate::ports::identity::ProtocolName;
 #[cfg(feature = "remote")]
-use crate::remote::{BindDurable, DurableRoute};
+use crate::remote_adapter::{BindDurable, DurableRoute};
 use crate::topology::Hosts;
 
 use super::mnesis_port::IdOf;

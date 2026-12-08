@@ -43,8 +43,4 @@ pub(crate) use session::TransportSession;
 pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::{ProducerPanics, verify};
 
-#[cfg(not(bombay_layer_check))]
-pub use crate::application::node::{
-    IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeOpenError, NodeParts,
-};
 pub use crate::domain::wire::{Metadata, json};

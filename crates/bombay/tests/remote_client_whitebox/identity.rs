@@ -1,3 +1,12 @@
+use super::super::super::client::tests::routes::configuration;
+use super::super::super::client::{
+    Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
+};
+use super::super::super::identity::{FORBIDDEN, IdentityDeployment, NodeIdentity};
+use super::super::super::{
+    Attempt, Export, ExportLimits, ExportProtocol, Exports, IdentityExportConfig, RefusalRetention,
+    SubmissionPermission, json, submission,
+};
 use super::{
     ClientProtocol, ClientSession, IdentityClient, IdentityClientConfig, IdentityReplyRefusal,
     IdentityRequestRefusal, OutgoingOperation,
@@ -19,15 +28,7 @@ use crate::ports::identity::{
     VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
     VerifiedEvidence,
 };
-use crate::remote::client::tests::routes::configuration;
-use crate::remote::client::{
-    Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
-};
-use crate::remote::identity::{FORBIDDEN, IdentityDeployment, NodeIdentity};
-use crate::remote::{
-    Attempt, Export, ExportLimits, ExportProtocol, Exports, IdentityExportConfig, NodeParts,
-    RefusalRetention, SubmissionPermission, json, submission,
-};
+use crate::remote::NodeParts;
 use crate::{ApplicationScope, MailAddr, WorkOutcome};
 use behavior::{Actions, BehaviorActed, EstablishedRecipient, MessageProtocol, Never, User};
 use communication::TrySendError;
@@ -47,13 +48,12 @@ use tokio::time::timeout;
 use zenoh::Session;
 use zenoh::sample::Locality;
 
-#[path = "../application_clients/network.rs"]
+#[path = "../network_support/mod.rs"]
 #[allow(
     clippy::duplicate_mod,
-    dead_code,
     reason = "reuse the established TLS fixture's listener configuration in this test owner"
 )]
-mod network;
+mod network_support;
 
 const KEY: &str = "bombay/test/identity-client";
 const MESSAGE: &[u8] = br#"{"value":7}"#;
@@ -791,7 +791,10 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
             let node = scope
                 .with_root(ReturnActor.stop_on_shutdown())
                 .open_identity_node(
-                    network::configuration("tls/localhost:0", &network::EndpointRole::Receiver),
+                    network_support::network::configuration(
+                        "tls/localhost:0",
+                        &network_support::network::EndpointRole::Receiver,
+                    ),
                     fixture.deployment(),
                 )
                 .await

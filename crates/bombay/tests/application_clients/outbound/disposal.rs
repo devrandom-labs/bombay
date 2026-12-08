@@ -29,7 +29,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-use super::network as protocol;
+use super::network_support::network as protocol;
 use super::{Counter, CounterMessage, CounterValue, custody, providers, reader, requester};
 use custody::completed_actor;
 use providers::{

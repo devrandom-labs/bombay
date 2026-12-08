@@ -49,6 +49,10 @@ mod remote_counter;
 #[path = "protected/mod.rs"]
 mod protected;
 
+#[cfg(all(test, feature = "protected-transport"))]
+#[path = "../network_support/mod.rs"]
+mod network_support;
+
 #[path = "../../../../examples/counter/src/counter.rs"]
 mod counter;
 use counter::{Counter, CounterMessage, CounterProcessed, CounterSends, CounterValue};

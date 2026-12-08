@@ -25,7 +25,7 @@ use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 
 use super::super::ledger::{LedgerCommand, MailLedger};
-use super::network as protocol;
+use super::network_support::network as protocol;
 use super::{Counter, CounterMessage, CounterValue, custody, providers, reader, requester};
 use custody::completed_actor;
 use providers::{

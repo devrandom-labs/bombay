@@ -3,6 +3,10 @@
     reason = "shared test fixtures assert successful setup and acquired results"
 )]
 
+use super::super::identity::IdentityPreflight;
+use super::super::{
+    CallbackExportInputs, ExportPanics, ExportRefusals, Network, ProducerPanics, RequestParts, json,
+};
 use super::declaration::{Commands, Delivery, Reception, reply, submission};
 use super::query::Exports;
 use super::{
@@ -10,10 +14,6 @@ use super::{
 };
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
-use crate::remote::identity::IdentityPreflight;
-use crate::remote::{
-    CallbackExportInputs, ExportPanics, ExportRefusals, Network, ProducerPanics, RequestParts, json,
-};
 use crate::{
     ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
     Completion, MailAddr, MailboxCapacity, RetirementAssessment, TrySendError,

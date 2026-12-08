@@ -4,13 +4,13 @@
     reason = "shared test fixtures assert successful setup and acquired results"
 )]
 
+use super::super::super::CallbackExportInputs;
+use super::super::super::identity::IdentityPreflight;
 use super::super::query::Exports;
 use super::super::request::Identity;
 use super::super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, submission};
 use super::counter::{Counter, CounterMessage, CounterValue};
 use crate::actors::ActorExt;
-use crate::remote::CallbackExportInputs;
-use crate::remote::identity::IdentityPreflight;
 use crate::{
     ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
     RetirementAssessment, TrySendError,

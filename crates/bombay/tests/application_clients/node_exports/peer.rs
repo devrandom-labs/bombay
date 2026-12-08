@@ -6,8 +6,8 @@
 
 use super::ProviderStage;
 use super::protocol::ProtectedMessage;
+use super::protocol::network_support::certificates::directory;
 use bombay::prelude::ShutdownRejection;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::error::TrySendError;
@@ -135,8 +135,7 @@ impl Peer {
         reason = "exercise the native transport with a directly owned test session"
     )]
     pub(super) async fn open_to(addresses: &[&str]) -> Self {
-        let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/transport-custody/certificates");
+        let certificates = directory();
         let config = Config::from_json5(&serde_json::json!({
             "mode":"peer", "connect":{"endpoints":addresses},
             "scouting":{"multicast":{"enabled":false,"listen":false},"gossip":{"enabled":false}},

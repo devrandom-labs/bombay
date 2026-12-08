@@ -1,7 +1,7 @@
 //! Configuration mapping and finite native ingress controls; no full service-lifetime proof.
 
+use super::super::startup::NodeStartupRefusal;
 use super::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
-use crate::remote::startup::NodeStartupRefusal;
 use serde_json::{Value, json};
 use std::error::Error;
 #[cfg(unix)]

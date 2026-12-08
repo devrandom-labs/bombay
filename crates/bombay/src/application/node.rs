@@ -18,9 +18,9 @@ use crate::entity::HostIdentity;
 use crate::entity::InstallEntityFamilies;
 use crate::local::settlement::CommitActions;
 use crate::ports::identity::{IdentityStartupError, RuntimeSessionId};
-pub use crate::remote::NodeCloseError;
-use crate::remote::identity::{IdentityPreflight, NodeIdentity};
-use crate::remote::{
+pub use crate::remote_adapter::NodeCloseError;
+use crate::remote_adapter::identity::{IdentityPreflight, NodeIdentity};
+use crate::remote_adapter::{
     Exports as ActorExports, IdentityDeployment, Network, NodeStartupRefusal, TransportSession,
 };
 use crate::terminal::{ActorRetirement, RetirementSchema, RootOrigin};
