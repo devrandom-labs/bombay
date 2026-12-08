@@ -8,6 +8,7 @@ mod application_support;
 #[path = "../../../examples/counter/src/counter.rs"]
 #[expect(dead_code, reason = "the network caller exercises increment and read")]
 mod counter;
+mod network_support;
 
 use application_support::assert_completed;
 use bombay::actors::ActorExt;
@@ -20,35 +21,13 @@ use bombay::{
     RetirementAssessment,
 };
 use counter::{Counter, CounterMessage};
+use network_support::certificates::Holder;
+use network_support::network::listening;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::runtime::RuntimeFlavor;
 use tokio::time::timeout;
-
-fn listening_network() -> Network {
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
-    Network {
-        layout: NetworkLayout::Peer {
-            connect: None,
-            listen: Some(ConnectionEndpoints {
-                addresses: vec!["localhost:0".to_owned()],
-                certificate: CredentialSource::File(certificates.join("recipient-certificate.pem")),
-                private_key: CredentialSource::File(certificates.join("recipient-private-key.pem")),
-            }),
-        },
-        deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
-        max_retained_queries: NonZeroUsize::new(2).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
-    }
-}
 
 #[tokio::test]
 #[expect(
@@ -57,7 +36,7 @@ fn listening_network() -> Network {
 )]
 async fn host_refusal_returns_original_network_and_usable_application() {
     let completed = timeout(Duration::from_secs(10), async {
-        let network = listening_network();
+        let network = listening(&Holder::Recipient);
         let NetworkLayout::Peer {
             listen: Some(listener),
             ..
@@ -185,7 +164,7 @@ async fn network_opens_actual_node_with_local_work_and_complete_retirement() {
         let original = Rc::new(41_u64);
         let acquired = Rc::clone(&original);
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_network())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|NodeOpenError { cause, .. }| {
                 panic!("actual private TLS listener: {cause:?}")
@@ -244,7 +223,7 @@ async fn network_opens_actual_node_with_local_work_and_complete_retirement() {
 #[tokio::test]
 async fn endpoint_options_refuse_before_open_with_original_address() {
     let completed = timeout(Duration::from_secs(10), async {
-        let mut network = listening_network();
+        let mut network = listening(&Holder::Recipient);
         let NetworkLayout::Peer {
             listen: Some(listener),
             ..

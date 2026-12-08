@@ -1,11 +1,15 @@
-#[path = "network.rs"]
-mod network;
+#[path = "../network_support/mod.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "independent consumer cohorts compile the same shared TLS fixture"
+)]
+pub(super) mod network_support;
 #[allow(
     unused_imports,
     reason = "the shared fixture exposes listener metadata for Node unit consumers; this external cohort supplies its own addresses"
 )]
-pub(super) use network::listener_address;
-pub(super) use network::{EndpointRole, configuration};
+pub(super) use network_support::network::listener_address;
+pub(super) use network_support::network::{EndpointRole, configuration};
 
 use bombay::behavior::{EstablishedRecipient, MessageProtocol};
 use bombay::lifecycle::{Task, TaskMessage, TaskResult};
