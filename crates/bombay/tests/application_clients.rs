@@ -480,6 +480,18 @@ async fn root_client_protocol_survives_both_timer_shutdown_orders() {
     assert_eq!(retirement.completion(), Some(&Completion::Stopped));
 }
 
+/// rustc spells paths and lists candidate impls from the unified feature graph, so
+/// each fixture whose diagnostic names `Protocol` or enumerates `ExternalTarget`
+/// impls is blessed once with `durable` off and once with it on.
+fn durable_aware_fixture(name: &str) -> String {
+    let directory = if cfg!(feature = "durable") {
+        "tests/compile/fail/durable"
+    } else {
+        "tests/compile/fail"
+    };
+    format!("{directory}/{name}")
+}
+
 #[test]
 fn root_clients_preserve_authority_and_protocol_denials() {
     let cases = trybuild::TestCases::new();
@@ -488,7 +500,9 @@ fn root_clients_preserve_authority_and_protocol_denials() {
     cases.compile_fail("tests/compile/fail/application_client_has_no_lifecycle.rs");
     cases.compile_fail("tests/compile/fail/application_client_wrong_root_message.rs");
     cases.compile_fail("tests/compile/fail/application_client_forged_root.rs");
-    cases.compile_fail("tests/compile/fail/application_sender_requires_target_capability.rs");
+    cases.compile_fail(durable_aware_fixture(
+        "application_sender_requires_target_capability.rs",
+    ));
     cases.compile_fail("tests/compile/fail/application_sender_cannot_try_entity.rs");
     cases.compile_fail("tests/compile/fail/application_client_wrong_selected_message.rs");
 }
@@ -496,7 +510,7 @@ fn root_clients_preserve_authority_and_protocol_denials() {
 #[test]
 fn application_shutdown_requires_its_original_event_capability() {
     let cases = trybuild::TestCases::new();
-    cases.compile_fail("tests/compile/fail/application_shutdown_has_no_lane.rs");
+    cases.compile_fail(durable_aware_fixture("application_shutdown_has_no_lane.rs"));
 }
 
 #[tokio::test(flavor = "current_thread")]
