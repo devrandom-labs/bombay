@@ -6,7 +6,6 @@ members = [
     "examples/application-topology",
     "examples/axum",
     "examples/counter",
-    "examples/durable-entity",
     "examples/entity",
     "examples/remote-counter",
     "examples/supervision",
@@ -28,6 +27,7 @@ members = [
     "tools/mutants-gate",
 ]
 exclude = [
+    "examples/durable-entity",
     "tests/engine-fuzz",
     "tests/observe-fuzz",
 ]

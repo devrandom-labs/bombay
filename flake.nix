@@ -271,6 +271,11 @@
           cargoLock = ./tests/transport-custody/Cargo.lock;
         };
 
+        durableEntityVendor = craneLib.vendorCargoDeps {
+          src = cargoSrc;
+          cargoLock = ./examples/durable-entity/Cargo.lock;
+        };
+
         # Miri and fuzzing stay opt-in so the default shell remains stable.
         miriToolchain =
           (fenix.packages.${system}.toolchainOf {
@@ -654,9 +659,12 @@
           bombay-example-durable-entity = craneLib.mkCargoDerivation (
             commonArgs
             // {
-              inherit cargoArtifacts;
+              cargoArtifacts = null;
+              cargoVendorDir = durableEntityVendor;
               buildPhaseCargoCommand = ''
-                cargo test --locked -p bombay-example-durable-entity
+                cargo fmt --manifest-path examples/durable-entity/Cargo.toml -- --check
+                cargo clippy --manifest-path examples/durable-entity/Cargo.toml --locked --all-targets -- --deny warnings
+                cargo test --manifest-path examples/durable-entity/Cargo.toml --locked
               '';
             }
           );

@@ -182,7 +182,7 @@ retirement; the worker-pool command executes the FIFO path described above:
 ```text
 nix develop -c cargo run --locked -p bombay-example-counter
 nix develop -c cargo run --locked -p bombay-example-entity
-nix develop -c cargo test --locked -p bombay-example-durable-entity
+nix develop -c cargo test --locked --manifest-path examples/durable-entity/Cargo.toml
 nix develop -c cargo run --locked -p bombay-example-actor-templates
 nix develop -c cargo run --locked -p bombay-example-application-topology
 nix develop -c cargo run --locked -p bombay-example-supervision
