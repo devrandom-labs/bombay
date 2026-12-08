@@ -66,7 +66,34 @@ pub use capabilities::interpreters::{ExternalRequest, InterpreterFactory, Native
 mod observe;
 pub mod ports;
 #[cfg(feature = "remote")]
-pub mod remote;
+#[path = "remote/mod.rs"]
+mod remote_adapter;
+/// Remote declarations, verification and ingress retention, with `remote`.
+///
+/// The provider owns authentication policy. Network connections, authorization
+/// and actor-mailbox admission retain their separate contracts.
+#[cfg(feature = "remote")]
+pub mod remote {
+    pub use crate::application::node::{
+        IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeOpenError, NodeParts,
+    };
+    pub use crate::remote_adapter::{
+        Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientError, ClientLimits,
+        ClientProtocol, ConnectionEndpoints, CredentialSource, Export, ExportClientError,
+        ExportError, ExportLimits, ExportPanics, ExportProtocol, ExportRefusals, IdentityClient,
+        IdentityClientConfig, IdentityClientInputs, IdentityDeployment, IdentityExport,
+        IdentityExportConfig, IdentityExportInputs, IdentityReplyRefusal, IdentityRequestRefusal,
+        IngressError, Metadata, Network, NetworkLayout, NodeCloseError, NodeStartupRefusal,
+        OperationDeclaration, OutgoingOperation, ProducerPanics, ReceivedPair, RefusalRetention,
+        Reply, Request, RequestKey, RequestParts, Response, Stop, Submission, SubmissionPermission,
+        json, reply, stop, submission, try_retain, verify,
+    };
+    #[cfg(feature = "durable")]
+    pub use crate::remote_adapter::{
+        DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply,
+        DurableRoute, durable_reply,
+    };
+}
 mod retirement;
 pub(crate) mod sim;
 mod terminal;

@@ -1,4 +1,6 @@
 //! Withdrawal authority, original results and actual pending-query retirement.
+use super::super::super::identity::IdentityPreflight;
+use super::super::super::{CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics};
 use super::super::query::Exports;
 use super::counter::{Counter, CounterIncremented, CounterMessage, CounterProcessed, CounterValue};
 use super::protocol::{
@@ -11,8 +13,6 @@ use super::{
 };
 use crate::actors::ActorExt;
 use crate::observe;
-use crate::remote::identity::IdentityPreflight;
-use crate::remote::{CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics};
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,

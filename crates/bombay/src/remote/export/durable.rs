@@ -12,6 +12,7 @@ use futures_util::future::{Either, Shared};
 use tokio::sync::oneshot;
 use zenoh::Session;
 
+use super::super::identity::IdentityPreflight;
 use crate::ActorRetirementReport;
 use crate::address::MailAddr;
 use crate::entity::durable::{
@@ -24,7 +25,6 @@ use crate::local::reply::{AwaitedReply, CallError, correlate};
 use crate::ports::identity::{
     AuthorizationPolicy, Identity, IdentityPort, OperationName, VerifiedEvidence,
 };
-use crate::remote::identity::IdentityPreflight;
 use crate::topology::Hosts;
 
 use super::declaration::{Commands, Delivery, IdentityCommands, OperationDeclaration, Reception};

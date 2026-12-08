@@ -1,3 +1,4 @@
+use super::super::identity::IdentityPreflight;
 use super::declaration::{IdentityCommands, Reception};
 use super::inputs::{CanonicalTime, ExportEndpoint, ExportInputs, Selection};
 use super::{Export, ExportError, ExportLimits, ExportRequest, RefusalRetention, json};
@@ -10,7 +11,6 @@ use crate::ports::identity::{
     RequestBinding, RequestScope, ScopedActorId, TenantId, VerificationContext,
     VerificationFailure, VerificationInput, VerifiedEvidence, widen_refusal,
 };
-use crate::remote::identity::IdentityPreflight;
 use behavior::Protocol;
 use core::future::Future;
 use std::error::Error;

@@ -10,13 +10,13 @@ pub(crate) use durable::BindDurable;
 pub(crate) use query::Exports;
 mod request;
 
+use super::ingress::Charged;
+use super::json;
 use crate::address::MailAddr;
 use crate::interface::{
     ApplicationClient, ApplicationHandle, ClientTargetError, ExternalActorError,
 };
 use crate::observe::{self, Observation, Publisher};
-use crate::remote::ingress::Charged;
-use crate::remote::json;
 use behavior::{EstablishedRecipient, Protocol};
 use core::fmt;
 use core::marker::PhantomData;

@@ -24,6 +24,10 @@ use tokio::time::timeout;
 use zenoh::query::Reply as QueryReply;
 use zenoh::sample::Locality;
 
+use super::super::super::super::export::ExportRefusals;
+use super::super::super::super::{
+    DurableExport, DurableExportMismatch, DurableOutcome, DurableRoute, ExportError, durable_reply,
+};
 use crate::actors::ActorExt;
 use crate::durable::placement::Ownership;
 use crate::durable::tests::Gate as ReadGate;
@@ -35,10 +39,7 @@ use crate::durable::{
     DurableRequest, Mnesis, Model, Namespace, Resolution, ResultOf, ScopeError,
 };
 use crate::ports::identity::{ActorName, DeploymentId, ProtocolName, RuntimeSessionId, TenantId};
-use crate::remote::export::ExportRefusals;
-use crate::remote::{
-    DurableExport, DurableExportMismatch, DurableOutcome, DurableRoute, NodeParts, durable_reply,
-};
+use crate::remote::NodeParts;
 use crate::{Application, MailAddr, Reply};
 
 use super::{
@@ -1095,7 +1096,7 @@ impl RefusedRoute {
     fn assert_startup(
         self,
         identity: Option<Result<(), crate::ports::identity::IdentityStartupError>>,
-        declaration: Option<Result<(), crate::remote::ExportError>>,
+        declaration: Option<Result<(), ExportError>>,
     ) {
         if matches!(self, Self::Deployment) {
             assert_eq!(
@@ -1107,7 +1108,7 @@ impl RefusedRoute {
             assert!(declaration.is_none());
             return;
         }
-        let Some(Err(crate::remote::ExportError::DurableTarget { cause })) = declaration else {
+        let Some(Err(ExportError::DurableTarget { cause })) = declaration else {
             panic!("preflight must preserve its exact durable target refusal");
         };
         let scope =

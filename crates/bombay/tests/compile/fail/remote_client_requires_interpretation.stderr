@@ -1,11 +1,11 @@
-error[E0277]: the trait bound `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>: remote::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not satisfied
+error[E0277]: the trait bound `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>: bombay::remote_adapter::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not satisfied
   --> tests/compile/fail/remote_client_requires_interpretation.rs:43:24
    |
 43 |     let outcome = node.run().await;
    |                        ^^^ unsatisfied trait bound
    |
-   = help: the trait `remote::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not implemented for `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>`
-help: the following other types implement trait `remote::export::query::Exports<Root, Event, Families, Targets>`
+   = help: the trait `bombay::remote_adapter::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not implemented for `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>`
+help: the following other types implement trait `bombay::remote_adapter::export::query::Exports<Root, Event, Families, Targets>`
   --> src/remote/export/query.rs
    |
    | / impl<
@@ -15,14 +15,14 @@ help: the following other types implement trait `remote::export::query::Exports<
 ...  |
    | |     CurrentRequest: Fn(&Receipt, &str, MailAddr) -> Result<RequestGuard, RequestError>,
    | |     CurrentReply: Fn(&Receipt, &str, MailAddr) -> Result<ReplyGuard, ReplyError>,
-   | |_________________________________________________________________________________^ `Export<CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>, Declarations, bombay::remote::Request<Target, Receipt, Input, Native, VerificationError, DecodingError, EncodingError, ProtectionError, RequestError, ReplyError>>` implements `remote::export::query::Exports<Root, Event, Families, Endpoint>`
+   | |_________________________________________________________________________________^ `Export<CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>, Declarations, bombay::remote::Request<Target, Receipt, Input, Native, VerificationError, DecodingError, EncodingError, ProtectionError, RequestError, ReplyError>>` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, Endpoint>`
 ...
    | / impl<Root: Protocol<Addr = MailAddr>, Event, Families, LeftTargets, RightTargets, Left, Right>
    | |     Exports<Root, Event, Families, (LeftTargets, RightTargets)> for (Left, Right)
    | | where
    | |     Left: Exports<Root, Event, Families, LeftTargets>,
    | |     Right: Exports<Root, Event, Families, RightTargets>,
-   | |________________________________________________________^ `(Left, Right)` implements `remote::export::query::Exports<Root, Event, Families, (LeftTargets, RightTargets)>`
+   | |________________________________________________________^ `(Left, Right)` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, (LeftTargets, RightTargets)>`
    |
   ::: src/remote/client.rs
    |
@@ -33,7 +33,7 @@ help: the following other types implement trait `remote::export::query::Exports<
 ...  |
    | |         MailAddr,
    | |     ) -> Result<ReplyGuard, ReplyError>,
-   | |________________________________________^ `Client<Requests, CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>, Receipt, Message, EncodingError, ProtectionError, VerificationError, DecodingError, RequestError, ReplyError>` implements `remote::export::query::Exports<Root, Event, Families, behavior::EstablishedRecipient<Target>>`
+   | |________________________________________^ `Client<Requests, CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>, Receipt, Message, EncodingError, ProtectionError, VerificationError, DecodingError, RequestError, ReplyError>` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, behavior::EstablishedRecipient<Target>>`
 note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
   --> src/application/node.rs
    |
@@ -43,14 +43,14 @@ note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, B
    |         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
 
-error[E0277]: the trait bound `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>: remote::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not satisfied
+error[E0277]: the trait bound `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>: bombay::remote_adapter::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not satisfied
   --> tests/compile/fail/remote_client_requires_interpretation.rs:43:19
    |
 43 |     let outcome = node.run().await;
    |                   ^^^^^^^^^^ unsatisfied trait bound
    |
-   = help: the trait `remote::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not implemented for `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>`
-help: the following other types implement trait `remote::export::query::Exports<Root, Event, Families, Targets>`
+   = help: the trait `bombay::remote_adapter::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not implemented for `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>`
+help: the following other types implement trait `bombay::remote_adapter::export::query::Exports<Root, Event, Families, Targets>`
   --> src/remote/export/query.rs
    |
    | / impl<
@@ -60,14 +60,14 @@ help: the following other types implement trait `remote::export::query::Exports<
 ...  |
    | |     CurrentRequest: Fn(&Receipt, &str, MailAddr) -> Result<RequestGuard, RequestError>,
    | |     CurrentReply: Fn(&Receipt, &str, MailAddr) -> Result<ReplyGuard, ReplyError>,
-   | |_________________________________________________________________________________^ `Export<CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>, Declarations, bombay::remote::Request<Target, Receipt, Input, Native, VerificationError, DecodingError, EncodingError, ProtectionError, RequestError, ReplyError>>` implements `remote::export::query::Exports<Root, Event, Families, Endpoint>`
+   | |_________________________________________________________________________________^ `Export<CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>, Declarations, bombay::remote::Request<Target, Receipt, Input, Native, VerificationError, DecodingError, EncodingError, ProtectionError, RequestError, ReplyError>>` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, Endpoint>`
 ...
    | / impl<Root: Protocol<Addr = MailAddr>, Event, Families, LeftTargets, RightTargets, Left, Right>
    | |     Exports<Root, Event, Families, (LeftTargets, RightTargets)> for (Left, Right)
    | | where
    | |     Left: Exports<Root, Event, Families, LeftTargets>,
    | |     Right: Exports<Root, Event, Families, RightTargets>,
-   | |________________________________________________________^ `(Left, Right)` implements `remote::export::query::Exports<Root, Event, Families, (LeftTargets, RightTargets)>`
+   | |________________________________________________________^ `(Left, Right)` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, (LeftTargets, RightTargets)>`
    |
   ::: src/remote/client.rs
    |
@@ -78,7 +78,7 @@ help: the following other types implement trait `remote::export::query::Exports<
 ...  |
    | |         MailAddr,
    | |     ) -> Result<ReplyGuard, ReplyError>,
-   | |________________________________________^ `Client<Requests, CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>, Receipt, Message, EncodingError, ProtectionError, VerificationError, DecodingError, RequestError, ReplyError>` implements `remote::export::query::Exports<Root, Event, Families, behavior::EstablishedRecipient<Target>>`
+   | |________________________________________^ `Client<Requests, CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>, Receipt, Message, EncodingError, ProtectionError, VerificationError, DecodingError, RequestError, ReplyError>` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, behavior::EstablishedRecipient<Target>>`
 note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
   --> src/application/node.rs
    |
@@ -88,14 +88,14 @@ note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, B
    |         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
 
-error[E0277]: the trait bound `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>: remote::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not satisfied
+error[E0277]: the trait bound `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>: bombay::remote_adapter::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not satisfied
   --> tests/compile/fail/remote_client_requires_interpretation.rs:43:30
    |
 43 |     let outcome = node.run().await;
    |                              ^^^^^ unsatisfied trait bound
    |
-   = help: the trait `remote::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not implemented for `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>`
-help: the following other types implement trait `remote::export::query::Exports<Root, Event, Families, Targets>`
+   = help: the trait `bombay::remote_adapter::export::query::Exports<Caller, behavior::User<bombay::MailAddr, protocol::Reply>, (), behavior::EstablishedRecipient<Caller>>` is not implemented for `ExternalActor<MessageProtocol<bombay::MailAddr, Operation>>`
+help: the following other types implement trait `bombay::remote_adapter::export::query::Exports<Root, Event, Families, Targets>`
   --> src/remote/export/query.rs
    |
    | / impl<
@@ -105,14 +105,14 @@ help: the following other types implement trait `remote::export::query::Exports<
 ...  |
    | |     CurrentRequest: Fn(&Receipt, &str, MailAddr) -> Result<RequestGuard, RequestError>,
    | |     CurrentReply: Fn(&Receipt, &str, MailAddr) -> Result<ReplyGuard, ReplyError>,
-   | |_________________________________________________________________________________^ `Export<CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>, Declarations, bombay::remote::Request<Target, Receipt, Input, Native, VerificationError, DecodingError, EncodingError, ProtectionError, RequestError, ReplyError>>` implements `remote::export::query::Exports<Root, Event, Families, Endpoint>`
+   | |_________________________________________________________________________________^ `Export<CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply>, Declarations, bombay::remote::Request<Target, Receipt, Input, Native, VerificationError, DecodingError, EncodingError, ProtectionError, RequestError, ReplyError>>` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, Endpoint>`
 ...
    | / impl<Root: Protocol<Addr = MailAddr>, Event, Families, LeftTargets, RightTargets, Left, Right>
    | |     Exports<Root, Event, Families, (LeftTargets, RightTargets)> for (Left, Right)
    | | where
    | |     Left: Exports<Root, Event, Families, LeftTargets>,
    | |     Right: Exports<Root, Event, Families, RightTargets>,
-   | |________________________________________________________^ `(Left, Right)` implements `remote::export::query::Exports<Root, Event, Families, (LeftTargets, RightTargets)>`
+   | |________________________________________________________^ `(Left, Right)` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, (LeftTargets, RightTargets)>`
    |
   ::: src/remote/client.rs
    |
@@ -123,7 +123,7 @@ help: the following other types implement trait `remote::export::query::Exports<
 ...  |
    | |         MailAddr,
    | |     ) -> Result<ReplyGuard, ReplyError>,
-   | |________________________________________^ `Client<Requests, CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>, Receipt, Message, EncodingError, ProtectionError, VerificationError, DecodingError, RequestError, ReplyError>` implements `remote::export::query::Exports<Root, Event, Families, behavior::EstablishedRecipient<Target>>`
+   | |________________________________________^ `Client<Requests, CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply>, Receipt, Message, EncodingError, ProtectionError, VerificationError, DecodingError, RequestError, ReplyError>` implements `bombay::remote_adapter::export::query::Exports<Root, Event, Families, behavior::EstablishedRecipient<Target>>`
 note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
   --> src/application/node.rs
    |
