@@ -10,8 +10,9 @@ use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
-    Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, key, submission,
+    Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
 };
+use crate::remote_adapter::key;
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
     Completion, RetirementAssessment, TrySendError, WorkOutcome,
