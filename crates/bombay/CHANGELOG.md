@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.3...bombay-rs-v0.8.4) - 2026-12-08
+
+### Other
+
+- *(remote)* finish moving TLS fixtures to network_support ([#685](https://github.com/devrandom-labs/bombay/pull/685)) ([#705](https://github.com/devrandom-labs/bombay/pull/705))
+
 ## [0.8.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.2...bombay-rs-v0.8.3) - 2026-12-08
 
 ### Added
