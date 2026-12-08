@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.1...bombay-rs-v0.8.2) - 2026-12-08
+
+### Other
+
+- *(remote)* compose the remote facade in Layer 4 ([#693](https://github.com/devrandom-labs/bombay/pull/693))
+
 ## [0.8.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.0...bombay-rs-v0.8.1) - 2026-12-08
 
 ### Fixed
