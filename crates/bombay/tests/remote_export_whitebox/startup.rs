@@ -16,6 +16,7 @@ use super::{
     query_replies, reply,
 };
 use crate::actors::ActorExt;
+use crate::remote::key;
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,
@@ -570,8 +571,12 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
             assert_eq!(key, "");
             assert!(withdrawal.is_none() && diagnostics.is_empty() && requests.is_empty());
             let Some(Err(cause @ ExportError::Declaration { .. })) = startup else {
-                panic!("the original native suffix constructor refusal remains typed");
+                panic!("the original suffix constructor refusal remains typed");
             };
+            assert_eq!(
+                cause.source().unwrap().downcast_ref::<key::Error>(),
+                Some(&key::Error::EmptySegment)
+            );
             assert_eq!(
                 Some(ptr::from_ref(cause.source().unwrap()).cast::<()>()),
                 native_source

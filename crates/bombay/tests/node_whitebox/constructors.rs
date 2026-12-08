@@ -10,7 +10,7 @@ use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
-    Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
+    Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, key, submission,
 };
 use crate::{
     ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
@@ -801,6 +801,10 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
         assert_eq!(
             ptr::from_ref(source).addr(),
             ptr::from_ref(original.as_ref()).addr()
+        );
+        assert_eq!(
+            original.downcast_ref::<key::Error>(),
+            Some(&key::Error::EmptySegment)
         );
         let display = cause.to_string();
         let diagnostic = format!("{cause:?}");

@@ -18,7 +18,7 @@ use bombay::behavior::{BehaviorBase, User};
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
-    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
+    NodeParts, ProducerPanics, RefusalRetention, RequestParts, key, reply, stop, submission,
 };
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, Completion,
@@ -940,8 +940,10 @@ async fn refused(stage: RefusalStage) {
             let Some(Err(ExportError::Declaration { cause })) = ledger_declared else {
                 panic!("actual malformed native declaration cause");
             };
-            let diagnostic = cause.to_string();
-            assert!(diagnostic.starts_with("Invalid Key Expr ``: empty chunks are forbidden, as well as leading and trailing slashes"));
+            assert_eq!(
+                cause.downcast_ref::<key::Error>(),
+                Some(&key::Error::EmptySegment)
+            );
             assert!(ledger_withdrawn.is_none() && counter_requests.is_empty());
         }
         _ => {

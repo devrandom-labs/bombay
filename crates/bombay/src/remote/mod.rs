@@ -43,4 +43,4 @@ pub(crate) use session::TransportSession;
 pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::{ProducerPanics, verify};
 
-pub use crate::domain::wire::{Metadata, json};
+pub use crate::domain::wire::{Metadata, json, key};

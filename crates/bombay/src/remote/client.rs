@@ -11,6 +11,7 @@ use super::ingress::{Charged, try_retain_charged};
 use super::verification::{Panic, Panics, ProducerPanics, provide, provide_verification};
 use super::{Attempt, ExportError, IngressError, ReceivedPair, json};
 use crate::MailAddr;
+use crate::domain::wire::key::QueryKey;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
 use crate::ports::identity::{AuthorizationDenial, RequestBinding};
@@ -1019,10 +1020,19 @@ where
             self.startup = Some(Err(ExportError::Storage { cause }));
             return Err(());
         }
+        let key = match QueryKey::try_from(self.inputs.key()) {
+            Ok(key) => key,
+            Err(cause) => {
+                self.startup = Some(Err(ExportError::Declaration {
+                    cause: Box::new(cause),
+                }));
+                return Err(());
+            }
+        };
         // The owned String yields an owned KeyExpr/Querier, not a borrow of
         // Node's Session. Native Querier owns a WeakSession internally.
         let declaration = session
-            .declare_querier(self.inputs.key().to_owned())
+            .declare_querier(String::from(key))
             .target(QueryTarget::BestMatching)
             .consolidation(ConsolidationMode::None)
             .congestion_control(CongestionControl::Drop)

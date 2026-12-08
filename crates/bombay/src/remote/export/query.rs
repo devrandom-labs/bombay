@@ -9,6 +9,7 @@ use super::request::{Custody, ExportRequest, Identity, ReceivedPair};
 use super::{Export, ExportError, QueryIngress, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
+use crate::domain::wire::key::QueryKey;
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
 use crate::ports::identity::{
@@ -935,13 +936,22 @@ where
             self.startup = Some(Err(cause));
             return Err(());
         }
+        let key = match QueryKey::try_from(self.inputs.key()) {
+            Ok(key) => key,
+            Err(cause) => {
+                self.startup = Some(Err(ExportError::Declaration {
+                    cause: Box::new(cause),
+                }));
+                return Err(());
+            }
+        };
         let (publication, received) = mpsc::channel(limits.queued_queries.get());
         let capacity = Arc::new(Semaphore::new(limits.retained_queries.get()));
         let issuer = Arc::downgrade(&capacity);
         let ingress = Arc::clone(&self.ingress);
         let maximum = limits.diagnostics.get();
         let declaration = session
-            .declare_queryable(self.inputs.key())
+            .declare_queryable(key.as_str())
             .callback(move |query| {
                 if let Err(original) = try_retain_charged(&publication, &capacity, query) {
                     let cause = match original {
