@@ -756,6 +756,8 @@ post_merge_cleanup() {
     target_mib=$(du -sm target 2> /dev/null | awk 'NR == 1 { print $1 + 0 }') || target_mib=0
     if [ "${target_mib:-0}" -gt "$cap_mib" ]; then
       rm -rf target/debug/incremental target/release/incremental 2> /dev/null || true
+      find target/debug/deps target/release/deps -maxdepth 1 -name '*.o' -delete 2> /dev/null || true
+      find target/debug/deps target/release/deps -maxdepth 1 -type d -name '*.dSYM' -exec rm -rf {} + 2> /dev/null || true
       find target/debug/deps target/release/deps -maxdepth 1 -type f -perm -111 \
         ! -name '*.so' ! -name '*.dylib' ! -name '*.dll' -delete 2> /dev/null || true
       target_mib=$(du -sm target 2> /dev/null | awk 'NR == 1 { print $1 + 0 }') || target_mib=0
