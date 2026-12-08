@@ -1,4 +1,10 @@
 //! Typed proof routing through native Export and the actor mailbox.
+use super::super::super::export::{
+    Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
+};
+use super::super::super::identity::{
+    FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity,
+};
 use super::{
     Application, Counter, CounterMessage, CounterValue, EndpointRole, Export, ExportError,
     ExportLimits, Exports, MailAddr, RefusalRetention, TrySendError, User, configuration, limits,
@@ -15,10 +21,6 @@ use crate::ports::identity::{
     RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
     VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
-use crate::remote::export::{
-    Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
-};
-use crate::remote::identity::{FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity};
 use crate::{ApplicationHandle, ApplicationScope, CompletedWork, MailboxCapacity};
 use behavior::{Behavior, EstablishedActor, EstablishedRecipient};
 use behavior_actors::StopOnShutdown;

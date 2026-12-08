@@ -66,7 +66,7 @@ fn listening_configuration() -> Network {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn into_closed_releases_the_listener() {
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node: bombay::remote::Node<_, _> = Application::new(Counter::new().stop_on_shutdown())
         .open_node(listening_configuration())
         .await
         .unwrap_or_else(|_| panic!("the native listener opens"));

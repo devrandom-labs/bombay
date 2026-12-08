@@ -4,8 +4,8 @@ mod limits;
 #[cfg(not(bombay_layer_check))]
 mod prefix;
 
-use crate::remote::ingress::Charged;
-use crate::remote::{Response, try_retain};
+use super::super::ingress::Charged;
+use super::super::{Response, try_retain};
 use behavior::Never;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};

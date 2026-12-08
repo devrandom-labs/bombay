@@ -1,8 +1,8 @@
+use super::super::identity::IdentityPreflight;
 use super::declaration::Commands;
 use super::{ExportError, ExportLimits, RefusalRetention, json};
 use crate::address::MailAddr;
 use crate::ports::identity::{AuthorizationDenial, ProofPurpose};
-use crate::remote::identity::IdentityPreflight;
 use behavior::Protocol;
 use core::future::Future;
 

@@ -4,6 +4,7 @@
     reason = "shared test fixtures assert successful setup and acquired results"
 )]
 
+use super::super::super::CallbackExportInputs;
 use super::super::query::Exports;
 use super::counter::{Counter, CounterMessage};
 use super::protocol::{
@@ -15,7 +16,6 @@ use super::{
     query_replies, reply,
 };
 use crate::actors::ActorExt;
-use crate::remote::CallbackExportInputs;
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
     RetirementAssessment,

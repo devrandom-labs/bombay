@@ -1,8 +1,8 @@
+use super::super::ingress::Charged;
+use super::super::verification::{Panics, ProducerPanics};
 use super::{ExportError, RequestKey};
 use crate::address::MailAddr;
 use crate::ports::identity::AuthorizationDenial;
-use crate::remote::ingress::Charged;
-use crate::remote::verification::{Panics, ProducerPanics};
 use behavior::Protocol;
 use std::cell::{Cell, RefCell};
 use std::error::Error;

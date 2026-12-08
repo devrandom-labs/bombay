@@ -1,10 +1,10 @@
 //! The selected initial route wait preserves originals and provider results.
+use super::super::super::export::Exports;
+use super::super::super::{Attempt, CallbackClientInputs, json};
 use super::super::{Client, ClientLimits, ClientRoute};
 use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
 use crate::local::endpoint::ExtractLocalEndpoint;
-use crate::remote::export::Exports;
-use crate::remote::{Attempt, CallbackClientInputs, json};
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use futures_util::FutureExt;
 use futures_util::future::Either;
@@ -237,7 +237,7 @@ async fn unmatched() {
         (Attempt::Unattempted, None)
     ));
 }
-pub(in crate::remote::client) fn configuration() -> Config {
+pub(in super::super) fn configuration() -> Config {
     let mut configuration = Config::default();
     configuration
         .set_mode(Some(WhatAmI::Peer))

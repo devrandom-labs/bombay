@@ -1,7 +1,7 @@
 //! Finite native count/disposal controls; no actor, flood or stalled-egress claim.
+use super::super::super::ingress::try_retain_charged;
+use super::super::super::{IngressError, try_retain};
 use super::super::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
-use crate::remote::ingress::try_retain_charged;
-use crate::remote::{IngressError, try_retain};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::net::TcpListener;
