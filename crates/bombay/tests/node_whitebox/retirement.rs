@@ -14,9 +14,9 @@ use crate::application::{
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use crate::remote::{
-    Attempt, CallbackExportInputs, CredentialSource, Export, ExportLimits, ExportPanics,
-    ExportRefusals, Network, NetworkLayout, NodeOpenError, NodeParts, ProducerPanics,
-    RefusalRetention, RequestParts, reply, stop, submission,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
+    NetworkLayout, NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    stop, submission,
 };
 use crate::worker::{StartupPlan, WorkerStartup};
 use crate::{
@@ -43,7 +43,6 @@ use std::cell::{Cell, RefCell};
 use std::mem::take;
 use std::num::NonZeroUsize;
 use std::panic::panic_any;
-use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
@@ -911,18 +910,7 @@ fn router_client(address: &str, role: &EndpointRole) -> Network {
     reason = "exercise the native transport with a directly owned test session"
 )]
 async fn reconnect_router(address: &str) -> (Session, String) {
-    let mut network = configuration(address, &EndpointRole::Receiver);
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
-    let NetworkLayout::Peer {
-        listen: Some(endpoint),
-        ..
-    } = &mut network.layout
-    else {
-        panic!("the independent Router owns one TLS listener");
-    };
-    endpoint.certificate = CredentialSource::File(certificates.join("router-certificate.pem"));
-    endpoint.private_key = CredentialSource::File(certificates.join("router-private-key.pem"));
+    let network = configuration(address, &EndpointRole::Router);
     let mut configuration = network.raw_configuration().unwrap();
     configuration.set_mode(Some(WhatAmI::Router)).unwrap();
     let router = zenoh::open(configuration)

@@ -1,12 +1,12 @@
 //! Public outgoing requests retain actor, provider and native outcomes.
 use super::{Counter, CounterMessage, CounterValue};
 
-#[path = "network.rs"]
+#[path = "../network_support/mod.rs"]
 #[expect(
     clippy::duplicate_mod,
     reason = "independent public consumer cohorts compile the same concrete TLS fixture without duplicating its configuration source"
 )]
-mod network;
+mod network_support;
 
 #[path = "../protected_counter/custody.rs"]
 mod custody;

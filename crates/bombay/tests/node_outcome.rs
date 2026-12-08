@@ -4,6 +4,8 @@
 )]
 #![cfg(feature = "remote")]
 
+mod network_support;
+
 mod counter {
     include!("../../../examples/counter/src/counter.rs");
 
@@ -17,19 +19,16 @@ use bombay::behavior::{
     BehaviorBase, ClassifySettlement, Never, NoSends, SettlementStatus, Stopped,
 };
 use bombay::prelude::*;
-use bombay::remote::{
-    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeCloseError,
-    NodeExecutionRefusal,
-};
+use bombay::remote::{NetworkLayout, NodeCloseError, NodeExecutionRefusal};
 use bombay::{CompletedApplicationWork, RetirementOutcome};
 use counter::{Counter, CounterMessage, CounterValue};
 use futures_util::FutureExt;
+use network_support::certificates::Holder;
+use network_support::network::listening;
 use std::cell::Cell;
 use std::fs::File;
 use std::future::Future;
 use std::io::Read;
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::pin::pin;
 use std::ptr;
 use std::rc::Rc;
@@ -41,33 +40,10 @@ use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-fn listening_configuration() -> Network {
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
-    Network {
-        layout: NetworkLayout::Peer {
-            connect: None,
-            listen: Some(ConnectionEndpoints {
-                addresses: vec!["localhost:0".to_owned()],
-                certificate: CredentialSource::File(certificates.join("recipient-certificate.pem")),
-                private_key: CredentialSource::File(certificates.join("recipient-private-key.pem")),
-            }),
-        },
-        deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
-        max_retained_queries: NonZeroUsize::new(2).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn into_closed_releases_the_listener() {
     let node: bombay::remote::Node<_, _> = Application::new(Counter::new().stop_on_shutdown())
-        .open_node(listening_configuration())
+        .open_node(listening(&Holder::Recipient))
         .await
         .unwrap_or_else(|_| panic!("the native listener opens"));
     let addresses = node.listen_addresses().await;
@@ -77,7 +53,7 @@ async fn into_closed_releases_the_listener() {
         .await
         .expect("the native close completes");
 
-    let mut network = listening_configuration();
+    let mut network = listening(&Holder::Recipient);
     let NetworkLayout::Peer {
         listen: Some(listener),
         ..
@@ -103,7 +79,7 @@ fn into_closed_returns_the_same_poll_panic_as_close() {
     let (mut borrowed, consumed) = host.block_on(async {
         let open = || async {
             Application::new(Counter::new().stop_on_shutdown())
-                .open_node(listening_configuration())
+                .open_node(listening(&Holder::Recipient))
                 .await
                 .unwrap_or_else(|_| panic!("the native listener opens"))
         };
@@ -138,7 +114,7 @@ fn node_work_uses_only_actor_capabilities_and_returns_original_work_for_retry() 
     let mut node = host
         .block_on(
             Application::new(Counter::new().stop_on_shutdown())
-                .open_node(listening_configuration()),
+                .open_node(listening(&Holder::Recipient)),
         )
         .unwrap_or_else(|_| panic!("the actual native node opens"));
     let original = vec![41, 43].into_boxed_slice();
@@ -290,7 +266,7 @@ fn native_join_resumes_after_a_borrowed_wait_and_retains_caller_local_work() {
     let allocation = Rc::as_ptr(&original);
     host.block_on(async {
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("the actual native node opens"));
         let (entered, entry) = oneshot::channel();
@@ -371,7 +347,7 @@ fn node_execution_uses_actor_capabilities_and_returns_original_work_for_retry() 
     let mut node = host
         .block_on(
             Application::new(Counter::new().stop_on_shutdown())
-                .open_node(listening_configuration()),
+                .open_node(listening(&Holder::Recipient)),
         )
         .unwrap_or_else(|_| panic!("the actual native node opens"));
     let original = vec![41, 43].into_boxed_slice();
@@ -469,7 +445,7 @@ fn node_execution_resumes_original_futures_with_borrowed_caller_local_work() {
     let allocation = Rc::as_ptr(&original);
     host.block_on(async {
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("the actual native node opens"));
         let (entered, entry) = oneshot::channel();
@@ -560,7 +536,7 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
         .expect("the native SDK host");
     host.block_on(async {
         let mut closed_node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("the original node opens"));
         let closed = closed_node.close().await;
@@ -580,7 +556,7 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
         };
         assert_eq!(calls.get(), 0);
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("a live node opens"));
         let outcome = node
@@ -630,7 +606,7 @@ fn native_join_returns_original_work_for_closed_and_already_issued_nodes() {
         };
         assert_eq!(calls.get(), 0);
         let mut replacement = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("another live node opens"));
         let outcome = replacement

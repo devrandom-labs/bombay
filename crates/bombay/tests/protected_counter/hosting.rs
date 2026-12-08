@@ -3,7 +3,7 @@
 use super::counter_children_application;
 use super::{
     Counter, CounterChildren, CounterExports, CounterMessage, CounterParent, CounterStopExport,
-    CounterValue, listening_configuration,
+    CounterValue, Holder, listening,
 };
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
@@ -39,7 +39,7 @@ fn same_address_foreign_child_keeps_its_owning_application() {
         let hosted_counter = Hosts::<Counter>::space(&topology_a).clone();
         let mut node = scope_a
             .with_topology(CounterParent::default().stop_on_shutdown(), topology_a)
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("actual single Node opens"));
         let scope_b = ApplicationScope::new();
@@ -415,7 +415,7 @@ fn unhosted_export_clients_preserve_exact_application_ownership() {
         let topology_a = counter_children_application::Topology::new();
         let mut node = scope_a
             .with_topology(CounterParent::default().stop_on_shutdown(), topology_a)
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("actual single Node opens"));
         let scope_b = ApplicationScope::new();
