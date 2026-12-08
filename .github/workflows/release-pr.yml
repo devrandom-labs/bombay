@@ -15,6 +15,8 @@ on:
       - "tests/transport-custody/Cargo.lock"
       - "tests/engine-fuzz/Cargo.toml"
       - "tests/engine-fuzz/Cargo.lock"
+      - "examples/durable-entity/Cargo.toml"
+      - "examples/durable-entity/Cargo.lock"
 
 permissions: {}
 
@@ -101,6 +103,7 @@ jobs:
           printf '%s\n' "$release_head" > "$RUNNER_TEMP/consumer-revision.txt"
           cargo update --workspace --manifest-path tests/transport-custody/Cargo.toml
           cargo update --workspace --manifest-path tests/engine-fuzz/Cargo.toml
+          cargo update --workspace --manifest-path examples/durable-entity/Cargo.toml
           git diff --name-only -z -- '*/Cargo.lock' > "$RUNNER_TEMP/consumer-locks.paths"
           while IFS= read -r -d '' lockfile; do
             jq -Rs --arg path "$lockfile" '{path: $path, contents: @base64}' "$lockfile"
@@ -135,5 +138,6 @@ jobs:
             ${{ runner.temp }}/consumer-commit.json
             tests/transport-custody/Cargo.lock
             tests/engine-fuzz/Cargo.lock
+            examples/durable-entity/Cargo.lock
           if-no-files-found: error
           retention-days: 14

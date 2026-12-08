@@ -153,6 +153,7 @@ jobs:
               bombay-example-application-topology
               bombay-example-axum
               bombay-example-counter
+              bombay-example-durable-entity
               bombay-example-entity
               bombay-example-remote-counter
               bombay-example-supervision
@@ -231,7 +232,8 @@ jobs:
             bombay-child-no-default-features bombay-child-all-features \
             bombay-panic-unwind bombay-panic-abort-rejected \
             bombay-example-actor-templates bombay-example-application-topology \
-            bombay-example-axum bombay-example-counter bombay-example-entity \
+            bombay-example-axum bombay-example-counter \
+            bombay-example-durable-entity bombay-example-entity \
             bombay-example-remote-counter \
             bombay-example-supervision bombay-example-worker-pool \
             bombay-minimum-compiler bombay-minimum-remote \

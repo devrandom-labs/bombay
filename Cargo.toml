@@ -27,6 +27,7 @@ members = [
     "tools/mutants-gate",
 ]
 exclude = [
+    "examples/durable-entity",
     "tests/engine-fuzz",
     "tests/observe-fuzz",
 ]
