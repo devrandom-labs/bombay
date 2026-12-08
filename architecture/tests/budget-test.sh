@@ -205,9 +205,12 @@ cat > "$work/four-items.json" <<'JSON'
   ]
 }
 JSON
-mkdir -p "$repo_dir/target/debug/incremental/crate_a"
+mkdir -p "$repo_dir/target/debug/incremental/crate_a" "$repo_dir/target/debug/deps"
 printf '{}\n' > "$repo_dir/target/.rustc_info.json"
 dd if=/dev/zero of="$repo_dir/target/debug/incremental/crate_a/blob" bs=1048576 count=2 2>/dev/null
+printf '#!/bin/sh\n' > "$repo_dir/target/debug/deps/heavy_test-abc123"
+chmod +x "$repo_dir/target/debug/deps/heavy_test-abc123"
+printf 'rlib\n' > "$repo_dir/target/debug/deps/libdep.rlib"
 : > "$WORK_CALLS"
 (
   cd "$repo_dir"
@@ -221,6 +224,8 @@ expect 3 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
 if grep -Fq 'weekly design review' "$WORK_CALLS"; then exit 1; fi
 grep -Fq 'ended: completed bounded batch of 3 steps (limit 3)' "$work/run5.out"
 [ ! -e "$repo_dir/target/debug/incremental" ]
+[ ! -e "$repo_dir/target/debug/deps/heavy_test-abc123" ]
+[ -f "$repo_dir/target/debug/deps/libdep.rlib" ]
 
 # Plain default RUN_RETRIES=2 stops after 2 dead-lead attempts.
 cat > "$work/bin/dead-lead" <<'STUB'
