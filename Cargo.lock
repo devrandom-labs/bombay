@@ -641,9 +641,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh"
-version = "1.10.16"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "080ebc8b5713195269ce207ce971243b46cf872389bddfb7cd6eb9a7f1448801"
+checksum = "07acf8720ba3ee804972f9385202d8d52c54cc8ddaf50a9eebf666bd7b797d45"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -719,9 +719,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link"
-version = "1.10.8"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f193bec5577a5faa46b1626dc8801132e1b4c867192b56ed53911415cf71bc80"
+checksum = "74390d4a3a075a732984b532086d016d6a5b47c7a2662fe88ef8a5d33a8c9460"
 dependencies = [
  "bombay-zenoh-config",
  "bombay-zenoh-link-commons",
@@ -758,9 +758,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-link-tls"
-version = "1.10.8"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "129ee9799e89b4d51b6b088fd8c3a0adbb295f64507cb8424d4678ba631e18a0"
+checksum = "df86032f8f884847decc00b9d778669755e82aee9ba721d6a576c7ef43b1dd64"
 dependencies = [
  "async-trait",
  "base64",
@@ -804,9 +804,9 @@ dependencies = [
 
 [[package]]
 name = "bombay-zenoh-transport"
-version = "1.10.9"
+version = "1.10.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5a719898a42daa0d5e09a4205acca2beb682ac8e273fe4e9d8ce1b407c54e60"
+checksum = "40b60186d27ae0cdd434b96e66848c13a31e8cd91c469dc8763720c357399138"
 dependencies = [
  "async-trait",
  "bombay-zenoh-config",
@@ -3342,9 +3342,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
