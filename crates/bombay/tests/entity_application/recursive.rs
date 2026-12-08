@@ -1,3 +1,4 @@
+use crate::application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::actors::ActorExt;
@@ -222,10 +223,7 @@ fn recursive_hydration_preserves_each_actor_and_original_launch_refusal() {
                 EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
                     .expect("valid entity capacity"),
             );
-    let host = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,

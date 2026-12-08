@@ -1,13 +1,14 @@
 //! Run one fixed supervisor through worker failure, replacement, and shutdown.
 //! The supervisor owns recovery policy; Bombay interprets its typed actions.
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::ActorCustody;
 use bombay::ActorNotificationReceipts;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::WorkOutcome;
 use core::time::Duration;
-use tokio::runtime::Builder;
 
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{Actions, BehaviorActed, BehaviorBase, MessageProtocol, Never};
@@ -169,10 +170,7 @@ fn fixed_factory_preserves_prepared_prefix_and_exact_refusal() {
         .unwrap_or_else(|_| panic!("the declared worker is prepared"))
     };
     let spaces = supervisor_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             scope
@@ -470,10 +468,7 @@ fn fixed_factory_replaces_workers_with_stash_inside_shutdown() {
         .unwrap_or_else(|_| panic!("the declared worker is prepared"))
     };
     let spaces = supervisor_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(
@@ -717,10 +712,7 @@ fn fixed_factory_replaces_workers_with_shutdown_inside_stash() {
         .unwrap_or_else(|_| panic!("the declared worker is prepared"))
     };
     let spaces = supervisor_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(

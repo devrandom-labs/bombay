@@ -1,6 +1,7 @@
 //! Run one fixed supervisor through worker failure, replacement, and shutdown.
 //! The supervisor owns recovery policy; Bombay interprets its typed actions.
 
+use crate::application_support::current_thread_host;
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
@@ -15,7 +16,6 @@ use bombay::{
 };
 use core::convert::Infallible;
 use core::time::Duration;
-use tokio::runtime::Builder;
 
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{Actions, BehaviorActed, MessageProtocol, Never};
@@ -184,10 +184,7 @@ fn run_supervision<Spaces, RootDescendants, ProxyDescendants>(
         .build()
         .unwrap_or_else(|_| panic!("the declared worker is prepared"))
     };
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: application_outcome,
         root_report: _root_report,

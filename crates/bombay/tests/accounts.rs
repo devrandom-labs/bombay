@@ -5,6 +5,8 @@
 //! is a fresh incarnation after fenced retirement; it is not Behavior Actors'
 //! explicit `StableProxy` worker-replacement policy.
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
 use core::future::{Future, poll_fn};
@@ -180,10 +182,7 @@ fn accounts_passivate_reactivate_and_preserve_complete_retirement() {
         capacity,
     );
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous example owns one enabled application host");
+    let application_host = current_thread_host();
     let outcome = application_host
         .block_on(application.run_with(move |application| async move {
             let accounts = application.entities(AccountsRole);
@@ -623,10 +622,7 @@ fn entity_retirement_keeps_callback_failure_in_the_family_outcome() {
         DirectoryConfig::default(),
         capacity,
     );
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the caller owns its host");
+    let host = current_thread_host();
     let outcome = host
         .block_on(application.run_with(|application| async move {
             let caller = application
@@ -708,10 +704,7 @@ fn entity_retirement_preserves_the_forced_fence_reason() {
         DirectoryConfig::default(),
         capacity,
     );
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the caller owns its host");
+    let host = current_thread_host();
     let outcome = host
         .block_on(application.run_with(|application| async move {
             let caller = application
@@ -875,6 +868,7 @@ mod account_reports {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::application_support::current_thread_host;
         use crate::{ACCOUNT_ID, AccountsRole, Root};
         use bombay::entity::{
             DirectoryConfig, DrainStage, EntityCapacity, EntityShutdown, Refusal, RetirementMode,
@@ -964,10 +958,7 @@ mod account_reports {
                 NonZeroUsize::new(32).expect("32 residents"),
             )
             .expect("valid entity capacity");
-            let host = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("the native host starts");
+            let host = current_thread_host();
             let outcome = host
                 .block_on(
                     Application::with_topology(

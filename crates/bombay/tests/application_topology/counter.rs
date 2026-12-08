@@ -2,8 +2,8 @@
 //! messages, state, typed reply, domain error, and transition remain together.
 //! No reusable template is needed; the pure active fold remains the test oracle.
 
+use crate::application_support::current_thread_host;
 use bombay::{ApplicationParts, CompletedWork, RetirementOutcome};
-use tokio::runtime::Builder;
 #[path = "../../../../examples/counter/src/counter.rs"]
 mod counter_actor;
 
@@ -24,10 +24,7 @@ bombay::topology! { counter_application { root: Counter {} } }
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn inferred_counter_returns_reply_and_complete_retirement() {
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: application_outcome,
         root_report: _root_report,

@@ -1,10 +1,11 @@
 //! For learning how to select a standalone actor template and compose wrapper
 //! policy through `ActorExt` without implementing a custom Behavior.
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::WorkOutcome;
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
-use tokio::runtime::Builder;
 #[path = "../../../examples/actor-templates/src/processor.rs"]
 mod processor;
 
@@ -26,10 +27,7 @@ fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
         })
         .stop_on_shutdown();
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::new(actor).run_with(|application| async move {
             let sender = application
@@ -87,10 +85,7 @@ fn receive_timeout_replays_deferred_work_and_preserves_retirement() {
 
 #[test]
 fn shutdown_preserves_the_complete_processor_retirement() {
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(

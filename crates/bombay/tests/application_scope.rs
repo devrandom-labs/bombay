@@ -5,6 +5,8 @@
 //! is a fresh incarnation after fenced retirement; it is not Behavior Actors'
 //! explicit `StableProxy` worker-replacement policy.
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::behavior::{Behavior, ChildCons, ChildHead, NoChildren};
@@ -35,7 +37,6 @@ use bombay::{
     Application, ApplicationParts, ApplicationScope, CompletedWork, EntityStagingRejection,
     WorkOutcome,
 };
-use tokio::runtime::Builder;
 use tokio::sync::Semaphore;
 
 const ACCOUNT_ID: u64 = 7;
@@ -243,10 +244,7 @@ fn run_cold_account_family<Spaces, Descendants>(
         capacity,
     );
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous example owns one enabled application host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,
@@ -629,10 +627,7 @@ fn combined_staging_rejection_returns_original_family_and_work() {
             )
             .expect("valid entity capacity"),
         );
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("actual caller host");
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,
@@ -795,10 +790,7 @@ fn unstarted_combined_execution_returns_original_application_and_work() {
         )
         .expect("valid entity capacity"),
     );
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("actual caller host");
+    let host = current_thread_host();
     let entered = host.enter();
     let (execution, receiving) = application
         .execute_with(move |application| async move {
@@ -955,10 +947,7 @@ fn root_refusal_keeps_original_cold_actor_and_family_shutdown() {
         )
         .expect("valid entity capacity"),
     );
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("actual caller-owned host");
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,

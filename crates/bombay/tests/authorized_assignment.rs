@@ -1,4 +1,5 @@
 //! Finite assignment/deadline evidence; raw serial equality is not caller authentication or KERI proof.
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::behavior::{Behavior, BehaviorBase, EstablishedDelivery, MessageProtocol, User};
 use bombay::prelude::*;
@@ -6,7 +7,7 @@ use bombay::{
     ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
 };
 use std::time::{Duration, Instant};
-use tokio::{runtime::Builder, sync::oneshot};
+use tokio::sync::oneshot;
 mod application_support;
 use application_support::assert_completed;
 
@@ -215,10 +216,7 @@ fn assert_snapshot(
     reason = "two actual incarnations retain complete temporal, original and native custody"
 )]
 fn authorized_assignments_survive_application_replacement() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("configured host");
+    let host = current_thread_host();
     host.block_on(async {
         {
             let mut authority = assignment_authority::select(
@@ -468,10 +466,7 @@ fn authorized_assignments_survive_application_replacement() {
     reason = "capacity, equality and sampled expiry retain all original and native outcomes"
 )]
 fn cached_deadlines_and_full_retries_sample_current_time() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("configured host");
+    let host = current_thread_host();
     let received = host
         .block_on(
             Application::new(Counter::default().stop_on_shutdown()).run_with(
@@ -700,10 +695,7 @@ async fn export_assignment(
 
 #[test]
 fn missing_unavailable_production_and_exhausted_authority_refuse_export() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("configured host");
+    let host = current_thread_host();
     host.block_on(async {
         let (publication, notification) = oneshot::channel::<()>();
         drop(publication);

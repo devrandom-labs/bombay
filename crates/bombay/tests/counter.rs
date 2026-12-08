@@ -5,10 +5,11 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::behavior::{BehaviorSettlements, ClassifySettlement, SettlementStatus};
 use bombay::prelude::*;
-use tokio::runtime::Builder;
 
 mod counter {
     include!("../../../examples/counter/src/counter.rs");
@@ -234,7 +235,7 @@ mod tests {
         reason = "acquire every original Work, native actor, and notification product before semantic assertions"
     )]
     fn correlated_increments_publish_after_the_actual_mutation() {
-        let host = Builder::new_current_thread().enable_all().build().unwrap();
+        let host = current_thread_host();
         let (
             execution,
             ApplicationParts {
@@ -390,7 +391,7 @@ mod tests {
         reason = "keep the overflowing increment failure, absence of processing reply, and full native custody together"
     )]
     fn overflowing_increment_keeps_the_original_error_without_processing_success() {
-        let host = Builder::new_current_thread().enable_all().build().unwrap();
+        let host = current_thread_host();
         let (
             execution,
             ApplicationParts {
@@ -512,7 +513,7 @@ mod tests {
         reason = "keep the complete test scenario and its assertions together"
     )]
     fn separate_read_ports_preserve_cancelled_waits_and_refuse_late_replies() {
-        let host = Builder::new_current_thread().enable_all().build().unwrap();
+        let host = current_thread_host();
         let (
             execution,
             ApplicationParts {

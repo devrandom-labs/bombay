@@ -1,5 +1,7 @@
 //! Public topology assembly and complete native custody regressions.
 
+mod application_support;
+
 #[path = "../../../examples/worker-pool/src/worker.rs"]
 mod search_worker;
 

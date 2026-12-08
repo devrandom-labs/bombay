@@ -1,4 +1,6 @@
 //! Guarded service construction preserves the actor, original actions and callable.
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::actors::ActorExt;
@@ -585,10 +587,7 @@ fn missing_host_returns_the_original_application_constructor_and_work_for_retry(
     assert!(host_error.is_missing_context());
     assert_eq!(observed_attempts.load(Ordering::SeqCst), 0);
     assert_eq!(observed_invocations.load(Ordering::SeqCst), 0);
-    let host = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("enter the actual native host only after recovering the owned inputs");
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: work,
         root_report: _root_report,

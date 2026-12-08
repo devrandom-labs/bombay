@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::WorkOutcome;
@@ -7,7 +9,6 @@ use core::convert::Infallible;
 use core::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::runtime::Builder;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -190,10 +191,7 @@ fn fifo_pool_prepares_one_replacement_and_drains_both_workers() {
     let spaces = pool_application::Topology::new();
     let observed_preparations = Arc::clone(&preparations);
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::with_topology(pool, spaces).run_with(
             move |application| async move {
@@ -323,10 +321,7 @@ fn fifo_pool_retries_the_exact_assigned_job_after_worker_stop() {
     );
     let spaces = pool_application::Topology::new();
     let observed_preparations = Arc::clone(&preparations);
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::with_topology(pool, spaces).run_with(
             move |application| async move {
@@ -429,10 +424,7 @@ fn fifo_pool_returns_the_assigned_payload_when_interruption_fails() {
     );
     let spaces = pool_application::Topology::new();
     let observed_preparations = Arc::clone(&preparations);
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::with_topology(pool, spaces).run_with(
             move |application| async move {
@@ -568,10 +560,7 @@ fn shutdown_while_worker_source_is_held_avoids_replacement() {
         PreparationRelease::Await(release),
     );
     let spaces = pool_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::with_topology(pool, spaces).run_with(
             move |application| async move {
@@ -737,10 +726,7 @@ fn source_task_failure_terminates_the_active_pool() {
         PreparationRelease::Panic,
     );
     let spaces = pool_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::with_topology(pool, spaces).run_with(
             move |application| async move {
@@ -1010,10 +996,7 @@ fn fifo_factory_replaces_workers_and_drains_the_complete_graph() {
     let spaces = pool_application::Topology::new();
     let observed_preparations = Arc::clone(&preparations);
 
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(Application::with_topology(pool, spaces).run_with(
             move |application| async move {
