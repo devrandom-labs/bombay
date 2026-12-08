@@ -661,7 +661,16 @@
             // {
               cargoArtifacts = null;
               cargoVendorDir = durableEntityVendor;
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  (pkgs.lib.fileset.fromSource cargoSrc)
+                  ./deny.toml
+                ];
+              };
+              nativeBuildInputs = [ pkgs.cargo-deny ];
               buildPhaseCargoCommand = ''
+                cargo deny --offline --manifest-path examples/durable-entity/Cargo.toml check bans licenses sources
                 cargo fmt --manifest-path examples/durable-entity/Cargo.toml -- --check
                 cargo clippy --manifest-path examples/durable-entity/Cargo.toml --locked --all-targets -- --deny warnings
                 cargo test --manifest-path examples/durable-entity/Cargo.toml --locked
