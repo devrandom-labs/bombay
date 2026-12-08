@@ -94,4 +94,4 @@ tail_expr_drop_order = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(bombay_layer_check)', 'cfg(bombay_runtime_layer_check)', 'cfg(bombay_entity_loom)', 'cfg(tokio_unstable)'] }
 
 [profile.dev]
-debug = "line-tables-only"
+debug = 0

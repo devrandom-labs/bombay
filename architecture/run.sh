@@ -129,7 +129,7 @@ esac
 # lane sessions cannot exhaust unified memory or starve macOS swap on disk.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${HARNESS_CARGO_JOBS:-4}}
 export RUST_TEST_THREADS=${RUST_TEST_THREADS:-${HARNESS_RUST_TEST_THREADS:-4}}
-export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}
+export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 if [ "$lane" != turn ] && [ -z "${HARNESS_STATE:-}" ] && [ -f "$root/architecture/owner/where.sh" ]; then
   harness_state_resolved=$(architecture="$root/architecture"; . "$root/architecture/owner/where.sh" 2>/dev/null && printf '%s' "$harness_state") || harness_state_resolved=""
   if [ -n "$harness_state_resolved" ]; then HARNESS_STATE=$harness_state_resolved; fi
