@@ -1,8 +1,7 @@
 //! Distinct active-operation, Source-row and native-response count policies.
 use super::super::super::export::Exports;
 use super::super::super::{
-    Attempt, CallbackClientInputs, ConnectionEndpoints, CredentialSource, IngressError, Metadata,
-    Network, NetworkLayout,
+    Attempt, CallbackClientInputs, IngressError, Metadata, Network, NetworkLayout,
 };
 use super::super::{
     Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
@@ -14,11 +13,12 @@ use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use communication::Capacity;
 use futures_util::FutureExt;
 use futures_util::future::Either;
+use network_support::certificates::{Holder, endpoints};
+use network_support::network::network as shared_network;
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn, ready};
 use std::mem::size_of;
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::{Arc, PoisonError};
@@ -34,6 +34,13 @@ use zenoh::query::Reply as NativeReply;
 use zenoh::sample::Locality;
 use zenoh_config::{Config, ModeDependentValue, WhatAmI};
 use zenoh_protocol::transport::BatchSize;
+
+#[path = "../network_support/mod.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "every compile root mounts the same shared TLS fixture"
+)]
+mod network_support;
 
 #[path = "../../../../examples/counter/src/counter.rs"]
 #[expect(
@@ -741,32 +748,14 @@ async fn held_replies(traffic: ReplyTraffic) {
                 None,
             ),
             ReplyTraffic::Burst => {
-                let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../tests/transport-custody/certificates");
-                let endpoints = |address: String, identity: &str| ConnectionEndpoints {
-                    addresses: vec![address],
-                    certificate: CredentialSource::File(
-                        certificates.join(format!("{identity}-certificate.pem")),
-                    ),
-                    private_key: CredentialSource::File(
-                        certificates.join(format!("{identity}-private-key.pem")),
-                    ),
-                };
                 let network = |layout| Network {
-                    layout,
-                    deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
                     max_retained_queries: NonZeroUsize::new(3).unwrap(),
-                    max_sessions: NonZeroUsize::new(1_000).unwrap(),
-                    max_pending_links: NonZeroUsize::new(100).unwrap(),
-                    max_tls_connections: NonZeroUsize::new(16).unwrap(),
-                    batch_bytes: NonZeroU16::MAX,
-                    receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-                    reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
+                    ..shared_network(layout)
                 };
                 let receiving = zenoh::open(
                     network(NetworkLayout::Peer {
                         connect: None,
-                        listen: Some(endpoints("localhost:0".into(), "recipient")),
+                        listen: Some(endpoints(&Holder::Recipient, vec!["localhost:0".into()])),
                     })
                     .to_configuration()
                     .unwrap(),
@@ -781,7 +770,10 @@ async fn held_replies(traffic: ReplyTraffic) {
                     .expect("the peer owns one actual bound TLS endpoint");
                 let caller = zenoh::open(
                     network(NetworkLayout::Peer {
-                        connect: Some(endpoints(locator.address().as_str().to_owned(), "caller")),
+                        connect: Some(endpoints(
+                            &Holder::Caller,
+                            vec![locator.address().as_str().to_owned()],
+                        )),
                         listen: None,
                     })
                     .to_configuration()
@@ -1627,32 +1619,14 @@ fn retained_payload_bytes_include_pending_senders_and_unconsumed_replies() {
     reason = "keep the complete test scenario and its assertions together"
 )]
 async fn retained_payloads() {
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
-    let endpoints = |address: String, identity: &str| ConnectionEndpoints {
-        addresses: vec![address],
-        certificate: CredentialSource::File(
-            certificates.join(format!("{identity}-certificate.pem")),
-        ),
-        private_key: CredentialSource::File(
-            certificates.join(format!("{identity}-private-key.pem")),
-        ),
-    };
     let network = |layout| Network {
-        layout,
-        deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
         max_retained_queries: NonZeroUsize::new(1).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
+        ..shared_network(layout)
     };
     let peer = zenoh::open(
         network(NetworkLayout::Peer {
             connect: None,
-            listen: Some(endpoints("localhost:0".into(), "recipient")),
+            listen: Some(endpoints(&Holder::Recipient, vec!["localhost:0".into()])),
         })
         .to_configuration()
         .unwrap(),
@@ -1667,7 +1641,10 @@ async fn retained_payloads() {
         .expect("the peer owns one bound endpoint");
     let session = zenoh::open(
         network(NetworkLayout::Peer {
-            connect: Some(endpoints(locator.address().as_str().to_owned(), "caller")),
+            connect: Some(endpoints(
+                &Holder::Caller,
+                vec![locator.address().as_str().to_owned()],
+            )),
             listen: None,
         })
         .to_configuration()

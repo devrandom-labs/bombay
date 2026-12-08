@@ -2764,6 +2764,7 @@ fn native_reply_count_keeps_active_and_unread_originals() {
 }
 // Appended inside the existing protected_counter/transport.rs owner.
 mod campaigns {
+    use super::super::network_support::certificates::directory as certificate_directory;
     use super::{CounterProofProfile, RemoteCounterLayout, RemoteCounterRole};
     use std::collections::BTreeSet;
     use std::env;
@@ -3270,7 +3271,7 @@ mod campaigns {
             .mode(0o700)
             .create(&directory)
             .expect("this controller's private log directory");
-        let certificates = Path::new(env!("CARGO_MANIFEST_DIR")).join("certificates");
+        let certificates = certificate_directory();
         let mut completed = Vec::new();
         for (grant, evidence, recipients) in [
             (
