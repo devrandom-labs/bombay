@@ -1,4 +1,5 @@
 //! Private local admission/replay evidence; no production identity or networking contract.
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::behavior::{BehaviorBase, EstablishedDelivery, MessageProtocol, Protocol};
 use bombay::prelude::*;
@@ -13,7 +14,7 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
-use tokio::{runtime::Builder, sync::oneshot};
+use tokio::sync::oneshot;
 mod application_support;
 use application_support::assert_completed;
 
@@ -942,10 +943,7 @@ fn assert_authority_progress(
 )]
 fn record_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
-        let host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("configured host");
+        let host = current_thread_host();
         let received = host
             .block_on(
                 Application::new(Counter::default().stop_on_shutdown()).run_with(
@@ -1077,10 +1075,7 @@ fn record_provider_consumer_uses_exclusive_admission() {
 )]
 fn scheduled_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
-        let host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("configured host");
+        let host = current_thread_host();
         let received = host
             .block_on(
                 Application::new(
@@ -1298,10 +1293,10 @@ fn pending_original_limits_include_completed_unreceived_dispositions() {
 
 mod replay {
     use super::{
-        Admission, AdmissionCase, AdmissionService, Arithmetic, ArithmeticCommand, Builder,
-        Counter, CounterCommand, Instant, PendingAdmission, ProtectedCommand, Refusal, Replies,
-        Scope, Snapshot, VerificationError, allocated_storage, arithmetic_recovery,
-        assert_completed, attempt_pending, counter_recovery, nonzero, record_provider,
+        Admission, AdmissionCase, AdmissionService, Arithmetic, ArithmeticCommand, Counter,
+        CounterCommand, Instant, PendingAdmission, ProtectedCommand, Refusal, Replies, Scope,
+        Snapshot, VerificationError, allocated_storage, arithmetic_recovery, assert_completed,
+        attempt_pending, counter_recovery, current_thread_host, nonzero, record_provider,
         scheduled_provider, size_of_val,
     };
     use super::{
@@ -2168,10 +2163,7 @@ mod replay {
             }
             StorageProfileRole::Child => {}
         }
-        let host = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("configured host");
+        let host = current_thread_host();
         host.block_on(async {});
         let _profiler = dhat::Profiler::builder().testing().build();
         let deadline = Instant::now()
@@ -2954,10 +2946,7 @@ mod replay {
     fn counter_retains_live_binding_replay() {
         let mut retired = None;
         for case in [Case::Live, Case::Replacement, Case::Exhaustion] {
-            let host = Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("finite host");
+            let host = current_thread_host();
             let previous = match case {
                 Case::Replacement => retired.as_ref(),
                 _ => None,
@@ -3102,10 +3091,7 @@ mod replay {
     fn arithmetic_retains_live_binding_replay() {
         let mut retired = None;
         for case in [Case::Live, Case::Replacement, Case::Exhaustion] {
-            let host = Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("finite host");
+            let host = current_thread_host();
             let previous = match case {
                 Case::Replacement => retired.as_ref(),
                 _ => None,

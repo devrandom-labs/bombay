@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use bombay::RetirementOutcome;
 use bombay::behavior::{
@@ -16,7 +18,6 @@ use core::{
     future::Future,
     task::{Context, Poll, Waker},
 };
-use tokio::runtime::Builder;
 
 type Worker = StopOnShutdown<ChildLedger>;
 type CreatorChildren = Worker;
@@ -184,10 +185,7 @@ bombay::topology! {
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn service_requests_exact_child_stop_and_waits_for_joined_report() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the explicit local host");
+    let host = current_thread_host();
     let originals = host
         .block_on(
             Application::with_topology(

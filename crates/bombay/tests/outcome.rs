@@ -1,5 +1,7 @@
 #![cfg(test)]
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
     EntityCapacity, EntityDefinition, EntityId, EntityRetirement,
@@ -23,7 +25,6 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(feature = "axum")]
 use std::time::Duration;
-use tokio::runtime::Builder;
 
 use bombay::behavior::{BehaviorBase, MessageProtocol};
 use bombay::prelude::*;
@@ -618,10 +619,7 @@ async fn failed_counter_keeps_business_observation_and_original_native_error() {
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn destroyed_host_keeps_ready_work_and_every_receiving_failure() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the selected actor host exists");
+    let host = current_thread_host();
     let local = Rc::new([71_u8, 73]);
     let original = Rc::clone(&local);
     let (execution, receiving) = host.block_on(async {
@@ -644,10 +642,7 @@ fn destroyed_host_keeps_ready_work_and_every_receiving_failure() {
     assert!(matches!(work, Poll::Pending));
     drop(execution);
     drop(host);
-    let receiving_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the result consumer has its own host");
+    let receiving_host = current_thread_host();
     let outcome = receiving_host.block_on(receiving);
     let returned = outcome
         .work_output()

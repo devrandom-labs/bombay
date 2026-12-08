@@ -1,3 +1,4 @@
+use application_support::current_thread_host;
 use bombay::ActorCustody;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
@@ -22,7 +23,6 @@ use bombay::{
     MailAddr, RetirementAssessment,
 };
 use bombay_engine::Completion;
-use tokio::runtime::Builder;
 use tokio::sync::Semaphore;
 
 mod application_support;
@@ -381,10 +381,7 @@ fn application_runs_two_native_entity_families() {
                 DirectoryConfig::default(),
                 profile_capacity,
             );
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous journey owns one enabled application host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,

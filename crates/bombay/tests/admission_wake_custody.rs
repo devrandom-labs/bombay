@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::behavior::{
     BehaviorBase, ClassifySettlement, EstablishedDelivery, MessageProtocol, NoSends,
@@ -16,7 +18,6 @@ use core::{
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
 use std::task::{Wake, Waker};
-use tokio::runtime::Builder;
 
 struct AdmissionWakeCause {
     retained: Arc<()>,
@@ -73,10 +74,7 @@ impl Counter {
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn notification_unwind_preserves_the_admitted_original_and_independent_actor_progress() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the ordinary public Application host");
+    let host = current_thread_host();
     let original_cause = Box::new(AdmissionWakeCause {
         retained: Arc::new(()),
     });

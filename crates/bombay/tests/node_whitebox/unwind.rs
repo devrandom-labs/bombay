@@ -20,6 +20,7 @@ use bombay::RootRetirement;
 use core::future::{IntoFuture, pending, poll_fn, ready};
 use core::task::Poll;
 use futures_util::{FutureExt, future};
+use std::any::Any;
 use std::cell::{Cell, Ref, RefCell};
 use std::error::Error;
 use std::io;
@@ -34,7 +35,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
-use tokio::task;
+use tokio::task::{self, JoinError};
 use tokio::time::timeout;
 use zenoh::bytes::ZBytes;
 use zenoh::handlers::CallbackDrop;
@@ -320,6 +321,16 @@ async fn into_closed_keeps_the_native_timeout_when_it_drops_the_session() {
     .expect("the native timeout and callback disposal complete before the watchdog");
 }
 
+/// The native close joins its teardown task and returns that task's `JoinError`; its
+/// panic payload is the exact original cause.
+fn joined_teardown_panic(cause: Box<dyn Error + Send + Sync>) -> Box<dyn Any + Send> {
+    cause
+        .downcast::<JoinError>()
+        .unwrap_or_else(|_| panic!("the native close returns the joined teardown JoinError"))
+        .try_into_panic()
+        .unwrap_or_else(|_| panic!("the joined teardown JoinError carries a panic"))
+}
+
 struct Subscription {
     received: Arc<Mutex<Vec<ZBytes>>>,
     disposed: Arc<AtomicUsize>,
@@ -413,8 +424,8 @@ async fn subscription_disposal_panics_in_actual_session_close() {
             assert_eq!(final_disposals, 1);
             match (expected, acquired) {
                 (None, Ok(result)) => assert!(result.is_ok()),
-                (Some(allocation), Err(original)) => {
-                    let original = original
+                (Some(allocation), Ok(Err(cause))) => {
+                    let original = joined_teardown_panic(cause)
                         .downcast::<Box<u64>>()
                         .unwrap_or_else(|_| panic!("the exact callback disposal cause returns"));
                     assert_eq!(ptr::from_ref(original.as_ref().as_ref()), allocation);
@@ -664,8 +675,8 @@ async fn session_close_panic_preserves_acquired_application_outcome() {
             assert!(binding.as_ref().is_some_and(Result::is_ok));
             match (expected, closed) {
                 (None, Ok(())) => {}
-                (Some(allocation), Err(NodeCloseError::PollPanic { original })) => {
-                    let original = original
+                (Some(allocation), Err(NodeCloseError::Native { cause })) => {
+                    let original = joined_teardown_panic(cause)
                         .downcast::<Box<u64>>()
                         .unwrap_or_else(|_| panic!("Node retains the actual callback disposal type"));
                     assert_eq!(ptr::from_ref(original.as_ref().as_ref()), allocation);

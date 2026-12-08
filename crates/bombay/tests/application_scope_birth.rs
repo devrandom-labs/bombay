@@ -1,5 +1,7 @@
 //! Early external endpoints and one root share one affine application scope.
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::actors::ActorExt as _;
@@ -22,7 +24,6 @@ use bombay::{
 };
 use std::collections::BTreeMap;
 use std::ptr;
-use tokio::runtime::Builder;
 
 type Values = MessageProtocol<MailAddr, u64>;
 
@@ -95,10 +96,7 @@ fn dynamic_service_retains_early_lifecycle_and_exact_rejection_and_retirement() 
     let worker_pointer = ptr::from_ref(worker_value.as_ref());
     let rejected_value = Box::new(99);
     let rejected_pointer = ptr::from_ref(rejected_value.as_ref());
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("caller host");
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report,

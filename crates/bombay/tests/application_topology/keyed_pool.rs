@@ -1,5 +1,6 @@
 //! Key affinity, complete admission rejection, and joined worker custody.
 
+use crate::application_support::current_thread_host;
 use bombay::RootRetirement;
 use bombay::behavior::{ClassifySettlement, MessageProtocol, SettlementStatus};
 use bombay::diagnostic::DiagnosticDisposition;
@@ -14,7 +15,6 @@ use bombay::pool::{
 use bombay::prelude::{ActorRetirement, Completion, Exit, MailAddr};
 use bombay::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
 use bombay::{Application, ApplicationParts, CompletedWork, RetirementOutcome};
-use tokio::runtime::Builder;
 
 use super::search_worker::{SearchJob, SearchResult, SearchWorker};
 
@@ -65,10 +65,7 @@ fn keyed_search_preserves_affinity_rejected_payload_and_joined_worker() {
         },
     )
     .unwrap_or_else(|_| panic!("the declared worker is prepared"));
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the caller owns its current-thread host");
+    let application_host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,

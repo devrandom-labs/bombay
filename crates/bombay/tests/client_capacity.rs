@@ -1,9 +1,10 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::actors::ActorExt;
 use bombay::behavior::{MessageProtocol, Never};
 use bombay::{Application, ApplicationScope, CompletedApplicationWork, MailAddr, MailboxCapacity};
 use communication::TrySendError;
 use std::ptr;
-use tokio::runtime::Builder;
 
 struct Root;
 
@@ -32,10 +33,7 @@ fn early_and_late_clients_share_the_configured_limit_and_keep_rejected_values() 
         panic!("the fifth exact input must be returned on saturation");
     };
     assert!(ptr::eq(identity, original.as_ptr()));
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the native host starts");
+    let host = current_thread_host();
     let outcome =
         host.block_on(scope.with_root(Root.stop_on_shutdown()).run_with(
             |application| async move {
@@ -110,10 +108,7 @@ fn invalid_client_limits_return_the_original_requested_minimum() {
 
 #[test]
 fn application_clients_and_exported_interfaces_use_the_same_small_reply_bound() {
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the native host starts");
+    let host = current_thread_host();
     let outcome = host
         .block_on(
             Application::new(Root.stop_on_shutdown())
@@ -223,10 +218,7 @@ fn missing_host_returns_the_configured_application_and_original_work_for_retry()
     }) else {
         panic!("execution outside an entered host must return its original inputs");
     };
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the native host starts");
+    let host = current_thread_host();
     let outcome = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|_| panic!("the returned application retries"));

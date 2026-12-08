@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::behavior::{
     Behavior, BehaviorBase, ChildCreationOutcome, CreateChild, CreationSequence,
     CreationSettlement, Creations, CreationsSettled, ItemSettlement, MessageProtocol, SettledItem,
@@ -6,7 +8,6 @@ use bombay::prelude::*;
 use bombay::{ApplicationScope, CompletedApplicationWork, MailboxCapacity};
 use communication::TrySendError;
 use std::ptr;
-use tokio::runtime::Builder;
 
 #[path = "actor_capacity/cold.rs"]
 mod cold;
@@ -304,10 +305,7 @@ fn missing_host_returns_actor_configuration_and_original_work_for_retry() {
     }) else {
         panic!("missing-host rejection must return the actual application and original work");
     };
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the native retry host starts");
+    let host = current_thread_host();
     let outcome = host
         .block_on(application.run_with(work))
         .unwrap_or_else(|_| panic!("the same returned inputs retry"));

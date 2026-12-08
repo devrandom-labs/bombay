@@ -5,6 +5,8 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::behavior::{
@@ -22,7 +24,6 @@ use futures_util::FutureExt;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
-use tokio::runtime::Builder;
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -98,7 +99,7 @@ fn continuing(actions: &Actions<MailAddr, Never, Vec<Never>, NoBirths>) {
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn native_refusal_preserves_progress_and_each_original_input() {
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let capacity = MailboxCapacity::new(8).unwrap();
     let root = Machine::<MailAddr, _, _, _, _>::new(Account::default(), Phase::Closed, receive);
     let prefix: Box<[u64]> = Box::from([11_u64]);

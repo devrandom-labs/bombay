@@ -1,3 +1,4 @@
+use application_support::current_thread_host;
 use bombay::{
     ActorNotificationReceipts, ApplicationParts, CompletedWork, TrySendError, WorkOutcome,
 };
@@ -9,7 +10,6 @@ use core::{
     pin::pin,
     task::{Context, Poll, Waker},
 };
-use tokio::runtime::Builder;
 
 use bombay::behavior::{EstablishedDelivery, MessageProtocol};
 use bombay::prelude::*;
@@ -87,10 +87,7 @@ impl WaitsForShutdown {
 
 #[test]
 fn external_actor_sends_with_its_allocated_origin_and_receives_exact_reply() {
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(Service.stop_on_shutdown()).run_with(|application| async move {
@@ -174,10 +171,7 @@ fn external_actor_sends_with_its_allocated_origin_and_receives_exact_reply() {
 
 #[test]
 fn external_actor_close_drains_the_prefix_and_stale_exact_recipient_never_retargets() {
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(WaitsForShutdown.stop_on_shutdown()).run_with(
@@ -280,10 +274,7 @@ struct DeliveryCommand {
     reason = "one public Application trace conserves each original command across pressure, retry, closure and complete ordered receiving"
 )]
 fn external_actor_try_send_keeps_full_and_closed_originals_and_truthful_origin() {
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::new(WaitsForShutdown.stop_on_shutdown()).run_with(
@@ -499,7 +490,7 @@ fn interface_denies_lifecycle_and_receive_authority_duplication() {
     reason = "keep the complete test scenario and its assertions together"
 )]
 fn fixed_target_client_try_send_preserves_originals_and_origin() {
-    let host = Builder::new_current_thread().enable_all().build().unwrap();
+    let host = current_thread_host();
     let receipts = host
         .block_on(
             Application::new(WaitsForShutdown.stop_on_shutdown()).run_with(

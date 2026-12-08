@@ -1,3 +1,4 @@
+use crate::application_support::current_thread_host;
 use behavior::{
     BehaviorBase, ChildDelivery, ChildProduct, CreateChild, CreationSequence, Creations,
 };
@@ -6,7 +7,6 @@ use bombay::prelude::*;
 use bombay::{ApplicationParts, CompletedWork, RetirementOutcome};
 use core::time::Duration;
 use std::collections::BTreeSet;
-use tokio::runtime::Builder;
 
 #[derive(Debug, PartialEq)]
 enum WorkerCommand {
@@ -106,10 +106,7 @@ fn cold_children_keep_original_root_through_shutdown_outer() {
         Worker { original: second }.stop_on_shutdown(),
     )
     .child(AuditWorker, Worker { original: third }.stop_on_shutdown());
-    let host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("caller-owned host");
+    let host = current_thread_host();
     let ApplicationParts {
         disposition: outcome,
         root_report: _root_report,

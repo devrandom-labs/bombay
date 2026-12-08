@@ -1,3 +1,5 @@
+mod application_support;
+use application_support::current_thread_host;
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::WorkOutcome;
@@ -5,7 +7,6 @@ use bombay::composition::replies::ExactReplies;
 use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
 use core::convert::Infallible;
 use core::time::Duration;
-use tokio::runtime::Builder;
 
 use behavior_actors::Exit;
 use behavior_actors::diagnostic::DiagnosticDisposition;
@@ -110,10 +111,7 @@ fn fifo_pool_admits_queued_job_before_activation_and_drains_worker() {
         BacklogCapacity::new(8),
     );
     let spaces = pool_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application = Application::with_topology(pool, spaces);
     let application_outcome = application_host
         .block_on(application.run_with(move |application| async move {
@@ -215,10 +213,7 @@ fn fifo_pool_returns_the_exact_payload_when_backlog_is_full() {
         BacklogCapacity::new(1),
     );
     let spaces = pool_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application = Application::with_topology(pool, spaces);
     let application_outcome = application_host
         .block_on(application.run_with(move |application| async move {
@@ -418,10 +413,7 @@ fn fifo_search_completes_and_drains_its_worker() {
         .unwrap_or_else(|_| panic!("the declared search worker is prepared"))
     };
     let spaces = pool_application::Topology::new();
-    let application_host = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the synchronous caller owns its explicit current-thread host");
+    let application_host = current_thread_host();
     let application_outcome = application_host
         .block_on(
             Application::with_topology(pool, spaces).run_with(|application| async move {
