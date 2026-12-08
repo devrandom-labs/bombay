@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.2...bombay-rs-v0.8.3) - 2026-12-08
+
+### Added
+
+- *(remote)* export remote::key from the facade ([#697](https://github.com/devrandom-labs/bombay/pull/697)) ([#703](https://github.com/devrandom-labs/bombay/pull/703))
+
+### Other
+
+- *(remote)* share one TLS fixture across Adapters tests ([#685](https://github.com/devrandom-labs/bombay/pull/685)) ([#698](https://github.com/devrandom-labs/bombay/pull/698))
+
 ## [0.8.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.1...bombay-rs-v0.8.2) - 2026-12-08
 
 ### Other
