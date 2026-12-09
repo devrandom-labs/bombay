@@ -104,6 +104,10 @@ exec "$FIXTURE_NOHUP" "$@"
 STUB
 fixture_stub sleep <<'STUB'
 printf '%s\n' "$1" >> "$FIXTURE/sleeps"
+if [ "${FIXTURE_LOUD_SLEEP:-}" = "$1" ]; then
+  echo "sleep $1 speaks" >&2
+  : > "$FIXTURE/spoke"
+fi
 case "$1" in 30) exec "$FIXTURE_SLEEP" 1 ;; *) exec "$FIXTURE_SLEEP" "$1" ;; esac
 STUB
 fixture_stub pgrep <<'STUB'
@@ -1020,5 +1024,26 @@ SEALS_LOG
   expect_start_note "$sealed.log"
   expect_history 'failed 1' ''
 fi
+
+# An on-change check that picks Gemini starts a second, 900 s watchdog. Its
+# sleep writes to the stderr that the watchdog inherited at its start.
+cat > "$checkout/architecture/owner/check.sh" <<'MOVED_AGAIN'
+printf '== main ==\ncheck: main is at 7777cafe\n'
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+MOVED_AGAIN
+sealed_check 1796700000
+rm -f -- "$state/owner-agy.last" "$fixture/claude-ready"
+FIXTURE_LOUD_SLEEP=900 CLAUDE_TEST_MODE=hold HARNESS_OWNER_CLI=on-change \
+  "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+checking=$!
+echo "$checking" > "$fixture/check.parent"
+await test -s "$fixture/claude-ready"
+await test -e "$fixture/spoke"
+printf 'close\n' > "$fixture/hold"
+ends 'the check with a second watchdog' "$checking"
+wait "$checking"
+expect '' "$(cat "$fixture/check.out")"
+expect 'sleep 900 speaks' "$(sed '/: child setpgid /d' "$sealed.starts")"
+rm "$fixture/check.parent" "$fixture/claude-ready" "$fixture/spoke"
 rm -f "$fixture/clock"
 echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'
