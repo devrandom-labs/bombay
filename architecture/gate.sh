@@ -329,9 +329,17 @@ if [ $# -gt 0 ]; then
     trap 'forward_signal HUP' HUP
     trap 'forward_signal QUIT' QUIT
     set -m
-    ${command_prefix[@]+"${command_prefix[@]}"} "$@" 9<&- <&0 &
-    command_pid=$!
+    # Bash writes a refused setpgid of the job start to the stderr the job
+    # inherits (#710). The start gets none of ours; the command takes ours back.
+    # A closed stderr of the caller stays unusable for the command in effect:
+    # it gets /dev/null. The text of a refused fork is dropped with the start.
+    exec {saved_stderr}>&2 || exec {saved_stderr}> /dev/null
+    start_status=0
+    { ${command_prefix[@]+"${command_prefix[@]}"} "$@" 2>&"$saved_stderr" {saved_stderr}>&- 9<&- <&0 & } 2> /dev/null || start_status=$?
+    [ "$start_status" -ne 0 ] || command_pid=$!
+    exec {saved_stderr}>&-
     set +m
+    [ "$start_status" -eq 0 ] && [ -n "$command_pid" ] || { echo 'gate: the command did not start' >&2; exit 1; }
     if [ -n "$pending_signal" ]; then
       forward_signal "$pending_signal"
     fi

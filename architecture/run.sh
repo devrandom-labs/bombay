@@ -655,8 +655,16 @@ if [ "$lane" = turn ]; then
   trap 'forward_signal INT' INT; trap 'forward_signal TERM' TERM
   trap 'forward_signal HUP' HUP; trap 'forward_signal QUIT' QUIT
   set -m
-  RUN_TURN_OWNER=$$ env -- "$@" & command_pid=$!
+  # The job start gets no stderr of ours (#710); the command takes ours back.
+  # A closed stderr of the caller gives the command /dev/null. The text of a
+  # refused fork is dropped with the start.
+  exec {saved_stderr}>&2 || exec {saved_stderr}> /dev/null || { set +m; echo 'run.sh: no descriptor for the command' >&2; exit 1; }
+  start_status=0
+  { RUN_TURN_OWNER=$$ env -- "$@" 2>&"$saved_stderr" {saved_stderr}>&- & } 2> /dev/null || start_status=$?
+  [ "$start_status" -ne 0 ] || command_pid=$!
+  exec {saved_stderr}>&-
   set +m
+  [ "$start_status" -eq 0 ] && [ -n "$command_pid" ] || { echo 'run.sh: the command did not start' >&2; exit 1; }
   [ -z "$pending_signal" ] || forward_signal "$pending_signal"
   while :; do
     wait "$command_pid" || true

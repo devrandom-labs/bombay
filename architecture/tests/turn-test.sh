@@ -419,6 +419,7 @@ set -eu
 trap 'own_forget "$$"' EXIT
 owner=$(cat "$TURN_PATH/pid" 2>/dev/null || echo -)
 printf '%s C command.start %s\n' "$(cat "$TEST_ROOT/clock")" "$owner" >> "$TEST_ROOT/timeline"
+[ -z "${COMMAND_STDERR:-}" ] || echo "$COMMAND_STDERR" >&2
 if [ -n "${COMMAND_TRAP:-}" ]; then
   teardown() {
     signals=$((${signals:-0} + 1))
@@ -590,6 +591,15 @@ start_command() {
       RUN_NOTIFY="bash $work/notify" RUN_TURN_PS="sh $work/ps" "$@" \
       "$BASH" "$TEST_ROOT/origin/architecture/run.sh" turn "$work/command" 'one argument' '' '*'
   ) > "$TEST_ROOT/C/out" 2>&1 &
+  pid=$!; echo "$pid" >> "$TEST_ROOT/processes"
+}
+start_command_split() {
+  mkdir -p "$TEST_ROOT/C"
+  ( cd "$TEST_ROOT/C"
+    exec env --default-signal=INT,TERM,HUP,QUIT ID=C COMMAND_VALUE='the caller' event_limit="$event_limit" RUN_NOW="bash $work/now" \
+      RUN_NOTIFY="bash $work/notify" RUN_TURN_PS="sh $work/ps" "$@" \
+      "$BASH" "$TEST_ROOT/origin/architecture/run.sh" turn "$work/command" 'one argument' '' '*'
+  ) > "$TEST_ROOT/C/out" 2> "$TEST_ROOT/C/err" &
   pid=$!; echo "$pid" >> "$TEST_ROOT/processes"
 }
 command_alone() {
@@ -1182,6 +1192,20 @@ command_status() {
   command_alone
 }
 for code in 0 37; do run_case 1 "turn command returns status $code and releases" command_status "$code"; done
+
+command_job_start() {
+  local c
+  # Bash writes a refused setpgid of the job start to the stderr the job
+  # inherits (#710), and a refusal cannot be forced. Under xtrace Bash writes
+  # the start line to the same stderr, so the line stands for the refusal.
+  start_command_split SHELLOPTS=xtrace PS4='+ ' BASH_XTRACEFD='' COMMAND_STDERR=command-stderr; c=$pid
+  finish "$c" 0
+  grep -Fxq command-stderr "$TEST_ROOT/C/err" || fail 'the command lost its own stderr'
+  ! grep -Fxq command-stderr "$TEST_ROOT/C/out" || fail 'the command stderr reached stdout'
+  ! grep -Eq '^\+ (RUN_TURN_OWNER=[0-9]+ )?env -- ' "$TEST_ROOT/C/err" || fail 'the job start wrote to the turn stderr'
+  grep -q " C command.start $c$" "$TEST_ROOT/timeline" || fail 'command did not own turn'
+}
+run_case 1 'turn command: the job start writes nothing to the caller stderr' command_job_start
 
 command_wait_signal() {
   local signal=$1 code=$2 handlers=${3:-0} c polls

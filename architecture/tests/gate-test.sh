@@ -1123,6 +1123,18 @@ SH
   GATE_OWNER=success "$BASH" "$gate" true
   [ "$(cat "$GATE_LOCK.cleanup")" = success ] || fail 'successful owned command lost pending cleanup'
   GATE_OWNER=success GATE_CLEANUP=1 "$BASH" "$gate" true
+  # Bash writes a refused setpgid of the job start to the stderr the job
+  # inherits (#710), and a refusal cannot be forced. Under xtrace Bash writes
+  # the start line to the same stderr, so the line stands for the refusal.
+  GATE_OWNER=start PS4='+ ' BASH_XTRACEFD='' "$BASH" -x "$gate" sh -c 'echo command-stderr >&2; echo command-fd3 >&3' start-marker \
+    < /dev/null > start.out 2> start.err 3> start.fd3
+  grep -Fxq command-stderr start.err || fail 'the owned command lost its own stderr'
+  grep -Fxq command-fd3 start.fd3 || fail 'the owned command lost its caller descriptor 3'
+  ! grep -Fq start-marker start.err || fail 'the job start wrote to the gate stderr'
+  GATE_OWNER=start GATE_CLEANUP=1 "$BASH" "$gate" true
+  GATE_OWNER=closed "$BASH" "$gate" sh -c 'echo closed-stderr-ran' < /dev/null > closed.out 2>&-
+  grep -Fxq closed-stderr-ran closed.out || fail 'the owned command did not run with a closed stderr'
+  GATE_OWNER=closed GATE_CLEANUP=1 "$BASH" "$gate" true
   for owner in partial unknown; do
     if [ "$owner" = partial ]; then
       printf partial > "$GATE_LOCK.cleanup"
