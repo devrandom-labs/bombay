@@ -26,7 +26,11 @@ pub enum Error {
     TraversalSegment,
     /// A segment contains `*`.
     Wildcard,
-    /// A segment without a wildcard contains `$`, `?`, `#`, or a control character.
+    /// A segment without a wildcard starts with `@` or contains `$`, `?`, `#`, or a control
+    /// character.
+    ///
+    /// The pinned transport treats an `@`-leading segment as a verbatim chunk that only another
+    /// verbatim chunk matches, and reserves `@/...` for its admin space.
     ReservedCharacter,
 }
 
@@ -90,7 +94,10 @@ fn validate(key: &str) -> Result<(), Error> {
         if segment.contains('*') {
             return Err(Error::Wildcard);
         }
-        if segment.contains(['$', '?', '#']) || segment.chars().any(char::is_control) {
+        if segment.starts_with('@')
+            || segment.contains(['$', '?', '#'])
+            || segment.chars().any(char::is_control)
+        {
             return Err(Error::ReservedCharacter);
         }
     }
