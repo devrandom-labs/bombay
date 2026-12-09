@@ -25,6 +25,14 @@ def dependencies:
   | [scan("/issues/([0-9]+)") | .[0] | tonumber];
 def line: "#\(.content.number)\t\(.["task ID"] // "-")\t\(.title)";
 
+# The conditions under which a lane run can pick a card; `$owned` is the workstreams to accept.
+def selectable($owned; $assignee):
+  .kind == "Task" and .status != "Merged" and .status != "Candidate"
+  and ((.assignees // []) | index($assignee) != null)
+  and (.workstream as $stream | $owned | index($stream) != null)
+  and (.phase as $phase | phases | index($phase) != null);
+def every_stream: [streams[][]];
+
 def card_numbers: map("#\(.)") | join(" ");
 def merged: map(select(.status == "Merged")) | length;
 
@@ -61,13 +69,12 @@ def measure($cards; $by; $assignee):
     ($cards[] | select(.status != "Merged") | select((.labels // []) | index("needs-joel"))
       | "  #\(.content.number) \(.workstream // "-") \((.title // "")[0:70])"),
     "cards that open tasks wait for and no run can select:",
-    (waited($cards | map(select(.kind == "Task")))
+    (waited($cards | map(select(selectable(every_stream; $assignee))))
       | map(. + {card: $by[.number | tostring]}
-          | select(.card != null and (.card | done == null
-              and (.status == "Candidate" or .kind == null or .phase == null or .workstream == null))))
+          | select(.card != null and (.card | done == null and (selectable(every_stream; $assignee) | not))))
       | sort_by(-.blocks, .number)
       | if length == 0 then "  none"
-        else .[] | "  #\(.number) kind=\(.card.kind) phase=\(.card.phase) workstream=\(.card.workstream) status=\(.card.status) blocks \(.blocks) \((.card.title // "")[0:60])"
+        else .[] | "  #\(.number) kind=\(.card.kind) phase=\(.card.phase) workstream=\(.card.workstream) status=\(.card.status) assignees=\((.card.assignees // []) | join(",")) blocks \(.blocks) \((.card.title // "")[0:60])"
         end),
     "cards that block the most open Phase 1 tasks:",
     (waited($phase)
@@ -81,10 +88,7 @@ def measure($cards; $by; $assignee):
 def backlog($cards; $by):
 ($skip | split(",") | map(select(length > 0) | tonumber)) as $skipped
 | [ $cards[]
-    | select(.kind == "Task" and .status != "Merged" and .status != "Candidate")
-    | select((.assignees // []) | index(target_assignee))
-    | select(.workstream as $stream | (streams[$lane] // []) | index($stream))
-    | select(.phase as $phase | phases | index($phase))
+    | select(selectable(streams[$lane] // []; target_assignee))
     | . + { waits: [dependencies[] | select($by[tostring] | done | not)],
             joel: ((.labels // []) | index("needs-joel") != null) } ]
 | sort_by((.phase as $phase | phases | index($phase)),
