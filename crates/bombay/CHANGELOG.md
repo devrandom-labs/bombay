@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.1...bombay-rs-v0.9.2) - 2026-12-09
+
+### Other
+
+- *(runtime)* witness the repeated ShutdownChild rejection at its call site ([#723](https://github.com/devrandom-labs/bombay/pull/723)) ([#751](https://github.com/devrandom-labs/bombay/pull/751))
+- *(runtime)* live coordinator and PropagateTermination witnesses (#467 step 1) ([#748](https://github.com/devrandom-labs/bombay/pull/748))
+- *(remote)* type the runtime id and name the export binding ([#735](https://github.com/devrandom-labs/bombay/pull/735)) ([#745](https://github.com/devrandom-labs/bombay/pull/745))
+
 ## [0.9.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.0...bombay-rs-v0.9.1) - 2026-12-09
 
 ### Fixed
