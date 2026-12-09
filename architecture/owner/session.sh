@@ -113,22 +113,31 @@ tree_pids() { # pid
 # the loop, which waits for its check, 200 of them. Once the child has ended,
 # KILL what still runs of its tree: the group of a check stage, which
 # survives its leader, or the descendants a talk had when it was signalled,
-# which no parent pid finds any more (#716).
+# matched by start time and with their own later children (#716).
 end_child() {
-  local attempt first=TERM descendants='' pid
-  if [ -n "$active_log" ]; then first=$child_signal; else descendants=$(tree_pids "$child"); fi
+  local attempt first=TERM descendants='' entry pid
+  if [ -n "$active_log" ]; then
+    first=$child_signal
+  else
+    while IFS= read -r pid; do
+      descendants+="$pid|$(process_started "$pid")"$'\n'
+    done < <(tree_pids "$child")
+  fi
   signal_child "$first"
   for ((attempt = 0; attempt < 100; attempt++)); do
     process_alive "$child" || break
     sleep 0.05
   done
   if process_alive "$child"; then signal_child KILL; fi
+  # Before the wait, which frees the pid that names the group.
+  if [ -n "$active_log" ]; then kill -s KILL -- "-$child" 2>/dev/null || true; fi
   wait "$child" 2>/dev/null || true
-  if [ -n "$active_log" ]; then
-    kill -s KILL -- "-$child" 2>/dev/null || true
-  else
-    for pid in $descendants; do kill -s KILL "$pid" 2>/dev/null || true; done
-  fi
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    pid=${entry%%|*}
+    [ "$(process_started "$pid")" = "${entry#*|}" ] && kill_tree "$pid" KILL
+  done <<< "$descendants"
+  return 0
 }
 
 end_session() {

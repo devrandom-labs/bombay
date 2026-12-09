@@ -64,10 +64,10 @@ cleanup() {
   if [ "$code" != 0 ] && [ -r "$fixture/loop-launches" ]; then
     while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < "$fixture/loop-launches"
   fi
-  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$state"/owner-loop.pid; do
+  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$fixture"/orphan-measure "$state"/owner-loop.pid; do
     if [ -r "$file" ] && IFS= read -r pid < "$file"; then
       kill -TERM "$pid" 2>/dev/null || true
-      case ${file##*/} in claude-child|claude-pid|deaf-measure) kill -KILL "$pid" 2>/dev/null || true ;; esac
+      case ${file##*/} in claude-child|claude-pid|deaf-measure|orphan-measure) kill -KILL "$pid" 2>/dev/null || true ;; esac
     fi
   done
   fixture_cleanup "$code"
