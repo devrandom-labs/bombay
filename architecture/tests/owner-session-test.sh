@@ -26,6 +26,15 @@ if [ "${FIXTURE_HOLD_MEASURE:-0}" = deaf ]; then
   read -r unused <&7
   exit 1
 fi
+if [ "${FIXTURE_HOLD_MEASURE:-0}" = orphan ]; then
+  (
+    trap '' TERM
+    exec 7<> "$FIXTURE/hold"
+    read -r unused <&7
+  ) &
+  echo "$!" > "$FIXTURE/orphan-measure"
+  wait
+fi
 if [ "${FIXTURE_HOLD_MEASURE:-0}" = 1 ]; then
   set -m
   (exec 7<> "$FIXTURE/hold"; read -r unused <&7) &
@@ -337,6 +346,19 @@ await fixture_dead "$talk_child"
 await fixture_dead "$deaf_child"
 rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready"
 
+# A runner that ends on TERM leaves no descendant that ignores it (#716).
+CLAUDE_TEST_MODE=timeout "$BASH" "$session" talk </dev/null > "$fixture/orphan.out" &
+talk=$!
+echo "$talk" > "$fixture/talk.parent"
+await test -s "$fixture/claude-ready"
+await test -s "$fixture/claude-child-ready"
+orphan=$(cat "$fixture/claude-child")
+kill -TERM "$talk"
+ends 'the talk whose runner ends on TERM' "$talk"
+wait "$talk" || true
+await fixture_dead "$orphan"
+rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready"
+
 export CLAUDE_TEST_MODE=fail
 invoke 7 "$BASH" "$session" talk </dev/null
 expect 'fixture failure' "$actual"
@@ -386,6 +408,12 @@ wait "$checking" || code=$?
 await fixture_dead "$(cat "$fixture/deaf-measure")"
 expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
 rm "$fixture/check.parent" "$fixture/deaf-measure"
+
+# A check stage that ends on TERM leaves no descendant that ignores it (#716).
+FIXTURE_HOLD_MEASURE=orphan OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" check
+await fixture_dead "$(cat "$fixture/orphan-measure")"
+[ ! -e "$state/owner.lock" ]
+rm "$fixture/orphan-measure"
 
 # Simulate a PID taken by an unrelated command, by the tool for another
 # state folder, and by the same tool with a different process start time.

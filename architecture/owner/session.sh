@@ -99,11 +99,24 @@ signal_child() { # signal
   fi
 }
 
+# Descendants of a pid, deepest first.
+tree_pids() { # pid
+  local child
+  while IFS= read -r child; do
+    [ -n "$child" ] || continue
+    tree_pids "$child"
+    printf '%s\n' "$child"
+  done < <(pgrep -P "$1" 2>/dev/null)
+}
+
 # KILL a child that outlives its first signal by 100 polls. loop_stop gives
-# the loop, which waits for its check, 200 of them.
+# the loop, which waits for its check, 200 of them. Once the child has ended,
+# KILL what still runs of its tree: the group of a check stage, which
+# survives its leader, or the descendants a talk had when it was signalled,
+# which no parent pid finds any more (#716).
 end_child() {
-  local attempt first=TERM
-  if [ -n "$active_log" ]; then first=$child_signal; fi
+  local attempt first=TERM descendants='' pid
+  if [ -n "$active_log" ]; then first=$child_signal; else descendants=$(tree_pids "$child"); fi
   signal_child "$first"
   for ((attempt = 0; attempt < 100; attempt++)); do
     process_alive "$child" || break
@@ -111,6 +124,11 @@ end_child() {
   done
   if process_alive "$child"; then signal_child KILL; fi
   wait "$child" 2>/dev/null || true
+  if [ -n "$active_log" ]; then
+    kill -s KILL -- "-$child" 2>/dev/null || true
+  else
+    for pid in $descendants; do kill -s KILL "$pid" 2>/dev/null || true; done
+  fi
 }
 
 end_session() {
