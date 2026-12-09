@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# No process of this suite may hold the caller's output: one that outlives its
+# case would keep the gate open. The limit covers a block that no `ends` does.
+if [ "${1:-}" != bounded ]; then
+  output=$(mktemp)
+  code=0
+  timeout -k 10 900 "$BASH" "$0" bounded > "$output" 2>&1 || code=$?
+  cat "$output"
+  rm -f -- "$output"
+  case $code in 124|137) echo 'owner-session-test: ended by its 900 s limit' >&2 ;; esac
+  exit "$code"
+fi
 # shellcheck source=architecture/tests/start-fixture.sh
 . "$(dirname -- "$0")/start-fixture.sh"
 fixture_init
@@ -46,6 +57,18 @@ cleanup() {
   fixture_cleanup "$code"
 }
 trap cleanup EXIT
+
+# Call before each `wait`, which has no bound of its own.
+ends() { # case name, pid
+  local deadline=$((SECONDS + 60))
+  while fixture_alive "$2"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      printf 'owner-session-test: %s did not end in 60 s\n' "$1" >&2
+      return 1
+    fi
+    "$FIXTURE_SLEEP" 0.05
+  done
+}
 
 mkfifo "$fixture/hold"
 export FIXTURE_NOHUP FIXTURE_DATE FIXTURE_SLEEP
@@ -134,7 +157,7 @@ case "${CLAUDE_TEST_MODE:-agy}" in
   long) printf '%.0sX' {1..220}; printf '\n\t\n' ;;
   elapsed) echo 1795168930 > "$FIXTURE/clock"; echo measured ;;
   hold|timeout)
-    trap 'exit 0' TERM HUP
+    # No trap: bash can lose a trapped signal that arrives just before `read`.
     if [ "$CLAUDE_TEST_MODE" = timeout ]; then
       (
         trap '' TERM
@@ -248,8 +271,10 @@ expect "$talk" "$(cat "$state/owner.lock/pid")"
 talk_child=$(cat "$fixture/claude-pid")
 kill -TERM "$talk"
 code=0
+ends 'the talk stopped by TERM' "$talk"
 wait "$talk" || code=$?
 [ "$code" = 143 ]
+ends 'the talk that waited for it' "$waiting"
 wait "$waiting"
 expect "$(printf '%s\n' "owner: a session with a terminal is alive (process $talk); waiting for it to end" 'first output' 'last output')" \
   "$(cat "$fixture/second-talk.out")"
@@ -273,6 +298,7 @@ for signal in HUP INT; do
   talk_child=$(cat "$fixture/claude-pid")
   kill "-$signal" "$talk"
   outcome=0
+  ends "the talk stopped by $signal" "$talk"
   wait "$talk" || outcome=$?
   [ "$outcome" = "$code" ]
   [ ! -e "$state/owner.lock" ]
@@ -411,10 +437,12 @@ echo "$waiting" > "$fixture/waiting.parent"
 await test -s "$fixture/waiting-talk.out"
 await grep -q $'\tcheck\ttimeout\t' "$state/owner.history"
 code=0
+ends 'the check that reaches its deadline' "$checking"
 wait "$checking" || code=$?
 [ "$code" = 124 ]
 await fixture_dead "$check_claude"
 await fixture_dead "$check_child"
+ends 'the talk that waited for the check' "$waiting"
 wait "$waiting"
 expect "$(printf '%s\n' "owner: a check runs (process $checking); waiting for it to end" 'first output' 'last output')" "$(cat "$fixture/waiting-talk.out")"
 expect talk "$(tail -n 1 "$fixture/claude-lock-kinds")"
@@ -429,6 +457,7 @@ echo "$checking" > "$fixture/check.parent"
 await test -s "$fixture/claude-ready"
 kill -HUP "$checking"
 code=0
+ends 'the check stopped by HUP' "$checking"
 wait "$checking" || code=$?
 [ "$code" = 129 ]
 expect_history 'failed 129' waiting
@@ -448,6 +477,7 @@ expect 'owner loop is not running' "$actual"
 expect 'owner loop is not running' "$("$BASH" "$session" loop stop)"
 fixture_alive "$impostor"
 printf 'close\n' > "$fixture/hold"
+ends 'the process with the loop PID' "$impostor"
 wait "$impostor"
 rm "$fixture/loop-impostor.parent"
 
@@ -685,6 +715,7 @@ await test -s "$fixture/claude-ready"
 await saw_sleep 900
 expect "$((cutover + 86400))" "$(cat "$state/owner-agy.last")"
 printf 'close\n' > "$fixture/hold"
+ends 'the check that spends the next Gemini slot' "$checking"
 wait "$checking"
 expect_history ok waiting
 expect "$((cutover + 86400))" "$(cat "$state/owner-agy.last")"
@@ -806,6 +837,7 @@ for runner in agy claude; do
   esac
   fixture_alive "$plain"
   printf 'close\n' > "$fixture/hold"
+  ends "the plain $runner session" "$plain"
   wait "$plain"
   rm "$fixture/plain.parent" "$fixture/plain-ready"
 done
