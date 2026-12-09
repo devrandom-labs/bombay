@@ -310,6 +310,45 @@ open cards in a dependency loop:
   #3 #9 #11 #15 #17 #18 #27
 EXPECTED
 
+# Blockers that no run can select. A card that is done, selectable, or that no
+# open Task waits for must not appear.
+jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
+  -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
+{"items":[
+  {"content":{"number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate"},
+  {"content":{"number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate"},
+  {"content":{"number":103},"title":"Nobody waits","kind":"Task","status":"Candidate"},
+  {"content":{"number":104},"title":"No kind","phase":"Phase 1","workstream":"Shared","status":"Active"},
+  {"content":{"number":105},"title":"No phase","kind":"Task","workstream":"Shared","status":"Active"},
+  {"content":{"number":106},"title":"No workstream, a title that runs past the sixty character limit of a line","kind":"Task","phase":"Phase 1","status":"Active"},
+  {"content":{"number":107},"title":"Selectable","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
+  {"content":{"number":108},"title":"Merged","status":"Merged"},
+  {"content":{"number":109},"title":"Linux owed","status":"Candidate","labels":["linux-owed"]},
+  {"content":{"number":110},"title":"Only closed or non-task cards wait","status":"Candidate"},
+  {"content":{"number":201,"body":"## Dependencies\n/issues/101\n/issues/101\n/issues/102\n/issues/104\n/issues/105\n/issues/106\n/issues/107\n/issues/108\n/issues/109\n/issues/999\n\n## Notes\n/issues/103"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
+  {"content":{"number":202,"body":"## Dependencies\n/issues/102"},"kind":"Task","phase":"Phase 2","workstream":"Shared","status":"Candidate"},
+  {"content":{"number":203,"body":"## Dependencies\n/issues/110"},"kind":"Task","status":"Merged"},
+  {"content":{"number":204,"body":"## Dependencies\n/issues/110"},"kind":"Track","status":"Active"}
+]}
+FIXTURE
+diff -u - <(sed -n '/^cards that open tasks wait for and no run can select:$/,/^cards that block the most/p' "$work/out") <<'EXPECTED' || fail 'wrong unselectable blockers'
+cards that open tasks wait for and no run can select:
+  #102 kind=Task phase=Phase 1 workstream=Shared status=Candidate blocks 2 Candidate with a phase
+  #101 kind=Task phase=null workstream=Shared status=Candidate blocks 1 Candidate, no phase
+  #104 kind=null phase=Phase 1 workstream=Shared status=Active blocks 1 No kind
+  #105 kind=Task phase=null workstream=Shared status=Active blocks 1 No phase
+  #106 kind=Task phase=Phase 1 workstream=null status=Active blocks 1 No workstream, a title that runs past the sixty character li
+cards that block the most open Phase 1 tasks:
+EXPECTED
+
+jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
+  -f architecture/backlog.jq <<< '{"items":[]}' > "$work/out" || fail 'empty board report failed'
+diff -u - <(sed -n '/^cards that open tasks wait for and no run can select:$/,/^cards that block the most/p' "$work/out") <<'EXPECTED' || fail 'wrong empty unselectable section'
+cards that open tasks wait for and no run can select:
+  none
+cards that block the most open Phase 1 tasks:
+EXPECTED
+
 status=0
 OPEN_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || status=$?
 [ "$status" = 1 ] || fail "an unreadable open pull request list returned $status"
@@ -338,4 +377,4 @@ reject '  #61 STALLED [conflict] 20m Conflicting pull request'
 
 if bash "$measure" "$work/lane copies" fixture-owner 0 > "$work/out" 2>&1; then fail 'invalid hours returned success'; fi
 grep -q '^Usage:' "$work/out" || fail 'invalid hours gave no usage'
-echo 'measure-test: history window, missing lane, board, plan progress, dependency loops, open pull requests, quality reviews, GitHub and input errors pass'
+echo 'measure-test: history window, missing lane, board, plan progress, unselectable blockers, dependency loops, open pull requests, quality reviews, GitHub and input errors pass'
