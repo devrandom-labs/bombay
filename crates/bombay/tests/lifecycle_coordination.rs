@@ -1,16 +1,40 @@
-//! Live `Application` witnesses for the phased shutdown coordinators (CAT-01).
+//! Live `Application` witnesses for the phased shutdown coordinators and terminal
+//! propagation (CAT-01).
 
 mod application_support;
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const BOUND: Duration = Duration::from_secs(5);
+
+type Log = Arc<Mutex<Vec<&'static str>>>;
+
+#[derive(Clone, Copy)]
+enum Finalization {
+    Completes,
+    Panics,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Descendant {
+    Completed,
+    Panicked(u64),
+}
+
 mod heterogeneous {
     //! `HeterogeneousShutdownCoordinator` through `shutdown_after_children`:
-    //! children of two different types stop in the declared phase order.
+    //! children of two different types stop in the declared phase order, which
+    //! is the reverse of their creation order.
 
+    use super::{BOUND, Descendant, Finalization, Log};
     use crate::application_support::current_thread_host;
     use behavior_actors::{FinalizeOnShutdown, ShutdownRequested};
     use bombay::WorkOutcome;
     use bombay::actors::ActorExt;
-    use bombay::behavior::{Children, CreationSequence, Never, NoBirths, NoSends};
+    use bombay::behavior::{
+        BehaviorSettlements, Children, CreationSequence, Never, NoBirths, NoSends, Protocol,
+    };
     use bombay::lifecycle::shutdown_after_children;
     use bombay::prelude::*;
     use bombay::{
@@ -18,64 +42,57 @@ mod heterogeneous {
         RootRetirement,
     };
     use std::panic::panic_any;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tokio::time::timeout;
 
-    const FIRST_PANIC: u64 = 313;
+    const LEAF_PANIC: u64 = 313;
 
-    type Log = Arc<Mutex<Vec<&'static str>>>;
-
-    #[derive(Clone, Copy)]
-    enum Finalization {
-        Completes,
-        Panics,
+    struct Base {
+        log: Log,
     }
-
-    struct First {
+    struct Leaf {
         log: Log,
         finalization: Finalization,
     }
-    struct Second {
-        log: Log,
-    }
 
     #[bombay::actor]
-    impl First {
+    impl Base {
         fn receive(&mut self, message: Never) -> BehaviorActed<Self> {
             match message {}
         }
     }
 
     #[bombay::actor]
-    impl Second {
+    impl Leaf {
         fn receive(&mut self, message: Never) -> BehaviorActed<Self> {
             match message {}
         }
     }
 
-    fn first_stops(
-        child: &mut First,
+    fn base_stops(
+        child: &mut Base,
         _: ShutdownRequested,
     ) -> Actions<MailAddr, Never, NoSends, NoBirths> {
         child
             .log
             .lock()
             .expect("the log is not poisoned")
-            .push("first");
-        if matches!(child.finalization, Finalization::Panics) {
-            panic_any(FIRST_PANIC);
-        }
+            .push("base");
         Actions::cont()
     }
 
-    fn second_stops(
-        child: &mut Second,
+    fn leaf_stops(
+        child: &mut Leaf,
         _: ShutdownRequested,
     ) -> Actions<MailAddr, Never, NoSends, NoBirths> {
         child
             .log
             .lock()
             .expect("the log is not poisoned")
-            .push("second");
+            .push("leaf");
+        if matches!(child.finalization, Finalization::Panics) {
+            panic_any(LEAF_PANIC);
+        }
         Actions::cont()
     }
 
@@ -87,31 +104,31 @@ mod heterogeneous {
     #[bombay::actor(
         message = Never,
         births = {
-            first: FinalizeOnShutdown<First>,
-            second: FinalizeOnShutdown<Second>,
+            base: FinalizeOnShutdown<Base>,
+            leaf: FinalizeOnShutdown<Leaf>,
         },
         creation_settlements = retain_for_retirement,
     )]
     impl Parent {
         fn init(&mut self) -> BehaviorActed<Self> {
             let mut creations = CreationSequence::new();
-            let first = creations.issue().expect("the first creation ID exists");
-            let second = creations.issue().expect("the second creation ID exists");
+            let base = creations.issue().expect("the base creation ID exists");
+            let leaf = creations.issue().expect("the leaf creation ID exists");
             let children = Children::<MailAddr>::new()
                 .child(
-                    first,
-                    First {
+                    base,
+                    Base {
+                        log: Arc::clone(&self.log),
+                    }
+                    .finalize_on_shutdown(base_stops),
+                )
+                .child(
+                    leaf,
+                    Leaf {
                         log: Arc::clone(&self.log),
                         finalization: self.finalization,
                     }
-                    .finalize_on_shutdown(first_stops),
-                )
-                .child(
-                    second,
-                    Second {
-                        log: Arc::clone(&self.log),
-                    }
-                    .finalize_on_shutdown(second_stops),
+                    .finalize_on_shutdown(leaf_stops),
                 )
                 .into_creates();
             Ok(Actions::create(children))
@@ -119,39 +136,65 @@ mod heterogeneous {
     }
 
     bombay::topology! {
-        ordered {
+        layered {
             root: Parent {
-                First(ParentChildrenFirst) => first;
-                Second(ParentChildrenSecond) => second;
+                Base(ParentChildrenBase) => base;
+                Leaf(ParentChildrenLeaf) => leaf;
             }
-            first {}
-            second {}
+            base {}
+            leaf {}
         }
     }
 
     #[derive(Debug, PartialEq, Eq)]
     struct PhaseReport {
         log: Vec<&'static str>,
-        first_panic: Option<u64>,
-        second_completed: bool,
+        base: Descendant,
+        leaf: Descendant,
     }
 
-    fn run_in_order(finalization: Finalization) -> PhaseReport {
+    fn descendant<R, Root, Failures>(retirement: ActorRetirement<R, Root, Failures>) -> Descendant
+    where
+        R: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+    {
+        match retirement {
+            ActorRetirement::Retained {
+                outcome:
+                    RetirementOutcome::Completed {
+                        completion: Completion::Stopped,
+                        ..
+                    },
+                ..
+            } => Descendant::Completed,
+            ActorRetirement::Retained {
+                outcome: RetirementOutcome::TransitionPanicked { payload, .. },
+                ..
+            } => Descendant::Panicked(
+                *payload
+                    .downcast::<u64>()
+                    .unwrap_or_else(|_| panic!("the panic payload is the scripted code")),
+            ),
+            _ => panic!("a phase child either stops or panics inside its phase"),
+        }
+    }
+
+    fn run_in_phase_order(finalization: Finalization) -> PhaseReport {
         let log = Log::default();
         let application = shutdown_after_children(Parent {
             log: Arc::clone(&log),
             finalization,
         })
-        .shutdown_phase(ParentChild::First)
-        .shutdown_phase(ParentChild::Second)
+        .shutdown_phase(ParentChild::Leaf)
+        .shutdown_phase(ParentChild::Base)
         .finish();
         let host = current_thread_host();
         let outcome = host
             .block_on(
-                Application::with_topology(application, ordered::Topology::new()).run_with(
+                Application::with_topology(application, layered::Topology::new()).run_with(
                     |application| async move {
-                        assert_eq!(application.shutdown(), Ok(()));
-                        application.termination().await
+                        let shutdown = application.shutdown();
+                        assert_eq!(shutdown, Ok(()));
+                        timeout(BOUND, application.termination()).await
                     },
                 ),
             )
@@ -163,7 +206,7 @@ mod heterogeneous {
         let ApplicationParts {
             disposition:
                 WorkOutcome::Completed {
-                    output: termination,
+                    output: Ok(termination),
                     cleanup: Ok(()),
                 },
             root: Ok(RootRetirement { retirement, .. }),
@@ -175,62 +218,58 @@ mod heterogeneous {
             ..
         } = outcome
         else {
-            panic!("the work and the joined root complete");
+            panic!("the work completes within its bound and the joined root is notified");
         };
         assert_eq!(termination, Ok(Exit::Normal));
-        let ActorRetirement::Retained { custody, .. } = retirement else {
+        let ActorRetirement::Retained { custody, outcome } = retirement else {
             panic!("the joined root keeps its custody");
         };
-        let mut report = PhaseReport {
-            log: log.lock().expect("the log is not poisoned").clone(),
-            first_panic: None,
-            second_completed: false,
-        };
-        for descendant in custody.descendants {
-            match descendant {
-                ordered::RootRetirements::First { retirement, .. } => {
-                    if let ActorRetirement::Retained {
-                        outcome: RetirementOutcome::TransitionPanicked { payload, .. },
-                        ..
-                    } = *retirement
-                    {
-                        report.first_panic = payload.downcast::<u64>().ok().map(|code| *code);
-                    }
+        assert!(matches!(
+            outcome,
+            RetirementOutcome::Completed {
+                completion: Completion::Stopped,
+                ..
+            }
+        ));
+        let mut base = None;
+        let mut leaf = None;
+        for member in custody.descendants {
+            match member {
+                layered::RootRetirements::Base { retirement, .. } => {
+                    base = Some(descendant(*retirement));
                 }
-                ordered::RootRetirements::Second { retirement, .. } => {
-                    report.second_completed = matches!(
-                        *retirement,
-                        ActorRetirement::Retained {
-                            outcome: RetirementOutcome::Completed { .. },
-                            ..
-                        }
-                    );
+                layered::RootRetirements::Leaf { retirement, .. } => {
+                    leaf = Some(descendant(*retirement));
                 }
             }
         }
-        report
+        PhaseReport {
+            log: log.lock().expect("the log is not poisoned").clone(),
+            base: base.expect("the base child retires inside the root"),
+            leaf: leaf.expect("the leaf child retires inside the root"),
+        }
     }
 
     #[test]
-    fn phases_run_in_declared_order() {
+    fn phases_run_in_declared_order_not_creation_order() {
         assert_eq!(
-            run_in_order(Finalization::Completes),
+            run_in_phase_order(Finalization::Completes),
             PhaseReport {
-                log: vec!["first", "second"],
-                first_panic: None,
-                second_completed: true,
+                log: vec!["leaf", "base"],
+                base: Descendant::Completed,
+                leaf: Descendant::Completed,
             }
         );
     }
 
     #[test]
-    fn panicking_phase_still_lets_the_later_phase_run() {
+    fn panicking_phase_keeps_its_outcome_and_lets_the_later_phase_run() {
         assert_eq!(
-            run_in_order(Finalization::Panics),
+            run_in_phase_order(Finalization::Panics),
             PhaseReport {
-                log: vec!["first", "second"],
-                first_panic: Some(FIRST_PANIC),
-                second_completed: true,
+                log: vec!["leaf", "base"],
+                base: Descendant::Completed,
+                leaf: Descendant::Panicked(LEAF_PANIC),
             }
         );
     }
@@ -240,6 +279,7 @@ mod homogeneous {
     //! `ShutdownCoordinator` through `Application`: both children are the one
     //! concrete child protocol, and the explicit plan names them by creation ID.
 
+    use super::{BOUND, Descendant, Log};
     use crate::application_support::current_thread_host;
     use behavior_actors::{
         FinalizeOnShutdown, ShutdownCoordinator, ShutdownPlan, ShutdownRequested,
@@ -250,10 +290,12 @@ mod homogeneous {
         ChildHead, CreateChild, CreationSequence, Creations, Never, NoBirths, NoSends,
     };
     use bombay::prelude::*;
-    use bombay::{ActorNotificationReceipts, ApplicationParts, RootRetirement};
-    use std::sync::{Arc, Mutex};
-
-    type Log = Arc<Mutex<Vec<&'static str>>>;
+    use bombay::{
+        ActorNotificationReceipts, ActorRetirement, ApplicationParts, RetirementOutcome,
+        RootRetirement,
+    };
+    use std::sync::Arc;
+    use tokio::time::timeout;
 
     struct Worker {
         name: &'static str,
@@ -337,8 +379,9 @@ mod homogeneous {
             .block_on(
                 Application::with_topology(application, pair::Topology::new()).run_with(
                     |application| async move {
-                        assert_eq!(application.shutdown(), Ok(()));
-                        application.termination().await
+                        let shutdown = application.shutdown();
+                        assert_eq!(shutdown, Ok(()));
+                        timeout(BOUND, application.termination()).await
                     },
                 ),
             )
@@ -350,10 +393,10 @@ mod homogeneous {
         let ApplicationParts {
             disposition:
                 WorkOutcome::Completed {
-                    output: termination,
+                    output: Ok(termination),
                     cleanup: Ok(()),
                 },
-            root: Ok(RootRetirement { .. }),
+            root: Ok(RootRetirement { retirement, .. }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -362,9 +405,37 @@ mod homogeneous {
             ..
         } = outcome
         else {
-            panic!("the work and the joined root complete");
+            panic!("the work completes within its bound and the joined root is notified");
         };
         assert_eq!(termination, Ok(Exit::Normal));
+        let ActorRetirement::Retained { custody, outcome } = retirement else {
+            panic!("the joined root keeps its custody");
+        };
+        assert!(matches!(
+            outcome,
+            RetirementOutcome::Completed {
+                completion: Completion::Stopped,
+                ..
+            }
+        ));
+        let workers: Vec<Descendant> = custody
+            .descendants
+            .into_iter()
+            .map(
+                |pair::RootRetirements { retirement, .. }| match *retirement {
+                    ActorRetirement::Retained {
+                        outcome:
+                            RetirementOutcome::Completed {
+                                completion: Completion::Stopped,
+                                ..
+                            },
+                        ..
+                    } => Descendant::Completed,
+                    _ => panic!("each worker completes its own shutdown"),
+                },
+            )
+            .collect();
+        assert_eq!(workers, [Descendant::Completed, Descendant::Completed]);
         assert_eq!(
             *log.lock().expect("the log is not poisoned"),
             vec!["second", "first"]
@@ -375,8 +446,11 @@ mod homogeneous {
 mod propagation {
     //! `PropagateTermination` through `Application`: the observed child's exact
     //! terminal outcome becomes the root's own when the policy says so, and is
-    //! consumed locally otherwise.
+    //! consumed locally otherwise. A child that stops at startup is observed by a
+    //! plain root that only a command can stop; a child that panics inside its
+    //! shutdown reaction is observed by a root with a shutdown lane.
 
+    use super::BOUND;
     use crate::application_support::current_thread_host;
     use behavior_actors::{
         ChildTermination, FinalizeOnShutdown, PropagateTermination, ShutdownRequested,
@@ -391,45 +465,57 @@ mod propagation {
     use bombay::lifecycle::shutdown_after_children;
     use bombay::prelude::*;
     use bombay::{ActorCustody, ActorRetirement, ApplicationParts, RootRetirement};
+    use std::fmt::Debug;
     use std::panic::panic_any;
     use std::time::Duration;
     use tokio::time::timeout;
 
-    const BOUND: Duration = Duration::from_secs(5);
+    const QUIET: Duration = Duration::from_millis(200);
+    const WORKER_PANIC: u64 = 7;
 
     #[derive(Clone, Copy)]
-    enum Finalization {
-        Completes,
-        Panics,
+    enum Ending {
+        StopsAtStart,
+        PanicsWhenFinalized,
     }
 
     struct Worker {
-        finalization: Finalization,
+        ending: Ending,
     }
 
     #[bombay::actor]
     impl Worker {
+        fn init(&mut self) -> BehaviorActed<Self> {
+            match self.ending {
+                Ending::StopsAtStart => Ok(Actions::stop()),
+                Ending::PanicsWhenFinalized => Ok(Actions::cont()),
+            }
+        }
+
         fn receive(&mut self, message: Never) -> BehaviorActed<Self> {
             match message {}
         }
     }
 
-    fn worker_stops(
-        child: &mut Worker,
+    fn worker_finalizes(
+        worker: &mut Worker,
         _: ShutdownRequested,
     ) -> Actions<MailAddr, Never, NoSends, NoBirths> {
-        if matches!(child.finalization, Finalization::Panics) {
-            panic_any(7_u64);
+        if matches!(worker.ending, Ending::PanicsWhenFinalized) {
+            panic_any(WORKER_PANIC);
         }
         Actions::cont()
     }
 
+    enum Command {
+        Stop,
+    }
+
     struct Parent {
-        finalization: Finalization,
+        ending: Ending,
     }
 
     #[bombay::actor(
-        message = Never,
         births = { worker: FinalizeOnShutdown<Worker> },
         creation_settlements = retain_for_retirement,
     )]
@@ -441,10 +527,16 @@ mod propagation {
             Ok(Actions::create(Creations::one(CreateChild::birth(
                 worker,
                 Worker {
-                    finalization: self.finalization,
+                    ending: self.ending,
                 }
-                .finalize_on_shutdown(worker_stops),
+                .finalize_on_shutdown(worker_finalizes),
             ))))
+        }
+
+        fn receive(&mut self, message: Command) -> BehaviorActed<Self> {
+            match message {
+                Command::Stop => Ok(Actions::stop()),
+            }
         }
     }
 
@@ -458,25 +550,51 @@ mod propagation {
     }
 
     #[derive(Debug, PartialEq, Eq)]
-    struct Propagation {
-        termination: TerminalOutcome<MailAddr>,
-        state: TerminalPropagationState,
+    enum RootEnd {
+        Terminated(TerminalOutcome<MailAddr>),
+        StoppedByCommand(TerminalOutcome<MailAddr>),
     }
 
-    fn observe(
-        finalization: Finalization,
-        policy: TerminalPropagationPolicy<MailAddr>,
-    ) -> Propagation {
-        let worker = CreationSequence::new()
-            .issue()
-            .expect("the worker creation ID exists");
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReportPublication {
+        Published,
+        Absent,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Propagation {
+        end: RootEnd,
+        state: TerminalPropagationState,
+        report: ReportPublication,
+    }
+
+    type Observation =
+        ChildTermination<<FinalizeOnShutdown<Worker> as Behavior>::Protocol, ChildHead>;
+
+    fn observation() -> Observation {
+        ChildTermination::new(
+            CreationSequence::new()
+                .issue()
+                .expect("the worker creation ID exists"),
+        )
+    }
+
+    fn publication<Refusal: Debug>(report: Option<Result<(), Refusal>>) -> ReportPublication {
+        match report {
+            Some(Ok(())) => ReportPublication::Published,
+            None => ReportPublication::Absent,
+            Some(Err(refused)) => {
+                panic!("the terminal report publication was refused: {refused:?}")
+            }
+        }
+    }
+
+    fn observe_stopped_child(policy: TerminalPropagationPolicy<MailAddr>) -> Propagation {
         let application = PropagateTermination::new(
-            shutdown_after_children(Parent { finalization })
-                .shutdown_phase(ParentChild::Worker)
-                .finish(),
-            ChildTermination::<<FinalizeOnShutdown<Worker> as Behavior>::Protocol, ChildHead>::new(
-                worker,
-            ),
+            Parent {
+                ending: Ending::StopsAtStart,
+            },
+            observation(),
             policy,
         );
         let host = current_thread_host();
@@ -484,7 +602,75 @@ mod propagation {
             .block_on(
                 Application::with_topology(application, observed::Topology::new()).run_with(
                     |application| async move {
-                        assert_eq!(application.shutdown(), Ok(()));
+                        let sender = application
+                            .sender()
+                            .expect("the application allocates an external sender");
+                        if let Ok(termination) = timeout(QUIET, application.termination()).await {
+                            return RootEnd::Terminated(termination);
+                        }
+                        let sent = sender.send(Command::Stop).await;
+                        assert!(sent.is_ok(), "the live root admits its stop command");
+                        let termination = timeout(BOUND, application.termination())
+                            .await
+                            .expect("the stop command ends the root within its bound");
+                        RootEnd::StoppedByCommand(termination)
+                    },
+                ),
+            )
+            .unwrap_or_else(|failed| {
+                drop(failed);
+                panic!("the observing topology activates");
+            })
+            .into_parts();
+        let ApplicationParts {
+            disposition:
+                WorkOutcome::Completed {
+                    output: end,
+                    cleanup: Ok(()),
+                },
+            root:
+                Ok(RootRetirement {
+                    retirement:
+                        ActorRetirement::Retained {
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    terminal_report,
+                                    ..
+                                },
+                            ..
+                        },
+                    ..
+                }),
+            ..
+        } = outcome
+        else {
+            panic!("the work completes and the root keeps its custody");
+        };
+        Propagation {
+            end,
+            state: behavior.state(),
+            report: publication(terminal_report),
+        }
+    }
+
+    fn observe_panicking_child(policy: TerminalPropagationPolicy<MailAddr>) -> Propagation {
+        let application = PropagateTermination::new(
+            shutdown_after_children(Parent {
+                ending: Ending::PanicsWhenFinalized,
+            })
+            .shutdown_phase(ParentChild::Worker)
+            .finish(),
+            observation(),
+            policy,
+        );
+        let host = current_thread_host();
+        let outcome = host
+            .block_on(
+                Application::with_topology(application, observed::Topology::new()).run_with(
+                    |application| async move {
+                        let shutdown = application.shutdown();
+                        assert_eq!(shutdown, Ok(()));
                         timeout(BOUND, application.termination()).await
                     },
                 ),
@@ -504,7 +690,12 @@ mod propagation {
                 Ok(RootRetirement {
                     retirement:
                         ActorRetirement::Retained {
-                            custody: ActorCustody { behavior, .. },
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    terminal_report,
+                                    ..
+                                },
                             ..
                         },
                     ..
@@ -515,29 +706,32 @@ mod propagation {
             panic!("the work completes within its bound and the root keeps its custody");
         };
         Propagation {
-            termination,
+            end: RootEnd::Terminated(termination),
             state: behavior.state(),
+            report: publication(terminal_report),
         }
     }
 
     #[test]
     fn propagate_all_republishes_a_normal_child_exit() {
         assert_eq!(
-            observe(Finalization::Completes, propagate_all),
+            observe_stopped_child(propagate_all),
             Propagation {
-                termination: Ok(Exit::Normal),
+                end: RootEnd::Terminated(Ok(Exit::Normal)),
                 state: TerminalPropagationState::Propagated,
+                report: ReportPublication::Published,
             }
         );
     }
 
     #[test]
-    fn propagate_abnormal_discharges_a_normal_child_exit() {
+    fn propagate_abnormal_discharges_a_normal_child_exit_and_keeps_the_root_alive() {
         assert_eq!(
-            observe(Finalization::Completes, propagate_abnormal),
+            observe_stopped_child(propagate_abnormal),
             Propagation {
-                termination: Ok(Exit::Normal),
+                end: RootEnd::StoppedByCommand(Ok(Exit::Normal)),
                 state: TerminalPropagationState::Discharged,
+                report: ReportPublication::Absent,
             }
         );
     }
@@ -545,10 +739,11 @@ mod propagation {
     #[test]
     fn propagate_abnormal_republishes_a_child_panic() {
         assert_eq!(
-            observe(Finalization::Panics, propagate_abnormal),
+            observe_panicking_child(propagate_abnormal),
             Propagation {
-                termination: Err(Crash::Panicked),
+                end: RootEnd::Terminated(Err(Crash::Panicked)),
                 state: TerminalPropagationState::Propagated,
+                report: ReportPublication::Published,
             }
         );
     }
