@@ -171,6 +171,7 @@ case "$1" in
     fi
     if [ -s "$FIXTURE/claude-child" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
     cat "$FIXTURE/claude-child"
+    : > "$FIXTURE/claude-child-seen"
   fi
     if [ -s "$FIXTURE/orphan-parent" ] && [ "$2" = "$(cat "$FIXTURE/orphan-parent")" ]; then
       cat "$FIXTURE/orphan-measure"
@@ -254,7 +255,11 @@ case "${CLAUDE_TEST_MODE:-agy}" in
       read -r unused <&6
     ) &
     echo "$!" > "$FIXTURE/claude-child"
-    "$FIXTURE_SLEEP" 0.6
+    # Ends once the session has read its child, or after 5 s.
+    for _ in {1..100}; do
+      [ -e "$FIXTURE/claude-child-seen" ] && break
+      "$FIXTURE_SLEEP" 0.05
+    done
     exit 143' TERM
     echo 'waiting'
     exec 6<> "$FIXTURE/hold"
@@ -443,6 +448,7 @@ await fixture_dead "$empty_start"
 rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready" "$fixture/transient-pids" "$fixture/empty-start"
 
 # A descendant started after the runner got TERM, while it ends, is ended too.
+rm -f "$fixture/claude-child-seen"
 CLAUDE_TEST_MODE=late "$BASH" "$session" talk </dev/null > "$fixture/late.out" &
 talk=$!
 echo "$talk" > "$fixture/talk.parent"
@@ -455,7 +461,7 @@ wait "$talk" || code=$?
 [ ! -e "$state/owner.lock" ]
 await test -s "$fixture/claude-child"
 await fixture_dead "$(cat "$fixture/claude-child")"
-rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child"
+rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-seen"
 
 # A descendant whose pid now has another start time is not the one that was
 # signalled, so it is left alone (#716).
