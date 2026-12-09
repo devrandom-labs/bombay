@@ -27,7 +27,10 @@ use crate::ports::identity::{
 };
 use crate::topology::Hosts;
 
-use super::declaration::{Commands, Delivery, IdentityCommands, OperationDeclaration, Reception};
+use super::super::RemoteRuntimeId;
+use super::declaration::{
+    Bound, Commands, Delivery, IdentityCommands, OperationDeclaration, Reception,
+};
 use super::query::{BoundExport, Exports, Retirement};
 use super::{Export, ExportError, ExportProtocol, IdentityExport, IdentityExportConfig};
 
@@ -219,11 +222,13 @@ where
                 cause: Box::new(cause),
             }));
         })?;
-        Ok((
-            application.interface(ingress),
-            target,
-            application.lifecycle(),
-        ))
+        Ok(BoundExport {
+            bound: Bound {
+                interface: application.interface(ingress),
+                control: target,
+            },
+            application: application.lifecycle(),
+        })
     }
 
     async fn declare(&mut self, session: &Session) -> Result<(), ()> {
@@ -237,10 +242,16 @@ where
     fn serve(
         &mut self,
         controls: Self::Controls,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()> {
-        let (interface, target, application) = controls;
+        let BoundExport {
+            bound: Bound {
+                interface,
+                control: target,
+            },
+            application,
+        } = controls;
         self.export
             .serving(interface, target, runtime, application, joined)
     }

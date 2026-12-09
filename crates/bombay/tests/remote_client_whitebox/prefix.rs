@@ -1,4 +1,5 @@
 //! Actual Source dequeue and joined cancellation preserve one selection outcome.
+use super::super::super::RemoteRuntimeId;
 use super::super::super::export::Exports;
 use super::super::super::{Attempt, CallbackClientInputs, json};
 use super::super::{Client, ClientError, ClientLimits, ClientRoute};
@@ -160,7 +161,7 @@ async fn acquired_acknowledgment_is_selected_before_joined_cancels_its_operation
             MessageProtocol<MailAddr, ()>, Never, (),
             EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
         >>::serve(&mut client, ClientRoute { endpoint: target_endpoint, address: target_address },
-            "source-prefix".to_owned(), joined.shared()).await;
+            RemoteRuntimeId::for_test("source-prefix"), joined.shared()).await;
         <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
             MessageProtocol<MailAddr, ()>, Never, (),
             EstablishedRecipient<MessageProtocol<MailAddr, ()>>,

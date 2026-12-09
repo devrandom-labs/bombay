@@ -5,6 +5,7 @@
 )]
 
 use super::super::super::CallbackExportInputs;
+use super::super::super::RemoteRuntimeId;
 use super::super::super::identity::IdentityPreflight;
 use super::super::query::Exports;
 use super::super::request::Identity;
@@ -289,7 +290,7 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
                         <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::serve(
                             &mut export,
                             controls,
-                            runtime.clone(),
+                            RemoteRuntimeId::for_test(runtime),
                             uncancelled,
                         );
                     let mut serving = pin!(unconstrained(serving));

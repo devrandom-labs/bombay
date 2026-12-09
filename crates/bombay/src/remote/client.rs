@@ -10,7 +10,7 @@ use super::identity::IdentityPreflight;
 use super::ingress::{Charged, try_retain_charged};
 use super::key::QueryKey;
 use super::verification::{Panic, Panics, ProducerPanics, provide, provide_verification};
-use super::{Attempt, ExportError, IngressError, ReceivedPair, json};
+use super::{Attempt, ExportError, IngressError, ReceivedPair, RemoteRuntimeId, json};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
@@ -55,7 +55,7 @@ pub(crate) struct ClientRoute<Target: Protocol<Addr = MailAddr>> {
 struct OutboundRoute<'route, Target: Protocol<Addr = MailAddr>> {
     target: &'route ClientRoute<Target>,
     source: MailAddr,
-    runtime: &'route str,
+    runtime: &'route RemoteRuntimeId,
 }
 
 struct RequestTransport<'route, Visibility> {
@@ -654,7 +654,7 @@ where
             RequestError,
             ReplyError,
         >,
-        runtime: &str,
+        runtime: &RemoteRuntimeId,
         target: MailAddr,
     ) {
         // This compares a DECLARED routing address only. MailAddr can repeat
@@ -1072,7 +1072,7 @@ where
     async fn serve_route<Target>(
         &mut self,
         route: ClientRoute<Target>,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         mut joined: Shared<oneshot::Receiver<()>>,
     ) where
         Target: Protocol<Addr = MailAddr, Msg = Message>,
@@ -1338,7 +1338,7 @@ where
     async fn serve(
         &mut self,
         route: Self::Controls,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) {
         self.serve_route(route, runtime, joined).await;

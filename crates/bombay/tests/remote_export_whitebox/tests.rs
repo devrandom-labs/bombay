@@ -3,6 +3,7 @@
     reason = "shared test fixtures assert successful setup and acquired results"
 )]
 
+use super::super::RemoteRuntimeId;
 use super::super::identity::IdentityPreflight;
 use super::super::{
     CallbackExportInputs, ExportPanics, ExportRefusals, Network, ProducerPanics, RequestParts, json,
@@ -148,7 +149,11 @@ where
     // A unit-test input only; it neither publishes nor certifies Application cleanup.
     let (cancellation, uncancelled) = oneshot::channel::<()>();
     let replies = {
-        let serving = export.serve(controls, session.zid().to_string(), uncancelled.shared());
+        let serving = export.serve(
+            controls,
+            RemoteRuntimeId::from_zid(session.zid()),
+            uncancelled.shared(),
+        );
         let mut serving = pin!(serving);
         let exchange = async {
             let mut replies = Vec::new();
@@ -1871,7 +1876,7 @@ async fn fragmented_ingress(refusal: Option<json::Error>) {
                 export.ingress.lock().unwrap().reserve_exact(maximum.get());
                 let (joined, joining) = oneshot::channel::<()>();
                 let (waiting, transfer, queued, dequeued, observed, allocations, replies, eof, disconnected, joined) = {
-                    let serving = <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::serve(&mut export, controls, runtime, joining.shared());
+                    let serving = <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::serve(&mut export, controls, RemoteRuntimeId::for_test(&runtime), joining.shared());
                     let mut serving = pin!(serving);
                     let waiting = poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await;
                     let transfer = queries.try_send(original);
