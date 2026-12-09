@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.0...bombay-rs-v0.9.1) - 2026-12-09
+
+### Fixed
+
+- *(wire)* refuse segments starting with @ in QueryKey ([#704](https://github.com/devrandom-labs/bombay/pull/704)) ([#741](https://github.com/devrandom-labs/bombay/pull/741))
+- *(runtime)* accept ShutdownChild for an already stopped child ([#723](https://github.com/devrandom-labs/bombay/pull/723)) ([#740](https://github.com/devrandom-labs/bombay/pull/740))
+
 ## [0.9.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.4...bombay-rs-v0.9.0) - 2026-12-09
 
 ### Added
