@@ -2,43 +2,15 @@
 use super::super::super::export::Exports;
 use super::super::super::{CallbackClientInputs, ExportError, json, key, key_cases};
 use super::super::{Client, ClientLimits};
+use super::routes::configuration;
 use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use std::num::NonZeroUsize;
 use std::time::Duration;
-use zenoh_config::{Config, ModeDependentValue, WhatAmI};
+use zenoh::Session;
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "exercise the native transport with a directly owned test session"
-)]
-async fn refused_declaration(route: String) -> Option<Result<(), ExportError>> {
-    let mut configuration = Config::default();
-    configuration
-        .set_mode(Some(WhatAmI::Peer))
-        .expect("the private native fixture selects Peer");
-    configuration
-        .connect
-        .set_endpoints(ModeDependentValue::Unique(Vec::new()))
-        .expect("no outgoing endpoint");
-    configuration
-        .listen
-        .set_endpoints(ModeDependentValue::Unique(Vec::new()))
-        .expect("no listening endpoint");
-    configuration
-        .scouting
-        .multicast
-        .set_enabled(Some(false))
-        .expect("no multicast scouting");
-    configuration
-        .scouting
-        .gossip
-        .set_enabled(Some(false))
-        .expect("no gossip scouting");
-    let session = zenoh::open(configuration)
-        .await
-        .expect("the local native Session opens");
+async fn declaration(session: &Session, route: String) -> Option<Result<(), ExportError>> {
     let scope = ApplicationScope::new()
         .client_capacity(MailboxCapacity::new(1).expect("one-slot Source ring"));
     let source = scope
@@ -81,29 +53,71 @@ async fn refused_declaration(route: String) -> Option<Result<(), ExportError>> {
         Never,
         (),
         EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
-    >>::declare(&mut client, &session)
+    >>::declare(&mut client, session)
     .await;
-    session.close().await.expect("the native Session closes");
-    let (_, _, startup, withdrawal, _, _, rows, _) = client.into_parts();
-    assert!(withdrawal.is_none() && rows.is_empty());
+    // A refused route keeps no native owner.
+    assert_eq!(client.querier.is_some(), declared.is_ok());
+    assert_eq!(client.listener.is_some(), declared.is_ok());
+    <Client<_, _, _, _, _, _, _, _, _, _> as Exports<
+        MessageProtocol<MailAddr, ()>,
+        Never,
+        (),
+        EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
+    >>::withdraw(&mut client)
+    .await;
+    let (_, _, startup, _, _, _, rows, _) = client.into_parts();
+    assert!(rows.is_empty());
     assert_eq!(declared.is_ok(), matches!(startup, Some(Ok(()))));
     startup
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the native transport with a directly owned test session"
+)]
+async fn open_session() -> Session {
+    zenoh::open(configuration())
+        .await
+        .expect("the local native Session opens")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_malformed_key_is_refused_with_its_own_typed_cause() {
+    let session = open_session().await;
     for (route, expected) in key_cases::refused_keys() {
-        let Some(Err(error @ ExportError::Declaration { .. })) = refused_declaration(route).await
+        let Some(Err(error @ ExportError::Declaration { .. })) = declaration(&session, route).await
         else {
             panic!("{expected:?} must be refused as a typed declaration");
         };
         let source = std::error::Error::source(&error).expect("the typed cause remains exposed");
         assert_eq!(source.downcast_ref::<key::Error>(), Some(&expected));
     }
+    session.close().await.expect("the native Session closes");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_at_the_byte_limit_is_declared() {
+    let session = open_session().await;
     let route = "k".repeat(key::MAX_BYTES);
-    assert!(matches!(refused_declaration(route).await, Some(Ok(()))));
+    assert!(matches!(declaration(&session, route).await, Some(Ok(()))));
+    session.close().await.expect("the native Session closes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_native_declaration_refusal_keeps_its_own_cause() {
+    let session = open_session().await;
+    session.close().await.expect("the native Session closes");
+    let native = session
+        .declare_querier("bombay/closed")
+        .await
+        .err()
+        .expect("a closed Session refuses declarations");
+    let Some(Err(error @ ExportError::Declaration { .. })) =
+        declaration(&session, "bombay/closed".to_owned()).await
+    else {
+        panic!("the native refusal remains a typed declaration");
+    };
+    let source = std::error::Error::source(&error).expect("the native cause remains exposed");
+    assert_eq!(source.downcast_ref::<key::Error>(), None);
+    assert_eq!(source.to_string(), native.to_string());
 }

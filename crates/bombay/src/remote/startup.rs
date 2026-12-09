@@ -24,6 +24,7 @@ pub enum NodeStartupRefusal {
     /// Capacity exceeds the native semaphore representation.
     QueryLimitExcessive,
     /// The native connection could not open; original inputs remain owned.
+    /// A panic or cancellation inside the native open task also arrives here.
     Open { cause: Box<dyn Error + Send + Sync> },
     /// No entered Tokio host is available.
     Host { cause: TryCurrentError },

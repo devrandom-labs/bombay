@@ -797,7 +797,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
         };
         let source = cause
             .source()
-            .expect("original native declaration cause remains exposed");
+            .expect("original declaration cause remains exposed");
         assert_eq!(
             ptr::from_ref(source).addr(),
             ptr::from_ref(original.as_ref()).addr()

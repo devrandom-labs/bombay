@@ -938,7 +938,7 @@ async fn refused(stage: RefusalStage) {
                 .expect("first declaration withdrawn after second failed")
                 .expect("actual withdrawal succeeded");
             let Some(Err(ExportError::Declaration { cause })) = ledger_declared else {
-                panic!("actual malformed native declaration cause");
+                panic!("actual malformed declaration cause");
             };
             assert_eq!(
                 cause.downcast_ref::<key::Error>(),
