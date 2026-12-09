@@ -12,11 +12,15 @@ use std::time::Duration;
 
 use application_support::current_thread_host;
 use bombay::actors::ActorExt as _;
-use bombay::behavior::{EstablishedRecipient, MessageProtocol, Never};
+use bombay::behavior::{
+    BehaviorSettlements, EstablishedRecipient, MessageProtocol, Never, Protocol,
+};
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
-use bombay::prelude::{Crash, Exit, MailAddr, StopOnShutdown};
+use bombay::prelude::{
+    ActorRetirement, Completion, Crash, Exit, MailAddr, RootRetirement, StopOnShutdown,
+};
 use bombay::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedDiagnostic, FixedLifecycle,
     FixedLifecycleEvent, FixedSnapshot, MemberStatus, Recovery, RecoveryDenialReason,
@@ -25,9 +29,12 @@ use bombay::supervisor::roster::{
 use bombay::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission,
 };
-use bombay::{ApplicationParts, ApplicationScope, ExternalActor, WorkOutcome, WorkerFactory};
+use bombay::{
+    ActorNotificationReceipts, ApplicationParts, ApplicationScope, ExternalActor,
+    RetirementOutcome, WorkOutcome, WorkerFactory,
+};
 use supervised_worker::{SupervisedWorker, WorkerCommand, WorkerGeneration};
-use templates::{Inbox, admit, exchange, reply};
+use templates::{Inbox, admit, assert_drained, exchange, reply};
 
 const BOUND: Duration = Duration::from_secs(5);
 
@@ -99,9 +106,7 @@ enum Published {
 }
 
 async fn published(lifecycle: &mut ExternalActor<Lifecycle>) -> Published {
-    let message = tokio::time::timeout(BOUND, reply(lifecycle))
-        .await
-        .expect("the supervisor publishes its lifecycle");
+    let message = reply(lifecycle).await;
     match message.event() {
         FixedLifecycleEvent::Started { role, .. } => Published::Started(*role),
         FixedLifecycleEvent::WorkerStoppedAfterAdmission {
@@ -147,15 +152,11 @@ struct Clients {
 impl Clients {
     async fn proxy(&mut self, role: Role) -> EstablishedRecipient<SupervisedWorker> {
         let command = FixedCommand::capability(role, self.capabilities.recipient());
-        let answer = tokio::time::timeout(
-            BOUND,
-            exchange(&mut self.capabilities, &self.supervisor, command),
-        )
-        .await
-        .expect("the supervisor answers a capability query");
-        let CapabilityResult::Ready { proxy, .. } = answer else {
+        let answer = exchange(&mut self.capabilities, &self.supervisor, command).await;
+        let CapabilityResult::Ready { role: ready, proxy } = answer else {
             panic!("the role is ready");
         };
+        assert_eq!(ready, role);
         proxy
     }
 
@@ -169,22 +170,18 @@ impl Clients {
         let command = WorkerCommand::Read(self.reads.recipient());
         admit(&self.reads, &proxy, command).await;
         // The worker answers, not the root, so `reply` does not apply.
-        tokio::time::timeout(BOUND, self.reads.receive())
+        self.reads
+            .receive()
             .await
             .expect("the ready worker answers through its proxy")
-            .expect("the worker client stays open")
             .message
     }
 
     async fn members(&mut self) -> Vec<MemberStatus<SupervisedWorker>> {
         let command = FixedCommand::status(self.statuses.recipient());
-        tokio::time::timeout(
-            BOUND,
-            exchange(&mut self.statuses, &self.supervisor, command),
-        )
-        .await
-        .expect("the supervisor answers a status query")
-        .members
+        exchange(&mut self.statuses, &self.supervisor, command)
+            .await
+            .members
     }
 
     async fn shut_down(&mut self) {
@@ -192,40 +189,97 @@ impl Clients {
     }
 }
 
-/// Run `supervisor` as the application root while `scenario` drives it, and
-/// require the work and its cleanup to complete.
+/// How one retained actor ended. Owner cancellation is not an accepted ending.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ending {
+    Stopped,
+    Failed,
+}
+
+fn ending<Behaving, Descendant, Failures>(
+    retirement: &ActorRetirement<Behaving, Descendant, Failures>,
+) -> Ending
+where
+    Behaving: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+{
+    let ActorRetirement::Retained { custody, outcome } = retirement else {
+        panic!("every actor returns its custody");
+    };
+    assert!(custody.capability_failures.is_empty());
+    assert!(custody.unread_owner_cancellation.is_none());
+    match outcome {
+        RetirementOutcome::Completed {
+            completion: Completion::Stopped,
+            ..
+        } => Ending::Stopped,
+        RetirementOutcome::BehaviorFailed { .. } => Ending::Failed,
+        _ => panic!("every actor stops or fails by its own transition"),
+    }
+}
+
+/// Run `supervisor` as the application root while `scenario` drives it. Require
+/// completed work and cleanup, no unread publication in `$drained`, and a
+/// drained actor graph. Yields each proxy's worker endings in role order.
 macro_rules! supervised {
-    ($scope:ident, $supervisor:expr, |$clients:ident| $scenario:block) => {{
-        let outcome = current_thread_host()
-            .block_on(
-                $scope
-                    .with_topology(
-                        $supervisor.stop_on_shutdown(),
-                        supervisor_application::Topology::new(),
-                    )
-                    .run_with(|application| async move {
-                        let mut $clients = Clients {
-                            supervisor: application.root().established_recipient(),
-                            capabilities: application.external().expect("a capability client"),
-                            statuses: application.external().expect("a status client"),
-                            reads: application.external().expect("a worker client"),
-                        };
-                        $scenario
-                        tokio::time::timeout(BOUND, application.termination())
-                            .await
-                            .expect("the supervisor terminates")
-                    }),
+    ($scope:ident, $supervisor:expr, drains [$($drained:ident),+], |$clients:ident| $scenario:block) => {{
+        let run = $scope
+            .with_topology(
+                $supervisor.stop_on_shutdown(),
+                supervisor_application::Topology::new(),
             )
+            .run_with(|application| async move {
+                let mut $clients = Clients {
+                    supervisor: application.root().established_recipient(),
+                    capabilities: application.external().expect("a capability client"),
+                    statuses: application.external().expect("a status client"),
+                    reads: application.external().expect("a worker client"),
+                };
+                $scenario
+                let termination = application.termination().await;
+                $(assert_drained(&mut $drained).await;)+
+                termination
+            });
+        // One bound covers the scenario and the cleanup that follows it.
+        let outcome = current_thread_host()
+            .block_on(async { tokio::time::timeout(BOUND, run).await })
+            .expect("the application and its cleanup finish")
             .unwrap_or_else(|_| panic!("the application enters the Tokio host"));
-        let ApplicationParts { disposition, .. } = outcome.into_parts();
-        let WorkOutcome::Completed {
-            output,
-            cleanup: Ok(()),
-        } = disposition
+        let ApplicationParts {
+            disposition: WorkOutcome::Completed {
+                output,
+                cleanup: Ok(()),
+            },
+            root: Ok(RootRetirement { retirement, .. }),
+            notifications: Ok(ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            }),
+            ..
+        } = outcome.into_parts()
         else {
-            panic!("the application completes its work and cleanup");
+            panic!("the application completes its work, cleanup and root retirement");
         };
         assert_eq!(output, Ok(Exit::Normal));
+        assert_eq!(ending(&retirement), Ending::Stopped);
+        let ActorRetirement::Retained { custody, .. } = retirement else {
+            panic!("the supervisor returns its custody");
+        };
+        assert!(custody.child_failures.is_empty());
+        custody
+            .descendants
+            .into_iter()
+            .map(|proxy| {
+                assert_eq!(ending(&proxy.retirement), Ending::Stopped);
+                let ActorRetirement::Retained { custody, .. } = *proxy.retirement else {
+                    panic!("the proxy returns its custody");
+                };
+                custody
+                    .descendants
+                    .into_iter()
+                    .map(|worker| ending(&worker.retirement))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
     }};
 }
 
@@ -237,19 +291,14 @@ async fn stop_and_replace(
     outcome: Result<Exit<MailAddr>, Crash>,
 ) {
     clients.command(Role::Primary, command).await;
-    assert_eq!(
-        published(lifecycle).await,
-        Published::Admitted(Role::Primary, 1, outcome)
-    );
-    assert_eq!(
-        published(lifecycle).await,
-        Published::Restarted(Role::Primary, 1)
-    );
-    assert_eq!(clients.generation(Role::Primary).await, WorkerGeneration(2));
-    assert_eq!(
-        clients.generation(Role::Secondary).await,
-        WorkerGeneration(1)
-    );
+    let admitted = published(lifecycle).await;
+    assert_eq!(admitted, Published::Admitted(Role::Primary, 1, outcome));
+    let restarted = published(lifecycle).await;
+    assert_eq!(restarted, Published::Restarted(Role::Primary, 1));
+    let replacement = clients.generation(Role::Primary).await;
+    assert_eq!(replacement, WorkerGeneration(2));
+    let sibling = clients.generation(Role::Secondary).await;
+    assert_eq!(sibling, WorkerGeneration(1));
 }
 
 /// Stop `Primary` and require the role to stay empty beside its live sibling.
@@ -260,18 +309,15 @@ async fn stop_and_leave_empty(
     outcome: Result<Exit<MailAddr>, Crash>,
 ) {
     clients.command(Role::Primary, command).await;
-    assert_eq!(
-        published(lifecycle).await,
-        Published::Ineligible(Role::Primary, outcome)
-    );
+    let ineligible = published(lifecycle).await;
+    assert_eq!(ineligible, Published::Ineligible(Role::Primary, outcome));
+    let members = clients.members().await;
     assert!(matches!(
-        clients.members().await.as_slice(),
+        members.as_slice(),
         [MemberStatus::Empty, MemberStatus::Ready { .. }]
     ));
-    assert_eq!(
-        clients.generation(Role::Secondary).await,
-        WorkerGeneration(1)
-    );
+    let sibling = clients.generation(Role::Secondary).await;
+    assert_eq!(sibling, WorkerGeneration(1));
 }
 
 /// Build one supervisor under `$recovery`, run `$stop` on its `Primary`, shut down.
@@ -293,52 +339,59 @@ macro_rules! recovery_case {
         .publish_lifecycle(lifecycle.recipient())
         .build()
         .unwrap_or_else(|_| panic!("both workers are prepared"));
-        supervised!(scope, supervisor, |clients| {
+        supervised!(scope, supervisor, drains[lifecycle], |clients| {
             started(&mut lifecycle).await;
             $stop(&mut clients, &mut lifecycle, $command, $outcome).await;
             clients.shut_down().await;
-        });
+        })
     }};
 }
 
 #[test]
 fn transient_recovery_leaves_a_normally_stopped_role_empty() {
-    recovery_case!(
+    let workers = recovery_case!(
         Recovery::transient(replacements(), one_for_one(1)),
         stop_and_leave_empty,
         WorkerCommand::Stop,
         Ok(Exit::Normal)
     );
+    assert_eq!(workers, [vec![Ending::Stopped], vec![Ending::Stopped]]);
 }
 
 #[test]
 fn transient_recovery_replaces_a_failed_worker() {
-    recovery_case!(
+    let workers = recovery_case!(
         Recovery::transient(replacements(), one_for_one(1)),
         stop_and_replace,
         WorkerCommand::Fail,
         Err(Crash::Failed)
     );
+    assert_eq!(
+        workers,
+        [vec![Ending::Failed, Ending::Stopped], vec![Ending::Stopped]]
+    );
 }
 
 #[test]
 fn temporary_recovery_leaves_a_normally_stopped_role_empty() {
-    recovery_case!(
+    let workers = recovery_case!(
         Recovery::temporary(),
         stop_and_leave_empty,
         WorkerCommand::Stop,
         Ok(Exit::Normal)
     );
+    assert_eq!(workers, [vec![Ending::Stopped], vec![Ending::Stopped]]);
 }
 
 #[test]
 fn temporary_recovery_leaves_a_failed_role_empty() {
-    recovery_case!(
+    let workers = recovery_case!(
         Recovery::temporary(),
         stop_and_leave_empty,
         WorkerCommand::Fail,
         Err(Crash::Failed)
     );
+    assert_eq!(workers, [vec![Ending::Failed], vec![Ending::Stopped]]);
 }
 
 /// Fail `Primary` until its restart limit refuses, then check the reaction.
@@ -362,63 +415,63 @@ fn exhaust(maximum: u32, reaction: FailureReaction) {
     .publish_lifecycle(lifecycle.recipient())
     .build()
     .unwrap_or_else(|_| panic!("both workers are prepared"));
-    supervised!(scope, supervisor, |clients| {
-        started(&mut lifecycle).await;
-        for recovery in 1..=maximum {
+    let workers = supervised!(
+        scope,
+        supervisor,
+        drains[lifecycle, diagnostics],
+        |clients| {
+            started(&mut lifecycle).await;
+            for recovery in 1..=maximum {
+                clients.command(Role::Primary, WorkerCommand::Fail).await;
+                let recovery = u64::from(recovery);
+                let admitted = published(&mut lifecycle).await;
+                assert_eq!(
+                    admitted,
+                    Published::Admitted(Role::Primary, recovery, Err(Crash::Failed))
+                );
+                let restarted = published(&mut lifecycle).await;
+                assert_eq!(restarted, Published::Restarted(Role::Primary, recovery));
+            }
+            let latest = clients.generation(Role::Primary).await;
+            assert_eq!(latest, WorkerGeneration(maximum + 1));
+
             clients.command(Role::Primary, WorkerCommand::Fail).await;
-            let recovery = u64::from(recovery);
+            let diagnostic = reply(&mut diagnostics).await;
+            let FixedDiagnostic::RecoveryDenied(denied) = diagnostic else {
+                panic!("the restart limit refuses the recovery");
+            };
+            assert_eq!(denied.role(), &Role::Primary);
+            assert_eq!(denied.stopped().outcome, Err(Crash::Failed));
             assert_eq!(
-                published(&mut lifecycle).await,
-                Published::Admitted(Role::Primary, recovery, Err(Crash::Failed))
+                denied.reason(),
+                &RecoveryDenialReason::RestartLimitReached {
+                    active: maximum,
+                    requested: NonZeroUsize::MIN,
+                    maximum,
+                }
             );
-            assert_eq!(
-                published(&mut lifecycle).await,
-                Published::Restarted(Role::Primary, recovery)
-            );
-        }
-        assert_eq!(
-            clients.generation(Role::Primary).await,
-            WorkerGeneration(maximum + 1)
-        );
 
-        clients.command(Role::Primary, WorkerCommand::Fail).await;
-        let diagnostic = tokio::time::timeout(BOUND, reply(&mut diagnostics))
-            .await
-            .expect("the refused recovery is reported");
-        let FixedDiagnostic::RecoveryDenied(denied) = diagnostic else {
-            panic!("the restart limit refuses the recovery");
-        };
-        assert_eq!(denied.role(), &Role::Primary);
-        assert_eq!(denied.stopped().outcome, Err(Crash::Failed));
-        assert_eq!(
-            denied.reason(),
-            &RecoveryDenialReason::RestartLimitReached {
-                active: maximum,
-                requested: NonZeroUsize::MIN,
-                maximum,
+            match reaction {
+                FailureReaction::RetireMember => {
+                    let retired = published(&mut lifecycle).await;
+                    assert_eq!(retired, Published::Retired(Role::Primary));
+                    let members = clients.members().await;
+                    assert!(matches!(
+                        members.as_slice(),
+                        [MemberStatus::Retired, MemberStatus::Ready { .. }]
+                    ));
+                    let sibling = clients.generation(Role::Secondary).await;
+                    assert_eq!(sibling, WorkerGeneration(1));
+                    clients.shut_down().await;
+                }
+                // The supervisor must drain and terminate without being asked to.
+                FailureReaction::StopSupervisor => {}
             }
-        );
-
-        match reaction {
-            FailureReaction::RetireMember => {
-                assert_eq!(
-                    published(&mut lifecycle).await,
-                    Published::Retired(Role::Primary)
-                );
-                assert!(matches!(
-                    clients.members().await.as_slice(),
-                    [MemberStatus::Retired, MemberStatus::Ready { .. }]
-                ));
-                assert_eq!(
-                    clients.generation(Role::Secondary).await,
-                    WorkerGeneration(1)
-                );
-                clients.shut_down().await;
-            }
-            // The supervisor must terminate without being asked to.
-            FailureReaction::StopSupervisor => {}
         }
-    });
+    );
+    // The original and every admitted replacement failed; the sibling drained.
+    let failed = (0..=maximum).map(|_| Ending::Failed).collect::<Vec<_>>();
+    assert_eq!(workers, [failed, vec![Ending::Stopped]]);
 }
 
 #[test]
