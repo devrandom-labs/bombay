@@ -207,3 +207,234 @@ mod stopped_child {
         );
     }
 }
+
+mod repeated_request {
+    use crate::application_support::current_thread_host;
+    use crate::stopped_child::bounded;
+    use behavior_actors::{
+        ChildShutdownRejected, ChildShutdownRejection, ChildStopped, ShutdownChild,
+    };
+    use bombay::behavior::{
+        ActiveTurn, Behavior, BehaviorBase, Births, ChildHead, CreateChild, CreationEvent,
+        CreationId, CreationSequence, Creations, CreationsSettled, EventIngress, Here,
+        InitializationTurn, InjectEvent, InterpreterRequests, ItemSettlement, Never, SettledItem,
+        User, UserEvent,
+    };
+    use bombay::prelude::*;
+    use bombay::{ActorCustody, ApplicationParts, RetirementOutcome, WorkOutcome};
+
+    pub(super) struct Idle;
+
+    #[bombay::actor]
+    impl Idle {
+        fn receive(&mut self, _finish: ()) -> BehaviorActed<Self> {
+            Ok(Actions::cont())
+        }
+    }
+
+    type Worker = StopOnShutdown<Idle>;
+
+    pub(super) enum Seen {
+        Born(CreationEvent<MailAddr, Worker, Never>),
+        Stopped(ChildStopped<MailAddr>),
+        #[expect(
+            dead_code,
+            reason = "the request's contract needs this ingress; Bombay delivers none yet (#724)"
+        )]
+        Rejected(ChildShutdownRejected),
+    }
+
+    impl EventIngress<Births<Worker>, CreationsSettled<MailAddr, Worker>> for Seen {
+        fn ingress(settled: CreationsSettled<MailAddr, Worker>) -> Self {
+            Self::Born(CreationEvent::Settlements(settled))
+        }
+    }
+
+    impl InjectEvent<ChildStopped<MailAddr>, Here> for Seen {
+        fn inject_at(stopped: ChildStopped<MailAddr>) -> Self {
+            Self::Stopped(stopped)
+        }
+    }
+
+    impl InjectEvent<ChildShutdownRejected, Here> for Seen {
+        fn inject_at(rejected: ChildShutdownRejected) -> Self {
+            Self::Rejected(rejected)
+        }
+    }
+
+    impl UserEvent for Seen {
+        type Addr = MailAddr;
+        type Message = Never;
+        fn user(_: MailAddr, message: Never) -> Self {
+            match message {}
+        }
+        fn into_user(self) -> Result<User<MailAddr, Never>, Self> {
+            match self {
+                Self::Born(event) => event.into_user().map_err(Self::Born),
+                lifecycle @ (Self::Stopped(_) | Self::Rejected(_)) => Err(lifecycle),
+            }
+        }
+    }
+
+    pub(super) struct Repeater {
+        repeated: CreationId,
+        other: CreationId,
+        stopped: Vec<CreationId>,
+    }
+
+    impl Protocol for Repeater {
+        type Addr = MailAddr;
+        type Msg = Never;
+    }
+
+    impl BehaviorBase for Repeater {
+        type Base = Self;
+        fn base(&self) -> &Self {
+            self
+        }
+    }
+
+    impl Behavior for Repeater {
+        type Protocol = Self;
+        type Event = Seen;
+        type Sends = InterpreterRequests<ShutdownChild<Worker, ChildHead>>;
+        type Birth = Births<Worker>;
+        type Ph = Never;
+        type Error = Never;
+        fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
+            let children =
+                Creations::one(CreateChild::birth(self.repeated, Idle.stop_on_shutdown()))
+                    .and(CreateChild::birth(self.other, Idle.stop_on_shutdown()));
+            Ok(Actions::create(children))
+        }
+        fn transition(&mut self, _: ActiveTurn, event: Seen) -> BehaviorActed<Self> {
+            let requests = match event {
+                Seen::Born(CreationEvent::Settlements(_)) => vec![
+                    ShutdownChild::new(self.repeated),
+                    ShutdownChild::new(self.repeated),
+                ],
+                Seen::Stopped(stopped) => {
+                    self.stopped.push(stopped.child);
+                    if stopped.child == self.other {
+                        return Ok(Actions::stop());
+                    }
+                    // A late repeat, then the other child. Ready observations are
+                    // delivered in registration order, so a duplicate for the
+                    // repeated child would arrive before the other child's stop.
+                    if self.stopped.len() == 1 {
+                        vec![
+                            ShutdownChild::new(self.repeated),
+                            ShutdownChild::new(self.other),
+                        ]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Seen::Born(CreationEvent::User(user)) => match user.message {},
+                Seen::Rejected(_) => Vec::new(),
+            };
+            Ok(Actions::new(
+                InterpreterRequests::new(requests),
+                Creations::empty(),
+                Step::Continue,
+            ))
+        }
+    }
+
+    bombay::topology! {
+        pub(super) repeated_children {
+            root { Worker => worker; }
+            worker {}
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Repeat {
+        completion: Completion,
+        child_failures: usize,
+        rejections: Vec<(CreationId, ChildShutdownRejection)>,
+        stopped: Vec<CreationId>,
+    }
+
+    fn run_repeated_request(repeated: CreationId, other: CreationId) -> Repeat {
+        let host = current_thread_host();
+        let outcome = host
+            .block_on(
+                Application::with_topology(
+                    Repeater {
+                        repeated,
+                        other,
+                        stopped: Vec::new(),
+                    }
+                    .stop_on_shutdown(),
+                    repeated_children::Topology::new(),
+                )
+                .run_with(|application| async move { application.termination().await }),
+            )
+            .unwrap_or_else(|_| panic!("the application runs"))
+            .into_parts();
+        drop(host);
+        let ApplicationParts {
+            disposition: WorkOutcome::Completed {
+                cleanup: Ok(()), ..
+            },
+            root:
+                Ok(RootRetirement {
+                    retirement:
+                        ActorRetirement::Retained {
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    control,
+                                    child_failures,
+                                    ..
+                                },
+                            outcome:
+                                RetirementOutcome::Completed {
+                                    settlements,
+                                    completion,
+                                    ..
+                                },
+                        },
+                    ..
+                }),
+            ..
+        } = outcome
+        else {
+            panic!("the application terminated with a completed root");
+        };
+        assert!(control.is_empty());
+        let rejections = settlements
+            .iter()
+            .flat_map(|settlement| &settlement.sends.inner)
+            .map(|request| match request {
+                SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) => {
+                    (item.child, *reason)
+                }
+                _ => panic!("only a rejected request is retained"),
+            })
+            .collect();
+        Repeat {
+            completion,
+            child_failures: child_failures.len(),
+            rejections,
+            stopped: behavior.base().stopped.clone(),
+        }
+    }
+
+    #[test]
+    fn a_repeated_shutdown_request_is_rejected_and_reports_the_child_once() {
+        let mut creations = CreationSequence::new();
+        let repeated = creations.issue().expect("first creation ID");
+        let other = creations.issue().expect("second creation ID");
+        assert_eq!(
+            bounded(move || run_repeated_request(repeated, other)),
+            Repeat {
+                completion: Completion::Stopped,
+                child_failures: 0,
+                rejections: vec![(repeated, ChildShutdownRejection::AlreadyStopping); 2],
+                stopped: vec![repeated, other],
+            }
+        );
+    }
+}
