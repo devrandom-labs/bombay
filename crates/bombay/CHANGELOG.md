@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.2...bombay-rs-v0.9.3) - 2026-12-09
+
+### Other
+
+- *(runtime)* live FixedSupervisor recovery, reaction and limit witnesses (#467 step 3) ([#756](https://github.com/devrandom-labs/bombay/pull/756))
+- *(runtime)* live Task, peer observation and peer propagation witnesses (#467 step 2) ([#753](https://github.com/devrandom-labs/bombay/pull/753))
+
 ## [0.9.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.1...bombay-rs-v0.9.2) - 2026-12-09
 
 ### Other
