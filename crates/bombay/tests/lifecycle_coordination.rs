@@ -443,8 +443,8 @@ mod propagation {
     use crate::application_support::current_thread_host;
     use behavior_actors::{
         ChildTermination, FinalizeOnShutdown, PropagateTermination, ShutdownRequested,
-        TerminalDisposition, TerminalOutcome, TerminalPropagationPolicy, TerminalPropagationState,
-        propagate_abnormal, propagate_all,
+        TerminalOutcome, TerminalPropagationPolicy, TerminalPropagationState, propagate_abnormal,
+        propagate_all,
     };
     use bombay::WorkOutcome;
     use bombay::actors::ActorExt;
@@ -459,20 +459,9 @@ mod propagation {
     };
     use std::fmt::Debug;
     use std::panic::panic_any;
-    use tokio::sync::Notify;
     use tokio::time::timeout;
 
     const WORKER_PANIC: u64 = 7;
-
-    /// Notified by the discharging policy at the moment the root decides, which
-    /// precedes the state change and every later command.
-    static POLICY_DECIDED: Notify = Notify::const_new();
-
-    fn propagate_abnormal_and_announce(outcome: &TerminalOutcome<MailAddr>) -> TerminalDisposition {
-        let disposition = propagate_abnormal(outcome);
-        POLICY_DECIDED.notify_one();
-        disposition
-    }
 
     #[derive(Clone, Copy)]
     enum Ending {
@@ -483,7 +472,7 @@ mod propagation {
     #[derive(Clone, Copy)]
     enum Wait {
         ForRootToTerminate,
-        ForPolicyThenStopRoot,
+        ForDischargeThenStopRoot,
     }
 
     struct Worker {
@@ -621,10 +610,12 @@ mod propagation {
                                     );
                                 RootEnd::Terminated(termination)
                             }
-                            Wait::ForPolicyThenStopRoot => {
-                                timeout(BOUND, POLICY_DECIDED.notified())
-                                    .await
-                                    .expect("the root decides within its bound");
+                            Wait::ForDischargeThenStopRoot => {
+                                // Control input outranks user input, so the child's report is
+                                // handled first; the yields let the ready actors run once each.
+                                for _ in 0..64 {
+                                    tokio::task::yield_now().await;
+                                }
                                 let sender = application
                                     .sender()
                                     .expect("the application allocates an external sender");
@@ -675,8 +666,14 @@ mod propagation {
             behavior,
             terminal_report,
             descendants,
+            control,
+            user,
             ..
         } = custody;
+        assert!(
+            control.is_empty() && user.is_empty(),
+            "no input is left unread"
+        );
         let Ok([observed::RootRetirements { retirement, .. }]) = <[_; 1]>::try_from(descendants)
         else {
             panic!("the root retains exactly its one worker");
@@ -776,7 +773,7 @@ mod propagation {
     #[test]
     fn propagate_abnormal_discharges_a_normal_child_exit_and_keeps_the_root_alive() {
         assert_eq!(
-            observe_stopped_child(propagate_abnormal_and_announce, Wait::ForPolicyThenStopRoot),
+            observe_stopped_child(propagate_abnormal, Wait::ForDischargeThenStopRoot),
             Propagation {
                 end: RootEnd::StoppedByCommand(Ok(Exit::Normal)),
                 state: TerminalPropagationState::Discharged,
