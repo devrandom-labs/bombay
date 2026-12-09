@@ -377,6 +377,7 @@ design_findings() {
     trap 'if [[ -n $work ]]; then rm -rf -- "$work"; fi' EXIT
     base_count=0 head_count=0
     base_heavy=0 head_heavy=0
+    god_files=()
     while IFS= read -rd '' entry && IFS= read -rd '' old_path; do
       read -r old_mode new_mode old_blob new_blob status <<< "${entry#:}"
       path=$old_path
@@ -395,6 +396,16 @@ design_findings() {
         head_heavy=$((head_heavy + count))
       fi
       if [[ $new_mode == 100* && $old_blob != "$new_blob" ]] && production_path "$path"; then
+        new_lines=$(git cat-file blob "$new_blob" | awk 'END { print NR + 0 }')
+        if (( new_lines > 1500 )); then
+          old_lines=0
+          if [[ $old_mode == 100* ]]; then
+            old_lines=$(git cat-file blob "$old_blob" | awk 'END { print NR + 0 }')
+          fi
+          if (( new_lines > old_lines )); then
+            god_files+=("  $path ($old_lines -> $new_lines lines)")
+          fi
+        fi
         ranges=$(changed_ranges "$old_mode" "$old_blob" "$new_blob")
         [[ -n $ranges ]] || continue
         if [[ -z $work ]]; then
@@ -405,6 +416,18 @@ design_findings() {
         signature_findings "$path" "$ranges" "$old_mode" "$old_blob"
       fi
     done
+    if (( ${#god_files[@]} > 0 )); then
+      design_reasons=$(git log --format='%(trailers:key=Design,valueonly,unfold)' "$base..HEAD")
+      if ! grep -q '[^[:space:]]' <<< "$design_reasons"; then
+        echo 'error[god-file]: production Rust file(s) over 1500 lines grew without decomposition:'
+        printf '%s\n' "${god_files[@]}"
+        echo 'note: Source: modular-design-principles (stop piling onto monolith modules).'
+        echo '      Fix: decompose a focused submodule, extract inline #[cfg(test)] suites to crates/*/tests/,'
+        echo '           or simplify existing boilerplate so the file shrinks or stays <= 1500 lines.'
+        echo '      If net growth is genuinely unavoidable in this step, justify with:'
+        echo '      Design: <reason>'
+      fi
+    fi
     if (( head_count > base_count )); then
       printf 'error[test-unreachable]: test unreachable!() calls rose from %s to %s in changed test files\n' "$base_count" "$head_count"
       echo 'note: See bombay.md, Tests. Use a stateful fake or assert the expected variant.'
