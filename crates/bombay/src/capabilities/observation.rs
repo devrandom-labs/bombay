@@ -280,6 +280,7 @@ where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>
         + ResolveChildOccurrence<Occurrence, Child = Child>,
     C::Event: InjectEvent<ChildStopped<MailAddr>, Path> + Send + 'static,
+    Path: 'static,
     Child: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Child::Event: InjectEvent<ShutdownRequested, Here>,
     Bindings: ChildBindingAt<ResolvedChildPosition<C, Occurrence>, Child = Child>,
@@ -327,21 +328,20 @@ where
                         };
                     }
                 };
-                match request_actor_shutdown(&child, &control, request.ingress) {
-                    Ok(()) => {
-                        self.observations
-                            .insert_child::<Path>(request.child, child.termination_observation());
-                        ItemSettlement::Accepted(())
-                    }
-                    Err(ShutdownRejection::AlreadyStopping) => ItemSettlement::Rejected {
+                if !self
+                    .observations
+                    .admit_child_shutdown::<Path>(child.address())
+                {
+                    break 'settlement ItemSettlement::Rejected {
                         item: request,
                         reason: ChildShutdownRejection::AlreadyStopping,
-                    },
-                    Err(ShutdownRejection::AlreadyStopped) => ItemSettlement::Rejected {
-                        item: request,
-                        reason: ChildShutdownRejection::NotEstablished,
-                    },
+                    };
                 }
+                // Selectable even once stopped: each acceptance owes one `ChildStopped`.
+                let _requested = request_actor_shutdown(&child, &control, request.ingress);
+                self.observations
+                    .insert_child::<Path>(request.child, child.termination_observation());
+                ItemSettlement::Accepted(())
             };
             *received = Some(settlement);
         }
