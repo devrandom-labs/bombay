@@ -67,7 +67,19 @@ case "$*" in
         if [ -n "$FIXTURE_REAL_PS" ]; then "$FIXTURE_REAL_PS" "$@" 2>/dev/null || echo S
         else echo S; fi
         ;;
-      lstart=) echo 'Fri Nov 20 10:00:00 2026' ;;
+      lstart=)
+        # A pid named in reuse-pid has another start time from its second query.
+        # A pid named in empty-start has no start time.
+        if [ -r "$FIXTURE/empty-start" ] && [ "$(cat "$FIXTURE/empty-start")" = "$2" ]; then exit 0; fi
+        if [ -r "$FIXTURE/reuse-pid" ] && [ "$(cat "$FIXTURE/reuse-pid")" = "$2" ]; then
+          echo x >> "$FIXTURE/reuse-queries"
+          if [ "$(wc -l < "$FIXTURE/reuse-queries")" -gt 1 ]; then
+            echo 'Fri Nov 20 11:00:00 2026'
+            exit 0
+          fi
+        fi
+        echo 'Fri Nov 20 10:00:00 2026'
+        ;;
       *) exit 2 ;;
     esac
     ;;

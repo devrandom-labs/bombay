@@ -26,6 +26,55 @@ if [ "${FIXTURE_HOLD_MEASURE:-0}" = deaf ]; then
   read -r unused <&7
   exit 1
 fi
+if [ "${FIXTURE_HOLD_MEASURE:-0}" = orphan-group ]; then
+  # Reparented before the stage ends, so no parent names it, but still in the group.
+  ( (
+    trap '' TERM
+    exec 7<> "$FIXTURE/hold"
+    echo "$BASHPID" > "$FIXTURE/orphan-measure"
+    read -r unused <&7
+  ) & )
+  until [ -s "$FIXTURE/orphan-measure" ]; do sleep 0.05; done
+  exec 7<> "$FIXTURE/hold"
+  read -r unused <&7
+  exit 1
+fi
+if [ "${FIXTURE_HOLD_MEASURE:-0}" = orphan-job ]; then
+  # A tool in a group of its own that ends on TERM, after it left a member that
+  # ignores TERM and is reparented.
+  set -m
+  (
+    set +m
+    ( (
+      trap '' TERM
+      exec 7<> "$FIXTURE/hold"
+      echo "$BASHPID" > "$FIXTURE/orphan-member"
+      read -r unused <&7
+    ) & )
+    until [ -s "$FIXTURE/orphan-member" ]; do sleep 0.05; done
+    exec 7<> "$FIXTURE/hold"
+    read -r unused <&7
+  ) &
+  echo "$!" > "$FIXTURE/orphan-job"
+  echo "$$" > "$FIXTURE/orphan-stage"
+  until [ -s "$FIXTURE/orphan-member" ]; do sleep 0.05; done
+  wait
+  exit 1
+fi
+if [ "${FIXTURE_HOLD_MEASURE:-0}" = orphan ]; then
+  set -m
+  (
+    trap '' TERM
+    exec 7<> "$FIXTURE/hold"
+    echo ready > "$FIXTURE/orphan-measure-ready"
+    read -r unused <&7
+  ) &
+  echo "$!" > "$FIXTURE/orphan-measure"
+  echo "$$" > "$FIXTURE/orphan-parent"
+  until [ -s "$FIXTURE/orphan-measure-ready" ]; do sleep 0.05; done
+  wait
+  exit 1
+fi
 if [ "${FIXTURE_HOLD_MEASURE:-0}" = 1 ]; then
   set -m
   (exec 7<> "$FIXTURE/hold"; read -r unused <&7) &
@@ -55,10 +104,10 @@ cleanup() {
   if [ "$code" != 0 ] && [ -r "$fixture/loop-launches" ]; then
     while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < "$fixture/loop-launches"
   fi
-  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$state"/owner-loop.pid; do
+  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$fixture"/orphan-measure "$fixture"/orphan-member "$fixture"/orphan-job "$fixture"/empty-start "$state"/owner-loop.pid; do
     if [ -r "$file" ] && IFS= read -r pid < "$file"; then
       kill -TERM "$pid" 2>/dev/null || true
-      case ${file##*/} in claude-child|claude-pid|deaf-measure) kill -KILL "$pid" 2>/dev/null || true ;; esac
+      case ${file##*/} in claude-child|claude-pid|deaf-measure|orphan-measure|orphan-member|orphan-job|empty-start) kill -KILL "$pid" 2>/dev/null || true ;; esac
     fi
   done
   fixture_cleanup "$code"
@@ -117,8 +166,21 @@ case "$1" in
     grep -Eq -- "$2" "$FIXTURE/plain-command" || exit 1
     cat "$FIXTURE/plain-ready"
     ;;
-  -P) if [ -s "$FIXTURE/claude-child" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
+  -P) if [ -s "$FIXTURE/transient-pids" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
+      cat "$FIXTURE/transient-pids"
+    fi
+    if [ -s "$FIXTURE/claude-child" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
     cat "$FIXTURE/claude-child"
+    : > "$FIXTURE/claude-child-seen"
+  fi
+    if [ -s "$FIXTURE/orphan-parent" ] && [ "$2" = "$(cat "$FIXTURE/orphan-parent")" ]; then
+      cat "$FIXTURE/orphan-measure"
+    fi
+    if [ -s "$FIXTURE/orphan-stage" ] && [ "$2" = "$(cat "$FIXTURE/orphan-stage")" ]; then
+      cat "$FIXTURE/orphan-job"
+    fi ;;
+  -g) if [ -s "$FIXTURE/orphan-job" ] && [ "$2" = "$(cat "$FIXTURE/orphan-job")" ]; then
+    cat "$FIXTURE/orphan-member"
   fi ;;
 esac
 STUB
@@ -180,6 +242,25 @@ case "${CLAUDE_TEST_MODE:-agy}" in
       ) &
       echo "$!" > "$FIXTURE/claude-child"
     fi
+    echo 'waiting'
+    exec 6<> "$FIXTURE/hold"
+    echo ready > "$FIXTURE/claude-ready"
+    read -r unused <&6
+    ;;
+  late)
+    # Ends on TERM after it started a child that ignores TERM.
+    trap '(
+      trap "" TERM
+      exec 6<> "$FIXTURE/hold"
+      read -r unused <&6
+    ) &
+    echo "$!" > "$FIXTURE/claude-child"
+    # Ends once the session has read its child, or after 5 s.
+    for _ in {1..100}; do
+      [ -e "$FIXTURE/claude-child-seen" ] && break
+      "$FIXTURE_SLEEP" 0.05
+    done
+    exit 143' TERM
     echo 'waiting'
     exec 6<> "$FIXTURE/hold"
     echo ready > "$FIXTURE/claude-ready"
@@ -337,6 +418,72 @@ await fixture_dead "$talk_child"
 await fixture_dead "$deaf_child"
 rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready"
 
+# A runner that ends on TERM leaves no descendant that ignores it (#716).
+# Two more pids in its tree: one that ends before it is read, one that has no
+# start time. Neither may stop the others from being ended.
+(
+  trap '' TERM
+  exec 6<> "$fixture/hold"
+  read -r unused <&6
+) &
+empty_start=$!
+printf '%s\n%s\n' 999999999 "$empty_start" > "$fixture/transient-pids"
+echo "$empty_start" > "$fixture/empty-start"
+CLAUDE_TEST_MODE=timeout "$BASH" "$session" talk </dev/null > "$fixture/orphan.out" &
+talk=$!
+echo "$talk" > "$fixture/talk.parent"
+await test -s "$fixture/claude-ready"
+await test -s "$fixture/claude-child-ready"
+orphan=$(cat "$fixture/claude-child")
+kill -TERM "$talk"
+ends 'the talk whose runner ends on TERM' "$talk"
+code=0
+wait "$talk" || code=$?
+[ "$code" = 143 ]
+[ ! -e "$state/owner.lock" ]
+await fixture_dead "$orphan"
+fixture_alive "$empty_start"
+kill -KILL "$empty_start"
+await fixture_dead "$empty_start"
+rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready" "$fixture/transient-pids" "$fixture/empty-start"
+
+# A descendant started after the runner got TERM, while it ends, is ended too.
+rm -f "$fixture/claude-child-seen"
+CLAUDE_TEST_MODE=late "$BASH" "$session" talk </dev/null > "$fixture/late.out" &
+talk=$!
+echo "$talk" > "$fixture/talk.parent"
+await test -s "$fixture/claude-ready"
+kill -TERM "$talk"
+ends 'the talk whose runner starts a child on TERM' "$talk"
+code=0
+wait "$talk" || code=$?
+[ "$code" = 143 ]
+[ ! -e "$state/owner.lock" ]
+await test -s "$fixture/claude-child"
+await fixture_dead "$(cat "$fixture/claude-child")"
+rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-seen"
+
+# A descendant whose pid now has another start time is not the one that was
+# signalled, so it is left alone (#716).
+CLAUDE_TEST_MODE=timeout "$BASH" "$session" talk </dev/null > "$fixture/reused.out" &
+talk=$!
+echo "$talk" > "$fixture/talk.parent"
+await test -s "$fixture/claude-ready"
+await test -s "$fixture/claude-child-ready"
+orphan=$(cat "$fixture/claude-child")
+echo "$orphan" > "$fixture/reuse-pid"
+kill -TERM "$talk"
+ends 'the talk whose descendant pid was reused' "$talk"
+code=0
+wait "$talk" || code=$?
+[ "$code" = 143 ]
+[ ! -e "$state/owner.lock" ]
+[ "$(wc -l < "$fixture/reuse-queries")" -eq 2 ]
+fixture_alive "$orphan"
+kill -KILL "$orphan"
+await fixture_dead "$orphan"
+rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready" "$fixture/reuse-pid" "$fixture/reuse-queries"
+
 export CLAUDE_TEST_MODE=fail
 invoke 7 "$BASH" "$session" talk </dev/null
 expect 'fixture failure' "$actual"
@@ -386,6 +533,24 @@ wait "$checking" || code=$?
 await fixture_dead "$(cat "$fixture/deaf-measure")"
 expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
 rm "$fixture/check.parent" "$fixture/deaf-measure"
+
+# A check stage that ends on TERM leaves no descendant that ignores it, also
+# one in a group of its own, as the tools of check.sh run (#716).
+FIXTURE_HOLD_MEASURE=orphan OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" check
+await fixture_dead "$(cat "$fixture/orphan-measure")"
+[ ! -e "$state/owner.lock" ]
+rm "$fixture/orphan-measure" "$fixture/orphan-measure-ready" "$fixture/orphan-parent"
+
+FIXTURE_HOLD_MEASURE=orphan-job OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" check
+await fixture_dead "$(cat "$fixture/orphan-member")"
+await fixture_dead "$(cat "$fixture/orphan-job")"
+[ ! -e "$state/owner.lock" ]
+rm "$fixture/orphan-member" "$fixture/orphan-job" "$fixture/orphan-stage"
+
+FIXTURE_HOLD_MEASURE=orphan-group OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" check
+await fixture_dead "$(cat "$fixture/orphan-measure")"
+[ ! -e "$state/owner.lock" ]
+rm "$fixture/orphan-measure"
 
 # Simulate a PID taken by an unrelated command, by the tool for another
 # state folder, and by the same tool with a different process start time.

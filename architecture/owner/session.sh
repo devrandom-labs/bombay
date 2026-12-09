@@ -99,18 +99,59 @@ signal_child() { # signal
   fi
 }
 
+# Descendants of a pid, deepest first, each followed by the members of the
+# group it leads: a check tool runs in a group of its own, and its members
+# outlive it once reparented.
+tree_pids() { # pid
+  local child
+  while IFS= read -r child; do
+    [ -n "$child" ] || continue
+    tree_pids "$child"
+    printf '%s\n' "$child"
+    pgrep -g "$child" 2>/dev/null || true
+  done < <(pgrep -P "$1" 2>/dev/null)
+}
+
+# Remember each process of the tree of the child once, with its start time.
+record_descendants() {
+  local pid started
+  while IFS= read -r pid; do
+    case $'\n'$descendants in *$'\n'"$pid|"*) continue ;; esac
+    started=$(process_started "$pid") && [ -n "$started" ] || continue
+    descendants+="$pid|$started"$'\n'
+  done < <(tree_pids "$child")
+}
+
 # KILL a child that outlives its first signal by 100 polls. loop_stop gives
-# the loop, which waits for its check, 200 of them.
+# the loop, which waits for its check, 200 of them. Once the child has ended,
+# KILL what still runs of its tree: the descendants seen while it ended,
+# matched by start time, with their own later children, and the group of a
+# check stage, which survives its leader (#716).
 end_child() {
-  local attempt first=TERM
+  local attempt first=TERM descendants='' entry pid started
   if [ -n "$active_log" ]; then first=$child_signal; fi
+  record_descendants
   signal_child "$first"
   for ((attempt = 0; attempt < 100; attempt++)); do
     process_alive "$child" || break
+    # Every 200 ms: each record costs a pgrep per descendant.
+    if (((attempt + 1) % 4 == 0)); then record_descendants; fi
     sleep 0.05
   done
-  if process_alive "$child"; then signal_child KILL; fi
+  if process_alive "$child"; then
+    record_descendants
+    signal_child KILL
+  fi
+  # Before the wait, which frees the pid that names the group.
+  if [ -n "$active_log" ]; then kill -s KILL -- "-$child" 2>/dev/null || true; fi
   wait "$child" 2>/dev/null || true
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    pid=${entry%%|*}
+    started=$(process_started "$pid") && [ -n "$started" ] &&
+      [ "$started" = "${entry#*|}" ] && kill_tree "$pid" KILL || true
+  done <<< "$descendants"
+  return 0
 }
 
 end_session() {
