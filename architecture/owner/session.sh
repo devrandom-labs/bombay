@@ -134,7 +134,8 @@ end_child() {
   signal_child "$first"
   for ((attempt = 0; attempt < 100; attempt++)); do
     process_alive "$child" || break
-    record_descendants
+    # Every 200 ms: each record costs a pgrep per descendant.
+    if ((attempt % 4 == 0)); then record_descendants; fi
     sleep 0.05
   done
   if process_alive "$child"; then

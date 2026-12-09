@@ -104,10 +104,10 @@ cleanup() {
   if [ "$code" != 0 ] && [ -r "$fixture/loop-launches" ]; then
     while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < "$fixture/loop-launches"
   fi
-  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$fixture"/orphan-measure "$state"/owner-loop.pid; do
+  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$fixture"/orphan-measure "$fixture"/orphan-member "$fixture"/orphan-job "$fixture"/empty-start "$state"/owner-loop.pid; do
     if [ -r "$file" ] && IFS= read -r pid < "$file"; then
       kill -TERM "$pid" 2>/dev/null || true
-      case ${file##*/} in claude-child|claude-pid|deaf-measure|orphan-measure) kill -KILL "$pid" 2>/dev/null || true ;; esac
+      case ${file##*/} in claude-child|claude-pid|deaf-measure|orphan-measure|orphan-member|orphan-job|empty-start) kill -KILL "$pid" 2>/dev/null || true ;; esac
     fi
   done
   fixture_cleanup "$code"
@@ -166,12 +166,12 @@ case "$1" in
     grep -Eq -- "$2" "$FIXTURE/plain-command" || exit 1
     cat "$FIXTURE/plain-ready"
     ;;
-  -P) if [ -s "$FIXTURE/claude-child" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
-    cat "$FIXTURE/claude-child"
-  fi
-    if [ -s "$FIXTURE/transient-pids" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
+  -P) if [ -s "$FIXTURE/transient-pids" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
       cat "$FIXTURE/transient-pids"
     fi
+    if [ -s "$FIXTURE/claude-child" ] && [ "$2" = "$(cat "$FIXTURE/claude-pid")" ]; then
+    cat "$FIXTURE/claude-child"
+  fi
     if [ -s "$FIXTURE/orphan-parent" ] && [ "$2" = "$(cat "$FIXTURE/orphan-parent")" ]; then
       cat "$FIXTURE/orphan-measure"
     fi
@@ -254,7 +254,7 @@ case "${CLAUDE_TEST_MODE:-agy}" in
       read -r unused <&6
     ) &
     echo "$!" > "$FIXTURE/claude-child"
-    "$FIXTURE_SLEEP" 0.3
+    "$FIXTURE_SLEEP" 0.6
     exit 143' TERM
     echo 'waiting'
     exec 6<> "$FIXTURE/hold"
@@ -416,7 +416,11 @@ rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixt
 # A runner that ends on TERM leaves no descendant that ignores it (#716).
 # Two more pids in its tree: one that ends before it is read, one that has no
 # start time. Neither may stop the others from being ended.
-sleep 31 &
+(
+  trap '' TERM
+  exec 6<> "$fixture/hold"
+  read -r unused <&6
+) &
 empty_start=$!
 printf '%s\n%s\n' 999999999 "$empty_start" > "$fixture/transient-pids"
 echo "$empty_start" > "$fixture/empty-start"
@@ -433,6 +437,8 @@ wait "$talk" || code=$?
 [ "$code" = 143 ]
 [ ! -e "$state/owner.lock" ]
 await fixture_dead "$orphan"
+fixture_alive "$empty_start"
+kill -KILL "$empty_start"
 await fixture_dead "$empty_start"
 rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready" "$fixture/transient-pids" "$fixture/empty-start"
 
