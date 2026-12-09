@@ -85,6 +85,9 @@ mod withdrawal;
 #[path = "startup.rs"]
 mod startup;
 
+#[path = "keys.rs"]
+mod keys;
+
 fn request_originals(
     protected: &[u8],
     proof: &[u8],

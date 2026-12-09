@@ -1,5 +1,6 @@
 use super::super::identity::{FORBIDDEN, IdentityPreflight};
 use super::super::ingress::{Charged, try_retain_charged};
+use super::super::key::QueryKey;
 use super::super::verification::{poll_verification, provide, provide_verification};
 use super::super::{IngressError, json};
 use super::declaration::{Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget};
@@ -935,13 +936,22 @@ where
             self.startup = Some(Err(cause));
             return Err(());
         }
+        let key = match QueryKey::try_from(self.inputs.key()) {
+            Ok(key) => key,
+            Err(cause) => {
+                self.startup = Some(Err(ExportError::Declaration {
+                    cause: Box::new(cause),
+                }));
+                return Err(());
+            }
+        };
         let (publication, received) = mpsc::channel(limits.queued_queries.get());
         let capacity = Arc::new(Semaphore::new(limits.retained_queries.get()));
         let issuer = Arc::downgrade(&capacity);
         let ingress = Arc::clone(&self.ingress);
         let maximum = limits.diagnostics.get();
         let declaration = session
-            .declare_queryable(self.inputs.key())
+            .declare_queryable(key.as_str())
             .callback(move |query| {
                 if let Err(original) = try_retain_charged(&publication, &capacity, query) {
                     let cause = match original {

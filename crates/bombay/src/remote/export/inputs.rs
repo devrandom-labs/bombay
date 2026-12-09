@@ -125,6 +125,11 @@ pub(crate) trait ExportInputs<Target: Protocol<Addr = MailAddr>, Declarations> {
 /// Owned construction inputs for a callback-based remote export.
 #[must_use]
 pub struct CallbackExportInputs<Decode, Verify, Protect, Receipt, CurrentRequest, CurrentReply> {
+    /// The concrete query key.
+    ///
+    /// Declaration applies the [`key::QueryKey`](crate::remote::key::QueryKey)
+    /// rules and refuses with [`ExportError::Declaration`](crate::remote::ExportError)
+    /// whose source is a [`key::Error`](crate::remote::key::Error).
     pub key: String,
     pub limits: ExportLimits,
     pub json_limits: json::Limits,

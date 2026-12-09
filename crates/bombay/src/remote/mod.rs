@@ -43,4 +43,8 @@ pub(crate) use session::TransportSession;
 pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::{ProducerPanics, verify};
 
-pub use crate::domain::wire::{Metadata, json};
+pub use crate::domain::wire::{Metadata, json, key};
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../tests/remote_key_support/cases.rs"]
+mod key_cases;

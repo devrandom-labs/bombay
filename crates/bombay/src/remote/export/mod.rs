@@ -54,7 +54,9 @@ pub enum ExportError {
     QueryCapacity,
     /// Request storage could not be reserved before declaration.
     Storage { cause: TryReserveError },
-    /// The native declaration was refused.
+    /// The declaration was refused, by Bombay's key validation or by the native
+    /// transport. A validation refusal's source is a
+    /// [`key::Error`](crate::remote::key::Error).
     Declaration { cause: Box<dyn Error + Send + Sync> },
     /// Native declaration withdrawal failed; the actual cause remains owned.
     Withdrawal { cause: Box<dyn Error + Send + Sync> },
