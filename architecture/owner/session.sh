@@ -89,6 +89,30 @@ claim_once() {
   release_control
 }
 
+# A check stage leads its own group. A talk runner, or the sleep of a waiting
+# talk, shares the group of the session, so signal its tree.
+signal_child() { # signal
+  if [ -n "$active_log" ]; then
+    kill -s "$1" -- "-$child" 2>/dev/null || true
+  else
+    kill_tree "$child" "$1"
+  fi
+}
+
+# KILL a child that outlives its first signal by 100 polls. loop_stop gives
+# the loop, which waits for its check, 200 of them.
+end_child() {
+  local attempt first=TERM
+  if [ -n "$active_log" ]; then first=$child_signal; fi
+  signal_child "$first"
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    process_alive "$child" || break
+    sleep 0.05
+  done
+  if process_alive "$child"; then signal_child KILL; fi
+  wait "$child" 2>/dev/null || true
+}
+
 end_session() {
   local code=$? outcome
   outcome="failed $code"
@@ -98,15 +122,7 @@ end_session() {
     kill -KILL -- "-$watch" 2>/dev/null || true
     wait "$watch" 2>/dev/null || true
   fi
-  if [ -n "$child" ]; then
-    # A waiting talk has a sleep child. A running check has its own group.
-    if [ -n "$active_log" ]; then
-      kill -s "$child_signal" -- "-$child" 2>/dev/null || true
-    else
-      kill_tree "$child"
-    fi
-    wait "$child" 2>/dev/null || true
-  fi
+  if [ -n "$child" ]; then end_child; fi
   if [ -n "$active_log" ]; then record_check "$outcome" "$code" || true; fi
   if [ -n "$timeout_note" ]; then rm -f -- "$timeout_note" || true; fi
   if [ "$claimed" = 1 ]; then
