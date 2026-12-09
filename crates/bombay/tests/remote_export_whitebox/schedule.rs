@@ -4,12 +4,15 @@
     reason = "shared test fixtures assert successful setup and acquired results"
 )]
 
+use super::super::super::RemoteRuntimeId;
 use super::super::super::identity::IdentityPreflight;
 use super::super::super::verification::{Panics, poll_verification};
 use super::super::super::{
     CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts,
     json,
 };
+use super::super::declaration::Bound;
+use super::super::query::BoundExport;
 use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::tests::counter::{Counter, CounterMessage, CounterValue};
 use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
@@ -716,7 +719,10 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 ),
             );
             let mut addresses = Vec::new();
-            let (interface, control, _lifecycle) = export
+            let BoundExport {
+                bound: Bound { interface, control },
+                ..
+            } = export
                 .preflight(
                     &application,
                     &target,
@@ -770,13 +776,14 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                     }),
                 }));
                 let custody = Rc::clone(&export.entries.borrow()[row].as_ref().unwrap().custody);
+                let route_runtime = RemoteRuntimeId::for_test(runtime);
                 let operation = export.request(
                     row,
                     ArrivalRoute {
                         issuer: Arc::downgrade(issuer),
                         interface: &interface,
                         control: &control,
-                        runtime,
+                        runtime: &route_runtime,
                     },
                     application.retirement(),
                     joined.clone(),

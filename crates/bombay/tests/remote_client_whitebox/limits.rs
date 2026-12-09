@@ -1,4 +1,5 @@
 //! Distinct active-operation, Source-row and native-response count policies.
+use super::super::super::RemoteRuntimeId;
 use super::super::super::export::Exports;
 use super::super::super::{
     Attempt, CallbackClientInputs, IngressError, Metadata, Network, NetworkLayout,
@@ -339,7 +340,7 @@ async fn retain_requests_with_limits(counts: ClientLimits, source_slots: usize) 
                     endpoint: target_endpoint,
                     address: target_address
                 },
-                runtime.clone(),
+                RemoteRuntimeId::for_test(&runtime),
                 joined.shared()
             )
         ));
@@ -998,13 +999,13 @@ async fn held_replies(traffic: ReplyTraffic) {
             Client::<_, _, _, _, _, _, _, _, _, _>::select(
                 &client.inputs,
                 &first,
-                &runtime,
+                &RemoteRuntimeId::for_test(&runtime),
                 target_address,
             );
             Client::<_, _, _, _, _, _, _, _, _, _>::select(
                 &client.inputs,
                 &second,
-                &runtime,
+                &RemoteRuntimeId::for_test(&runtime),
                 target_address,
             );
             let querier = client
@@ -1039,7 +1040,7 @@ async fn held_replies(traffic: ReplyTraffic) {
             let route = OutboundRoute {
                 target: &target,
                 source: source_address,
-                runtime: &runtime,
+                runtime: &RemoteRuntimeId::for_test(&runtime),
             };
             let mut first_wait = pin!(unconstrained(
                 Client::<_, _, _, _, _, _, _, _, _, _>::request(
@@ -1883,7 +1884,7 @@ async fn retained_payloads() {
             Client::<_, _, _, _, _, _, _, _, _, _>::select(
                 &client.inputs,
                 &first,
-                &runtime,
+                &RemoteRuntimeId::for_test(&runtime),
                 target_address,
             );
             let querier = client.querier.as_ref().unwrap();
@@ -2038,7 +2039,7 @@ async fn retained_payloads() {
             let route = OutboundRoute {
                 target: &target,
                 source: source_address,
-                runtime: &runtime,
+                runtime: &RemoteRuntimeId::for_test(&runtime),
             };
             let request = Client::<_, _, _, _, _, _, _, _, _, _>::request(
                 &client.inputs,

@@ -7,7 +7,26 @@ use core::future::IntoFuture;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use tokio::runtime::{Handle, RuntimeFlavor};
-use zenoh::Session;
+use zenoh::{Session, config::ZenohId};
+
+/// The local Zenoh runtime id as the transport reports it; never a route key or AID.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteRuntimeId(Box<str>);
+
+impl RemoteRuntimeId {
+    pub(crate) fn from_zid(zid: ZenohId) -> Self {
+        Self(zid.to_string().into_boxed_str())
+    }
+
+    #[cfg(all(test, not(bombay_layer_check)))]
+    pub(crate) fn for_test(text: &str) -> Self {
+        Self(Box::from(text))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 pub(crate) struct TransportSession(Session);
 
@@ -29,8 +48,8 @@ impl TransportSession {
             .map_err(|cause| NodeStartupRefusal::Open { cause })
     }
 
-    pub(crate) fn runtime_id(&self) -> String {
-        self.0.zid().to_string()
+    pub(crate) fn runtime(&self) -> RemoteRuntimeId {
+        RemoteRuntimeId::from_zid(self.0.zid())
     }
 
     pub(crate) async fn listen_addresses(&self) -> Vec<String> {

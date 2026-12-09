@@ -1,4 +1,4 @@
-use super::{ClientLimits, IdentityPreflight, json};
+use super::{ClientLimits, IdentityPreflight, RemoteRuntimeId, json};
 use crate::MailAddr;
 use crate::interface::{ApplicationHandle, ExternalActor};
 use crate::ports::identity::{AuthorizationDenial, RequestBinding};
@@ -29,7 +29,7 @@ pub struct CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest,
 
 pub(super) struct ClientOrigin<'a, Requests: Protocol<Addr = MailAddr>> {
     pub(super) request: &'a User<MailAddr, Requests::Msg>,
-    runtime: &'a str,
+    runtime: &'a RemoteRuntimeId,
     target: MailAddr,
     pub(super) binding: Option<&'a RequestBinding>,
 }
@@ -37,7 +37,7 @@ pub(super) struct ClientOrigin<'a, Requests: Protocol<Addr = MailAddr>> {
 impl<'a, Requests: Protocol<Addr = MailAddr>> ClientOrigin<'a, Requests> {
     pub(super) fn new(
         request: &'a User<MailAddr, Requests::Msg>,
-        runtime: &'a str,
+        runtime: &'a RemoteRuntimeId,
         target: MailAddr,
         binding: Option<&'a RequestBinding>,
     ) -> Self {
@@ -244,7 +244,7 @@ where
             Err(cause) => return Outgoing::Refused(cause),
         };
         Outgoing::Encoded {
-            result: (self.encode)(origin.request, origin.runtime, origin.target),
+            result: (self.encode)(origin.request, origin.runtime.as_str(), origin.target),
             guard: Some(permission),
         }
     }
@@ -261,7 +261,7 @@ where
         &self,
         origin: &ClientOrigin<'_, Requests>,
     ) -> Result<RequestGuard, RequestError> {
-        (self.current_request)(origin.request, origin.runtime, origin.target)
+        (self.current_request)(origin.request, origin.runtime.as_str(), origin.target)
     }
 
     fn verify<'wire>(
@@ -289,8 +289,13 @@ where
         _denial: Option<AuthorizationDenial>,
         origin: &ClientOrigin<'_, Requests>,
     ) -> Result<ReplyAuthority<ReplyGuard, ReplyError>, ReplyError> {
-        (self.current_reply)(receipt, origin.request, origin.runtime, origin.target)
-            .map(ReplyAuthority::Reply)
+        (self.current_reply)(
+            receipt,
+            origin.request,
+            origin.runtime.as_str(),
+            origin.target,
+        )
+        .map(ReplyAuthority::Reply)
     }
 
     fn decode(

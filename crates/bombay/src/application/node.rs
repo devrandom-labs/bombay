@@ -157,7 +157,7 @@ where
     *identity.outcome = preflight.outcome(&controls);
     let controls = controls?;
     session.declare(exports).await?;
-    Ok(Some(exports.serve(controls, session.runtime_id(), joined)))
+    Ok(Some(exports.serve(controls, session.runtime(), joined)))
 }
 
 /// One finalized ordinary Application and its fresh owned native Session.
@@ -375,7 +375,7 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
                 });
             }
         };
-        let native_runtime = session.runtime_id().into_boxed_str();
+        let native_runtime = Box::<str>::from(session.runtime().as_str());
         match RuntimeSessionId::try_from(native_runtime) {
             Ok(runtime) => Ok(self.with_session(
                 session,
@@ -422,7 +422,7 @@ impl<Root, Spaces, Members, Families, Exports, BindingFn, BindResult>
     /// operation permission remain the provider's separate policies.
     #[must_use]
     pub fn runtime_id(&self) -> String {
-        self.session.runtime_id()
+        self.session.runtime().as_str().to_owned()
     }
 
     /// Identity preflight result for the attached endpoint product.

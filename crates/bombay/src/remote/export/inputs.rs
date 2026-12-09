@@ -1,3 +1,4 @@
+use super::super::RemoteRuntimeId;
 use super::super::identity::IdentityPreflight;
 use super::declaration::Commands;
 use super::{ExportError, ExportLimits, RefusalRetention, json};
@@ -7,7 +8,7 @@ use behavior::Protocol;
 use core::future::Future;
 
 pub(crate) struct ExportEndpoint<'a> {
-    pub runtime: &'a str,
+    pub runtime: &'a RemoteRuntimeId,
     pub address: MailAddr,
 }
 
@@ -245,7 +246,7 @@ where
         receipt: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<Option<RequestGuard>, RequestError> {
-        (self.current_request)(receipt, endpoint.runtime, endpoint.address).map(Some)
+        (self.current_request)(receipt, endpoint.runtime.as_str(), endpoint.address).map(Some)
     }
 
     fn authorize_request(
@@ -254,7 +255,7 @@ where
         _: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<RequestGuard, RequestError> {
-        (self.current_request)(receipt, endpoint.runtime, endpoint.address)
+        (self.current_request)(receipt, endpoint.runtime.as_str(), endpoint.address)
     }
 
     fn authorize_reply(
@@ -263,7 +264,7 @@ where
         original: &Receipt,
         endpoint: &ExportEndpoint<'_>,
     ) -> Result<ReplyGuard, ReplyError> {
-        (self.current_reply)(original, endpoint.runtime, endpoint.address)
+        (self.current_reply)(original, endpoint.runtime.as_str(), endpoint.address)
     }
 
     fn protect<'a>(

@@ -1,4 +1,5 @@
 //! Typed proof routing through native Export and the actor mailbox.
+use super::super::super::RemoteRuntimeId;
 use super::super::super::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
 };
@@ -904,7 +905,7 @@ async fn typed_attempts() {
                 >>::serve(
                     &mut export,
                     controls,
-                    runtime.as_str().to_owned(),
+                    RemoteRuntimeId::for_test(runtime.as_str()),
                     joined.shared(),
                 );
                 let mut serving = pin!(serving);
@@ -1318,7 +1319,7 @@ async fn verify_issuance_custody(
     let serving = <_ as Exports<Counter, super::Event, (), EstablishedRecipient<Counter>>>::serve(
         &mut export,
         controls,
-        node.runtime().as_str().to_owned(),
+        RemoteRuntimeId::for_test(node.runtime().as_str()),
         joined.shared(),
     );
     // An ordinary refusal must free the single retention slot for the panic.
@@ -1509,7 +1510,7 @@ async fn shared_replay() {
             let (unused, joined) = oneshot::channel();
             {
                 let serving = <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::serve(
-                    &mut exports, controls, runtime.as_str().to_owned(), joined.shared(),
+                    &mut exports, controls, RemoteRuntimeId::for_test(runtime.as_str()), joined.shared(),
                 );
                 let mut serving = pin!(serving);
                 let exchange = async {
