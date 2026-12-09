@@ -62,7 +62,16 @@ fn refuses_wildcards() {
 
 #[test]
 fn refuses_reserved_characters() {
-    for input in ["route/ta$il", "route/ta?il", "route/ta#il"] {
+    for input in [
+        "route/ta$il",
+        "route/ta?il",
+        "route/ta#il",
+        "route/ta\nil",
+        "route/ta\0il",
+        "route/ta\u{7f}il",
+        "route/ta\u{85}il",
+        "\troute",
+    ] {
         refuses(input, Error::ReservedCharacter);
     }
 }
