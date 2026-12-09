@@ -242,6 +242,85 @@ fn authorization_rechecks_every_issuer_and_expiry() {
 }
 
 #[test]
+fn an_issuer_that_is_active_again_authorizes_the_same_chain_again() {
+    let request = request();
+    let chain = DelegationChain::new(grants(&request), limits()).unwrap();
+    let root_grant = root(&request);
+    let restored = issuers(&request);
+    for issuer in [&request.scope.actor.controller, &request.grant_issuer] {
+        let mut revoked = issuers(&request);
+        revoked.insert(issuer.clone(), IssuerAuthority::Revoked);
+        for (view, expected) in [(&revoked, Err(GrantRefusal::Revoked)), (&restored, Ok(()))] {
+            let authority = GrantAuthority {
+                root: &root_grant,
+                issuers: view,
+                now: AuthorityTime(24),
+            };
+            assert_eq!(chain.authorize(&request, authority), expected);
+        }
+    }
+}
+
+#[test]
+fn a_rotated_issuer_authorizes_only_grants_issued_at_its_new_revision() {
+    let request = request();
+    let root_grant = root(&request);
+    let old = DelegationChain::new(grants(&request), limits()).unwrap();
+    let authorize = |chain: &DelegationChain, request: &_, controller, broker| {
+        let mut view = issuers(request);
+        view.insert(
+            request.scope.actor.controller.clone(),
+            IssuerAuthority::Active {
+                revision: controller,
+            },
+        );
+        view.insert(
+            request.grant_issuer.clone(),
+            IssuerAuthority::Active { revision: broker },
+        );
+        chain.authorize(
+            request,
+            GrantAuthority {
+                root: &root_grant,
+                issuers: &view,
+                now: AuthorityTime(24),
+            },
+        )
+    };
+
+    let mut controller_reissued = grants(&request);
+    controller_reissued[0].issuer_revision = 4;
+    let controller_reissued = DelegationChain::new(controller_reissued, limits()).unwrap();
+    assert_eq!(
+        authorize(&old, &request, 4, 7),
+        Err(GrantRefusal::Stale),
+        "the controller rotation strands the chain issued before it"
+    );
+    assert_eq!(authorize(&controller_reissued, &request, 4, 7), Ok(()));
+    assert_eq!(
+        authorize(&controller_reissued, &request, 3, 7),
+        Err(GrantRefusal::Stale),
+        "a grant naming a newer revision than the issuer holds is refused too"
+    );
+
+    assert_eq!(
+        authorize(&controller_reissued, &request, 4, 8),
+        Err(GrantRefusal::Stale),
+        "the broker rotation strands a leaf grant it issued before it, though the root grant is current"
+    );
+    let mut rotated = request.clone();
+    rotated.authority_revision = 8;
+    let mut broker_reissued = grants(&rotated);
+    broker_reissued[0].issuer_revision = 4;
+    let broker_reissued = DelegationChain::new(broker_reissued, limits()).unwrap();
+    assert_eq!(authorize(&broker_reissued, &rotated, 4, 8), Ok(()));
+    assert_eq!(
+        authorize(&broker_reissued, &rotated, 4, 7),
+        Err(GrantRefusal::Stale)
+    );
+}
+
+#[test]
 fn delegation_requires_the_issuer_cesr_code_as_well_as_its_payload() {
     let request = request();
     let chain = DelegationChain::new(grants(&request), limits()).unwrap();
