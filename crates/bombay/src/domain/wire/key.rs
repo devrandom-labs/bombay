@@ -26,7 +26,7 @@ pub enum Error {
     TraversalSegment,
     /// A segment contains `*`.
     Wildcard,
-    /// A segment without a wildcard contains `$`, `?`, or `#`.
+    /// A segment without a wildcard contains `$`, `?`, `#`, or a control character.
     ReservedCharacter,
 }
 
@@ -90,7 +90,7 @@ fn validate(key: &str) -> Result<(), Error> {
         if segment.contains('*') {
             return Err(Error::Wildcard);
         }
-        if segment.contains(['$', '?', '#']) {
+        if segment.contains(['$', '?', '#']) || segment.chars().any(char::is_control) {
             return Err(Error::ReservedCharacter);
         }
     }
