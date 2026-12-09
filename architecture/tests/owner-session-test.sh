@@ -394,7 +394,11 @@ orphan=$(cat "$fixture/claude-child")
 echo "$orphan" > "$fixture/reuse-pid"
 kill -TERM "$talk"
 ends 'the talk whose descendant pid was reused' "$talk"
-wait "$talk" || true
+code=0
+wait "$talk" || code=$?
+[ "$code" = 143 ]
+[ ! -e "$state/owner.lock" ]
+[ "$(wc -l < "$fixture/reuse-queries")" -eq 2 ]
 fixture_alive "$orphan"
 kill -KILL "$orphan"
 await fixture_dead "$orphan"
