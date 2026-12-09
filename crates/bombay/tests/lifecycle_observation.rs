@@ -2,6 +2,8 @@
 //! peer-target terminal propagation (CAT-01).
 
 mod application_support;
+#[path = "application_support/templates.rs"]
+mod templates;
 
 use std::time::Duration;
 
@@ -10,63 +12,42 @@ const BOUND: Duration = Duration::from_secs(5);
 mod task {
     //! `Task` through `Application`: one command ends it with one typed fact.
 
-    use super::BOUND;
-    use crate::application_support::current_thread_host;
+    use crate::application_support::{assert_completed, current_thread_host};
+    use crate::templates::{Inbox, Route, assert_drained, exchange, joined};
     use behavior_actors::TaskState;
-    use bombay::behavior::{EstablishedRecipient, MessageProtocol};
+    use bombay::ApplicationScope;
     use bombay::lifecycle::{Task, TaskMessage, TaskResult};
     use bombay::prelude::*;
-    use bombay::{ApplicationScope, CompletedApplicationWork};
-    use tokio::time::timeout;
 
-    type Results = MessageProtocol<MailAddr, TaskResult<u8>>;
-    type Command = TaskMessage<u8, EstablishedRecipient<Results>>;
-    type Root = Task<MailAddr, u8, EstablishedRecipient<Results>>;
+    type Result = TaskResult<u8>;
+    type Root = Task<MailAddr, u8, Route<Result>>;
 
     fn run_one(
-        command: fn(EstablishedRecipient<Results>) -> Command,
-    ) -> (TaskResult<u8>, TaskState) {
-        let host = current_thread_host();
-        host.block_on(async {
+        command: fn(Route<Result>) -> TaskMessage<u8, Route<Result>>,
+    ) -> (Result, TaskState) {
+        current_thread_host().block_on(async {
             let scope = ApplicationScope::new();
             let mut results = scope
-                .external::<Results>()
+                .external::<Inbox<Result>>()
                 .expect("the result recipient starts");
-            let outcome = timeout(
-                BOUND,
-                scope
-                    .with_root(Root::new())
-                    .run_with(|application| async move {
-                        let sender = application
-                            .sender()
-                            .expect("the application allocates an external sender");
-                        let sent = sender.send(command(results.recipient())).await;
-                        assert!(sent.is_ok(), "the pending task admits its one command");
-                        let result = results.receive().await.expect("the task reports");
-                        let termination = application.termination().await;
-                        assert_eq!(termination, Ok(Exit::Normal));
-                        results.close_admission();
-                        let extra = results.receive().await;
-                        assert!(extra.is_none(), "the task reports exactly once");
-                        result.message
-                    }),
-            )
-            .await
-            .expect("the task ends within its bound")
-            .unwrap_or_else(|_| panic!("the task application starts"));
-            let CompletedApplicationWork {
-                output: result,
-                retirement,
-            } = outcome
-                .try_into_completed()
-                .unwrap_or_else(|_| panic!("the stopped task joins"));
-            let RootRetirement {
-                retirement: root, ..
-            } = retirement
-                .retirement()
-                .as_ref()
-                .expect("the original root remains owned");
-            let state = root.behavior().expect("the task is retained").state();
+            let (result, terminal) = joined(scope.with_root(Root::new()).run_with(
+                |application| async move {
+                    let reply_to = results.recipient();
+                    let task = application.root().established_recipient();
+                    let result = exchange(&mut results, &task, command(reply_to)).await;
+                    let termination = application.termination().await;
+                    assert_eq!(termination, Ok(Exit::Normal));
+                    assert_drained(&mut results).await;
+                    result
+                },
+            ))
+            .await;
+            let state = terminal
+                .retirement
+                .behavior()
+                .expect("the task is retained")
+                .state();
+            assert_completed(terminal, None);
             (result, state)
         })
     }
@@ -95,24 +76,25 @@ mod peers {
 
     use super::BOUND;
     use crate::application_support::current_thread_host;
+    use crate::templates::assert_drained;
     use behavior_actors::{
         PeerStopped, PeerTermination, PropagateTermination, TerminalPropagationPolicy,
-        TerminalPropagationState, TerminationMonitor, Watch, propagate_abnormal, propagate_all,
+        TerminalPropagationState, TerminationMonitor, TerminationObservation, Watch,
+        propagate_abnormal, propagate_all,
     };
     use bombay::actors::ActorExt;
     use bombay::behavior::{
-        Behavior, ChildChoice, CreateChild, CreationSequence, Creations, EstablishedDelivery,
-        EstablishedRecipient, MessageProtocol, Never, NoBirths,
+        Behavior, BehaviorSettlements, ChildChoice, CreateChild, CreationSequence, Creations,
+        EstablishedDelivery, EstablishedRecipient, MessageProtocol, Never, NoBirths, Protocol,
     };
     use bombay::prelude::*;
     use bombay::{
-        ActorRetirement, ActorSpace, ApplicationHandle, ApplicationParts, ApplicationScope,
-        CompletedApplicationWork, ExternalActor, Hosts, RootRetirement,
+        ActorCustody, ActorNotificationReceipts, ActorRetirement, ActorSpace, ApplicationHandle,
+        ApplicationParts, ApplicationScope, CompletedApplicationWork, ExternalActor, Hosts,
+        RetirementOutcome, RootRetirement,
     };
     use std::future::Future;
     use std::panic::panic_any;
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
     use tokio::time::timeout;
 
     const SCRIPTED_PANIC: u64 = 11;
@@ -123,7 +105,8 @@ mod peers {
     #[derive(Debug)]
     enum Signal {
         Ready(Name),
-        Alive,
+        /// The answer to a probe, with every stop the peer's watch accepted.
+        Alive(Vec<Observed>),
         Stopped(Observed),
     }
 
@@ -134,16 +117,10 @@ mod peers {
         Observer,
     }
 
-    #[derive(Default)]
-    struct Watching {
-        seen: Mutex<Vec<Observed>>,
-        reacted: Notify,
-    }
-
     struct Peer {
         name: Name,
         signals: EstablishedRecipient<Signals>,
-        watching: Arc<Watching>,
+        seen: Vec<Observed>,
     }
 
     enum PeerCommand {
@@ -160,7 +137,7 @@ mod peers {
 
         fn receive(&mut self, command: PeerCommand) -> BehaviorActed<Self> {
             match command {
-                PeerCommand::Probe => Ok(self.signal(Signal::Alive)),
+                PeerCommand::Probe => Ok(self.signal(Signal::Alive(self.seen.clone()))),
                 PeerCommand::Stop => Ok(Actions::stop()),
                 PeerCommand::Panic => panic_any(SCRIPTED_PANIC),
             }
@@ -176,14 +153,9 @@ mod peers {
     fn record(
         peer: &mut Peer,
         stopped: MailAddr,
-        outcome: &Result<Exit<MailAddr>, Crash>,
+        outcome: &std::result::Result<Exit<MailAddr>, Crash>,
     ) -> bombay::behavior::Become {
-        peer.watching
-            .seen
-            .lock()
-            .expect("the observations are not poisoned")
-            .push((stopped, *outcome));
-        peer.watching.reacted.notify_one();
+        peer.seen.push((stopped, *outcome));
         bombay::behavior::Step::Continue
     }
 
@@ -206,7 +178,6 @@ mod peers {
 
     struct Parent {
         signals: EstablishedRecipient<Signals>,
-        watching: Arc<Watching>,
         creations: CreationSequence,
     }
 
@@ -215,7 +186,7 @@ mod peers {
             Peer {
                 name,
                 signals: self.signals.clone(),
-                watching: Arc::clone(&self.watching),
+                seen: Vec::new(),
             }
         }
     }
@@ -291,7 +262,6 @@ mod peers {
         application: Handle,
         peers: Peers,
         inbox: ExternalActor<Signals>,
-        watching: Arc<Watching>,
     }
 
     impl Link {
@@ -303,12 +273,26 @@ mod peers {
             (user.from, user.message)
         }
 
+        /// A peer announces from `init`, before it is published. Publication
+        /// follows the whole initialization, so waiting for it proves both that
+        /// the peer resolves and that its observation is installed.
+        async fn published(&self, peer: MailAddr) {
+            timeout(BOUND, async {
+                while self.peers.resolve(&peer).is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the announced peer is published within its bound");
+        }
+
         async fn ready(&mut self, expected: Name) -> MailAddr {
             let (from, signal) = self.signal().await;
             assert!(
                 matches!(signal, Signal::Ready(name) if name == expected),
                 "expected {expected:?} to announce itself, got {signal:?}"
             );
+            self.published(from).await;
             from
         }
 
@@ -316,7 +300,7 @@ mod peers {
         async fn targets(&mut self) -> (MailAddr, MailAddr) {
             let first = self.signal().await;
             let second = self.signal().await;
-            match (first, second) {
+            let (watched, bystander) = match (first, second) {
                 (
                     (watched, Signal::Ready(Name::Watched)),
                     (other, Signal::Ready(Name::Bystander)),
@@ -326,10 +310,13 @@ mod peers {
                     (watched, Signal::Ready(Name::Watched)),
                 ) => (watched, other),
                 unexpected => panic!("both targets announce themselves once: {unexpected:?}"),
-            }
+            };
+            self.published(watched).await;
+            self.published(bystander).await;
+            (watched, bystander)
         }
 
-        async fn send(&mut self, to: MailAddr, command: PeerCommand) {
+        async fn send(&self, to: MailAddr, command: PeerCommand) {
             let recipient = self
                 .peers
                 .resolve(&to)
@@ -343,13 +330,34 @@ mod peers {
             assert!(sent.is_ok(), "the live peer admits its command");
         }
 
-        /// A peer takes its first command only after its `init` effects were
-        /// interpreted, so the answer proves its observation is installed.
-        async fn probe(&mut self, to: MailAddr) {
+        /// Send the command that ends a peer and wait until it has terminated.
+        async fn end(&self, peer: MailAddr, command: PeerCommand) {
+            let termination = self
+                .peers
+                .resolve(&peer)
+                .expect("the live peer is registered")
+                .termination();
+            self.send(peer, command).await;
+            let ended = timeout(BOUND, termination).await;
+            assert!(ended.is_ok(), "the peer terminates within its bound");
+        }
+
+        async fn probe(&mut self, to: MailAddr) -> Vec<Observed> {
             self.send(to, PeerCommand::Probe).await;
             let (from, signal) = self.signal().await;
             assert_eq!(from, to);
-            assert!(matches!(signal, Signal::Alive), "got {signal:?}");
+            let Signal::Alive(seen) = signal else {
+                panic!("expected the probe answer, got {signal:?}");
+            };
+            seen
+        }
+
+        /// A local environment rotates between its mailbox and its observations,
+        /// so of two probes in a row the second is answered only after a report
+        /// that was already waiting has been handled.
+        async fn probe_past_reports(&mut self, to: MailAddr) -> Vec<Observed> {
+            self.probe(to).await;
+            self.probe(to).await
         }
 
         async fn observe(&mut self, observe: Observe) -> MailAddr {
@@ -359,9 +367,7 @@ mod peers {
                 .expect("the application allocates an external sender");
             let sent = sender.send(observe).await;
             assert!(sent.is_ok(), "the root admits the observation command");
-            let observer = self.ready(Name::Observer).await;
-            self.probe(observer).await;
-            observer
+            self.ready(Name::Observer).await
         }
 
         async fn stopped(&mut self) -> (MailAddr, Observed) {
@@ -372,34 +378,117 @@ mod peers {
         }
 
         async fn finish(mut self) {
-            assert_eq!(self.application.shutdown(), Ok(()));
+            let shutdown = self.application.shutdown();
+            assert_eq!(shutdown, Ok(()));
             let termination = timeout(BOUND, self.application.termination())
                 .await
                 .expect("the root stops within its bound");
             assert_eq!(termination, Ok(Exit::Normal));
-            self.inbox.close_admission();
-            let extra = self.inbox.receive().await;
-            assert!(extra.is_none(), "no further signal was sent: {extra:?}");
+            assert_drained(&mut self.inbox).await;
         }
     }
 
-    /// Run one scenario and return what it observed with the retained custody.
-    fn run<Scenario, Running>(
-        scenario: Scenario,
-    ) -> (Running::Output, Vec<observation::RootRetirements>)
+    /// How one child ended.
+    #[derive(Debug, PartialEq, Eq)]
+    enum End {
+        Stopped,
+        Panicked(u64),
+        CancelledByRoot,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Publication {
+        Published,
+        Absent,
+    }
+
+    /// Every child the root retains, with how it ended and what it kept.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Tree {
+        watched: Option<End>,
+        bystander: Option<End>,
+        watcher: Option<End>,
+        monitor: Option<(End, TerminationObservation)>,
+        propagator: Option<(End, TerminalPropagationState, Publication)>,
+    }
+
+    fn end<Behaviour, Root, Failures>(
+        retirement: ActorRetirement<Behaviour, Root, Failures>,
+    ) -> (End, ActorCustody<Behaviour, Root, Failures>)
+    where
+        Behaviour: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+    {
+        let ActorRetirement::Retained { custody, outcome } = retirement else {
+            panic!("a joined child keeps its custody");
+        };
+        let end = match outcome {
+            RetirementOutcome::Completed {
+                completion: Completion::Stopped,
+                ..
+            } => End::Stopped,
+            RetirementOutcome::TransitionPanicked { payload, .. } => End::Panicked(
+                *payload
+                    .downcast::<u64>()
+                    .unwrap_or_else(|_| panic!("the panic payload is the scripted code")),
+            ),
+            RetirementOutcome::OwnerCancelled { .. } => End::CancelledByRoot,
+            _ => panic!("a child stops, panics as scripted or is cancelled by the root"),
+        };
+        assert!(custody.capability_failures.is_empty());
+        assert!(custody.additional_failures.is_empty());
+        assert!(custody.retirement_failures.is_empty());
+        (end, custody)
+    }
+
+    fn tree(descendants: Vec<observation::RootRetirements>) -> Tree {
+        let mut tree = Tree::default();
+        for member in descendants {
+            let replaced = match member {
+                observation::RootRetirements::Target { retirement, .. } => {
+                    let (end, custody) = end(*retirement);
+                    match custody.behavior.name {
+                        Name::Watched => tree.watched.replace(end).is_some(),
+                        Name::Bystander => tree.bystander.replace(end).is_some(),
+                        Name::Observer => panic!("a target is not an observer"),
+                    }
+                }
+                observation::RootRetirements::Watcher { retirement, .. } => {
+                    tree.watcher.replace(end(*retirement).0).is_some()
+                }
+                observation::RootRetirements::Monitor { retirement, .. } => {
+                    let (end, custody) = end(*retirement);
+                    let observation = custody.behavior.observation();
+                    tree.monitor.replace((end, observation)).is_some()
+                }
+                observation::RootRetirements::Propagator { retirement, .. } => {
+                    let (end, custody) = end(*retirement);
+                    let publication = match custody.terminal_report {
+                        Some(Ok(())) => Publication::Published,
+                        None => Publication::Absent,
+                        Some(Err(_)) => panic!("the terminal report publication was refused"),
+                    };
+                    let state = custody.behavior.state();
+                    tree.propagator.replace((end, state, publication)).is_some()
+                }
+            };
+            assert!(!replaced, "each child is retained exactly once");
+        }
+        tree
+    }
+
+    /// Run one scenario and return the children the stopped root retains.
+    fn run<Scenario, Running>(scenario: Scenario) -> Tree
     where
         Scenario: FnOnce(Link) -> Running,
-        Running: Future,
+        Running: Future<Output = ()>,
     {
         current_thread_host().block_on(async {
             let scope = ApplicationScope::new();
             let inbox = scope
                 .external::<Signals>()
                 .expect("the signal inbox starts");
-            let watching = Arc::new(Watching::default());
             let parent = Parent {
                 signals: inbox.recipient(),
-                watching: Arc::clone(&watching),
                 creations: CreationSequence::new(),
             };
             let topology = observation::Topology::new();
@@ -411,117 +500,119 @@ mod peers {
                         application,
                         peers,
                         inbox,
-                        watching,
                     })
                 })
                 .await
                 .unwrap_or_else(|_| panic!("the observing application starts"));
-            let CompletedApplicationWork { output, retirement } = outcome
+            let CompletedApplicationWork {
+                output: (),
+                retirement,
+            } = outcome
                 .try_into_completed()
                 .unwrap_or_else(|_| panic!("the whole observing tree joins"));
             assert!(retirement.cleanup().is_ok());
             let ApplicationParts {
                 root: Ok(RootRetirement { retirement, .. }),
+                notifications:
+                    Ok(ActorNotificationReceipts {
+                        termination: Ok(()),
+                        retirement: Ok(()),
+                    }),
                 ..
             } = retirement.into_parts()
             else {
-                panic!("the original root remains owned");
+                panic!("the original root remains owned and both notifications return");
             };
-            let ActorRetirement::Retained { custody, .. } = retirement else {
-                panic!("the root keeps its custody");
-            };
-            (output, custody.descendants)
+            let (root, custody) = end(retirement);
+            assert_eq!(root, End::Stopped);
+            assert!(custody.child_failures.is_empty());
+            tree(custody.descendants)
         })
-    }
-
-    /// The propagator's retained state and whether it published a terminal report.
-    fn propagation(
-        descendants: Vec<observation::RootRetirements>,
-    ) -> (TerminalPropagationState, Publication) {
-        let mut found = None;
-        for member in descendants {
-            if let observation::RootRetirements::Propagator { retirement, .. } = member {
-                let ActorRetirement::Retained { custody, .. } = *retirement else {
-                    panic!("the propagator keeps its custody");
-                };
-                let publication = match custody.terminal_report {
-                    Some(Ok(())) => Publication::Published,
-                    None => Publication::Absent,
-                    Some(Err(_)) => panic!("the terminal report publication was refused"),
-                };
-                found = Some((custody.behavior.state(), publication));
-            }
-        }
-        found.expect("the propagator retires inside the root")
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum Publication {
-        Published,
-        Absent,
     }
 
     #[test]
     fn watch_reacts_once_to_its_own_address_only() {
-        let ((watched, seen), _) = run(|mut link| async move {
+        let retained = run(|mut link| async move {
             let (watched, bystander) = link.targets().await;
             let observer = link.observe(Observe::Watch(watched)).await;
-            link.send(bystander, PeerCommand::Stop).await;
-            link.probe(observer).await;
-            link.send(watched, PeerCommand::Stop).await;
-            timeout(BOUND, link.watching.reacted.notified())
-                .await
-                .expect("the watched stop reaches the reaction");
-            link.probe(observer).await;
-            let watching = Arc::clone(&link.watching);
+            link.end(bystander, PeerCommand::Stop).await;
+            let before = link.probe_past_reports(observer).await;
+            assert_eq!(before, []);
+            link.end(watched, PeerCommand::Stop).await;
+            let after = link.probe_past_reports(observer).await;
+            assert_eq!(after, [(watched, Ok(Exit::Normal))]);
             link.finish().await;
-            let seen = watching
-                .seen
-                .lock()
-                .expect("the observations are not poisoned")
-                .clone();
-            (watched, seen)
         });
-        assert_eq!(seen, [(watched, Ok(Exit::Normal))]);
+        assert_eq!(
+            retained,
+            Tree {
+                watched: Some(End::Stopped),
+                bystander: Some(End::Stopped),
+                watcher: Some(End::CancelledByRoot),
+                ..Tree::default()
+            }
+        );
     }
 
     #[test]
     fn logical_monitor_reports_the_exact_crash_once() {
-        run(|mut link| async move {
+        let retained = run(|mut link| async move {
             let (watched, _) = link.targets().await;
             let monitor = link.observe(Observe::Monitor(watched)).await;
-            link.send(watched, PeerCommand::Panic).await;
+            link.end(watched, PeerCommand::Panic).await;
             let report = link.stopped().await;
             assert_eq!(report, (monitor, (watched, Err(Crash::Panicked))));
-            link.probe(monitor).await;
+            link.probe_past_reports(monitor).await;
             link.finish().await;
         });
+        assert_eq!(
+            retained,
+            Tree {
+                watched: Some(End::Panicked(SCRIPTED_PANIC)),
+                bystander: Some(End::CancelledByRoot),
+                monitor: Some((End::CancelledByRoot, TerminationObservation::Observed)),
+                ..Tree::default()
+            }
+        );
     }
 
-    /// Stop the watched peer while a monitor observes the propagator itself, so
+    /// End the watched peer while a monitor observes the propagator itself, so
     /// the outcome the propagator publishes is read from outside it.
     fn published_by_propagator(
         policy: TerminalPropagationPolicy<MailAddr>,
         ending: PeerCommand,
-        expected: Result<Exit<MailAddr>, Crash>,
-    ) -> (TerminalPropagationState, Publication) {
-        let ((), descendants) = run(|mut link| async move {
+        expected: std::result::Result<Exit<MailAddr>, Crash>,
+    ) -> Tree {
+        run(|mut link| async move {
             let (watched, _) = link.targets().await;
             let propagator = link.observe(Observe::Propagate(watched, policy)).await;
             let monitor = link.observe(Observe::Monitor(propagator)).await;
-            link.send(watched, ending).await;
+            link.end(watched, ending).await;
             let report = link.stopped().await;
             assert_eq!(report, (monitor, (propagator, expected)));
             link.finish().await;
-        });
-        propagation(descendants)
+        })
+    }
+
+    fn propagated(watched: End) -> Tree {
+        Tree {
+            watched: Some(watched),
+            bystander: Some(End::CancelledByRoot),
+            monitor: Some((End::CancelledByRoot, TerminationObservation::Observed)),
+            propagator: Some((
+                End::Stopped,
+                TerminalPropagationState::Propagated,
+                Publication::Published,
+            )),
+            ..Tree::default()
+        }
     }
 
     #[test]
     fn propagate_all_republishes_a_normal_peer_exit() {
         assert_eq!(
             published_by_propagator(propagate_all, PeerCommand::Stop, Ok(Exit::Normal)),
-            (TerminalPropagationState::Propagated, Publication::Published)
+            propagated(End::Stopped)
         );
     }
 
@@ -529,32 +620,33 @@ mod peers {
     fn propagate_abnormal_republishes_a_peer_crash() {
         assert_eq!(
             published_by_propagator(propagate_abnormal, PeerCommand::Panic, Err(Crash::Panicked)),
-            (TerminalPropagationState::Propagated, Publication::Published)
+            propagated(End::Panicked(SCRIPTED_PANIC))
         );
     }
 
     #[test]
     fn propagate_abnormal_discharges_a_normal_peer_exit_and_stays_alive() {
-        let ((), descendants) = run(|mut link| async move {
+        let retained = run(|mut link| async move {
             let (watched, _) = link.targets().await;
             let propagator = link
                 .observe(Observe::Propagate(watched, propagate_abnormal))
                 .await;
-            let monitor = link.observe(Observe::Monitor(watched)).await;
-            link.send(watched, PeerCommand::Stop).await;
-            let report = link.stopped().await;
-            assert_eq!(report, (monitor, (watched, Ok(Exit::Normal))));
-            // Both observers were told by the same publication; the yields let the
-            // propagator take its report before the probe.
-            for _ in 0..64 {
-                tokio::task::yield_now().await;
-            }
-            link.probe(propagator).await;
+            link.end(watched, PeerCommand::Stop).await;
+            link.probe_past_reports(propagator).await;
             link.finish().await;
         });
         assert_eq!(
-            propagation(descendants),
-            (TerminalPropagationState::Discharged, Publication::Absent)
+            retained,
+            Tree {
+                watched: Some(End::Stopped),
+                bystander: Some(End::CancelledByRoot),
+                propagator: Some((
+                    End::CancelledByRoot,
+                    TerminalPropagationState::Discharged,
+                    Publication::Absent,
+                )),
+                ..Tree::default()
+            }
         );
     }
 }
