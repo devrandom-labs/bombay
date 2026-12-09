@@ -221,8 +221,7 @@ mod repeated_request {
         User, UserEvent,
     };
     use bombay::prelude::*;
-    use bombay::{ActorCustody, ApplicationParts, RetirementOutcome};
-    use std::time::Duration;
+    use bombay::{ActorCustody, ApplicationParts, RetirementOutcome, WorkOutcome};
 
     pub(super) struct Idle;
 
@@ -278,7 +277,8 @@ mod repeated_request {
     }
 
     pub(super) struct Repeater {
-        child: CreationId,
+        repeated: CreationId,
+        other: CreationId,
         stopped: Vec<CreationId>,
     }
 
@@ -302,22 +302,30 @@ mod repeated_request {
         type Ph = Never;
         type Error = Never;
         fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-            Ok(Actions::create(Creations::one(CreateChild::birth(
-                self.child,
-                Idle.stop_on_shutdown(),
-            ))))
+            let children =
+                Creations::one(CreateChild::birth(self.repeated, Idle.stop_on_shutdown()))
+                    .and(CreateChild::birth(self.other, Idle.stop_on_shutdown()));
+            Ok(Actions::create(children))
         }
         fn transition(&mut self, _: ActiveTurn, event: Seen) -> BehaviorActed<Self> {
             let requests = match event {
                 Seen::Born(CreationEvent::Settlements(_)) => vec![
-                    ShutdownChild::new(self.child),
-                    ShutdownChild::new(self.child),
+                    ShutdownChild::new(self.repeated),
+                    ShutdownChild::new(self.repeated),
                 ],
                 Seen::Stopped(stopped) => {
                     self.stopped.push(stopped.child);
-                    // A late repeat, after the termination was already delivered.
+                    if stopped.child == self.other {
+                        return Ok(Actions::stop());
+                    }
+                    // A late repeat, then the other child. Ready observations are
+                    // delivered in registration order, so a duplicate for the
+                    // repeated child would arrive before the other child's stop.
                     if self.stopped.len() == 1 {
-                        vec![ShutdownChild::new(self.child)]
+                        vec![
+                            ShutdownChild::new(self.repeated),
+                            ShutdownChild::new(self.other),
+                        ]
                     } else {
                         Vec::new()
                     }
@@ -334,7 +342,7 @@ mod repeated_request {
     }
 
     bombay::topology! {
-        pub(super) repeated {
+        pub(super) repeated_children {
             root { Worker => worker; }
             worker {}
         }
@@ -342,39 +350,51 @@ mod repeated_request {
 
     #[derive(Debug, PartialEq, Eq)]
     struct Repeat {
-        requested: CreationId,
-        rejections: Vec<ChildShutdownRejection>,
+        completion: Completion,
+        child_failures: usize,
+        rejections: Vec<(CreationId, ChildShutdownRejection)>,
         stopped: Vec<CreationId>,
     }
 
-    fn run_repeated_request() -> Repeat {
+    fn run_repeated_request(repeated: CreationId, other: CreationId) -> Repeat {
         let host = current_thread_host();
-        let child = CreationSequence::new().issue().expect("first creation ID");
         let outcome = host
             .block_on(
                 Application::with_topology(
                     Repeater {
-                        child,
+                        repeated,
+                        other,
                         stopped: Vec::new(),
                     }
                     .stop_on_shutdown(),
-                    repeated::Topology::new(),
+                    repeated_children::Topology::new(),
                 )
-                .run_with(|application| async move {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    assert_eq!(application.lifecycle().shutdown(), Ok(()));
-                }),
+                .run_with(|application| async move { application.termination().await }),
             )
             .unwrap_or_else(|_| panic!("the application runs"))
             .into_parts();
         drop(host);
         let ApplicationParts {
+            disposition: WorkOutcome::Completed {
+                cleanup: Ok(()), ..
+            },
             root:
                 Ok(RootRetirement {
                     retirement:
                         ActorRetirement::Retained {
-                            custody: ActorCustody { behavior, .. },
-                            outcome: RetirementOutcome::Completed { settlements, .. },
+                            custody:
+                                ActorCustody {
+                                    behavior,
+                                    control,
+                                    child_failures,
+                                    ..
+                                },
+                            outcome:
+                                RetirementOutcome::Completed {
+                                    settlements,
+                                    completion,
+                                    ..
+                                },
                         },
                     ..
                 }),
@@ -383,16 +403,20 @@ mod repeated_request {
         else {
             panic!("the application terminated with a completed root");
         };
+        assert!(control.is_empty());
         let rejections = settlements
             .iter()
             .flat_map(|settlement| &settlement.sends.inner)
             .map(|request| match request {
-                SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => *reason,
-                _ => panic!("only the rejected request is retained"),
+                SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) => {
+                    (item.child, *reason)
+                }
+                _ => panic!("only a rejected request is retained"),
             })
             .collect();
         Repeat {
-            requested: child,
+            completion,
+            child_failures: child_failures.len(),
             rejections,
             stopped: behavior.base().stopped.clone(),
         }
@@ -400,13 +424,16 @@ mod repeated_request {
 
     #[test]
     fn a_repeated_shutdown_request_is_rejected_and_reports_the_child_once() {
-        let repeat = bounded(run_repeated_request);
+        let mut creations = CreationSequence::new();
+        let repeated = creations.issue().expect("first creation ID");
+        let other = creations.issue().expect("second creation ID");
         assert_eq!(
-            repeat,
+            bounded(move || run_repeated_request(repeated, other)),
             Repeat {
-                requested: repeat.requested,
-                rejections: vec![ChildShutdownRejection::AlreadyStopping; 2],
-                stopped: vec![repeat.requested],
+                completion: Completion::Stopped,
+                child_failures: 0,
+                rejections: vec![(repeated, ChildShutdownRejection::AlreadyStopping); 2],
+                stopped: vec![repeated, other],
             }
         );
     }
