@@ -2943,11 +2943,14 @@ mod campaign {
         FixedSupervisorEvent, Recovery,
     };
     use crate::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
-    use crate::{ActorFailureAssessment, Completion, MailAddr, RetirementAssessment};
+    use crate::{
+        ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
+        RetirementOutcome,
+    };
     use behavior::{
         ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedDelivery,
         EstablishedRecipient, InitializationTurn, ItemSettlement, MessageProtocol, Never,
-        SettledItem, Step, delegate_transition, initialize,
+        ParentReportReason, SettledItem, Step, delegate_transition, initialize,
     };
     use behavior_actors::composition::replies::ExactReplies;
     use behavior_actors::{TimerElapsed, TimerScheduled};
@@ -3738,6 +3741,14 @@ mod campaign {
             panic!("one initial serving Counter is retained; the Router never restarts this actor");
         };
         let worker_address = worker.origin.address();
+        let held_proxies = custody
+            .descendants
+            .iter()
+            .filter(|child| child.origin.address() != target)
+            .collect::<Vec<_>>();
+        let [held_proxy] = held_proxies.as_slice() else {
+            panic!("the held-startup proxy is the only other original child");
+        };
         let actual = (
             native_admissions.as_slice(),
             actual_values,
@@ -3928,7 +3939,82 @@ mod campaign {
         assert_eq!(native.completion(), Some(&Completion::Stopped));
         assert_eq!(retired, replayed);
         assert_eq!(retired.retirement(), RetirementAssessment::Established);
-        assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);
+        // The 20 ms drain expiry races the held proxy's startup report to the
+        // root: before the root closes its control lane the report is accepted;
+        // after, the runtime's authoritative `ClosedParentControlLane` refusal
+        // stays recorded on that proxy. The rest of the tree must stay clean so
+        // the refusal cannot hide another failure behind the combined assessment (#728).
+        let ActorRetirement::Retained {
+            custody: held_custody,
+            outcome:
+                RetirementOutcome::Completed { settlements, .. }
+                | RetirementOutcome::OwnerCancelled { settlements, .. },
+        } = &*held_proxy.retirement
+        else {
+            panic!("the held proxy retires as Completed or OwnerCancelled with its settled report");
+        };
+        let worker_custody = worker
+            .retirement
+            .custody()
+            .expect("the serving Counter custody remains");
+        for (owner, recorded) in [
+            (
+                "root",
+                [
+                    custody.capability_failures.len(),
+                    custody.additional_failures.len(),
+                    custody.retirement_failures.len(),
+                ],
+            ),
+            (
+                "serving proxy",
+                [
+                    proxy_custody.capability_failures.len(),
+                    proxy_custody.additional_failures.len(),
+                    proxy_custody.retirement_failures.len(),
+                ],
+            ),
+            (
+                "serving Counter",
+                [
+                    worker_custody.capability_failures.len(),
+                    worker_custody.additional_failures.len(),
+                    worker_custody.retirement_failures.len(),
+                ],
+            ),
+            (
+                "held proxy",
+                [
+                    held_custody.capability_failures.len(),
+                    held_custody.additional_failures.len(),
+                    held_custody.retirement_failures.len(),
+                ],
+            ),
+        ] {
+            assert_eq!(recorded, [0, 0, 0], "{owner} recorded a runtime failure");
+        }
+        let mut refusals = Vec::new();
+        for item in settlements
+            .iter()
+            .flat_map(|settled| settled.sends.owner_outcomes.iter())
+        {
+            match item {
+                SettledItem::Attempted(ItemSettlement::Accepted(())) => {}
+                SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => {
+                    refusals.push(reason);
+                }
+                _ => panic!(
+                    "the held proxy's report is accepted or refused, never corrupt or blocked"
+                ),
+            }
+        }
+        let held_proxy_failures = if refusals.is_empty() {
+            ActorFailureAssessment::NoFailuresFound
+        } else {
+            assert_eq!(refusals, [&ParentReportReason::ClosedParentControlLane]);
+            ActorFailureAssessment::FailuresFound
+        };
+        assert_eq!(retired.failures(), held_proxy_failures);
         assert_eq!(report, Some(retired));
         let notifications = notifications.unwrap();
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
