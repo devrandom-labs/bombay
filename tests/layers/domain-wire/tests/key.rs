@@ -33,7 +33,7 @@ fn preserves_literal_keys() {
         "bombay/example/remote-counter",
         "bombay/replay/read",
         "Bombay/..literal./日本語",
-        "@scope/ [room] /%2F/%2E%2E/%2A",
+        "scope@/ [room] /%2F/%2E%2E/%2A",
     ] {
         accepts(input);
     }
@@ -71,6 +71,10 @@ fn refuses_reserved_characters() {
         "route/ta\u{7f}il",
         "route/ta\u{85}il",
         "\troute",
+        "@",
+        "@/route",
+        "@scope/route",
+        "route/@verbatim",
     ] {
         refuses(input, Error::ReservedCharacter);
     }
