@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.4...bombay-rs-v0.9.0) - 2026-12-09
+
+### Added
+
+- *(remote)* [**breaking**] validate query keys before declaring Export and Client routes ([#471](https://github.com/devrandom-labs/bombay/pull/471))
+
+### Fixed
+
+- *(wire)* refuse control characters in QueryKey ([#704](https://github.com/devrandom-labs/bombay/pull/704)) ([#737](https://github.com/devrandom-labs/bombay/pull/737))
+
+### Other
+
+- *(node)* accept either drain-expiry order in the campaign retirement test ([#712](https://github.com/devrandom-labs/bombay/pull/712)) ([#738](https://github.com/devrandom-labs/bombay/pull/738))
+- *(node)* drop live delegation copies now covered by DelegationChain tests ([#707](https://github.com/devrandom-labs/bombay/pull/707)) ([#731](https://github.com/devrandom-labs/bombay/pull/731))
+- *(supervisor)* cover both startup arrival orders live ([#594](https://github.com/devrandom-labs/bombay/pull/594)) ([#718](https://github.com/devrandom-labs/bombay/pull/718))
+
 ## [0.8.4](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.8.3...bombay-rs-v0.8.4) - 2026-12-08
 
 ### Other
