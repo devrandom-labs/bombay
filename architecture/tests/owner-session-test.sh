@@ -104,6 +104,10 @@ exec "$FIXTURE_NOHUP" "$@"
 STUB
 fixture_stub sleep <<'STUB'
 printf '%s\n' "$1" >> "$FIXTURE/sleeps"
+if [ "${FIXTURE_LOUD_SLEEP:-}" = "$1" ]; then
+  echo "sleep $1 speaks" >&2
+  : > "$FIXTURE/spoke"
+fi
 case "$1" in 30) exec "$FIXTURE_SLEEP" 1 ;; *) exec "$FIXTURE_SLEEP" "$1" ;; esac
 STUB
 fixture_stub pgrep <<'STUB'
@@ -435,6 +439,8 @@ log_files=("$state"/owner-checks/*.log)
 reports=("$state"/owner-checks/*.report)
 [ "${#reports[@]}" = "${#log_files[@]}" ]
 for log in "${log_files[@]}"; do [ -s "${log%.log}.report" ]; done
+starts=("$state"/owner-checks/*.starts)
+[ "${#starts[@]}" = "${#log_files[@]}" ]
 expect 'The sign-in window ends soon.' "$(cat "${log_files[0]}")"
 expect 'Not logged in. Please run /login.' "$(cat "${log_files[1]}")"
 expect "$(printf '%.0sX' {1..220})" "$(head -n 1 "${log_files[2]}")"
@@ -984,5 +990,60 @@ expect "$((runs_before + 2))" "$(awk 'END { print NR }' "$fixture/claude-lock-ki
 HARNESS_CLAUDE_DAILY_LIMIT=10 HARNESS_OWNER_CLI=on-change invoke 0 "$BASH" "$session" check
 expect_history ok 'owner check (0-token bash, unchanged): check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 =='
 expect "$((runs_before + 2))" "$(awk 'END { print NR }' "$fixture/claude-lock-kinds")"
+
+# Bash writes about a job start to the stderr that the job inherits, before the
+# job's own redirections (#710). The race behind that card cannot be forced, so
+# a read-only target makes Bash write there. The check keeps such a line out of
+# its output and beside its log.
+sealed_check() { # clock
+  printf '%s\n' "$1" > "$fixture/clock"
+  sealed=$("$FIXTURE_DATE" -d "@$1" '+%Y%m%d-%H%M%S' 2>/dev/null ||
+    "$FIXTURE_DATE" -r "$1" '+%Y%m%d-%H%M%S')
+  sealed=$state/owner-checks/$sealed
+}
+expect_start_note() { # path
+  expect "$1: Permission denied" \
+    "$(sed -e '/: child setpgid /d' -e 's/^.*: line [0-9]*: //' "$sealed.starts")"
+}
+sealed_check 1795300000
+: > "$sealed.report"
+chmod a-w "$sealed.report"
+# Root can write a read-only file.
+if [ ! -w "$sealed.report" ]; then
+  HARNESS_OWNER_CLI=claude invoke 1 "$BASH" "$session" check
+  expect '' "$actual"
+  expect_start_note "$sealed.report"
+
+  cat > "$checkout/architecture/owner/check.sh" <<'SEALS_LOG'
+chmod a-w "${HARNESS_OWNER_REPORT%.report}.log"
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+SEALS_LOG
+  sealed_check 1795300100
+  HARNESS_OWNER_CLI=claude invoke 1 "$BASH" "$session" check
+  expect '' "$actual"
+  expect_start_note "$sealed.log"
+  expect_history 'failed 1' ''
+fi
+
+# An on-change check that picks Gemini starts a second, 900 s watchdog. Its
+# sleep writes to the stderr that the watchdog inherited at its start.
+cat > "$checkout/architecture/owner/check.sh" <<'MOVED_AGAIN'
+printf '== main ==\ncheck: main is at 7777cafe\n'
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+MOVED_AGAIN
+sealed_check 1796700000
+rm -f -- "$state/owner-agy.last" "$fixture/claude-ready"
+FIXTURE_LOUD_SLEEP=900 CLAUDE_TEST_MODE=hold HARNESS_OWNER_CLI=on-change \
+  "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+checking=$!
+echo "$checking" > "$fixture/check.parent"
+await test -s "$fixture/claude-ready"
+await test -e "$fixture/spoke"
+printf 'close\n' > "$fixture/hold"
+ends 'the check with a second watchdog' "$checking"
+wait "$checking"
+expect '' "$(cat "$fixture/check.out")"
+expect 'sleep 900 speaks' "$(sed '/: child setpgid /d' "$sealed.starts")"
+rm "$fixture/check.parent" "$fixture/claude-ready" "$fixture/spoke"
 rm -f "$fixture/clock"
 echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'

@@ -2,7 +2,7 @@
 # Usage: session.sh talk [runner arguments ...], session.sh check,
 #        session.sh loop start|status|stop, session.sh --where
 # Run one harness owner at a time. Writes owner.lock, owner.history,
-# owner-checks/*.{log,report}, and the loop's PID, next check time and log in the state
+# owner-checks/*.{log,report,starts}, and the loop's PID, next check time and log in the state
 # folder. Stop the loop and end any talk before removing the saved records.
 set -euo pipefail
 unset CDPATH
@@ -432,7 +432,7 @@ check() {
   : > "$log" || { fail_start 1 "owner: cannot write $log"; return; }
   local files=("$logs"/*.log) index
   for ((index = 0; index < ${#files[@]} - limit; index++)); do
-    rm -f -- "${files[index]}" "${files[index]%.log}.report" ||
+    rm -f -- "${files[index]}" "${files[index]%.log}".{report,starts} ||
       { fail_start 1 "owner: cannot remove ${files[index]}"; return; }
   done
   seconds=$(env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { printf "%.9f", minutes * 60 }') ||
@@ -454,17 +454,24 @@ check() {
   # process group. check.sh handles TERM by reaping its registered tools.
   local measured=0 summary
   export HARNESS_OWNER_REPORT=${log%.log}.report
+  # Under job control the shell and its new job both set the job's process
+  # group. On macOS one of the two calls can be refused while the other holds,
+  # and a refused job says so on the stderr it inherits, before its own
+  # redirections (#710). So each job start below inherits a file beside the log.
+  local starts=${log%.log}.starts
   set -m
   hold_signals
   child_signal=TERM
-  "$BASH" "$harness_main/architecture/owner/check.sh" </dev/null > "$HARNESS_OWNER_REPORT" 2>&1 &
-  child=$!
-  (
-    sleep "$seconds" || exit 1
-    : > "$timeout_note"
-    kill -ALRM "$$"
-  ) &
-  watch=$!
+  {
+    "$BASH" "$harness_main/architecture/owner/check.sh" </dev/null > "$HARNESS_OWNER_REPORT" 2>&1 &
+    child=$!
+    (
+      sleep "$seconds" || exit 1
+      : > "$timeout_note"
+      kill -ALRM "$$"
+    ) &
+    watch=$!
+  } 2>> "$starts"
   release_signals
   set +m
   wait "$child" 2>/dev/null || measured=$?
@@ -497,12 +504,14 @@ check() {
               kill -KILL -- "-$watch" 2>/dev/null || true
               wait "$watch" 2>/dev/null || true
               set -m
-              (
-                sleep 900 || exit 1
-                : > "$timeout_note"
-                kill -ALRM "$$"
-              ) &
-              watch=$!
+              {
+                (
+                  sleep 900 || exit 1
+                  : > "$timeout_note"
+                  kill -ALRM "$$"
+                ) &
+                watch=$!
+              } 2>> "$starts"
               set +m
             fi
           else
@@ -521,17 +530,19 @@ check() {
         set -m
         hold_signals
         child_signal=KILL
-        if [ "$owner_cli" = agy ]; then
-          HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-            agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
-            "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
-        else
-          HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
-            claude -p --model sonnet --strict-mcp-config --agent harness-owner --settings "$settings" \
-            --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
-            </dev/null >> "$log" 2>&1 &
-        fi
-        child=$!
+        {
+          if [ "$owner_cli" = agy ]; then
+            HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+              agy --agent harness-owner --model "$owner_model" --settings "$agy_settings" \
+              "${permission[@]}" -p "$prompt" </dev/null >> "$log" 2>&1 &
+          else
+            HARNESS_OWNER_SESSION=1 CLAUDE_PROJECT_DIR=$harness_main \
+              claude -p --model sonnet --strict-mcp-config --agent harness-owner --settings "$settings" \
+              --permission-mode "${OWNER_PERMISSION_MODE:-auto}" 'Run one harness check and stop.' \
+              </dev/null >> "$log" 2>&1 &
+          fi
+          child=$!
+        } 2>> "$starts"
         release_signals
         set +m
         wait "$child" 2>/dev/null || code=$?
