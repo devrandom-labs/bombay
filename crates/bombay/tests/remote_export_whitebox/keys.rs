@@ -99,11 +99,9 @@ async fn an_export_key_at_the_byte_limit_is_declared() {
 async fn a_native_export_refusal_keeps_its_own_cause() {
     let session = open_session().await;
     session.close().await.expect("the native Session closes");
-    let native = session
-        .declare_queryable("bombay/closed")
-        .await
-        .err()
-        .expect("a closed Session refuses declarations");
+    let Err(native) = session.declare_queryable("bombay/closed").await else {
+        panic!("a closed Session refuses declarations");
+    };
     let Some(Err(error @ ExportError::Declaration { .. })) =
         declaration(&session, "bombay/closed".to_owned()).await
     else {
