@@ -154,14 +154,25 @@ end_child() {
   return 0
 }
 
+# A group KILL fails while the watchdog is not yet in its group (#720); end
+# its tree instead, or the wait lasts until its deadline. Stopping it first
+# keeps it from forking a sleep while its children are listed.
+end_watch() {
+  if ! kill -KILL -- "-$watch" 2>/dev/null && process_alive "$watch"; then
+    kill -STOP "$watch" 2>/dev/null || true
+    kill_tree "$watch" KILL
+  fi
+  wait "$watch" 2>/dev/null || true
+  watch=''
+}
+
 end_session() {
   local code=$? outcome
   outcome="failed $code"
   trap '' HUP INT TERM ALRM
   if [ -n "$timeout_note" ] && [ -f "$timeout_note" ]; then outcome=timeout; fi
   if [ -n "$watch" ]; then
-    kill -KILL -- "-$watch" 2>/dev/null || true
-    wait "$watch" 2>/dev/null || true
+    end_watch
   fi
   if [ -n "$child" ]; then end_child; fi
   if [ -n "$active_log" ]; then record_check "$outcome" "$code" || true; fi
@@ -542,8 +553,7 @@ check() {
              reserve_gemini && prepare_agy_permission; then
             prompt='Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.'
             if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then
-              kill -KILL -- "-$watch" 2>/dev/null || true
-              wait "$watch" 2>/dev/null || true
+              end_watch
               set -m
               {
                 (
@@ -599,9 +609,7 @@ check() {
     printf 'owner: measurement incomplete (exit %s); see %s\n' "$measured" "$HARNESS_OWNER_REPORT" >> "$log"
     code=1
   fi
-  kill -KILL -- "-$watch" 2>/dev/null || true
-  wait "$watch" 2>/dev/null || true
-  watch=
+  end_watch
   if [ -f "$timeout_note" ]; then
     result=timeout
     code=124

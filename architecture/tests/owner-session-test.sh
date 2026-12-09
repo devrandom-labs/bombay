@@ -104,10 +104,10 @@ cleanup() {
   if [ "$code" != 0 ] && [ -r "$fixture/loop-launches" ]; then
     while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < "$fixture/loop-launches"
   fi
-  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$fixture"/orphan-measure "$fixture"/orphan-member "$fixture"/orphan-job "$fixture"/empty-start "$state"/owner-loop.pid; do
+  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$fixture"/orphan-measure "$fixture"/orphan-member "$fixture"/orphan-job "$fixture"/empty-start "$fixture"/watch-sleep "$state"/owner-loop.pid; do
     if [ -r "$file" ] && IFS= read -r pid < "$file"; then
       kill -TERM "$pid" 2>/dev/null || true
-      case ${file##*/} in claude-child|claude-pid|deaf-measure|orphan-measure|orphan-member|orphan-job|empty-start) kill -KILL "$pid" 2>/dev/null || true ;; esac
+      case ${file##*/} in claude-child|claude-pid|deaf-measure|orphan-measure|orphan-member|orphan-job|empty-start|watch-sleep) kill -KILL "$pid" 2>/dev/null || true ;; esac
     fi
   done
   fixture_cleanup "$code"
@@ -145,6 +145,12 @@ command() {
   case "$*" in '-v timeout'|'-v gtimeout'|'-v flock') return 1 ;; esac
   builtin command "$@"
 }
+kill() {
+  if [ "${FIXTURE_MISS_GROUP_KILL:-0}" = 1 ]; then
+    case "$*" in *' -- -'*) return 1 ;; esac
+  fi
+  builtin kill "$@"
+}
 ENV
 fixture_stub nohup <<'STUB'
 printf '%s\n' "$*" > "$FIXTURE/commands/$$"
@@ -153,6 +159,10 @@ exec "$FIXTURE_NOHUP" "$@"
 STUB
 fixture_stub sleep <<'STUB'
 printf '%s\n' "$1" >> "$FIXTURE/sleeps"
+if [ "${FIXTURE_MISS_GROUP_KILL:-0}" = 1 ] && [ "$1" != 0.05 ]; then
+  echo "$$" > "$FIXTURE/watch-sleep"
+  echo "$PPID" > "$FIXTURE/watch-parent"
+fi
 if [ "${FIXTURE_LOUD_SLEEP:-}" = "$1" ]; then
   echo "sleep $1 speaks" >&2
   : > "$FIXTURE/spoke"
@@ -173,6 +183,9 @@ case "$1" in
     cat "$FIXTURE/claude-child"
     : > "$FIXTURE/claude-child-seen"
   fi
+    if [ -s "$FIXTURE/watch-parent" ] && [ "$2" = "$(cat "$FIXTURE/watch-parent")" ]; then
+      cat "$FIXTURE/watch-sleep"
+    fi
     if [ -s "$FIXTURE/orphan-parent" ] && [ "$2" = "$(cat "$FIXTURE/orphan-parent")" ]; then
       cat "$FIXTURE/orphan-measure"
     fi
@@ -1210,5 +1223,21 @@ wait "$checking"
 expect '' "$(cat "$fixture/check.out")"
 expect 'sleep 900 speaks' "$(sed '/: child setpgid /d' "$sealed.starts")"
 rm "$fixture/check.parent" "$fixture/claude-ready" "$fixture/spoke"
+
+# A group KILL that misses the watchdog (a child not yet in its group, #720)
+# does not leave the check waiting for the watchdog's deadline.
+cat > "$checkout/architecture/owner/check.sh" <<'AFTER_WATCH'
+until [ -s "$FIXTURE/watch-parent" ]; do sleep 0.05; done
+printf 'check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==\n'
+AFTER_WATCH
+sealed_check 1796800000
+FIXTURE_MISS_GROUP_KILL=1 HARNESS_OWNER_CLI=bash "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+checking=$!
+echo "$checking" > "$fixture/check.parent"
+ends 'the check whose group KILL of the watchdog misses' "$checking"
+wait "$checking"
+await fixture_dead "$(cat "$fixture/watch-sleep")"
+expect 'owner check (0-token bash): check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==' "$(sed -n 's/^owner check/owner check/p' "$sealed.log")"
+rm "$fixture/check.parent" "$fixture/watch-sleep" "$fixture/watch-parent"
 rm -f "$fixture/clock"
 echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'
