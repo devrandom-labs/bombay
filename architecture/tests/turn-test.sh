@@ -419,6 +419,7 @@ set -eu
 trap 'own_forget "$$"' EXIT
 owner=$(cat "$TURN_PATH/pid" 2>/dev/null || echo -)
 printf '%s C command.start %s\n' "$(cat "$TEST_ROOT/clock")" "$owner" >> "$TEST_ROOT/timeline"
+[ -z "${COMMAND_STDERR:-}" ] || echo "$COMMAND_STDERR" >&2
 if [ -n "${COMMAND_TRAP:-}" ]; then
   teardown() {
     signals=$((${signals:-0} + 1))
@@ -1182,6 +1183,19 @@ command_status() {
   command_alone
 }
 for code in 0 37; do run_case 1 "turn command returns status $code and releases" command_status "$code"; done
+
+command_job_start() {
+  local c
+  # Bash writes a refused setpgid of the job start to the stderr the job
+  # inherits (#710), and a refusal cannot be forced. Under xtrace Bash writes
+  # the start line to the same stderr, so the line stands for the refusal.
+  start_command SHELLOPTS=xtrace PS4='+ ' BASH_XTRACEFD='' COMMAND_STDERR=command-stderr; c=$pid
+  finish "$c" 0
+  grep -Fxq command-stderr "$TEST_ROOT/C/out" || fail 'the command lost its own stderr'
+  ! grep -Eq '^\+ (RUN_TURN_OWNER=[0-9]+ )?env -- ' "$TEST_ROOT/C/out" || fail 'the job start wrote to the turn stderr'
+  grep -q " C command.start $c$" "$TEST_ROOT/timeline" || fail 'command did not own turn'
+}
+run_case 1 'turn command: the job start writes nothing to the caller stderr' command_job_start
 
 command_wait_signal() {
   local signal=$1 code=$2 handlers=${3:-0} c polls
