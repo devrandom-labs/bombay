@@ -13,13 +13,26 @@ mod heterogeneous {
     use bombay::behavior::{Children, CreationSequence, Never, NoBirths, NoSends};
     use bombay::lifecycle::shutdown_after_children;
     use bombay::prelude::*;
-    use bombay::{ActorNotificationReceipts, ApplicationParts};
+    use bombay::{
+        ActorNotificationReceipts, ActorRetirement, ApplicationParts, RetirementOutcome,
+        RootRetirement,
+    };
+    use std::panic::panic_any;
     use std::sync::{Arc, Mutex};
+
+    const FIRST_PANIC: u64 = 313;
 
     type Log = Arc<Mutex<Vec<&'static str>>>;
 
+    #[derive(Clone, Copy)]
+    enum Finalization {
+        Completes,
+        Panics,
+    }
+
     struct First {
         log: Log,
+        finalization: Finalization,
     }
     struct Second {
         log: Log,
@@ -48,6 +61,9 @@ mod heterogeneous {
             .lock()
             .expect("the log is not poisoned")
             .push("first");
+        if matches!(child.finalization, Finalization::Panics) {
+            panic_any(FIRST_PANIC);
+        }
         Actions::cont()
     }
 
@@ -65,6 +81,7 @@ mod heterogeneous {
 
     struct Parent {
         log: Log,
+        finalization: Finalization,
     }
 
     #[bombay::actor(
@@ -85,6 +102,7 @@ mod heterogeneous {
                     first,
                     First {
                         log: Arc::clone(&self.log),
+                        finalization: self.finalization,
                     }
                     .finalize_on_shutdown(first_stops),
                 )
@@ -111,10 +129,18 @@ mod heterogeneous {
         }
     }
 
-    fn run_in_order() -> Vec<&'static str> {
+    #[derive(Debug, PartialEq, Eq)]
+    struct PhaseReport {
+        log: Vec<&'static str>,
+        first_panic: Option<u64>,
+        second_completed: bool,
+    }
+
+    fn run_in_order(finalization: Finalization) -> PhaseReport {
         let log = Log::default();
         let application = shutdown_after_children(Parent {
             log: Arc::clone(&log),
+            finalization,
         })
         .shutdown_phase(ParentChild::First)
         .shutdown_phase(ParentChild::Second)
@@ -140,6 +166,7 @@ mod heterogeneous {
                     output: termination,
                     cleanup: Ok(()),
                 },
+            root: Ok(RootRetirement { retirement, .. }),
             notifications:
                 Ok(ActorNotificationReceipts {
                     termination: Ok(()),
@@ -151,12 +178,60 @@ mod heterogeneous {
             panic!("the work and the joined root complete");
         };
         assert_eq!(termination, Ok(Exit::Normal));
-        let recorded = log.lock().expect("the log is not poisoned").clone();
-        recorded
+        let ActorRetirement::Retained { custody, .. } = retirement else {
+            panic!("the joined root keeps its custody");
+        };
+        let mut report = PhaseReport {
+            log: log.lock().expect("the log is not poisoned").clone(),
+            first_panic: None,
+            second_completed: false,
+        };
+        for descendant in custody.descendants {
+            match descendant {
+                ordered::RootRetirements::First { retirement, .. } => {
+                    if let ActorRetirement::Retained {
+                        outcome: RetirementOutcome::TransitionPanicked { payload, .. },
+                        ..
+                    } = *retirement
+                    {
+                        report.first_panic = payload.downcast::<u64>().ok().map(|code| *code);
+                    }
+                }
+                ordered::RootRetirements::Second { retirement, .. } => {
+                    report.second_completed = matches!(
+                        *retirement,
+                        ActorRetirement::Retained {
+                            outcome: RetirementOutcome::Completed { .. },
+                            ..
+                        }
+                    );
+                }
+            }
+        }
+        report
     }
 
     #[test]
     fn phases_run_in_declared_order() {
-        assert_eq!(run_in_order(), ["first", "second"]);
+        assert_eq!(
+            run_in_order(Finalization::Completes),
+            PhaseReport {
+                log: vec!["first", "second"],
+                first_panic: None,
+                second_completed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn panicking_phase_still_lets_the_later_phase_run() {
+        assert_eq!(
+            run_in_order(Finalization::Panics),
+            PhaseReport {
+                log: vec!["first", "second"],
+                first_panic: Some(FIRST_PANIC),
+                second_completed: true,
+            }
+        );
     }
 }
