@@ -1,5 +1,6 @@
 use super::super::identity::{FORBIDDEN, IdentityPreflight};
 use super::super::ingress::{Charged, try_retain_charged};
+use super::super::key::QueryKey;
 use super::super::verification::{poll_verification, provide, provide_verification};
 use super::super::{IngressError, json};
 use super::declaration::{Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget};
@@ -9,7 +10,6 @@ use super::request::{Custody, ExportRequest, Identity, ReceivedPair};
 use super::{Export, ExportError, QueryIngress, RefusalRetention, RequestKey};
 use crate::address::MailAddr;
 use crate::domain::auth::{PayloadMatch, compare_protected_bytes};
-use crate::domain::wire::key::QueryKey;
 use crate::interface::{ActorInterface, ApplicationHandle, ApplicationLifecycle};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint};
 use crate::ports::identity::{

@@ -22,6 +22,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// decoded request and its verification receipt must both match this route.
 pub struct IdentityExportConfig {
     /// The native query key.
+    ///
+    /// Declaration applies the [`key::QueryKey`](crate::remote::key::QueryKey)
+    /// rules and refuses with [`ExportError::Declaration`](crate::remote::ExportError)
+    /// whose source is a [`key::Error`](crate::remote::key::Error).
     pub key: String,
     /// The export's concurrent request and retention bounds.
     pub limits: ExportLimits,

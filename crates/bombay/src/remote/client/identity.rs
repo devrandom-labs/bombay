@@ -24,6 +24,10 @@ use zenoh::Session;
 /// Trusted settings of an identity-aware Client on an authenticated Node.
 pub struct IdentityClientConfig {
     /// The concrete remote query destination.
+    ///
+    /// Declaration applies the [`key::QueryKey`](crate::remote::key::QueryKey)
+    /// rules and refuses with [`ExportError::Declaration`](crate::remote::ExportError)
+    /// whose source is a [`key::Error`](crate::remote::key::Error).
     pub key: String,
     /// Native operation and retention counts.
     pub limits: ClientLimits,

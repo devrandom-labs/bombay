@@ -10,6 +10,11 @@ use std::time::Duration;
 /// Owned construction inputs for a callback-based remote client.
 #[must_use]
 pub struct CallbackClientInputs<Encode, Protect, Verify, Decode, CurrentRequest, CurrentReply> {
+    /// The concrete query key.
+    ///
+    /// Declaration applies the [`key::QueryKey`](crate::remote::key::QueryKey)
+    /// rules and refuses with [`ExportError::Declaration`](crate::remote::ExportError)
+    /// whose source is a [`key::Error`](crate::remote::key::Error).
     pub key: String,
     pub limits: ClientLimits,
     pub json_limits: json::Limits,

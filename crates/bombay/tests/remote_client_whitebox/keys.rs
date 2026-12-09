@@ -1,6 +1,6 @@
 //! A malformed route key is refused by Bombay before any native Querier exists.
 use super::super::super::export::Exports;
-use super::super::super::{CallbackClientInputs, ExportError, json, key};
+use super::super::super::{CallbackClientInputs, ExportError, json, key, key_cases};
 use super::super::{Client, ClientLimits};
 use crate::MailAddr;
 use crate::application::{ApplicationScope, MailboxCapacity};
@@ -92,16 +92,7 @@ async fn refused_declaration(route: String) -> Option<Result<(), ExportError>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_malformed_key_is_refused_with_its_own_typed_cause() {
-    let long = "k".repeat(key::MAX_BYTES + 1);
-    let cases = [
-        (long, key::Error::TooLong),
-        (String::new(), key::Error::EmptySegment),
-        ("a//b".to_owned(), key::Error::EmptySegment),
-        ("a/../b".to_owned(), key::Error::TraversalSegment),
-        ("a/*/b".to_owned(), key::Error::Wildcard),
-        ("a/b?c".to_owned(), key::Error::ReservedCharacter),
-    ];
-    for (route, expected) in cases {
+    for (route, expected) in key_cases::refused_keys() {
         let Some(Err(error @ ExportError::Declaration { .. })) = refused_declaration(route).await
         else {
             panic!("{expected:?} must be refused as a typed declaration");
