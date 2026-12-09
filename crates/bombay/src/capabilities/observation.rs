@@ -330,7 +330,7 @@ where
                 };
                 if !self
                     .observations
-                    .admit_child_shutdown::<Path>(request.child)
+                    .admit_child_shutdown::<Path>(child.address())
                 {
                     break 'settlement ItemSettlement::Rejected {
                         item: request,

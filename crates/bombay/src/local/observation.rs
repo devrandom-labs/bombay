@@ -8,6 +8,7 @@ use core::pin::Pin;
 use core::task::Poll;
 use std::any::TypeId;
 use std::collections::HashSet;
+use std::hash::Hash;
 use std::time::Instant;
 
 impl<A, E> TerminationObservations<A, E>
@@ -21,12 +22,17 @@ where
         }
     }
 
-    /// True only for the first request per emitter route and child. Unlike `pending`,
-    /// entries outlive the delivered `ChildStopped`, so a late repeat is still a repeat.
-    pub(crate) fn admit_child_shutdown<Path: 'static>(&mut self, creation: CreationId) -> bool {
+    /// True only for the first request per emitter route and child actor. Keyed on the
+    /// child's address because a `CreationId` is only unique within one child occurrence.
+    /// Unlike `pending`, entries outlive the delivered `ChildStopped`, so a late repeat
+    /// is still a repeat.
+    pub(crate) fn admit_child_shutdown<Path: 'static>(&mut self, child: A) -> bool
+    where
+        A: Eq + Hash,
+    {
         self.admitted_child_shutdowns.insert(ChildShutdownKey {
             route: TypeId::of::<Path>(),
-            creation,
+            child,
         })
     }
 
@@ -127,13 +133,13 @@ struct PendingTermination<A: Address, E> {
 /// Among observations ready at one poll, the earliest registration is delivered first.
 pub(crate) struct TerminationObservations<A: Address, E> {
     pending: Vec<PendingTermination<A, E>>,
-    admitted_child_shutdowns: HashSet<ChildShutdownKey>,
+    admitted_child_shutdowns: HashSet<ChildShutdownKey<A>>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct ChildShutdownKey {
+struct ChildShutdownKey<A> {
     route: TypeId,
-    creation: CreationId,
+    child: A,
 }
 
 fn inject_peer<A, E, Path>(source: TerminationSource<A>, outcome: Termination<A>) -> E
@@ -162,13 +168,11 @@ where
 mod tests {
     use super::TerminationObservations;
     use crate::address::MailAddr;
-    use behavior::{CreationSequence, Here, Inside};
+    use behavior::{Here, Inside};
 
     #[test]
-    fn child_shutdown_is_admitted_once_per_route_and_creation() {
-        let mut creations = CreationSequence::new();
-        let first = creations.issue().expect("first creation ID");
-        let second = creations.issue().expect("second creation ID");
+    fn child_shutdown_is_admitted_once_per_route_and_child() {
+        let (first, second) = (MailAddr(1), MailAddr(2));
         let mut observations = TerminationObservations::<MailAddr, ()>::new();
         assert!(observations.admit_child_shutdown::<Here>(first));
         assert!(!observations.admit_child_shutdown::<Here>(first));
