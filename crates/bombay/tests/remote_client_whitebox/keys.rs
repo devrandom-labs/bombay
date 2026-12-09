@@ -65,9 +65,12 @@ async fn declaration(session: &Session, route: String) -> Option<Result<(), Expo
         EstablishedRecipient<MessageProtocol<MailAddr, ()>>,
     >>::withdraw(&mut client)
     .await;
-    let (_, _, startup, _, _, _, rows, _) = client.into_parts();
+    let (_, _, startup, withdrawal, _, _, rows, _) = client.into_parts();
     assert!(rows.is_empty());
     assert_eq!(declared.is_ok(), matches!(startup, Some(Ok(()))));
+    // Only an acquired declaration has a withdrawal to report.
+    assert_eq!(declared.is_ok(), matches!(withdrawal, Some(Ok(()))));
+    assert_eq!(declared.is_err(), withdrawal.is_none());
     startup
 }
 
@@ -99,7 +102,8 @@ async fn every_malformed_key_is_refused_with_its_own_typed_cause() {
 async fn a_key_at_the_byte_limit_is_declared() {
     let session = open_session().await;
     let route = "k".repeat(key::MAX_BYTES);
-    assert!(matches!(declaration(&session, route).await, Some(Ok(()))));
+    let outcome = declaration(&session, route).await;
+    assert!(matches!(outcome, Some(Ok(()))), "{outcome:?}");
     session.close().await.expect("the native Session closes");
 }
 

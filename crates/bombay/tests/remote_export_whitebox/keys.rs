@@ -67,9 +67,12 @@ async fn declaration(session: &Session, path: String) -> Option<Result<(), Expor
     assert_eq!(export.declaration.get_mut().is_some(), declared.is_ok());
     assert_eq!(export.active.is_some(), declared.is_ok());
     Exports::<Counter, Event, (), EstablishedRecipient<Counter>>::withdraw(&mut export).await;
-    let (_, _, startup, _, diagnostics, requests) = export.into_parts();
+    let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
     assert!(diagnostics.is_empty() && requests.is_empty());
     assert_eq!(declared.is_ok(), matches!(startup, Some(Ok(()))));
+    // Only an acquired declaration has a withdrawal to report.
+    assert_eq!(declared.is_ok(), matches!(withdrawal, Some(Ok(()))));
+    assert_eq!(declared.is_err(), withdrawal.is_none());
     startup
 }
 
@@ -91,7 +94,8 @@ async fn every_malformed_export_key_is_refused_with_its_own_typed_cause() {
 async fn an_export_key_at_the_byte_limit_is_declared() {
     let session = open_session().await;
     let path = "k".repeat(key::MAX_BYTES);
-    assert!(matches!(declaration(&session, path).await, Some(Ok(()))));
+    let outcome = declaration(&session, path).await;
+    assert!(matches!(outcome, Some(Ok(()))), "{outcome:?}");
     session.close().await.expect("the native Session closes");
 }
 
