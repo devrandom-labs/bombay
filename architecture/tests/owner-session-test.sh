@@ -19,6 +19,13 @@ fixture_copy architecture/owner/session.sh
 fixture_copy architecture/budget.sh
 cat > "$checkout/architecture/owner/check.sh" <<'MEASURE'
 printf 'tool: doctor\n'
+if [ "${FIXTURE_HOLD_MEASURE:-0}" = deaf ]; then
+  trap '' TERM
+  echo "$$" > "$FIXTURE/deaf-measure"
+  exec 7<> "$FIXTURE/hold"
+  read -r unused <&7
+  exit 1
+fi
 if [ "${FIXTURE_HOLD_MEASURE:-0}" = 1 ]; then
   set -m
   (exec 7<> "$FIXTURE/hold"; read -r unused <&7) &
@@ -48,10 +55,10 @@ cleanup() {
   if [ "$code" != 0 ] && [ -r "$fixture/loop-launches" ]; then
     while IFS= read -r pid; do kill -TERM "$pid" 2>/dev/null || true; done < "$fixture/loop-launches"
   fi
-  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$state"/owner-loop.pid; do
+  for file in "$fixture"/*.parent "$fixture"/claude-child "$fixture"/claude-pid "$fixture"/deaf-measure "$state"/owner-loop.pid; do
     if [ -r "$file" ] && IFS= read -r pid < "$file"; then
       kill -TERM "$pid" 2>/dev/null || true
-      if [ "$file" = "$fixture/claude-child" ]; then kill -KILL "$pid" 2>/dev/null || true; fi
+      case ${file##*/} in claude-child|claude-pid|deaf-measure) kill -KILL "$pid" 2>/dev/null || true ;; esac
     fi
   done
   fixture_cleanup "$code"
@@ -156,9 +163,11 @@ case "${CLAUDE_TEST_MODE:-agy}" in
   signin) echo 'Not logged in. Please run /login.' >&2; exit 1 ;;
   long) printf '%.0sX' {1..220}; printf '\n\t\n' ;;
   elapsed) echo 1795168930 > "$FIXTURE/clock"; echo measured ;;
-  hold|timeout)
-    # No trap: bash can lose a trapped signal that arrives just before `read`.
-    if [ "$CLAUDE_TEST_MODE" = timeout ]; then
+  hold|timeout|deaf)
+    # No handler: bash can lose a trapped signal that arrives just before `read`.
+    # An ignored signal has no handler to lose.
+    if [ "$CLAUDE_TEST_MODE" = deaf ]; then trap '' TERM; fi
+    if [ "$CLAUDE_TEST_MODE" != hold ]; then
       (
         trap '' TERM
         exec 6<> "$FIXTURE/hold"
@@ -306,6 +315,24 @@ for signal in HUP INT; do
   rm "$fixture/talk.parent" "$fixture/claude-ready"
 done
 
+# A runner and its child that both ignore TERM do not keep the session open.
+CLAUDE_TEST_MODE=deaf "$BASH" "$session" talk </dev/null > "$fixture/deaf.out" &
+talk=$!
+echo "$talk" > "$fixture/talk.parent"
+await test -s "$fixture/claude-ready"
+await test -s "$fixture/claude-child-ready"
+talk_child=$(cat "$fixture/claude-pid")
+deaf_child=$(cat "$fixture/claude-child")
+kill -TERM "$talk"
+code=0
+ends 'the talk with a runner that ignores TERM' "$talk"
+wait "$talk" || code=$?
+[ "$code" = 143 ]
+[ ! -e "$state/owner.lock" ]
+await fixture_dead "$talk_child"
+await fixture_dead "$deaf_child"
+rm "$fixture/talk.parent" "$fixture/claude-ready" "$fixture/claude-child" "$fixture/claude-child-ready"
+
 export CLAUDE_TEST_MODE=fail
 invoke 7 "$BASH" "$session" talk </dev/null
 expect 'fixture failure' "$actual"
@@ -344,6 +371,17 @@ FIXTURE_HOLD_MEASURE=1 OWNER_CHECK_MINUTES=0.02 invoke 124 "$BASH" "$session" ch
 fixture_dead "$(cat "$fixture/measuring-tool")"
 [ ! -e "$state/owner.lock" ]
 expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
+FIXTURE_HOLD_MEASURE=deaf OWNER_CHECK_MINUTES=0.02 "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+checking=$!
+echo "$checking" > "$fixture/check.parent"
+code=0
+ends 'the check with a measure that ignores TERM' "$checking"
+wait "$checking" || code=$?
+[ "$code" = 124 ]
+[ ! -e "$state/owner.lock" ]
+await fixture_dead "$(cat "$fixture/deaf-measure")"
+expect "$runs_before" "$(wc -l < "$fixture/claude-runs")"
+rm "$fixture/check.parent" "$fixture/deaf-measure"
 
 # Simulate a PID taken by an unrelated command, by the tool for another
 # state folder, and by the same tool with a different process start time.
