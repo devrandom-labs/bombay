@@ -127,6 +127,19 @@ RUST
 git add . && git commit --quiet --message heavy-comment
 expect 0 "comment mentioning heavy harness does not trigger test-heavy-harness"
 
+branch
+lines 1505 runtime > crates/bombay/src/local/mod.rs
+git add . && git commit --quiet --message god-grow --trailer "Skills: $bombay_skill" --trailer "Reuse: bombay-engine"
+expect 1 "growing a production file past 1500 lines fails without Design" 'error\[god-file\]'
+git commit --quiet --allow-empty --message $'god-design\n\nDesign: temporary staging before submodule split'
+expect 0 "growing a production file past 1500 lines passes with Design"
+git checkout --quiet -B god-base HEAD
+compare_base=god-base
+sed -i.bak '1,10d' crates/bombay/src/local/mod.rs && rm -f crates/bombay/src/local/mod.rs.bak
+git add . && git commit --quiet --message god-shrink --trailer "Skills: $bombay_skill"
+expect 0 "shrinking an existing >1500-line production file passes without Design"
+compare_base=main
+
 branch; git mv app/src/main.rs app/src/moved.rs; lines 500 doc >> notes.md
 git add . && git commit --quiet --message move
 expect 0 "a moved file and a document do not count" '^step: 0 changed Rust lines, 0 added production lines$'
