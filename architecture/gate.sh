@@ -336,7 +336,7 @@ if [ $# -gt 0 ]; then
     exec {saved_stderr}>&2 || exec {saved_stderr}> /dev/null
     start_status=0
     { ${command_prefix[@]+"${command_prefix[@]}"} "$@" 2>&"$saved_stderr" {saved_stderr}>&- 9<&- <&0 & } 2> /dev/null || start_status=$?
-    command_pid=$!
+    [ "$start_status" -ne 0 ] || command_pid=$!
     exec {saved_stderr}>&-
     set +m
     [ "$start_status" -eq 0 ] && [ -n "$command_pid" ] || { echo 'gate: the command did not start' >&2; exit 1; }

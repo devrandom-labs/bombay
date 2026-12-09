@@ -661,7 +661,7 @@ if [ "$lane" = turn ]; then
   exec {saved_stderr}>&2 || exec {saved_stderr}> /dev/null || { set +m; echo 'run.sh: no descriptor for the command' >&2; exit 1; }
   start_status=0
   { RUN_TURN_OWNER=$$ env -- "$@" 2>&"$saved_stderr" {saved_stderr}>&- & } 2> /dev/null || start_status=$?
-  command_pid=$!
+  [ "$start_status" -ne 0 ] || command_pid=$!
   exec {saved_stderr}>&-
   set +m
   [ "$start_status" -eq 0 ] && [ -n "$command_pid" ] || { echo 'run.sh: the command did not start' >&2; exit 1; }
