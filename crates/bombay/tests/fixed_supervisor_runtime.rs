@@ -271,34 +271,45 @@ fn fixed_supervisor_keeps_readiness_that_overtakes_its_startup_receipt() {
     run_supervisor(StartupOrder::ReportFirst);
 }
 
-/// A request the interpreter keeps waiting until the other actors have run to idle.
-fn held_request(host: &tokio::runtime::Runtime) -> OpenFile {
-    let entered = Arc::new(Notify::new());
+/// A request the interpreter keeps waiting until the worker's readiness is reported.
+/// It forwards the activation notice, which it must observe before releasing.
+fn held_request(
+    host: &tokio::runtime::Runtime,
+    activated: oneshot::Receiver<usize>,
+) -> (OpenFile, oneshot::Receiver<usize>) {
     let (release, permission) = oneshot::channel();
-    let held = Arc::clone(&entered);
+    let (forward, forwarded) = oneshot::channel();
     host.spawn(async move {
-        held.notified().await;
-        // The single executor runs the proxy and worker to idle before
-        // this timer fires; the recorded arrivals check that it did.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let readiness = tokio::time::timeout(Duration::from_secs(5), activated)
+            .await
+            .expect("the worker activates while its receipt is held")
+            .expect("the startup plan reports its activation");
+        // Each yield lets the ready actors run once. The report needs a few such
+        // turns to reach the supervisor; the recorded arrivals check that it did.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
         release
             .send(())
             .expect("the held interpreter awaits its release");
+        forward
+            .send(readiness)
+            .expect("the application work awaits the activation");
     });
-    OpenFile {
+    let request = OpenFile {
         path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
         access: FileAccess::Waiting {
-            entered,
+            entered: Arc::new(Notify::new()),
             permission,
         },
-    }
+    };
+    (request, forwarded)
 }
 
 /// Call only after the root terminated, when every publication is already queued.
 async fn assert_no_later_readiness(lifecycle: &mut ExternalActor<Lifecycle>) {
-    while let Ok(Some(later)) =
-        tokio::time::timeout(Duration::from_millis(50), lifecycle.receive()).await
-    {
+    lifecycle.close_admission();
+    while let Some(later) = lifecycle.receive().await {
         assert!(
             !matches!(
                 later.message.event(),
@@ -327,9 +338,12 @@ fn run_supervisor(order: StartupOrder) {
     let supervisor = prepared_supervisor(activation_sender, lifecycle.recipient());
     let spaces = supervisor_application::Topology::new(|| Services);
     let application_host = current_thread_host();
-    let hold = match order {
-        StartupOrder::ReceiptFirst => None,
-        StartupOrder::ReportFirst => Some(held_request(&application_host)),
+    let (hold, activation_received) = match order {
+        StartupOrder::ReceiptFirst => (None, activation_received),
+        StartupOrder::ReportFirst => {
+            let (request, forwarded) = held_request(&application_host, activation_received);
+            (Some(request), forwarded)
+        }
     };
     let witnessed = Witnessed {
         supervisor,
