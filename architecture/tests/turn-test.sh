@@ -593,6 +593,15 @@ start_command() {
   ) > "$TEST_ROOT/C/out" 2>&1 &
   pid=$!; echo "$pid" >> "$TEST_ROOT/processes"
 }
+start_command_split() {
+  mkdir -p "$TEST_ROOT/C"
+  ( cd "$TEST_ROOT/C"
+    exec env --default-signal=INT,TERM,HUP,QUIT ID=C COMMAND_VALUE='the caller' event_limit="$event_limit" RUN_NOW="bash $work/now" \
+      RUN_NOTIFY="bash $work/notify" RUN_TURN_PS="sh $work/ps" "$@" \
+      "$BASH" "$TEST_ROOT/origin/architecture/run.sh" turn "$work/command" 'one argument' '' '*'
+  ) > "$TEST_ROOT/C/out" 2> "$TEST_ROOT/C/err" &
+  pid=$!; echo "$pid" >> "$TEST_ROOT/processes"
+}
 command_alone() {
   [ ! -e "$TEST_ROOT/C/.cache" ] || fail 'command wrote lane files'
   [ "$(count "$TEST_ROOT/timeline" ' C notify')" = 0 ] || fail 'command sent a notification'
@@ -1189,10 +1198,11 @@ command_job_start() {
   # Bash writes a refused setpgid of the job start to the stderr the job
   # inherits (#710), and a refusal cannot be forced. Under xtrace Bash writes
   # the start line to the same stderr, so the line stands for the refusal.
-  start_command SHELLOPTS=xtrace PS4='+ ' BASH_XTRACEFD='' COMMAND_STDERR=command-stderr; c=$pid
+  start_command_split SHELLOPTS=xtrace PS4='+ ' BASH_XTRACEFD='' COMMAND_STDERR=command-stderr; c=$pid
   finish "$c" 0
-  grep -Fxq command-stderr "$TEST_ROOT/C/out" || fail 'the command lost its own stderr'
-  ! grep -Eq '^\+ (RUN_TURN_OWNER=[0-9]+ )?env -- ' "$TEST_ROOT/C/out" || fail 'the job start wrote to the turn stderr'
+  grep -Fxq command-stderr "$TEST_ROOT/C/err" || fail 'the command lost its own stderr'
+  ! grep -Fxq command-stderr "$TEST_ROOT/C/out" || fail 'the command stderr reached stdout'
+  ! grep -Eq '^\+ (RUN_TURN_OWNER=[0-9]+ )?env -- ' "$TEST_ROOT/C/err" || fail 'the job start wrote to the turn stderr'
   grep -q " C command.start $c$" "$TEST_ROOT/timeline" || fail 'command did not own turn'
 }
 run_case 1 'turn command: the job start writes nothing to the caller stderr' command_job_start
