@@ -39,6 +39,10 @@ def loops($cards):
   [$cards[] | select(done == null) | {number: .content.number, waits: (dependencies | unique)}]
   | sort_by(.number) | prune;
 
+def waited($tasks):
+  [$tasks[] | select(.status != "Merged") | dependencies | unique | .[]]
+  | group_by(.) | map({number: .[0], blocks: length});
+
 def measure($cards; $by; $assignee):
   ($cards | map(select(.kind == "Task" and .phase == "Phase 1"))) as $phase
   | ($phase | map(select(.["task ID"] != null and .["task ID"] != ""))) as $plan
@@ -56,9 +60,17 @@ def measure($cards; $by; $assignee):
     "cards with needs-joel:",
     ($cards[] | select(.status != "Merged") | select((.labels // []) | index("needs-joel"))
       | "  #\(.content.number) \(.workstream // "-") \((.title // "")[0:70])"),
+    "cards that open tasks wait for and no run can select:",
+    (waited($cards | map(select(.kind == "Task")))
+      | map(. + {card: $by[.number | tostring]}
+          | select(.card != null and (.card | done == null
+              and (.status == "Candidate" or .kind == null or .phase == null or .workstream == null))))
+      | sort_by(-.blocks, .number)
+      | if length == 0 then "  none"
+        else .[] | "  #\(.number) kind=\(.card.kind) phase=\(.card.phase) workstream=\(.card.workstream) status=\(.card.status) blocks \(.blocks) \((.card.title // "")[0:60])"
+        end),
     "cards that block the most open Phase 1 tasks:",
-    ([$phase[] | select(.status != "Merged") | dependencies | unique | .[]]
-      | group_by(.) | map({number: .[0], blocks: length})
+    (waited($phase)
       | map(select($by[.number | tostring] | done | not))
       | sort_by(-.blocks, .number) | .[0:6][]
       | $by[.number | tostring] as $blocker
