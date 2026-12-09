@@ -2,8 +2,10 @@ use super::super::identity::{FORBIDDEN, IdentityPreflight};
 use super::super::ingress::{Charged, try_retain_charged};
 use super::super::key::QueryKey;
 use super::super::verification::{poll_verification, provide, provide_verification};
-use super::super::{IngressError, json};
-use super::declaration::{Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget};
+use super::super::{IngressError, RemoteRuntimeId, json};
+use super::declaration::{
+    Bound, Commands, Delivery, IdentityCommands, Reception, Target as ActorTarget,
+};
 use super::identity::{ExportProtocol, IdentityExport};
 use super::inputs::{CallbackExportInputs, CanonicalTime, ExportEndpoint, ExportInputs, Selection};
 use super::request::{Custody, ExportRequest, Identity, ReceivedPair};
@@ -56,7 +58,7 @@ pub(crate) trait Exports<Root: Protocol<Addr = MailAddr>, Event, Families, Targe
     fn serve(
         &mut self,
         controls: Self::Controls,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()>;
 }
@@ -65,7 +67,7 @@ struct ArrivalRoute<'route, Target: Protocol<Addr = MailAddr>, Control> {
     issuer: Weak<Semaphore>,
     interface: &'route ActorInterface<EstablishedRecipient<Target>>,
     control: &'route Control,
-    runtime: &'route str,
+    runtime: &'route RemoteRuntimeId,
 }
 
 #[allow(
@@ -562,7 +564,7 @@ where
             .await;
     }
 
-    fn publish(&self, runtime: &str, address: MailAddr) {
+    fn publish(&self, runtime: &RemoteRuntimeId, address: MailAddr) {
         let endpoint = ExportEndpoint { runtime, address };
         for request in self.entries.borrow().iter().flatten() {
             let custody = &request.custody;
@@ -799,7 +801,7 @@ where
         &mut self,
         interface: ActorInterface<EstablishedRecipient<Target>>,
         control: Control,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         application: ApplicationLifecycle<Root, Event>,
         mut joined: Shared<oneshot::Receiver<()>>,
     ) where
@@ -906,7 +908,7 @@ where
         Endpoint: ActorTarget<Root, Event, Families, Protocol = Target>,
     {
         let result = target.bind(application).and_then(|controls| {
-            let address = application.actor_address(controls.0.api())?;
+            let address = application.actor_address(controls.interface.api())?;
             if addresses.contains(&address) {
                 Err(ExportError::DuplicateTarget)
             } else {
@@ -914,11 +916,14 @@ where
                 Ok((controls, address))
             }
         });
-        let ((interface, control), address) = result.map_err(|cause| {
+        let (bound, address) = result.map_err(|cause| {
             self.startup = Some(Err(cause));
         })?;
         self.preflight_route(identity, address)?;
-        Ok((interface, control, application.lifecycle()))
+        Ok(BoundExport {
+            bound,
+            application: application.lifecycle(),
+        })
     }
     pub(super) async fn declare_queryable(&mut self, session: &Session) -> Result<(), ()> {
         let limits = self.inputs.limits();
@@ -1026,11 +1031,10 @@ impl<P: Protocol<Addr = MailAddr>, Event> Retirement for Option<ApplicationLifec
     }
 }
 
-pub(super) type BoundExport<Root, Event, Target, Control> = (
-    ActorInterface<EstablishedRecipient<Target>>,
-    Control,
-    ApplicationLifecycle<Root, Event>,
-);
+pub(crate) struct BoundExport<Root: Protocol, Event, Target: Protocol<Addr = MailAddr>, Control> {
+    pub(super) bound: Bound<Target, Control>,
+    pub(super) application: ApplicationLifecycle<Root, Event>,
+}
 
 impl<
     Root,
@@ -1108,10 +1112,13 @@ where
     fn serve(
         &mut self,
         controls: Self::Controls,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()> {
-        let (interface, control, application) = controls;
+        let BoundExport {
+            bound: Bound { interface, control },
+            application,
+        } = controls;
         self.serving(interface, control, runtime, application, joined)
     }
 }
@@ -1167,10 +1174,13 @@ where
     fn serve(
         &mut self,
         controls: Self::Controls,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) -> impl Future<Output = ()> {
-        let (interface, control, application) = controls;
+        let BoundExport {
+            bound: Bound { interface, control },
+            application,
+        } = controls;
         self.serving(interface, control, runtime, application, joined)
     }
 }
@@ -1209,10 +1219,11 @@ where
     }
     async fn serve(
         &mut self,
-        (left, right): Self::Controls,
-        runtime: String,
+        controls: Self::Controls,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) {
+        let (left, right) = controls;
         tokio::join!(
             self.0.serve(left, runtime.clone(), joined.clone()),
             self.1.serve(right, runtime, joined)

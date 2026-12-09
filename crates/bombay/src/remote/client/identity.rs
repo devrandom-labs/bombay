@@ -1,6 +1,6 @@
 use super::super::identity::{IdentityPreflight, NodeIdentity, ReplyFrame, denial};
 use super::inputs::{ClientInputs, ClientOrigin, Outgoing, ReplyAuthority, ReplyPayload};
-use super::{Client, ClientLimits, ClientResponse, ClientRoute, Exports, json};
+use super::{Client, ClientLimits, ClientResponse, ClientRoute, Exports, RemoteRuntimeId, json};
 use crate::MailAddr;
 use crate::domain::auth::RequestSequence;
 use crate::interface::{ApplicationHandle, ExternalActor};
@@ -490,7 +490,7 @@ where
     async fn serve(
         &mut self,
         route: Self::Controls,
-        runtime: String,
+        runtime: RemoteRuntimeId,
         joined: Shared<oneshot::Receiver<()>>,
     ) {
         self.serve_route(route, runtime, joined).await;

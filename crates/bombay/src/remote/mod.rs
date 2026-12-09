@@ -39,7 +39,7 @@ pub type SubmissionPermission = export::SubmissionPermission;
 pub use identity::IdentityDeployment;
 pub use ingress::{IngressError, try_retain};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
-pub(crate) use session::TransportSession;
+pub(crate) use session::{RemoteRuntimeId, TransportSession};
 pub use startup::{NodeCloseError, NodeStartupRefusal};
 pub use verification::{ProducerPanics, verify};
 

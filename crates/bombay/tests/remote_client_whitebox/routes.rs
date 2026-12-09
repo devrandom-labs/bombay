@@ -1,4 +1,5 @@
 //! The selected initial route wait preserves originals and provider results.
+use super::super::super::RemoteRuntimeId;
 use super::super::super::export::Exports;
 use super::super::super::{Attempt, CallbackClientInputs, json};
 use super::super::{Client, ClientLimits, ClientRoute};
@@ -154,7 +155,7 @@ async fn unmatched() {
                     endpoint,
                     address: target_address
                 },
-                runtime.clone(),
+                RemoteRuntimeId::for_test(&runtime),
                 joined.shared()
             )
         ));
@@ -415,7 +416,7 @@ async fn no_get() {
                     endpoint,
                     address: target_address
                 },
-                runtime.clone(),
+                RemoteRuntimeId::for_test(&runtime),
                 joined.clone()
             )
         ));
@@ -704,7 +705,7 @@ async fn later_queryable() {
                     endpoint,
                     address: target_address
                 },
-                runtime.clone(),
+                RemoteRuntimeId::for_test(&runtime),
                 joined.shared()
             )
         ));
@@ -1015,7 +1016,7 @@ async fn closed_session() {
                     endpoint,
                     address: target_address
                 },
-                runtime.clone(),
+                RemoteRuntimeId::for_test(&runtime),
                 joined.shared()
             )
         ));

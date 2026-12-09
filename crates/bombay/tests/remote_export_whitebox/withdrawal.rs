@@ -1,4 +1,5 @@
 //! Withdrawal authority, original results and actual pending-query retirement.
+use super::super::super::RemoteRuntimeId;
 use super::super::super::identity::IdentityPreflight;
 use super::super::super::{CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics};
 use super::super::query::Exports;
@@ -376,7 +377,7 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
                         >>::serve(
                             &mut export,
                             controls,
-                            session.zid().to_string(),
+                            RemoteRuntimeId::from_zid(session.zid()),
                             joined.shared(),
                         ));
                         tokio::select! {
@@ -558,7 +559,7 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                             (pending, cancelled_wait, withdrawal)
                         },
                         <_ as Exports<Counter, Event, (), EstablishedRecipient<Counter>>>::serve(
-                            &mut export, controls, runtime, uncancelled.shared(),
+                            &mut export, controls, RemoteRuntimeId::for_test(&runtime), uncancelled.shared(),
                         ),
                     ).await;
                     // Capture BEFORE extraction or repeated withdrawal can release a missed Query.

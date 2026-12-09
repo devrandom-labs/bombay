@@ -1,3 +1,4 @@
+use super::super::super::RemoteRuntimeId;
 use super::super::super::client::tests::routes::configuration;
 use super::super::super::client::{
     Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
@@ -494,7 +495,7 @@ impl Trace {
             &OutboundRoute {
                 target: &self.target,
                 source: self.client.source.address(),
-                runtime: &self.session.zid().to_string(),
+                runtime: &RemoteRuntimeId::from_zid(self.session.zid()),
             },
             RequestTransport {
                 querier: self
@@ -516,7 +517,7 @@ impl Trace {
         Client::select(
             &self.client.inputs,
             &request,
-            &self.session.zid().to_string(),
+            &RemoteRuntimeId::from_zid(self.session.zid()),
             address,
         );
         request
@@ -545,7 +546,12 @@ async fn identity_sequence_shares_one_counter_and_preserves_exhaustion() {
     let allocations = ApplicationAddresses::new();
     let sibling = fixture.client(&allocations, &trace.node, None);
     let second: Row = OutboundRequest::new(User::new(address, Selection::Send));
-    Client::select(&sibling.inputs, &second, &runtime, address);
+    Client::select(
+        &sibling.inputs,
+        &second,
+        &RemoteRuntimeId::for_test(&runtime),
+        address,
+    );
     assert_eq!(first.binding.get().unwrap().sequence, 0);
     assert_eq!(second.binding.get().unwrap().sequence, 1);
 
