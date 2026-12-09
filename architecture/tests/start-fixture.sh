@@ -69,6 +69,8 @@ case "$*" in
         ;;
       lstart=)
         # A pid named in reuse-pid has another start time from its second query.
+        # A pid named in empty-start has no start time.
+        if [ -r "$FIXTURE/empty-start" ] && [ "$(cat "$FIXTURE/empty-start")" = "$2" ]; then exit 0; fi
         if [ -r "$FIXTURE/reuse-pid" ] && [ "$(cat "$FIXTURE/reuse-pid")" = "$2" ]; then
           echo x >> "$FIXTURE/reuse-queries"
           if [ "$(wc -l < "$FIXTURE/reuse-queries")" -gt 1 ]; then
