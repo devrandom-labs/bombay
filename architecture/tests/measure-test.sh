@@ -310,34 +310,48 @@ open cards in a dependency loop:
   #3 #9 #11 #15 #17 #18 #27
 EXPECTED
 
-# Blockers that no run can select. A card that is done, selectable, or that no
-# open Task waits for must not appear.
+# Blockers that no run can select, by the conditions of `backlog`. A card that
+# is done or selectable, or that only an unselectable task waits for, must not
+# appear.
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
   -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
 {"items":[
-  {"content":{"number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate"},
-  {"content":{"number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate"},
-  {"content":{"number":103},"title":"Nobody waits","kind":"Task","status":"Candidate"},
-  {"content":{"number":104},"title":"No kind","phase":"Phase 1","workstream":"Shared","status":"Active"},
-  {"content":{"number":105},"title":"No phase","kind":"Task","workstream":"Shared","status":"Active"},
-  {"content":{"number":106},"title":"No workstream, a title that runs past the sixty character limit of a line","kind":"Task","phase":"Phase 1","status":"Active"},
-  {"content":{"number":107},"title":"Selectable","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
+  {"content":{"number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"number":103},"title":"Nobody waits","kind":"Task","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"number":104},"title":"No kind","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":105},"title":"No phase","kind":"Task","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":106},"title":"No workstream, a title that runs past the sixty character limit of a line","kind":"Task","phase":"Phase 1","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":107},"title":"Selectable","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
   {"content":{"number":108},"title":"Merged","status":"Merged"},
   {"content":{"number":109},"title":"Linux owed","status":"Candidate","labels":["linux-owed"]},
   {"content":{"number":110},"title":"Only closed or non-task cards wait","status":"Candidate"},
-  {"content":{"number":201,"body":"## Dependencies\n/issues/101\n/issues/101\n/issues/102\n/issues/104\n/issues/105\n/issues/106\n/issues/107\n/issues/108\n/issues/109\n/issues/999\n\n## Notes\n/issues/103"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
-  {"content":{"number":202,"body":"## Dependencies\n/issues/102"},"kind":"Task","phase":"Phase 2","workstream":"Shared","status":"Candidate"},
+  {"content":{"number":111},"title":"Decision blocker","kind":"Decision","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":112},"title":"Phase outside the run","kind":"Task","phase":"Phase 4","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":113},"title":"Workstream outside every lane","kind":"Task","phase":"Phase 1","workstream":"Elsewhere","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":114},"title":"Another assignee","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["someone"]},
+  {"content":{"number":115},"title":"Waited for by a Candidate task only","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"number":201,"body":"## Dependencies\n/issues/101\n/issues/101\n/issues/102\n/issues/104\n/issues/105\n/issues/106\n/issues/107\n/issues/108\n/issues/109\n/issues/111\n/issues/112\n/issues/113\n/issues/114\n/issues/116\n/issues/999\n\n## Notes\n/issues/103"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":116},"title":"Unassigned","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
+  {"content":{"number":202,"body":"## Dependencies\n/issues/102\n/issues/115"},"kind":"Task","phase":"Phase 2","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
   {"content":{"number":203,"body":"## Dependencies\n/issues/110"},"kind":"Task","status":"Merged"},
-  {"content":{"number":204,"body":"## Dependencies\n/issues/110"},"kind":"Track","status":"Active"}
+  {"content":{"number":204,"body":"## Dependencies\n/issues/110"},"kind":"Track","status":"Active"},
+  {"content":{"number":206,"body":"## Dependencies\n/issues/102"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":205,"body":"## Dependencies\n/issues/110"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["someone"]}
 ]}
 FIXTURE
 diff -u - <(sed -n '/^cards that open tasks wait for and no run can select:$/,/^cards that block the most/p' "$work/out") <<'EXPECTED' || fail 'wrong unselectable blockers'
 cards that open tasks wait for and no run can select:
-  #102 kind=Task phase=Phase 1 workstream=Shared status=Candidate blocks 2 Candidate with a phase
-  #101 kind=Task phase=null workstream=Shared status=Candidate blocks 1 Candidate, no phase
-  #104 kind=null phase=Phase 1 workstream=Shared status=Active blocks 1 No kind
-  #105 kind=Task phase=null workstream=Shared status=Active blocks 1 No phase
-  #106 kind=Task phase=Phase 1 workstream=null status=Active blocks 1 No workstream, a title that runs past the sixty character li
+  #102 kind=Task phase=Phase 1 workstream=Shared status=Candidate assignees=fixture-owner blocks 2 Candidate with a phase
+  #101 kind=Task phase=null workstream=Shared status=Candidate assignees=fixture-owner blocks 1 Candidate, no phase
+  #104 kind=null phase=Phase 1 workstream=Shared status=Active assignees=fixture-owner blocks 1 No kind
+  #105 kind=Task phase=null workstream=Shared status=Active assignees=fixture-owner blocks 1 No phase
+  #106 kind=Task phase=Phase 1 workstream=null status=Active assignees=fixture-owner blocks 1 No workstream, a title that runs past the sixty character li
+  #111 kind=Decision phase=Phase 1 workstream=Shared status=Active assignees=fixture-owner blocks 1 Decision blocker
+  #112 kind=Task phase=Phase 4 workstream=Shared status=Active assignees=fixture-owner blocks 1 Phase outside the run
+  #113 kind=Task phase=Phase 1 workstream=Elsewhere status=Active assignees=fixture-owner blocks 1 Workstream outside every lane
+  #114 kind=Task phase=Phase 1 workstream=Shared status=Active assignees=someone blocks 1 Another assignee
+  #116 kind=Task phase=Phase 1 workstream=Shared status=Active assignees= blocks 1 Unassigned
 cards that block the most open Phase 1 tasks:
 EXPECTED
 
