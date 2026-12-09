@@ -10,8 +10,8 @@ use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
 use crate::remote::{
-    Attempt, CallbackExportInputs, CredentialSource, Export, ExportLimits, ExportPanics, Metadata,
-    NetworkLayout, NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
+    NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use crate::{
     ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
@@ -24,7 +24,6 @@ use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
 use tokio::sync::oneshot;
@@ -101,18 +100,7 @@ async fn router_owns_its_listener() {
     reason = "exercise the native transport with a directly owned test session"
 )]
 async fn open_router(permission: Permission) -> (Session, String) {
-    let mut router_network = configuration("tls/localhost:0", &EndpointRole::Receiver);
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
-    let NetworkLayout::Peer {
-        listen: Some(endpoint),
-        ..
-    } = &mut router_network.layout
-    else {
-        panic!("the controlled infrastructure has one listening direction");
-    };
-    endpoint.certificate = CredentialSource::File(certificates.join("router-certificate.pem"));
-    endpoint.private_key = CredentialSource::File(certificates.join("router-private-key.pem"));
+    let router_network = configuration("tls/localhost:0", &EndpointRole::Router);
     let mut router_config = router_network.raw_configuration().unwrap();
     router_config.set_mode(Some(WhatAmI::Router)).unwrap();
     router_config

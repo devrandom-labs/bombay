@@ -1,5 +1,6 @@
 //! Cold-export constructor refusal at the owning finite address source.
 use super::ledger::{LedgerCommand, MailLedger, Receipts};
+use super::protocol::network_support::certificates::directory;
 use super::protocol::{
     self, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadReplyRef, ReadRequest,
     ReadRequestRef, configuration, limits, listener_address, recorded,
@@ -25,7 +26,6 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 use tokio::sync::{Semaphore, oneshot};
@@ -85,8 +85,7 @@ async fn constructor_refusal() {
         .unwrap_or_else(|_| panic!("actual constructor-refusal Node opens"));
     let address = listener_address(node.listen_addresses().await);
     let receiver = node.runtime_id();
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
+    let certificates = directory();
     let config = Config::from_json5(
         &serde_json::json!({
             "mode":"peer", "connect":{"endpoints":[address]},

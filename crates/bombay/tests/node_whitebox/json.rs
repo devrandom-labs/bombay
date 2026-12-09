@@ -1,10 +1,11 @@
 //! Actual Node consumers of JSON checks; `SessionLocal` and recorded proof fixtures only.
+use super::protocol::network_support::certificates::Holder;
+use super::protocol::network_support::network::listening;
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
 use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::BehaviorBase;
 use bombay::prelude::Exit;
-use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 use bombay::remote::{
     Metadata,
     json::{self, Limits},
@@ -16,8 +17,7 @@ use bombay::{
 };
 use serde::Deserialize;
 use std::future::ready;
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Builder;
 use tokio::sync::{Semaphore, mpsc};
@@ -54,29 +54,6 @@ struct LedgerRequest {
     operation: LedgerOperation,
 }
 
-fn listening_configuration() -> Network {
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/transport-custody/certificates");
-    Network {
-        layout: NetworkLayout::Peer {
-            connect: None,
-            listen: Some(ConnectionEndpoints {
-                addresses: vec!["localhost:0".to_owned()],
-                certificate: CredentialSource::File(certificates.join("recipient-certificate.pem")),
-                private_key: CredentialSource::File(certificates.join("recipient-private-key.pem")),
-            }),
-        },
-        deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
-        max_retained_queries: NonZeroUsize::new(2).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
-    }
-}
-
 const COUNTER_OBJECT: &[u8] = br#"{"bombay":{"wire_version":1,"schema_version":1,"provider_profile":"counter-record-test-v1","deployment":"comparison","caller":"caller","caller_session":"fedcba9876543210fedcba9876543210","controller":"owner","actor":"counter","host":"host","protocol":"counter","grant_issuer":"issuer","runtime_generation":"123456789abcdef0123456789abcdef0","actor_generation":17,"authority_generation":19,"request_sequence":23},"kind":"request","operation":"increment"}"#;
 const OUTER_ARRAY: &[u8] = br#"[{"wire_version":1,"schema_version":1,"provider_profile":"counter-record-test-v1","deployment":"comparison","caller":"caller","caller_session":"fedcba9876543210fedcba9876543210","controller":"owner","actor":"counter","host":"host","protocol":"counter","grant_issuer":"issuer","runtime_generation":"123456789abcdef0123456789abcdef0","actor_generation":17,"authority_generation":19,"request_sequence":23},"request","increment"]"#;
 const LEDGER_OBJECT: &[u8] = br#"{"bombay":{"wire_version":1,"schema_version":1,"provider_profile":"counter-record-test-v1","deployment":"comparison","caller":"caller","caller_session":"fedcba9876543210fedcba9876543210","controller":"owner","actor":"ledger","host":"host","protocol":"ledger","grant_issuer":"issuer","runtime_generation":"123456789abcdef0123456789abcdef0","actor_generation":31,"authority_generation":19,"request_sequence":29},"kind":"request","operation":"read"}"#;
@@ -96,7 +73,7 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
         .unwrap();
     host.block_on(async {
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("Node opens"));
         let connection = node.session.raw_session().clone();
@@ -354,7 +331,7 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
             }
             .stop_on_shutdown(),
         )
-        .open_node(listening_configuration())
+        .open_node(listening(&Holder::Recipient))
         .await
         .unwrap_or_else(|_| panic!("Node opens"));
         let connection = node.session.raw_session().clone();

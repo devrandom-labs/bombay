@@ -1,12 +1,13 @@
 //! Finite native count/disposal controls; no actor, flood or stalled-egress claim.
 use super::super::super::ingress::try_retain_charged;
 use super::super::super::{IngressError, try_retain};
-use super::super::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+use super::super::{ConnectionEndpoints, Network, NetworkLayout};
+use network_support::certificates::{Holder, endpoints};
+use network_support::network::network as shared_network;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::net::TcpListener;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
@@ -16,6 +17,13 @@ use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Reply};
 use zenoh::{Error as ZenohError, Session};
 use zenoh_config::WhatAmI;
+
+#[path = "../network_support/mod.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "every compile root mounts the same shared TLS fixture"
+)]
+mod network_support;
 
 #[derive(Debug, PartialEq)]
 enum Refusal {
@@ -164,41 +172,14 @@ fn charged_queue_refusals_keep_the_native_variant_original_and_permit() {
     }
 }
 
-fn certificates() -> PathBuf {
-    let tests = if cfg!(bombay_layer_check) {
-        "../.."
-    } else {
-        "../../tests"
-    };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(tests)
-        .join("transport-custody/certificates")
-}
-
-fn credentials(address: String, certificate: &str) -> ConnectionEndpoints {
-    let directory = certificates();
-    ConnectionEndpoints {
-        addresses: vec![address],
-        certificate: CredentialSource::File(
-            directory.join(format!("{certificate}-certificate.pem")),
-        ),
-        private_key: CredentialSource::File(
-            directory.join(format!("{certificate}-private-key.pem")),
-        ),
-    }
+fn caller(address: String) -> ConnectionEndpoints {
+    endpoints(&Holder::Caller, vec![address])
 }
 
 fn network(layout: NetworkLayout) -> Network {
     Network {
-        layout,
-        deployment_roots: CredentialSource::File(certificates().join("root-ca.pem")),
         max_retained_queries: NonZeroUsize::new(16).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
+        ..shared_network(layout)
     }
 }
 
@@ -212,7 +193,7 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut listening = network(NetworkLayout::Peer {
                 connect: None,
-                listen: Some(credentials("localhost:0".into(), "router")),
+                listen: Some(endpoints(&Holder::Router, vec!["localhost:0".into()])),
             });
             listening.max_sessions = NonZeroUsize::new(limit).unwrap();
             // Leave a pending slot for the attempt refused by the session limit.
@@ -228,7 +209,7 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
             let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
             let connect = || {
                 let layout = NetworkLayout::RouterClient {
-                    connect: credentials(locator.address().as_str().to_owned(), "caller"),
+                    connect: caller(locator.address().as_str().to_owned()),
                 };
                 zenoh::open(network(layout).to_configuration().unwrap())
             };
@@ -322,7 +303,7 @@ async fn tls_connection_limit_refuses_an_extra_client_and_preserves_the_original
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut listening = network(NetworkLayout::Peer {
             connect: None,
-            listen: Some(credentials("localhost:0".into(), "router")),
+            listen: Some(endpoints(&Holder::Router, vec!["localhost:0".into()])),
         });
         listening.max_sessions = NonZeroUsize::new(3).unwrap();
         listening.max_pending_links = NonZeroUsize::new(3).unwrap();
@@ -333,7 +314,7 @@ async fn tls_connection_limit_refuses_an_extra_client_and_preserves_the_original
         let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
         let connect = || {
             let layout = NetworkLayout::RouterClient {
-                connect: credentials(locator.address().as_str().to_owned(), "caller"),
+                connect: caller(locator.address().as_str().to_owned()),
             };
             zenoh::open(network(layout).to_configuration().unwrap())
         };
@@ -407,8 +388,8 @@ async fn refused_queries_complete_while_accepted_queries_remain_retained() {
         let mut observations = Vec::new();
         for role in [WhatAmI::Peer, WhatAmI::Router] {
             let certificate = match role {
-                WhatAmI::Peer => "recipient",
-                WhatAmI::Router => "router",
+                WhatAmI::Peer => Holder::Recipient,
+                WhatAmI::Router => Holder::Router,
                 WhatAmI::Client => unreachable!("the controlled listener is a Peer or Router"),
             };
             let address = lookup_host(("localhost", 0)).await.unwrap().next().unwrap();
@@ -417,13 +398,13 @@ async fn refused_queries_complete_while_accepted_queries_remain_retained() {
             drop(reservation);
             let listener = network(NetworkLayout::Peer {
                 connect: None,
-                listen: Some(credentials(endpoint.to_string(), certificate)),
+                listen: Some(endpoints(&certificate, vec![endpoint.to_string()])),
             });
             let mut configuration = listener.to_configuration().unwrap();
             // Controlled native Router, not a new public Network layout.
             configuration.set_mode(Some(role)).unwrap();
             let serving = zenoh::open(configuration).await.unwrap();
-            let connection = credentials(format!("localhost:{}", endpoint.port()), "caller");
+            let connection = caller(format!("localhost:{}", endpoint.port()));
             let layout = match role {
                 WhatAmI::Peer => NetworkLayout::Peer {
                     connect: Some(connection),

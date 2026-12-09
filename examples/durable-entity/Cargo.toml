@@ -1,0 +1,46 @@
+# Standalone workspace: enabling `bombay-rs/durable` inside the root graph unifies the feature into
+# every member and changes the workspace compile-fail diagnostics. Versions and lints mirror the root.
+[package]
+name = "bombay-example-durable-entity"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+bombay-rs = { path = "../../crates/bombay", features = ["durable"] }
+mnesis = { version = "0.7.0", default-features = false, features = ["std", "derive"] }
+mnesis-fjall = "0.7.0"
+mnesis-store = { version = "0.7.0", default-features = false, features = ["std", "json"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2.0.20"
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[workspace]
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+cognitive_complexity = "deny"
+map_err_ignore = "deny"
+significant_drop_in_scrutinee = "deny"
+await_holding_lock = "deny"
+ptr_arg = "deny"
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
+unwrap_used = "deny"
+debug_assert_with_mut_call = "deny"
+let_underscore_must_use = "deny"
+
+[lints.rust]
+tail_expr_drop_order = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(bombay_layer_check)', 'cfg(bombay_runtime_layer_check)', 'cfg(bombay_entity_loom)', 'cfg(tokio_unstable)'] }
+
+[profile.dev]
+debug = 0

@@ -1,4 +1,6 @@
 //! Public Node composition; listening on TLS is not a handshake witness.
+use super::network_support::certificates::{Holder, directory};
+use super::network_support::network::listening;
 use super::stop_admission::{
     CounterChildren, CounterExports, CounterParent, CounterStopExport, counter_children_application,
 };
@@ -9,8 +11,8 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{Behavior, ClassifySettlement, Here, Ingress, SettlementStatus};
 use bombay::prelude::{Application, Completion, StopOnShutdown};
 use bombay::remote::{
-    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeExecutionRefusal,
-    NodeOpenError, NodeStartupRefusal,
+    CredentialSource, Network, NetworkLayout, NodeExecutionRefusal, NodeOpenError,
+    NodeStartupRefusal,
 };
 use bombay::{
     ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement, ApplicationHandle,
@@ -23,35 +25,13 @@ use std::cell::Cell;
 use std::error::Error;
 use std::fs;
 use std::io::ErrorKind;
-use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::runtime::{Builder, Handle, TryCurrentError};
 use tokio::sync::oneshot;
-
-fn listening_configuration() -> Network {
-    let certificates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("certificates");
-    Network {
-        layout: NetworkLayout::Peer {
-            connect: None,
-            listen: Some(ConnectionEndpoints {
-                addresses: vec!["localhost:0".to_owned()],
-                certificate: CredentialSource::File(certificates.join("recipient-certificate.pem")),
-                private_key: CredentialSource::File(certificates.join("recipient-private-key.pem")),
-            }),
-        },
-        deployment_roots: CredentialSource::File(certificates.join("root-ca.pem")),
-        max_retained_queries: NonZeroUsize::new(2).unwrap(),
-        max_sessions: NonZeroUsize::new(1_000).unwrap(),
-        max_pending_links: NonZeroUsize::new(100).unwrap(),
-        max_tls_connections: NonZeroUsize::new(16).unwrap(),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).unwrap(),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).unwrap(),
-    }
-}
 
 #[derive(Debug, Eq, PartialEq)]
 struct NetworkOriginals {
@@ -115,7 +95,7 @@ fn public_node_root_preserves_borrowed_execution_and_original_second_work() {
         .unwrap();
     host.block_on(async {
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("actual Node opens"));
         let visits = Cell::new(0_u8);
@@ -303,7 +283,7 @@ fn public_node_child_keeps_installed_target_and_complete_descendant_receipts() {
             counter_children_application::Topology::new(),
         );
         let mut node = application
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("child Node opens"));
         let (execution, receiving) = node
@@ -556,9 +536,8 @@ fn public_node_native_open_refusal_preserves_usable_application_and_original_con
         .build()
         .unwrap();
     host.block_on(async {
-        let mut network = listening_configuration();
-        let missing = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("certificates/absent-node-certificate.pem");
+        let mut network = listening(&Holder::Recipient);
+        let missing = directory().join("absent-node-certificate.pem");
         let absent =
             fs::metadata(&missing).expect_err("isolated missing PEM fixture remains absent");
         let NetworkLayout::Peer {
@@ -643,7 +622,7 @@ fn public_node_closed_session_preserves_original_move_only_work() {
         .unwrap();
     host.block_on(async {
         let mut node = Application::new(Counter::new().stop_on_shutdown())
-            .open_node(listening_configuration())
+            .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("actual Node opens"));
         let closed = node.close().await;
@@ -712,7 +691,7 @@ fn public_node_missing_host_restores_the_declaration_for_original_work_retry() {
     let mut node = host
         .block_on(
             Application::new(Counter::new().stop_on_shutdown())
-                .open_node(listening_configuration()),
+                .open_node(listening(&Holder::Recipient)),
         )
         .unwrap_or_else(|_| panic!("actual Node opens"));
     let original: Arc<[u8]> = Arc::from([41_u8, 43]);
@@ -802,7 +781,7 @@ fn public_node_missing_host_restores_the_declaration_for_original_work_retry() {
 #[test]
 fn public_node_absent_startup_host_preserves_original_inputs_and_usable_application() {
     let application = Application::new(Counter::new().stop_on_shutdown());
-    let network = listening_configuration();
+    let network = listening(&Holder::Recipient);
     let original_configuration = network_originals(&network);
     let absent_host = Handle::try_current().expect_err("this ordinary test has no entered host");
     let host = Builder::new_multi_thread()

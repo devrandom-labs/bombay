@@ -27,6 +27,7 @@ members = [
     "tools/mutants-gate",
 ]
 exclude = [
+    "examples/durable-entity",
     "tests/engine-fuzz",
     "tests/observe-fuzz",
 ]
@@ -95,3 +96,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(bombay_layer_
 
 [profile.dev]
 debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

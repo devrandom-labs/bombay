@@ -99,6 +99,19 @@ src/account.rs   account commands and actor state
 src/accounts.rs  hydration and complete family callback custody
 ```
 
+## `durable-entity`
+
+A `mnesis::Aggregate` hosted as a native Entity over the embedded `mnesis-fjall`
+store, with no custom journal or storage code. Each run commits one `bump` and
+prints the committed total; `hold` keeps the process alive so the integration
+test can send a real `SIGKILL` and restart on the same directory.
+
+```text
+src/counter.rs         aggregate, event, and replayable result schema
+src/main.rs            Fjall store, native Entity host, and one durable call
+tests/sigkill.rs       kill-and-restart over the OS process boundary
+```
+
 ## `application-topology`
 
 A parent-owned topology with two genuinely different named child protocols.
@@ -169,6 +182,7 @@ retirement; the worker-pool command executes the FIFO path described above:
 ```text
 nix develop -c cargo run --locked -p bombay-example-counter
 nix develop -c cargo run --locked -p bombay-example-entity
+nix develop -c cargo test --locked --manifest-path examples/durable-entity/Cargo.toml
 nix develop -c cargo run --locked -p bombay-example-actor-templates
 nix develop -c cargo run --locked -p bombay-example-application-topology
 nix develop -c cargo run --locked -p bombay-example-supervision
