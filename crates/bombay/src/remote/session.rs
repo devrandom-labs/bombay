@@ -3,6 +3,7 @@
 use super::{Exports, Network, NodeCloseError, NodeStartupRefusal};
 use crate::address::MailAddr;
 use behavior::Protocol;
+use core::future::IntoFuture;
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -23,7 +24,6 @@ impl TransportSession {
             return Err(NodeStartupRefusal::HostFlavor { flavor });
         }
         zenoh::open(config)
-            .start()
             .await
             .map(Self)
             .map_err(|cause| NodeStartupRefusal::Open { cause })
