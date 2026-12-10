@@ -204,6 +204,15 @@
           );
         counter050Debug = counter050 "dev";
         counter050Release = counter050 "release";
+        harnessTools = [
+          pkgs.ast-grep
+          pkgs.oxigraph
+          pkgs.jq
+          pkgs.taplo
+          pkgs.fd
+          pkgs.git
+        ]
+        ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
         counter050Paths = {
           BOMBAY_REMOTE_COUNTER_050_DEBUG = "${counter050Debug}/bin/bombay-example-remote-counter";
           BOMBAY_REMOTE_COUNTER_050_RELEASE = "${counter050Release}/bin/bombay-example-remote-counter";
@@ -323,15 +332,7 @@
           architecture-tests =
             pkgs.runCommand "bombay-architecture-tests"
               {
-                nativeBuildInputs = [
-                  pkgs.ast-grep
-                  pkgs.oxigraph
-                  pkgs.jq
-                  pkgs.taplo
-                  pkgs.fd
-                  pkgs.git
-                ]
-                ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
+                nativeBuildInputs = harnessTools;
                 src = pkgs.lib.fileset.toSource {
                   root = ./.;
                   fileset = pkgs.lib.fileset.unions [
@@ -937,6 +938,11 @@
               printf '  %s\n' "$(rustc --version)" "$(cargo --version)" "$(nix --version)"
             fi
           '';
+        };
+
+        # `nix develop .#harness` runs the harness self-tests without the Rust builds.
+        devShells.harness = pkgs.mkShell {
+          packages = harnessTools ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.procps;
         };
 
         devShells.release = pkgs.mkShell {

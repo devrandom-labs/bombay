@@ -3772,7 +3772,7 @@ for mode in unchanged cancelled unreadable; do
   ! grep -q 'parked #1' "$dir/out" || fail "$name: deadline raised the wait count"
 done
 
-name="seven Checks deadlines do not park or count as waits"
+name="seven Checks deadlines do not park or count as waits when RUN_MAX_CHECKS_WAITS=0"
 checks_fixture
 script='later checks r|blocked b'
 for _ in 1 2 3 4 5 6; do script="$script|later checks r"; done

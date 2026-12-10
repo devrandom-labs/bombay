@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Architecture gate: rule self-tests and the full rule scan.
 # Run from the repository root. Pass tests or rules to run one part.
-# With no argument, run the self-tests before the rules.
+# With no argument, run the self-tests before the rules. Pass slow to run the
+# slow self-tests, which no other mode includes.
 set -euo pipefail
 
 ignore_host_git_config() {
