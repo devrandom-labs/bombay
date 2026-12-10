@@ -27,6 +27,7 @@ use network_support::certificates::{self, Holder, endpoints};
 use network_support::network::{network, reserve_listener};
 use std::env::{self, VarError};
 use std::fs;
+use std::future::ready;
 use std::io::{self, Read};
 use std::mem;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -53,7 +54,7 @@ const ROLE: &str = "BOMBAY_STARTUP_BASELINE_ROLE";
 const ISOLATED: &str = "isolated";
 const COMPLETED: &str = "isolated startup baseline completed";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Baseline {
     open_fds: usize,
     heap_bytes: usize,
@@ -109,10 +110,10 @@ async fn quiesce(baseline: Baseline) -> Result<Baseline, Residue> {
     }
 }
 
-/// The post-warm-up baseline, once the descriptor count stops moving.
+/// The post-warm-up baseline, once both counts stop moving.
 async fn settled() -> Baseline {
     let started = Instant::now();
-    let mut previous = open_fds();
+    let mut previous = sample();
     let mut steady = 0;
     while steady < STEADY_POLLS {
         assert!(
@@ -120,11 +121,11 @@ async fn settled() -> Baseline {
             "the warm-up round never settled"
         );
         sleep(QUIESCENCE_POLL).await;
-        let current = open_fds();
+        let current = sample();
         steady = if current == previous { steady + 1 } else { 0 };
         previous = current;
     }
-    sample()
+    previous
 }
 
 fn rebind(address: SocketAddr) -> io::Result<()> {
@@ -307,6 +308,11 @@ async fn cancelled_listening_peer() -> (TcpStream, SocketAddr) {
         stream = peer.accept_client_hello() => stream,
     };
     rebind(listen).expect_err("the pending opening holds its listener");
+    tokio::select! {
+        biased;
+        _ = &mut opening => panic!("the opening finished before it was dropped"),
+        () = ready(()) => {}
+    }
     drop(opening);
     (stream, listen)
 }
