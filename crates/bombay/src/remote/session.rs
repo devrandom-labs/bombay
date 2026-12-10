@@ -43,6 +43,7 @@ impl TransportSession {
             return Err(NodeStartupRefusal::HostFlavor { flavor });
         }
         zenoh::open(config)
+            .start()
             .await
             .map(Self)
             .map_err(|cause| NodeStartupRefusal::Open { cause })
