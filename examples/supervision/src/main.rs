@@ -114,5 +114,6 @@ async fn main() {
         .try_into_completed()
         .unwrap_or_else(|_| panic!("the supervision work completes"));
     // Execution already performed cleanup; this report is optional inspection.
-    println!("actor retirement: {:?}", retirement.root_report());
+    let report = retirement.root_report().expect("supervisor report");
+    println!("actor retirement: {report:?}");
 }
