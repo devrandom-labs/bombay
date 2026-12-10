@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.4...bombay-rs-v0.10.0) - 2026-12-10
+
+### Other
+
+- Merge pull request #788 from devrandom-labs/runtime/467-step6-supervision-example
+- *(runtime)* live witness for the phased shutdown barrier (#747 step 1) ([#789](https://github.com/devrandom-labs/bombay/pull/789))
+- *(remote)* [**breaking**] name the retained remote export records ([#743](https://github.com/devrandom-labs/bombay/pull/743)) ([#778](https://github.com/devrandom-labs/bombay/pull/778))
+
 ## [0.9.4](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.3...bombay-rs-v0.9.4) - 2026-12-10
 
 ### Fixed
