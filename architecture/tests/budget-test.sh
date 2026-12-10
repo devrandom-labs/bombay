@@ -113,6 +113,7 @@ cat > "$work/bin/claude" <<'STUB'
 set -Eeuo pipefail
 trap 'printf "budget-test: failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 printf 'claude:%s\n' "$*" >> "$WORK_CALLS"
+echo "${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS-unset}" > "$WORK_CALLS.bg-wait"
 if [ "${MOCK_QUOTA:-0}" = 1 ]; then
   echo "You've hit your limit for this window." >&2
   exit 1
@@ -131,6 +132,7 @@ cat > "$work/bin/agy" <<'STUB'
 set -Eeuo pipefail
 trap 'printf "budget-test: failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 printf 'agy:%s\n' "$*" >> "$WORK_CALLS"
+echo "${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS-unset}" > "$WORK_CALLS.bg-wait"
 printf 'agy turn complete\nSTEP merged #99\n'
 STUB
 chmod +x "$work/bin/agy"
@@ -138,6 +140,8 @@ chmod +x "$work/bin/agy"
 export PATH="$work/bin:$PATH"
 export WORK_CALLS=$work/calls
 export RUN_TURN=$work/turn.lock
+# An inherited ceiling: only a claude lead may receive another value.
+export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=600000
 
 # 4a. claude lead uses `-- <prompt>` and stops cleanly at --max-steps 2.
 rm -rf -- "$state" "$WORK_CALLS" "$repo_dir/.cache"
@@ -153,6 +157,8 @@ grep -Fq 'claude:-p --model sonnet --strict-mcp-config -- Lead the next step of 
 grep -Fq 'steps merged or planned in this run: 2' "$work/run1.out"
 grep -Fq 'ended: completed bounded batch of 2 steps (limit 2)' "$work/run1.out"
 expect 2 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+# The claude lead waits for its background tasks.
+expect 0 "$(cat "$WORK_CALLS.bg-wait")"
 
 # 4b. agy lead uses `-p <prompt>` with --once.
 : > "$WORK_CALLS"
@@ -164,6 +170,7 @@ expect 2 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
     "$BASH" "$supervisor" runtime --once > "$work/run2.out" 2>&1
 )
 grep -Fq 'agy:--disable-slash-commands --model gemini-4-neon-high -p Lead the next step of card #101' "$WORK_CALLS"
+expect 600000 "$(cat "$WORK_CALLS.bg-wait")"
 grep -Fq 'steps merged or planned in this run: 1' "$work/run2.out"
 
 # 4c. Quota error trips cooldown immediately on first failure instead of retrying.
