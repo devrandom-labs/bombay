@@ -78,7 +78,7 @@ jobs:
         if: steps.release-pr.outputs.prs_created == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ fromJSON(steps.release-pr.outputs.pr).head_branch }}
+          ref: ${{ fromJSON(steps.release-pr.outputs.pr || '{}').head_branch }}
           token: ${{ steps.app-token.outputs.token }}
           fetch-depth: 0
           persist-credentials: false
@@ -96,7 +96,7 @@ jobs:
         if: steps.release-pr.outputs.prs_created == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_BRANCH: ${{ fromJSON(steps.release-pr.outputs.pr).head_branch }}
+          RELEASE_BRANCH: ${{ fromJSON(steps.release-pr.outputs.pr || '{}').head_branch }}
         run: |
           nix develop .#release --no-update-lock-file -c bash -euo pipefail <<'BASH'
           release_head=$(git rev-parse HEAD)
@@ -128,7 +128,7 @@ jobs:
           BASH
 
       - name: Preserve consumer lock inputs
-        if: always() && steps.consumer-locks.outcome != 'skipped'
+        if: always() && steps.release-pr.outputs.prs_created == 'true' && steps.consumer-locks.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-consumer-locks-${{ github.run_id }}-${{ github.run_attempt }}
