@@ -25,6 +25,7 @@ use core::time::Duration;
 use counter::{Counter, CounterMessage};
 use network_support::certificates::{self, Holder, endpoints};
 use network_support::network::{network, reserve_listener};
+use std::cell::{Cell, RefCell};
 use std::env::{self, VarError};
 use std::fs;
 use std::future::ready;
@@ -39,15 +40,20 @@ use tokio::time::{Instant, sleep, timeout};
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
 
-/// Rounds run as 1, this, and this plus 1 against one fixed baseline.
+/// Batches run 1, this, and this plus 1 rounds against one fixed baseline.
 const REPEATED_ROUNDS: usize = 16;
+/// Peak concurrency first, so pools are not counted as growth.
+const WARM_UP_ROUNDS: usize = REPEATED_ROUNDS + 1;
 const QUIESCENCE_DEADLINE: Duration = Duration::from_secs(5);
 /// The SDK finishes a handshake already in progress, even when cancelled, so
 /// its socket lives until the 10 s transport open timeout.
 const HANDSHAKE_EXPIRY: Duration = Duration::from_secs(20);
-/// Settled growth a batch may add. aarch64-darwin adds at most 64 bytes; one
-/// Linux coverage run added 2 211 bytes in a single batch after two flat ones.
+/// Heap growth allowed over the baseline. At most 64 bytes was measured on
+/// aarch64-darwin.
 const HEAP_GROWTH_BOUND_BYTES: usize = 1024;
+/// Largest growth that is rechecked instead of refused. A Linux coverage run
+/// grew 2 211 bytes in its last batch; the allocation has not been identified.
+const RECHECKED_GROWTH_BOUND_BYTES: usize = 8 * 1024;
 const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
 const ROLE: &str = "BOMBAY_STARTUP_BASELINE_ROLE";
@@ -563,60 +569,84 @@ impl StartupFailure {
     }
 }
 
-/// Runs 1, 16 and 17 rounds, each compared with the batch before it. A leak
-/// recurs, so heap growth past the bound fails on its second batch, while one
-/// late allocation does not. Descriptors never exceed the baseline.
+/// Growth past the bound is rechecked once: from a new anchor, as many rounds
+/// again as have already run. A container that grows by doubling reallocates
+/// within that, and so does a steady leak; a one-time allocation stays flat.
 async fn batches(run: impl AsyncFn(usize)) -> Result<(), Residue> {
+    run(WARM_UP_ROUNDS).await;
     let baseline = settled().await;
-    let mut previous = baseline;
-    let mut grown = false;
+    let mut completed = WARM_UP_ROUNDS;
     for rounds in [1, REPEATED_ROUNDS, REPEATED_ROUNDS + 1] {
         run(rounds).await;
-        let limit = Baseline {
-            open_fds: baseline.open_fds,
-            heap_bytes: previous.heap_bytes,
+        completed += rounds;
+        let Err(residue) = quiesce(baseline).await else {
+            continue;
         };
-        let observed = match quiesce(limit).await {
-            Ok(observed) => observed,
-            Err(residue) if residue.observed.open_fds > baseline.open_fds || grown => {
-                return Err(residue);
-            }
-            Err(residue) => {
-                grown = true;
-                residue.observed
-            }
-        };
-        println!(
-            "rounds={rounds} fds={}->{} heap={}->{}",
-            baseline.open_fds, observed.open_fds, previous.heap_bytes, observed.heap_bytes,
-        );
-        previous = observed;
+        let anchor = settled().await;
+        println!("rechecking {residue:?} over {completed} rounds from {anchor:?}");
+        let growth = anchor.heap_bytes.saturating_sub(baseline.heap_bytes);
+        if anchor.open_fds > baseline.open_fds || growth > RECHECKED_GROWTH_BOUND_BYTES {
+            return Err(residue);
+        }
+        run(completed).await;
+        return quiesce(anchor).await.map(drop);
     }
     Ok(())
 }
 
 async fn leaks_nothing(failure: StartupFailure) {
     let _profiler = dhat::Profiler::builder().testing().build();
-    // Warm up at peak concurrency so pools are not counted as growth.
-    failure.run(REPEATED_ROUNDS + 1).await;
     batches(async |rounds| failure.run(rounds).await)
         .await
         .unwrap_or_else(|residue| panic!("{failure:?} left resources behind: {residue:?}"));
 }
 
-/// Inversion: 128 bytes retained per round must fail the batch rule.
-async fn recurring_leak_is_detected() {
+/// Inversions of the batch rule, and the one shape it must accept.
+async fn the_batch_rule_separates_leaks_from_one_allocation() {
     let _profiler = dhat::Profiler::builder().testing().build();
-    let residue = batches(async |rounds| {
+
+    batches(async |rounds| {
         for _ in 0..rounds {
-            vec![0_u8; 128].leak();
+            vec![0_u8; 64].leak();
         }
     })
     .await
-    .expect_err("the heap check detects a recurring leak");
-    assert_eq!(
-        residue.observed.heap_bytes - residue.baseline.heap_bytes,
-        128 * (REPEATED_ROUNDS + 1)
+    .expect_err("a steady leak of 64 bytes per round");
+
+    let retained = RefCell::new(Vec::new());
+    batches(async |rounds| {
+        for _ in 0..rounds {
+            retained.borrow_mut().push([0_u8; 128]);
+        }
+    })
+    .await
+    .expect_err("a leak into a growing container");
+
+    let held = RefCell::new(Vec::with_capacity(8 * WARM_UP_ROUNDS));
+    batches(async |rounds| {
+        for _ in 0..rounds {
+            held.borrow_mut()
+                .push(fs::File::open("/dev/null").expect("a descriptor"));
+        }
+    })
+    .await
+    .expect_err("a descriptor held per round");
+
+    // Round 40 falls in the last batch, as the Linux observation did.
+    let completed = Cell::new(0_usize);
+    batches(async |rounds| {
+        for _ in 0..rounds {
+            completed.set(completed.get() + 1);
+            if completed.get() == 40 {
+                vec![0_u8; 2_211].leak();
+            }
+        }
+    })
+    .await
+    .expect("one late allocation");
+    assert!(
+        completed.get() > 2 * 40,
+        "the late allocation was rechecked"
     );
 }
 
@@ -678,8 +708,8 @@ isolated_baseline!(
     leaks_nothing(StartupFailure::PartialExportRollback)
 );
 isolated_baseline!(
-    a_recurring_heap_leak_fails_the_baseline_check,
-    recurring_leak_is_detected()
+    the_baseline_check_separates_leaks_from_one_allocation,
+    the_batch_rule_separates_leaks_from_one_allocation()
 );
 isolated_baseline!(
     a_forgotten_opening_fails_the_baseline_check,
