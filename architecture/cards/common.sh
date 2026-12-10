@@ -101,6 +101,8 @@ read_board() {
     else $nodes end
   | sort_by(.content.number)[]
   | select(.content.repository.nameWithOwner == $repo)
+  # Callers print rows; a title must not add a row or a column.
+  | .content.title |= ((. // "") | gsub("[\\r\\n\\t]+"; " "))
   | '"$1" <<< "$pages"
 }
 
