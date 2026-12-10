@@ -9,14 +9,15 @@ mod supervised_worker;
 mod templates;
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use application_support::current_thread_host;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
-    ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BehaviorSettlements, EstablishedRecipient,
-    InitializationTurn, MessageProtocol, Never, Protocol, SendEffects as _, delegate_transition,
-    initialize,
+    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BehaviorSettlements,
+    EstablishedRecipient, InitializationTurn, ItemSettlement, MessageProtocol, Never, Protocol,
+    SendEffects as _, SettledItem, Step, delegate_transition, initialize,
 };
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
@@ -24,7 +25,7 @@ use bombay::lifecycle::ActorDrainPolicy;
 use bombay::prelude::{
     ActorRetirement, Completion, Crash, Exit, MailAddr, RootRetirement, StopOnShutdown,
 };
-use bombay::proxy::{ProxyOutcome, ReplacementOutcome, WorkerStartResult};
+use bombay::proxy::{ProxyDrain, ProxyOutcome, ReplacementOutcome, WorkerStartResult};
 use bombay::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedDiagnostic, FixedLifecycle,
     FixedLifecycleEvent, FixedSnapshot, FixedSupervisor, FixedSupervisorEvent, MemberStatus,
@@ -39,8 +40,8 @@ use supervised_worker::{
     Activation, ActivationDecision, HeldActivation, Initialization, SupervisedWorker,
     WorkerCommand, WorkerGeneration,
 };
-use templates::{Inbox, admit, assert_drained, exchange, reply};
-use tokio::sync::oneshot;
+use templates::{Inbox, admit, assert_drained, assert_pending, exchange, reply};
+use tokio::sync::{Notify, oneshot};
 
 const BOUND: Duration = Duration::from_secs(5);
 
@@ -550,18 +551,6 @@ macro_rules! retiring_supervisor {
     };
 }
 
-/// Fail `Primary` and wait until the supervisor holds it in recovery. Lifecycle
-/// publishes the admission only when the replacement completes.
-async fn fail_into_recovery(clients: &mut Clients) {
-    clients.command(Role::Primary, WorkerCommand::Fail).await;
-    while !matches!(
-        clients.members().await.as_slice(),
-        [MemberStatus::Recovering, MemberStatus::Ready { .. }]
-    ) {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// Fail `Primary` and require the publication of its one admitted recovery.
 async fn fail_primary(clients: &mut Clients, lifecycle: &mut ExternalActor<Lifecycle>) {
     clients.command(Role::Primary, WorkerCommand::Fail).await;
@@ -572,20 +561,144 @@ async fn fail_primary(clients: &mut Clients, lifecycle: &mut ExternalActor<Lifec
     );
 }
 
+type Preparation = fn(&Role) -> Result<Submission, Never>;
+type Source = WorkerFactory<Role, Preparation, Result<Submission, Never>>;
+type Diagnostics =
+    Inbox<FixedDiagnostic<Role, Managed, Activation, Source, ExactReplies, ExactReplies>>;
+type Supervisor = FixedSupervisor<
+    Role,
+    Managed,
+    Activation,
+    Source,
+    EstablishedRecipient<Diagnostics>,
+    EstablishedRecipient<Lifecycle>,
+    ExactReplies,
+    ExactReplies,
+>;
+
+fn second_generation() -> Source {
+    let preparation: Preparation = |_| Ok(submission(2));
+    WorkerFactory::new(preparation)
+}
+
+/// How often the supervisor receives one elapsed restart timer.
+#[derive(Clone, Copy)]
+enum ElapsedDelivery {
+    Once,
+    Twice,
+}
+
+/// The restart timer's two boundaries, announced after the supervisor acted.
+#[derive(Clone, Default)]
+struct TimerBoundaries {
+    scheduled: Arc<Notify>,
+    elapsed: Arc<Notify>,
+}
+
+/// The supervisor under test, announcing its restart timer.
+struct Timed {
+    supervisor: Supervisor,
+    delivery: ElapsedDelivery,
+    boundaries: TimerBoundaries,
+}
+
+/// Require that a replayed timer requested only a diagnostic, and add it to `released`.
+fn absorb_replay(
+    released: &mut <Supervisor as Behavior>::Sends,
+    Actions {
+        sends,
+        creates,
+        become_,
+    }: Actions<
+        MailAddr,
+        <Supervisor as Behavior>::Ph,
+        <Supervisor as Behavior>::Sends,
+        <Supervisor as Behavior>::Birth,
+    >,
+) {
+    assert!(creates.is_empty());
+    assert!(matches!(become_, Step::Continue));
+    assert!(sends.proxy_observations.is_empty());
+    assert!(sends.worker_preparations.is_empty());
+    assert!(sends.proxy_operations.is_empty());
+    assert!(sends.restart_schedules.is_empty());
+    assert!(sends.lifecycle.is_empty());
+    assert!(sends.status_replies.is_empty());
+    assert!(sends.capability_replies.is_empty());
+    released.diagnostics.append(sends.diagnostics);
+}
+
+impl BehaviorBase for Timed {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
+}
+
+impl Behavior for Timed {
+    type Protocol = <Supervisor as Behavior>::Protocol;
+    type Event = <Supervisor as Behavior>::Event;
+    type Sends = <Supervisor as Behavior>::Sends;
+    type Ph = <Supervisor as Behavior>::Ph;
+    type Error = <Supervisor as Behavior>::Error;
+    type Birth = <Supervisor as Behavior>::Birth;
+
+    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
+        initialize(&mut self.supervisor)
+    }
+
+    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+        match event {
+            FixedSupervisorEvent::RestartScheduleSettled(
+                input @ SettledItem::Attempted(ItemSettlement::Accepted(_)),
+            ) => {
+                let actions = delegate_transition(
+                    &mut self.supervisor,
+                    FixedSupervisorEvent::RestartScheduleSettled(input),
+                );
+                self.boundaries.scheduled.notify_one();
+                actions
+            }
+            FixedSupervisorEvent::RestartElapsed(elapsed) => {
+                let mut actions = delegate_transition(
+                    &mut self.supervisor,
+                    FixedSupervisorEvent::RestartElapsed(elapsed),
+                );
+                if let (ElapsedDelivery::Twice, Ok(released)) = (self.delivery, &mut actions) {
+                    let replayed = delegate_transition(
+                        &mut self.supervisor,
+                        FixedSupervisorEvent::RestartElapsed(elapsed),
+                    )?;
+                    absorb_replay(&mut released.sends, replayed);
+                }
+                self.boundaries.elapsed.notify_one();
+                actions
+            }
+            event => delegate_transition(&mut self.supervisor, event),
+        }
+    }
+}
+
 #[test]
 fn a_backoff_delays_the_replacement_while_the_sibling_serves() {
-    const DELAY: Duration = Duration::from_millis(200);
+    const DELAY: Duration = Duration::from_millis(500);
     let scope = ApplicationScope::new();
     let mut lifecycle = scope.external::<Lifecycle>().expect("a lifecycle client");
     let mut diagnostics = scope
-        .external::<MessageProtocol<MailAddr, _>>()
+        .external::<Diagnostics>()
         .expect("a diagnostic client");
-    let supervisor = retiring_supervisor!(
-        replacements(),
-        delayed(1, backoff(DELAY)),
-        lifecycle,
-        diagnostics
-    );
+    let timer = TimerBoundaries::default();
+    let supervisor = Timed {
+        supervisor: retiring_supervisor!(
+            second_generation(),
+            delayed(1, backoff(DELAY)),
+            lifecycle,
+            diagnostics
+        ),
+        delivery: ElapsedDelivery::Once,
+        boundaries: timer.clone(),
+    };
     let workers = supervised!(
         scope,
         supervisor,
@@ -594,9 +707,16 @@ fn a_backoff_delays_the_replacement_while_the_sibling_serves() {
             started(&mut lifecycle).await;
             // Taken before the failure, so it can only overstate the wait it bounds.
             let failing = Instant::now();
-            fail_into_recovery(&mut clients).await;
+            clients.command(Role::Primary, WorkerCommand::Fail).await;
+            timer.scheduled.notified().await;
             let sibling = clients.generation(Role::Secondary).await;
             assert_eq!(sibling, WorkerGeneration(1));
+            let members = clients.members().await;
+            assert!(matches!(
+                members.as_slice(),
+                [MemberStatus::Recovering, MemberStatus::Ready { .. }]
+            ));
+            assert_pending(&mut lifecycle).await;
             let admitted = published(&mut lifecycle).await;
             assert!(failing.elapsed() >= DELAY);
             assert_eq!(
@@ -616,62 +736,6 @@ fn a_backoff_delays_the_replacement_while_the_sibling_serves() {
     );
 }
 
-type Preparation = fn(&Role) -> Result<Submission, Never>;
-type Source = WorkerFactory<Role, Preparation, Result<Submission, Never>>;
-type Diagnostics =
-    Inbox<FixedDiagnostic<Role, Managed, Activation, Source, ExactReplies, ExactReplies>>;
-type Supervisor = FixedSupervisor<
-    Role,
-    Managed,
-    Activation,
-    Source,
-    EstablishedRecipient<Diagnostics>,
-    EstablishedRecipient<Lifecycle>,
-    ExactReplies,
-    ExactReplies,
->;
-
-/// The supervisor under test, receiving every elapsed restart timer twice.
-struct ReplayingElapsed(Supervisor);
-
-impl BehaviorBase for ReplayingElapsed {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl Behavior for ReplayingElapsed {
-    type Protocol = <Supervisor as Behavior>::Protocol;
-    type Event = <Supervisor as Behavior>::Event;
-    type Sends = <Supervisor as Behavior>::Sends;
-    type Ph = <Supervisor as Behavior>::Ph;
-    type Error = <Supervisor as Behavior>::Error;
-    type Birth = <Supervisor as Behavior>::Birth;
-
-    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
-        initialize(&mut self.0)
-    }
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        let FixedSupervisorEvent::RestartElapsed(elapsed) = event else {
-            return delegate_transition(&mut self.0, event);
-        };
-        let mut released =
-            delegate_transition(&mut self.0, FixedSupervisorEvent::RestartElapsed(elapsed))?;
-        let replayed =
-            delegate_transition(&mut self.0, FixedSupervisorEvent::RestartElapsed(elapsed))?;
-        assert!(replayed.sends.proxy_operations.is_empty());
-        assert!(replayed.sends.restart_schedules.is_empty());
-        released
-            .sends
-            .diagnostics
-            .append(replayed.sends.diagnostics);
-        Ok(released)
-    }
-}
-
 /// `TimerElapsed` documents that timer wrappers ignore a duplicate delivery.
 /// The supervisor reports it as unexpected input and releases nothing twice.
 #[test]
@@ -681,13 +745,16 @@ fn a_replayed_restart_timer_is_unexpected_input_and_replaces_once() {
     let mut diagnostics = scope
         .external::<Diagnostics>()
         .expect("a diagnostic client");
-    let preparation: Preparation = |_| Ok(submission(2));
-    let supervisor = ReplayingElapsed(retiring_supervisor!(
-        WorkerFactory::new(preparation),
-        delayed(1, backoff(Duration::from_millis(20))),
-        lifecycle,
-        diagnostics
-    ));
+    let supervisor = Timed {
+        supervisor: retiring_supervisor!(
+            second_generation(),
+            delayed(1, backoff(Duration::from_millis(20))),
+            lifecycle,
+            diagnostics
+        ),
+        delivery: ElapsedDelivery::Twice,
+        boundaries: TimerBoundaries::default(),
+    };
     let workers = supervised!(
         scope,
         supervisor,
@@ -761,9 +828,14 @@ fn replacement_that_never_starts(
                 panic!("the replacement start resolves");
             };
             let refusal = match result {
-                WorkerStartResult::CreationRejected { .. } => Some(Refusal::Creation),
-                WorkerStartResult::Unavailable { .. } => Some(Refusal::Startup),
-                WorkerStartResult::Ready { .. } => None,
+                // The rejection's variants are not nameable downstream
+                // (bombay-behavior#139).
+                WorkerStartResult::CreationRejected { stopped: None, .. } => Some(Refusal::Creation),
+                WorkerStartResult::Unavailable {
+                    drain: ProxyDrain::StartupRejected { .. },
+                    ..
+                } => Some(Refusal::Startup),
+                _ => None,
             };
             assert_eq!(refusal, Some(expected));
             let retired = published(&mut lifecycle).await;
@@ -808,19 +880,25 @@ fn shutdown_during_a_backoff_drains_without_waiting_for_the_timer() {
     let mut diagnostics = scope
         .external::<MessageProtocol<MailAddr, _>>()
         .expect("a diagnostic client");
-    let supervisor = retiring_supervisor!(
-        replacements(),
-        delayed(1, backoff(BOUND.saturating_mul(2))),
-        lifecycle,
-        diagnostics
-    );
+    let timer = TimerBoundaries::default();
+    let supervisor = Timed {
+        supervisor: retiring_supervisor!(
+            second_generation(),
+            delayed(1, backoff(BOUND.saturating_mul(2))),
+            lifecycle,
+            diagnostics
+        ),
+        delivery: ElapsedDelivery::Once,
+        boundaries: timer.clone(),
+    };
     let workers = supervised!(
         scope,
         supervisor,
         drains[lifecycle, diagnostics],
         |clients| {
             started(&mut lifecycle).await;
-            fail_into_recovery(&mut clients).await;
+            clients.command(Role::Primary, WorkerCommand::Fail).await;
+            timer.scheduled.notified().await;
             clients.shut_down().await;
         }
     );
@@ -893,7 +971,7 @@ fn shutdown_during_a_replacement_activation_drains_the_replacement() {
 #[test]
 #[ignore = "devrandom-labs/bombay-behavior#138: shutdown leaves the waiting restart timer, then rejects its delivery"]
 fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
-    const DELAY: Duration = Duration::from_millis(100);
+    const DELAY: Duration = Duration::from_millis(500);
     let Held {
         activation,
         reached,
@@ -905,6 +983,7 @@ fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
         .external::<MessageProtocol<MailAddr, _>>()
         .expect("a diagnostic client");
     let mut secondary = Some(activation);
+    let timer = TimerBoundaries::default();
     let supervisor = roster::new(
         move |role: &Role| match role {
             Role::Primary => submission(1),
@@ -917,7 +996,7 @@ fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
         roles(),
         roster::Config {
             startup: StartupLimit::new(2).expect("both workers may start together"),
-            recovery: Recovery::permanent(replacements(), delayed(1, backoff(DELAY))),
+            recovery: Recovery::permanent(second_generation(), delayed(1, backoff(DELAY))),
             failure: FailureReaction::RetireMember,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics.recipient()),
@@ -926,6 +1005,11 @@ fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
     .publish_lifecycle(lifecycle.recipient())
     .build()
     .unwrap_or_else(|_| panic!("both workers are prepared"));
+    let supervisor = Timed {
+        supervisor,
+        delivery: ElapsedDelivery::Once,
+        boundaries: timer.clone(),
+    };
     let workers = supervised!(
         scope,
         supervisor,
@@ -935,15 +1019,16 @@ fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
             assert_eq!(first, Published::Started(Role::Primary));
             reached.await.expect("the sibling is activating");
             clients.command(Role::Primary, WorkerCommand::Fail).await;
-            while !matches!(
-                clients.members().await.first(),
-                Some(MemberStatus::Recovering)
-            ) {
-                tokio::task::yield_now().await;
-            }
+            timer.scheduled.notified().await;
             clients.shut_down().await;
             clients.members().await;
-            tokio::time::sleep(DELAY.saturating_mul(3)).await;
+            // Shutdown was handled first, so the timer elapses during the drain.
+            tokio::select! {
+                biased;
+                () = timer.elapsed.notified() => panic!("shutdown precedes the timer"),
+                () = core::future::ready(()) => {}
+            }
+            timer.elapsed.notified().await;
             decision
                 .send(ActivationDecision::Ready)
                 .unwrap_or_else(|_| panic!("the activation is still held"));
