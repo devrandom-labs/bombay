@@ -809,8 +809,10 @@ session() { # card line or a label, note for the lead, prompt
   note "session on $number"
   case "$provider" in
     claude)
+      # Print mode stops background tasks 10 minutes after the last turn, and
+      # the card then parks with its change not committed. STEP_LIMIT bounds it.
       # shellcheck disable=SC2086
-      ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+      CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
       code=$?
       cp .cache/step.log .cache/step 2> /dev/null || true
       ;;
