@@ -3,7 +3,6 @@
 //! (SUP-03), and external termination observers of the proxy and of the
 //! supervisor wait through the restart and report at shutdown (SUP-08).
 
-use core::task::Poll;
 use core::time::Duration;
 
 use crate::application_support::current_thread_host;
@@ -91,17 +90,23 @@ struct Observed<Report> {
     supervisor: Report,
 }
 
-/// Whether an observer task still waits for its subject (`Pending`) or has been told.
-fn glimpse(observer: &JoinHandle<Stopped>) -> Poll<()> {
+/// What one observer task has learned of its subject so far.
+#[derive(Debug, PartialEq)]
+enum Observer {
+    Waiting,
+    Told,
+}
+
+fn glimpse(observer: &JoinHandle<Stopped>) -> Observer {
     if observer.is_finished() {
-        Poll::Ready(())
+        Observer::Told
     } else {
-        Poll::Pending
+        Observer::Waiting
     }
 }
 
 impl Observed<JoinHandle<Stopped>> {
-    fn glimpse(&self) -> Observed<Poll<()>> {
+    fn glimpse(&self) -> Observed<Observer> {
         let [first, second] = &self.proxy;
         Observed {
             proxy: [glimpse(first), glimpse(second)],
@@ -133,8 +138,8 @@ struct Restart {
     before: WorkerGeneration,
     after: WorkerGeneration,
     /// The observers before the failure, once the replacement had answered, then after shutdown.
-    attached: Observed<Poll<()>>,
-    across: Observed<Poll<()>>,
+    attached: Observed<Observer>,
+    across: Observed<Observer>,
     settled: Observed<Stopped>,
 }
 
@@ -301,8 +306,8 @@ fn the_recipient_issued_before_a_failure_reaches_the_replacement() {
 fn termination_observers_of_the_proxy_and_the_supervisor_outlive_a_restart() {
     let Witnessed { restart, .. } = restart_behind_one_proxy();
     let waiting = Observed {
-        proxy: [Poll::Pending, Poll::Pending],
-        supervisor: Poll::Pending,
+        proxy: [Observer::Waiting, Observer::Waiting],
+        supervisor: Observer::Waiting,
     };
     assert_eq!(restart.attached, waiting);
     assert_eq!(restart.across, waiting);
