@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Test that the backlog keys a board item by its repository and its number.
+set -euo pipefail
+architecture=${1:-architecture}
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+unset HARNESS_REPO HARNESS_ASSIGNEE
+fail() { echo "backlog-test: $*" >&2; exit 1; }
+
+# The board of fixture/home also holds three issues of other/upstream. Two have
+# the number of a merged card of fixture/home: 137 comes before its card and
+# 138 after it, so no order of the items hides one behind the other. The third,
+# 139, is merged. #205 holds links to done issues inside the characters that
+# wrap a link, so it is ready. #206 holds links that name no card: a host
+# alone, one path part, an upstream issue with the number of #206, and two
+# links with no space between them. GitHub allows no "~" in a name; a link with
+# one must still keep its repository.
+cat > "$work/board.json" <<'BOARD'
+{"items":[
+  {"content":{"number":137,"repository":"other/upstream"},"title":"Upstream defect","assignees":["fixture-owner"]},
+  {"content":{"number":137,"repository":"fixture/home"},"title":"Merged home card","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Merged","assignees":["fixture-owner"]},
+  {"content":{"number":138,"repository":"fixture/home"},"title":"Second merged home card","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Merged","assignees":["fixture-owner"]},
+  {"content":{"number":138,"repository":"other/upstream"},"title":"Upstream task with every board field","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":0,"assignees":["fixture-owner"],"labels":["needs-joel"]},
+  {"content":{"number":139,"repository":"other/upstream"},"title":"Merged upstream issue","status":"Merged"},
+  {"content":{"number":201,"repository":"fixture/home","body":"## Dependencies\nhttps://github.com/Other/Upstream/issues/137"},"title":"Waits for the upstream defect","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"],"labels":["needs-joel"]},
+  {"content":{"number":202,"repository":"fixture/home","body":"## Dependencies\n/issues/137\nhttps://github.com/Fixture/Home/issues/138"},"title":"Waits for the merged home cards","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":2,"assignees":["fixture-owner"]},
+  {"content":{"number":203,"repository":"fixture/home"},"title":"No kind","phase":"Phase 1","workstream":"DevOps","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"number":204,"repository":"fixture/home","body":"## Dependencies\nhttps://github.com/other/upstream/issues/138\nhttps://github.com/other/upstream/issues/999\nhttps://github.com/other/up~stream/issues/137"},"title":"Waits for three upstream issues","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":3,"assignees":["fixture-owner"]},
+  {"content":{"number":205,"repository":"fixture/home","body":"## Dependencies\n- [nix/137](/issues/137), `Fixture/Home/issues/138`\n- (https://api.github.com/repos/OTHER/upstream/issues/139)"},"title":"Waits for done issues in wrapped links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":4,"assignees":["fixture-owner"]},
+  {"content":{"number":206,"repository":"fixture/home","body":"## Dependencies\nhttps://tracker.example/issues/137\nother/issues/138\n[upstream](other/upstream/issues/137)\nhttps://github.com/other/upstream/issues/206\nhttps://github.com/fixture/home/issues/137,https://github.com/other/upstream/issues/138"},"title":"Waits for links that name no card","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":5,"assignees":["fixture-owner"]}
+]}
+BOARD
+echo '{"items":[]}' > "$work/empty.json"
+
+backlog() { # mode, further jq arguments
+  local mode=$1
+  shift
+  jq -r --arg lane nix --arg mode "$mode" --arg skip '' --arg assignee fixture-owner \
+    --arg repository fixture/home "$@" -f "$architecture/backlog.jq" "$work/board.json"
+}
+
+backlog status > "$work/out" || fail 'the status did not run'
+diff -u - "$work/out" <<'EXPECTED' || fail 'wrong status'
+open 5, ready 2, waiting for Joel's answer 1
+ready now:
+  #202	-	Waits for the merged home cards
+  #205	-	Waits for done issues in wrapped links
+cards outside the run of this lane that block open cards:
+  other/upstream#137 - - - fixture-owner blocks 2: Upstream defect
+  other/upstream#138 Task DevOps Phase 1 fixture-owner blocks 2: Upstream task with every board field
+  /tracker.example#137 not in the project blocks 1
+  other#138 not in the project blocks 1
+  other/upstream#206 not in the project blocks 1
+  other/upstream#999 not in the project blocks 1
+  other/up~stream#137 not in the project blocks 1
+EXPECTED
+
+backlog next > "$work/out" || fail 'the selection did not run'
+diff -u - "$work/out" <<'EXPECTED' || fail 'wrong next card'
+#202	-	Waits for the merged home cards
+EXPECTED
+
+# Only the card #201 waits for Joel; the upstream issue with the label does not.
+backlog joel > "$work/out" || fail 'the count for Joel did not run'
+diff -u <(echo 1) "$work/out" || fail 'wrong count of cards that wait for Joel'
+
+# A number is the card of the project in both orders of the items. An upstream
+# issue answers to its own key only, and a number with no card gives no line.
+while read -r mode number expected; do
+  backlog "$mode" --arg number "$number" > "$work/out" || fail "the $mode of $number did not run"
+  diff -u <(printf '%s' "${expected:+$expected$'\n'}") "$work/out" || fail "wrong $mode of $number"
+done <<'CASES'
+state 137 merged
+state 138 merged
+state 999
+state other/upstream#138 pending
+state other/upstream#139 merged
+dependents 137 3
+dependents 138 2
+dependents other/upstream#137 2
+CASES
+
+backlog measure > "$work/out" || fail 'the measure did not run'
+diff -u - "$work/out" <<'EXPECTED' || fail 'wrong measure'
+Phase 1 task cards Merged: 2 of 7
+  DevOps: 2 of 7 Merged, Active 5
+Phase 1 plan cards (with a Task ID) Merged: 0 of 0
+Phase 1 cards made during the work (no Task ID) Merged: 2 of 7
+open cards of fixture-owner with missing board fields:
+  #203 kind=null phase=Phase 1 workstream=DevOps status=Active No kind
+cards with needs-joel:
+  #201 DevOps Waits for the upstream defect
+cards that open tasks wait for and no run can select:
+  other/upstream#137 kind=null phase=null workstream=null status=null assignees=fixture-owner blocks 2 Upstream defect
+  other/upstream#138 kind=Task phase=Phase 1 workstream=DevOps status=Active assignees=fixture-owner blocks 2 Upstream task with every board field
+cards that block the most open Phase 1 tasks:
+  other/upstream#137 (no status) blocks 2
+  other/upstream#138 (Active) blocks 2
+  /tracker.example#137 (not on the board) blocks 1
+  other#138 (not on the board) blocks 1
+  other/upstream#206 (not on the board) blocks 1
+  other/upstream#999 (not on the board) blocks 1
+open cards in a dependency loop:
+  none
+EXPECTED
+
+# The environment names the repository when no argument does.
+HARNESS_REPO=Fixture/Home jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner \
+  -f "$architecture/backlog.jq" "$work/board.json" > "$work/out" || fail 'the selection did not run with HARNESS_REPO'
+diff -u <(printf '#202\t-\tWaits for the merged home cards\n') "$work/out" || fail 'wrong next card with HARNESS_REPO'
+
+# Without a repository the filter fails, also on a board with no issue.
+for board in board empty; do
+  for repository in absent ''; do
+    arguments=()
+    [ "$repository" = absent ] || arguments=(--arg repository "$repository")
+    status=0
+    jq -r --arg lane nix --arg mode next --arg skip '' --arg assignee fixture-owner \
+      ${arguments[@]+"${arguments[@]}"} -f "$architecture/backlog.jq" "$work/$board.json" > "$work/out" 2> "$work/error" || status=$?
+    [ "$status" = 5 ] || fail "a repository that is ${repository:-empty} returned $status on $board.json"
+    [ ! -s "$work/out" ] || fail "a repository that is ${repository:-empty} selected a card on $board.json"
+    diff -u <(echo 'jq: error: backlog: the repository of the project is not set; pass --arg repository') \
+      <(sed -E 's/ \(at [^)]*\)//' "$work/error") || fail "wrong error for a repository that is ${repository:-empty} on $board.json"
+  done
+done
+
+echo 'backlog-test: only an issue of the project repository is a card, and a link names a card only with no repository or that of the project'
