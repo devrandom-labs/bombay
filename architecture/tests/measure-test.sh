@@ -297,7 +297,7 @@ diff -u <(printf '%s\n' domain fixture nix) <(lanes) || fail 'wrong project lane
 # Two rings joined by #15 and a self-loop. The tails, broken rings and
 # missing dependency must disappear. These cards are outside Phase 1.
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
-  -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'loop report failed'
+  --arg repository fixture/measure -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'loop report failed'
 {"items":[
   {"content":{"number":27,"body":"## Dependencies\n/issues/17"}},
   {"content":{"number":9,"body":"## Dependencies\n/issues/11\n/issues/90\n/issues/91"}},
@@ -327,7 +327,7 @@ EXPECTED
 # is done or selectable, or that only an unselectable task waits for, must not
 # appear.
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
-  -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
+  --arg repository fixture/measure -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
 {"items":[
   {"content":{"number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
   {"content":{"number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},

@@ -15,6 +15,7 @@ suites=(
   graph
   graph-ready
   open-prs
+  backlog
   measure
   cards
   gate-times

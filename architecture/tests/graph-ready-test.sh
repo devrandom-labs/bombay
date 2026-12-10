@@ -63,6 +63,7 @@ jq -n --arg assignee "$HARNESS_ASSIGNEE" '
 bash "$tree/graph/build.sh" "$data" > /dev/null
 while read -r lane stream; do
   HARNESS_ASSIGNEE=$HARNESS_ASSIGNEE jq -r --arg lane "$lane" --arg mode status --arg skip '' \
+    --arg repository "$HARNESS_REPO" \
     -f "$tree/backlog.jq" "$BOARD" |
     awk '/^ready now:$/ {ready=1; next} ready && /^  #/ {sub(/^  /, ""); print; next} {ready=0}' |
     jq -Rr --slurpfile board "$BOARD" --arg stream "$stream" '

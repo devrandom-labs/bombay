@@ -1,6 +1,6 @@
 # Card selection for the automatic run (.agents/project.md, Automatic run).
 # Input: `bash architecture/board.sh`.
-# Arguments: lane, mode, skip and assignee (HARNESS_ASSIGNEE).
+# Arguments: lane, mode, skip, assignee (HARNESS_ASSIGNEE) and repository (HARNESS_REPO).
 
 def streams: {
   runtime: ["Runtime", "Shared"],
@@ -16,18 +16,33 @@ def streams: {
 def phases: ["Phase 1", "Phase 2", "Phase 3"];
 # Supervisors already running may reach this file before they pass --arg assignee.
 def target_assignee: ($ARGS.named.assignee // $ENV.HARNESS_ASSIGNEE // "joeldsouzax");
+# The board also holds issues of other repositories. GitHub compares the
+# names of repositories without case.
+def target_repository:
+  ($ARGS.named.repository // $ENV.HARNESS_REPO // "")
+  | if . == "" then error("backlog: the repository of the project is not set; pass --arg repository")
+    else ascii_downcase end;
+# board.sh gives every issue its repository. An item with a number and no
+# repository is a card of the project.
+def home($repository): ($repository // target_repository | ascii_downcase) == target_repository;
+# A card goes by its number. An issue of another repository goes by
+# "owner/name#number", so it never takes the place of the card with its number.
+def issue($repository; $number):
+  if home($repository) then $number else "\($repository | ascii_downcase)#\($number)" end;
+def card: home(.content.repository);
+def shown: if type == "number" then "#\(.)" else . end;
 def done:
   if .status == "Merged" then "merged"
   elif (.labels // []) | index("linux-owed") then "linux-owed"
   else null end;
 def dependencies:
   (.content.body // "") | (split("## Dependencies")[1] // "") | (split("\n## ")[0] // "")
-  | [scan("/issues/([0-9]+)") | .[0] | tonumber];
+  | [scan("([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?/issues/([0-9]+)") | issue(.[0]; .[1] | tonumber)];
 def line: "#\(.content.number)\t\(.["task ID"] // "-")\t\(.title)";
 
 # The conditions under which a lane run can pick a card; `$owned` is the workstreams to accept.
 def selectable($owned; $assignee):
-  .kind == "Task" and .status != "Merged" and .status != "Candidate"
+  card and .kind == "Task" and .status != "Merged" and .status != "Candidate"
   and ((.assignees // []) | index($assignee) != null)
   and (.workstream as $stream | $owned | index($stream) != null)
   and (.phase as $phase | phases | index($phase) != null);
@@ -74,14 +89,14 @@ def measure($cards; $by; $assignee):
           | select(.card != null and (.card | done == null and (selectable(every_stream; $assignee) | not))))
       | sort_by(-.blocks, .number)
       | if length == 0 then "  none"
-        else .[] | "  #\(.number) kind=\(.card.kind) phase=\(.card.phase) workstream=\(.card.workstream) status=\(.card.status) assignees=\((.card.assignees // []) | join(",")) blocks \(.blocks) \((.card.title // "")[0:60])"
+        else .[] | "  \(.number | shown) kind=\(.card.kind) phase=\(.card.phase) workstream=\(.card.workstream) status=\(.card.status) assignees=\((.card.assignees // []) | join(",")) blocks \(.blocks) \((.card.title // "")[0:60])"
         end),
     "cards that block the most open Phase 1 tasks:",
     (waited($phase)
       | map(select($by[.number | tostring] | done | not))
       | sort_by(-.blocks, .number) | .[0:6][]
       | $by[.number | tostring] as $blocker
-      | "  #\(.number) (\(if $blocker == null then "not on the board" else $blocker.status // "no status" end)) blocks \(.blocks)"),
+      | "  \(.number | shown) (\(if $blocker == null then "not on the board" else $blocker.status // "no status" end)) blocks \(.blocks)"),
     "open cards in a dependency loop:",
     (loops($cards) | map(.number) | if length == 0 then "  none" else "  " + card_numbers end);
 
@@ -118,8 +133,8 @@ def backlog($cards; $by):
       | [$open[].waits[]] | group_by(.) | map({number: .[0], card: $by[.[0] | tostring], blocks: length})
       | map(select(.number as $n | $mine | index($n) | not))
       | sort_by(-.blocks)[]
-      | if .card == null then "  #\(.number) not in the project blocks \(.blocks)"
-        else "  #\(.number) \(.card.kind // "-") \(.card.workstream // "-") \(.card.phase // "-") \(if (.card.assignees // []) == [] then "nobody" else (.card.assignees | join(",")) end) blocks \(.blocks): \(.card.title // "")"
+      | if .card == null then "  \(.number | shown) not in the project blocks \(.blocks)"
+        else "  \(.number | shown) \(.card.kind // "-") \(.card.workstream // "-") \(.card.phase // "-") \(if (.card.assignees // []) == [] then "nobody" else (.card.assignees | join(",")) end) blocks \(.blocks): \(.card.title // "")"
         end ),
     (loops($cards)
       | map(select($by[.number | tostring].workstream as $stream | (streams[$lane] // []) | index($stream)))
@@ -128,8 +143,9 @@ def backlog($cards; $by):
         (.[] | "  #\(.number) waits for \(.waits | card_numbers)"))
   end;
 
-[.items[] | select(.content.number != null)] as $cards
-| ($cards | map({key: (.content.number | tostring), value: .}) | from_entries) as $by
+[.items[] | select(.content.number != null)] as $issues
+| [$issues[] | select(card)] as $cards
+| ($issues | map({key: (issue(.content.repository; .content.number) | tostring), value: .}) | from_entries) as $by
 | if $mode == "measure" then measure($cards; $by; target_assignee)
   elif $mode == "dependents" then
     ($by[$ARGS.named.number] // empty | .content.number) as $number
