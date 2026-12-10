@@ -14,17 +14,14 @@ use std::time::{Duration, Instant};
 use application_support::current_thread_host;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BehaviorSettlements,
-    EstablishedDelivery, EstablishedRecipient, EventLayer, InitializationTurn, ItemSettlement,
-    MessageProtocol, Never, Protocol, SendEffects as _, SendLayer, SettledItem, Step,
-    delegate_transition, initialize,
+    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedDelivery,
+    EstablishedRecipient, EventLayer, InitializationTurn, ItemSettlement, MessageProtocol, Never,
+    SendEffects as _, SendLayer, SettledItem, Step, delegate_transition, initialize,
 };
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
-use bombay::prelude::{
-    ActorRetirement, Completion, Crash, Exit, MailAddr, RootRetirement, StopOnShutdown,
-};
+use bombay::prelude::{ActorRetirement, Crash, Exit, MailAddr, RootRetirement, StopOnShutdown};
 use bombay::proxy::{ProxyDrain, ProxyOutcome, ReplacementOutcome, WorkerStartResult};
 use bombay::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedDiagnostic, FixedLifecycle,
@@ -33,15 +30,14 @@ use bombay::supervisor::roster::{
 };
 use bombay::worker::{OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission};
 use bombay::{
-    ActorNotificationReceipts, ApplicationParts, ApplicationScope, ExternalActor,
-    RetirementOutcome, WorkOutcome, WorkerFactory,
+    ActorNotificationReceipts, ApplicationParts, ApplicationScope, ExternalActor, WorkOutcome,
+    WorkerFactory,
 };
 use supervised_worker::{
-    Activation, ActivationDecision, HeldActivation, Initialization, SupervisedWorker,
-    WorkerCommand, WorkerGeneration,
+    Activation, ActivationDecision, Ending, Held, Initialization, SupervisedWorker, WorkerCommand,
+    WorkerGeneration, ending, held,
 };
 use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
-use tokio::sync::oneshot;
 
 const BOUND: Duration = Duration::from_secs(5);
 
@@ -223,34 +219,6 @@ impl Clients {
 
     async fn shut_down(&mut self) {
         admit(&self.statuses, &self.supervisor, FixedCommand::shutdown()).await;
-    }
-}
-
-/// How one retained actor ended. Owner cancellation is not an accepted ending.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Ending {
-    Stopped,
-    Failed,
-}
-
-fn ending<Behaving, Descendant, Failures>(
-    retirement: &ActorRetirement<Behaving, Descendant, Failures>,
-) -> Ending
-where
-    Behaving: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-{
-    let ActorRetirement::Retained { custody, outcome } = retirement else {
-        panic!("every actor returns its custody");
-    };
-    assert!(custody.capability_failures.is_empty());
-    assert!(custody.unread_owner_cancellation.is_none());
-    match outcome {
-        RetirementOutcome::Completed {
-            completion: Completion::Stopped,
-            ..
-        } => Ending::Stopped,
-        RetirementOutcome::BehaviorFailed { .. } => Ending::Failed,
-        _ => panic!("every actor stops or fails by its own transition"),
     }
 }
 
@@ -927,26 +895,6 @@ fn shutdown_during_a_backoff_drains_without_waiting_for_the_timer() {
         }
     );
     assert_eq!(workers, [vec![Ending::Failed], vec![Ending::Stopped]]);
-}
-
-/// A held activation and the two ends the test keeps.
-struct Held {
-    activation: Activation,
-    reached: oneshot::Receiver<()>,
-    decision: oneshot::Sender<ActivationDecision>,
-}
-
-fn held() -> Held {
-    let (reached_sender, reached) = oneshot::channel();
-    let (decision, decision_receiver) = oneshot::channel();
-    Held {
-        activation: Activation::Held(HeldActivation {
-            reached: reached_sender,
-            decision: decision_receiver,
-        }),
-        reached,
-        decision,
-    }
 }
 
 #[test]
