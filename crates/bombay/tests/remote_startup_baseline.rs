@@ -45,8 +45,8 @@ const QUIESCENCE_DEADLINE: Duration = Duration::from_secs(5);
 /// The SDK finishes a handshake already in progress, even when cancelled, so
 /// its socket lives until the 10 s transport open timeout.
 const HANDSHAKE_EXPIRY: Duration = Duration::from_secs(20);
-/// Settled growth measured over 1, 16 and 17 rounds on aarch64-darwin is at
-/// most 64 bytes; 1 KiB leaked per round would reach 34 KiB.
+/// Settled growth a batch may add. aarch64-darwin adds at most 64 bytes; one
+/// Linux coverage run added 2 211 bytes in a single batch after two flat ones.
 const HEAP_GROWTH_BOUND_BYTES: usize = 1024;
 const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
@@ -563,29 +563,61 @@ impl StartupFailure {
     }
 }
 
-async fn repeat(failure: StartupFailure, baseline: Baseline, rounds: usize) {
-    failure.run(rounds).await;
-    let observed = quiesce(baseline)
-        .await
-        .unwrap_or_else(|residue| panic!("{failure:?} left resources behind: {residue:?}"));
-    println!(
-        "{failure:?} rounds={rounds} fds={}->{} heap={}->{} delta={}",
-        baseline.open_fds,
-        observed.open_fds,
-        baseline.heap_bytes,
-        observed.heap_bytes,
-        observed.heap_bytes.cast_signed() - baseline.heap_bytes.cast_signed(),
-    );
+/// Runs 1, 16 and 17 rounds, each compared with the batch before it. A leak
+/// recurs, so heap growth past the bound fails on its second batch, while one
+/// late allocation does not. Descriptors never exceed the baseline.
+async fn batches(run: impl AsyncFn(usize)) -> Result<(), Residue> {
+    let baseline = settled().await;
+    let mut previous = baseline;
+    let mut grown = false;
+    for rounds in [1, REPEATED_ROUNDS, REPEATED_ROUNDS + 1] {
+        run(rounds).await;
+        let limit = Baseline {
+            open_fds: baseline.open_fds,
+            heap_bytes: previous.heap_bytes,
+        };
+        let observed = match quiesce(limit).await {
+            Ok(observed) => observed,
+            Err(residue) if residue.observed.open_fds > baseline.open_fds || grown => {
+                return Err(residue);
+            }
+            Err(residue) => {
+                grown = true;
+                residue.observed
+            }
+        };
+        println!(
+            "rounds={rounds} fds={}->{} heap={}->{}",
+            baseline.open_fds, observed.open_fds, previous.heap_bytes, observed.heap_bytes,
+        );
+        previous = observed;
+    }
+    Ok(())
 }
 
 async fn leaks_nothing(failure: StartupFailure) {
     let _profiler = dhat::Profiler::builder().testing().build();
     // Warm up at peak concurrency so pools are not counted as growth.
     failure.run(REPEATED_ROUNDS + 1).await;
-    let baseline = settled().await;
-    for rounds in [1, REPEATED_ROUNDS, REPEATED_ROUNDS + 1] {
-        repeat(failure, baseline, rounds).await;
-    }
+    batches(async |rounds| failure.run(rounds).await)
+        .await
+        .unwrap_or_else(|residue| panic!("{failure:?} left resources behind: {residue:?}"));
+}
+
+/// Inversion: 128 bytes retained per round must fail the batch rule.
+async fn recurring_leak_is_detected() {
+    let _profiler = dhat::Profiler::builder().testing().build();
+    let residue = batches(async |rounds| {
+        for _ in 0..rounds {
+            vec![0_u8; 128].leak();
+        }
+    })
+    .await
+    .expect_err("the heap check detects a recurring leak");
+    assert_eq!(
+        residue.observed.heap_bytes - residue.baseline.heap_bytes,
+        128 * (REPEATED_ROUNDS + 1)
+    );
 }
 
 /// Descriptor and heap counts are process-wide, so each measurement owns a process.
@@ -644,6 +676,10 @@ isolated_baseline!(
 isolated_baseline!(
     partial_export_rollbacks_return_to_the_baseline,
     leaks_nothing(StartupFailure::PartialExportRollback)
+);
+isolated_baseline!(
+    a_recurring_heap_leak_fails_the_baseline_check,
+    recurring_leak_is_detected()
 );
 isolated_baseline!(
     a_forgotten_opening_fails_the_baseline_check,
