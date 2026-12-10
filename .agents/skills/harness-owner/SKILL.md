@@ -89,8 +89,10 @@ give its numbers. When no tool measures it, say so and build the tool.
    checkout. For board eligibility, run the selector with the lane name:
 
    ```bash
+   source architecture/project.env
    bash architecture/board.sh |
-     jq -er --arg lane runtime --arg mode report --arg skip '' -f architecture/backlog.jq
+     jq -er --arg lane runtime --arg mode report --arg skip '' \
+       --arg repository "$HARNESS_REPO" -f architecture/backlog.jq
    ```
 
    If the board read fails, report the error and retry at the next check.

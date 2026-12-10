@@ -45,7 +45,7 @@ _cards lane mode skip:
     source architecture/project.env
     GH_TOKEN=${GH_TOKEN:-$(gh auth token --user "$HARNESS_ASSIGNEE")}
     export GH_TOKEN
-    bash architecture/board.sh | jq -r --arg lane {{quote(lane)}} --arg mode {{quote(mode)}} --arg skip {{quote(skip)}} --arg assignee "$HARNESS_ASSIGNEE" -f architecture/backlog.jq
+    bash architecture/board.sh | jq -r --arg lane {{quote(lane)}} --arg mode {{quote(mode)}} --arg skip {{quote(skip)}} --arg assignee "$HARNESS_ASSIGNEE" --arg repository "$HARNESS_REPO" -f architecture/backlog.jq
 
 # Show how a lane flowed over the last N days.
 report lane days="7":

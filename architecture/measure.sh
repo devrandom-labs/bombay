@@ -47,12 +47,12 @@ echo '== board =='
 read -ra lanes <<< "$HARNESS_LANES"
 if board=$(bash "$here/board.sh") &&
     jq -er --arg mode measure --arg lane '' --arg skip '' \
-      --arg assignee "$assignee" -f "$here/backlog.jq" <<< "$board"; then
+      --arg assignee "$assignee" --arg repository "$repo" -f "$here/backlog.jq" <<< "$board"; then
   echo
   echo 'board eligibility (before run-local parks and deferrals):'
   for lane in "${lanes[@]}"; do
     if counts=$(jq -er --arg mode report --arg lane "$lane" --arg skip '' \
-        --arg assignee "$assignee" -f "$here/backlog.jq" <<< "$board" | sed -n '1p'); then
+        --arg assignee "$assignee" --arg repository "$repo" -f "$here/backlog.jq" <<< "$board" | sed -n '1p'); then
       printf '  %s: %s\n' "$lane" "$counts"
     else
       printf '  %s: eligibility unavailable\n' "$lane"
