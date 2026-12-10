@@ -11,6 +11,7 @@ use super::super::super::{
     CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics, ReceivedPair, RequestParts,
     json,
 };
+use super::super::SubmissionOriginal;
 use super::super::declaration::Bound;
 use super::super::query::BoundExport;
 use super::super::request::{Custody, ExportRequest, Identity};
@@ -1004,8 +1005,11 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                         export: None
                     }
                 ));
-                let (command, sender, admission) =
-                    native.expect("the actual native submission remains");
+                let SubmissionOriginal {
+                    construction: command,
+                    sender,
+                    admission,
+                } = native.expect("the actual native submission remains");
                 assert!(command.is_none());
                 assert!(matches!(sender, Attempt::Returned(Ok(_))));
                 assert!(matches!(admission, Attempt::Returned(Ok(()))));
@@ -1049,8 +1053,11 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 let key = key.expect("construction preserves its actual canonical key");
                 let previous = keys.insert(delivery, key);
                 assert!(previous.is_none());
-                let (command, sender, admission) =
-                    native.expect("the unattempted original command remains");
+                let SubmissionOriginal {
+                    construction: command,
+                    sender,
+                    admission,
+                } = native.expect("the unattempted original command remains");
                 assert!(matches!(
                     command,
                     Some(Either::Right(CounterMessage::Increment))

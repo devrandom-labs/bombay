@@ -13,6 +13,7 @@ use super::query::Exports;
 use super::{
     Attempt, Export, ExportError, ExportLimits, QueryIngress, RefusalRetention, RequestKey,
 };
+use super::{ReplyOriginal, SubmissionOriginal};
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
 use crate::{
@@ -551,8 +552,13 @@ async fn redeclared_counter() {
     );
     assert_eq!(publications.len(), 1);
     assert!(publications.iter().all(Result::is_ok));
-    let (constructor, client, admission, processed, tail) =
-        native.expect("the actual processing operation remains");
+    let ReplyOriginal {
+        construction: constructor,
+        client,
+        admission,
+        received: processed,
+        tail,
+    } = native.expect("the actual processing operation remains");
     let Attempt::Returned(Ok(processing_client)) = client else {
         panic!("the original processing client remains");
     };
@@ -627,8 +633,13 @@ async fn redeclared_counter() {
             encoding.as_ref().is_some_and(Result::is_ok)
                 && protection.as_ref().is_some_and(Result::is_ok)
         );
-        let (constructor, client, admission, value, tail) =
-            native.expect("each canonical Read retains its actual operation");
+        let ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            received: value,
+            tail,
+        } = native.expect("each canonical Read retains its actual operation");
         let Attempt::Returned(Ok(client)) = client else {
             panic!("the original Read client remains");
         };
@@ -755,7 +766,7 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                             canonical,
                         )
                         .map(|attempt| attempt.map(|attempt| attempt()));
-                        let retained = match &native.2 {
+                        let retained = match &native.admission {
                             Attempt::Returned(Err(TrySendError::Full(CounterMessage::Read(
                                 reply_to,
                             )))) => Some(reply_to.clone()),
@@ -768,7 +779,7 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                             canonical,
                         )
                         .map(|attempt| attempt.map(|attempt| attempt()));
-                        let still_retained = match &native.2 {
+                        let still_retained = match &native.admission {
                             Attempt::Returned(Err(TrySendError::Full(CounterMessage::Read(
                                 reply_to,
                             )))) => Some(reply_to.clone()),
@@ -878,7 +889,13 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                     repeated,
                     fence_after,
                     after,
-                    (constructor, client, admission, received, tail),
+                    ReplyOriginal {
+                        construction: constructor,
+                        client,
+                        admission,
+                        received,
+                        tail,
+                    },
                     shutdown,
                 ) = output;
                 assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
@@ -946,7 +963,7 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
             prepared
                 .expect("reply preparation applies")
                 .expect("the real endpoint allocates");
-            if let Attempt::Returned(Ok(client)) = &native.1 {
+            if let Attempt::Returned(Ok(client)) = &native.client {
                 client.close_admission();
             }
             let control = Some(application.lifecycle());
@@ -987,7 +1004,13 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
                 commitment,
                 admitted,
                 observed,
-                (constructor, client, admission, received, tail),
+                ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                },
                 _shutdown,
             ),
         cleanup,
@@ -1046,7 +1069,7 @@ async fn cancelled_native_wait_keeps_its_original_reply_client() {
             prepared
                 .expect("Reply owns preparation")
                 .expect("the real reply endpoint allocates");
-            let original_endpoint = match &native.1 {
+            let original_endpoint = match &native.client {
                 Attempt::Returned(Ok(client)) => Some(client.address()),
                 _ => None,
             };
@@ -1069,7 +1092,7 @@ async fn cancelled_native_wait_keeps_its_original_reply_client() {
             };
             // The whole borrowing receive is now gone; the native tuple/client survives.
             let unreceived = native
-                .3
+                .received
                 .as_ref()
                 .map(|original| original.as_ref().map(|reply| (reply.from, reply.message)));
             let mut ordinary = application.client::<CounterValue>().unwrap();
@@ -1117,7 +1140,13 @@ async fn cancelled_native_wait_keeps_its_original_reply_client() {
                 assert!(incremented.is_ok() && fenced.is_ok());
                 assert_eq!(fence, Some(User::new(origin, 1)));
                 assert_eq!(resumed, Some(Poll::Ready(Some(()))));
-                let (constructor, client, admission, received, tail) = native;
+                let ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                } = native;
                 assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
                 let Attempt::Returned(Ok(client)) = client else {
                     panic!("the original native reply client remains");
@@ -1440,8 +1469,11 @@ async fn first_attempt_expiry(expiry: Expiry) {
             assert_eq!(publications.len(), 0);
             assert_eq!(replies[0].len(), 0);
             let (key, decoded, native) = originals;
-            let (command, sender, admission) =
-                native.expect("the exact constructed command stays in its original native owner");
+            let SubmissionOriginal {
+                construction: command,
+                sender,
+                admission,
+            } = native.expect("the exact constructed command stays in its original native owner");
             assert!(key.is_some() && decoded.is_none());
             assert!(matches!(
                 command,
@@ -1452,8 +1484,11 @@ async fn first_attempt_expiry(expiry: Expiry) {
         }
         Expiry::AfterAttempt => {
             let (key, decoded, native) = originals;
-            let (constructor, sender, admission) =
-                native.expect("the admitted original native operation remains");
+            let SubmissionOriginal {
+                construction: constructor,
+                sender,
+                admission,
+            } = native.expect("the admitted original native operation remains");
             let encoded = encoding.expect("the native admission is encoded").unwrap();
             let proof = protection
                 .expect("the actual encoding is protected")
@@ -1556,7 +1591,7 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                     let first =
                         Delivery::prepare_attempt(&declarations, &mut native, &control, canonical)
                             .map(|attempt| attempt.map(|attempt| attempt()));
-                    let retained = match &native.2 {
+                    let retained = match &native.admission {
                         Attempt::Returned(Err(TrySendError::Full(LedgerCommand::Append(
                             original,
                         )))) => Some((original.as_ptr(), original.to_vec())),
@@ -1620,7 +1655,11 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                     retired,
                     retried,
                     repeated,
-                    (constructor, sender, attempt),
+                    SubmissionOriginal {
+                        construction: constructor,
+                        sender,
+                        admission: attempt,
+                    },
                     tail,
                 ) = output;
                 let ledger = completed_actor(origin, native);
@@ -2136,8 +2175,13 @@ async fn fragmented_ingress(refusal: Option<json::Error>) {
         );
         assert_eq!(publications.len(), 1);
         assert!(publications.iter().all(Result::is_ok));
-        let (constructor, client, admission, processed, tail) =
-            native.expect("the actual processing operation remains");
+        let ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            received: processed,
+            tail,
+        } = native.expect("the actual processing operation remains");
         let Attempt::Returned(Ok(client)) = client else {
             panic!("the original reply client remains");
         };

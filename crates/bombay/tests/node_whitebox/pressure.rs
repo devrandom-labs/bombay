@@ -7,6 +7,7 @@ use super::protocol::{
 use super::{LedgerCommand, MailLedger, Receipts};
 use crate::RetirementOutcome;
 use crate::application::{Application, ApplicationParts, CompletedWork, MailboxCapacity};
+use crate::remote::SubmissionOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
@@ -512,24 +513,28 @@ async fn verifier_capacity() {
                 .map(|sample| sample.payload().to_bytes().into_owned())
         })
         .collect::<Vec<_>>();
-    let admissions =
-        rows.iter()
-            .map(|row| {
-                let admitted = row.native.as_ref().and_then(|(_, sender, admission)| {
+    let admissions = rows
+        .iter()
+        .map(|row| {
+            let admitted = row.native.as_ref().and_then(
+                |SubmissionOriginal {
+                     sender, admission, ..
+                 }| {
                     match (sender, admission) {
                         (Attempt::Returned(Ok(sender)), Attempt::Returned(Ok(()))) => {
                             Some(sender.address())
                         }
                         _ => None,
                     }
-                });
-                (
-                    row.received.protected.as_ref(),
-                    row.received.proof.as_ref(),
-                    admitted,
-                )
-            })
-            .collect::<Vec<_>>();
+                },
+            );
+            (
+                row.received.protected.as_ref(),
+                row.received.proof.as_ref(),
+                admitted,
+            )
+        })
+        .collect::<Vec<_>>();
     let final_origins = custody
         .behavior
         .entries
@@ -693,7 +698,11 @@ async fn verifier_capacity() {
             }
         }
     ));
-    let (unsent, sender, admission) = native.expect("the one actual Append was attempted");
+    let SubmissionOriginal {
+        construction: unsent,
+        sender,
+        admission,
+    } = native.expect("the one actual Append was attempted");
     assert!(unsent.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
     let Attempt::Returned(Ok(sender)) = sender else {
         panic!("the native sender remains");
@@ -1107,7 +1116,11 @@ async fn append_after_full(next_permission: Permission) {
             }
         }
     ));
-    let (unsent, sender, attempt) = native.expect("the actual Append was selected");
+    let SubmissionOriginal {
+        construction: unsent,
+        sender,
+        admission: attempt,
+    } = native.expect("the actual Append was selected");
     assert!(unsent.is_none());
     let Attempt::Returned(Ok(sender)) = sender else {
         panic!("one original sender allocated");

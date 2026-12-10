@@ -10,6 +10,7 @@ use super::super::{Counter, CounterMessage};
 use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{EstablishedRecipient, Never, User};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
     NodeParts, ProducerPanics, RefusalRetention, reply,
@@ -441,7 +442,13 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
                     }
                 }
             ));
-            let (constructor, client, admission, received, tail) = row
+            let ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            } = row
                 .native
                 .as_ref()
                 .expect("each real native operation remains in its own row");

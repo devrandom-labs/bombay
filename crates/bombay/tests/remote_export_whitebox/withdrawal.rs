@@ -2,6 +2,7 @@
 use super::super::super::RemoteRuntimeId;
 use super::super::super::identity::IdentityPreflight;
 use super::super::super::{CallbackExportInputs, ExportPanics, ExportRefusals, ProducerPanics};
+use super::super::ReplyOriginal;
 use super::super::query::Exports;
 use super::counter::{Counter, CounterIncremented, CounterMessage, CounterProcessed, CounterValue};
 use super::protocol::{
@@ -646,7 +647,7 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
         let extracted = request_originals(&request.received.protected, &request.received.proof, receipt);
         assert_eq!(extracted, originals);
         assert!(request.decoded.is_none());
-        let (construction, client, admission, processed, tail) = request.native.unwrap();
+        let ReplyOriginal { construction, client, admission, received: processed, tail } = request.native.unwrap();
         assert!(construction.is_none() && matches!(&client, Attempt::Returned(Ok(_))));
         assert!(matches!(&admission, Attempt::Returned(Ok(()))));
         let expected = Some(Some(User::new(origin, CounterIncremented { request_sequence: sequence })));

@@ -21,7 +21,8 @@ use behavior::{EstablishedRecipient, Protocol};
 use core::fmt;
 use core::marker::PhantomData;
 pub use declaration::{
-    OperationDeclaration, Reply, Stop, Submission, SubmissionPermission, reply, stop, submission,
+    OperationDeclaration, Reply, ReplyOriginal, Stop, StopOriginal, Submission, SubmissionOriginal,
+    SubmissionPermission, reply, stop, submission,
 };
 #[cfg(feature = "durable")]
 pub use durable::{

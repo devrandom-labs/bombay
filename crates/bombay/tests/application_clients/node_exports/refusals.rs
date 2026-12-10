@@ -20,6 +20,7 @@ use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     NodeParts, ProducerPanics, RefusalRetention, RequestParts, key, reply, stop, submission,
 };
+use bombay::remote::{ReplyOriginal, SubmissionOriginal};
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, Completion,
     MailAddr, RetirementAssessment, WorkOutcome,
@@ -1158,7 +1159,13 @@ async fn refused(stage: RefusalStage) {
                     verified
                         .expect("actual verification result")
                         .expect("actual receipt");
-                    let Some(Either::Left((unsent, client, admission, received, tail))) = native
+                    let Some(Either::Left(ReplyOriginal {
+                        construction: unsent,
+                        client,
+                        admission,
+                        received,
+                        tail,
+                    })) = native
                     else {
                         panic!("acquired native processing result survives refusal");
                     };
@@ -1334,7 +1341,12 @@ async fn refused(stage: RefusalStage) {
                 .expect("actual sibling encoding retained")
                 .expect("pure Append encoding succeeded");
             faults::assert_panic(protection_disposal, &sibling_panic);
-            let Some(Either::Left((unsent, sender, admission))) = native else {
+            let Some(Either::Left(SubmissionOriginal {
+                construction: unsent,
+                sender,
+                admission,
+            })) = native
+            else {
                 panic!("pending sibling preserves its actual native Append");
             };
             assert!(unsent.is_none());

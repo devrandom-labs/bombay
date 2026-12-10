@@ -11,6 +11,7 @@ use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, json, reply,
@@ -489,8 +490,13 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
         assert_eq!(scope.bombay.request_sequence, 431);
         assert_eq!(scope.operation, CounterInput::Increment(431));
         assert!(key.is_some() && decoded.is_none());
-        let (unsent, client, admission, received, tail) =
-            native_reply.expect("actual increment receipt");
+        let ReplyOriginal {
+            construction: unsent,
+            client,
+            admission,
+            received,
+            tail,
+        } = native_reply.expect("actual increment receipt");
         assert!(unsent.is_none());
         assert!(matches!(client, Attempt::Returned(Ok(_))));
         assert!(matches!(admission, Attempt::Returned(Ok(()))));
@@ -1010,7 +1016,13 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
             assert!(publication.is_ok());
         }
         for (original, sequence) in [(canonical, 431), (neighbor, 432)] {
-            let (unsent, client, admission, received, tail) = original
+            let ReplyOriginal {
+                construction: unsent,
+                client,
+                admission,
+                received,
+                tail,
+            } = original
                 .native
                 .as_ref()
                 .expect("the actual native increment operation remains");

@@ -18,6 +18,7 @@ use bombay::remote::{
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop,
     submission,
 };
+use bombay::remote::{ReplyOriginal, StopOriginal, SubmissionOriginal};
 use bombay::{
     ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork,
     MailAddr, RetirementAssessment, TrySendError,
@@ -417,11 +418,15 @@ async fn stop_permissions() {
             Some(Either::Right(Either::Right(original))) => Some(original),
             _ => None,
         });
-    let owner_admission = owner_stop.and_then(|(admission, _)| match admission {
+    let owner_admission = owner_stop.and_then(|StopOriginal { admission, .. }| match admission {
         Attempt::Returned(Ok(original)) => Some(original),
         _ => None,
     });
-    let owner_report = owner_stop.and_then(|(_, report)| report.as_ref());
+    let owner_report = owner_stop.and_then(
+        |StopOriginal {
+             retirement: report, ..
+         }| report.as_ref(),
+    );
     // No contrary Stop/native failure is unwrapped before this independent
     // complete effect oracle. Both Node and peer cleanup have already returned.
     eprintln!(
@@ -617,7 +622,16 @@ async fn stop_permissions() {
             sequence,
             native.expect("each permitted operation selects its actual native lane"),
         ) {
-            (401, Either::Left((constructor, client, admission, received, tail))) => {
+            (
+                401,
+                Either::Left(ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                }),
+            ) => {
                 assert_eq!(scope.operation, CounterInput::Increment(401));
                 assert!(
                     constructor.is_none()
@@ -635,7 +649,13 @@ async fn stop_permissions() {
             }
             (
                 403,
-                Either::Right(Either::Left((constructor, client, admission, received, tail))),
+                Either::Right(Either::Left(ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                })),
             ) => {
                 assert_eq!(scope.operation, CounterInput::Read);
                 assert!(
@@ -646,7 +666,13 @@ async fn stop_permissions() {
                 assert_eq!(received, Some(Some(User::new(*counter, 1))));
                 assert!(matches!(tail.as_slice(), [None]));
             }
-            (409, Either::Right(Either::Right((admission, report)))) => {
+            (
+                409,
+                Either::Right(Either::Right(StopOriginal {
+                    admission,
+                    retirement: report,
+                })),
+            ) => {
                 assert_eq!(scope.operation, CounterInput::Stop);
                 assert!(matches!(&admission, Attempt::Returned(Ok(()))));
                 assert_eq!(report, owner_report);
@@ -1399,7 +1425,13 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         assert!(decoded.is_none()); // Every successful input transferred to its native constructor.
         assert!(request_refusal.is_none() && reply_refusal.is_none());
         match native {
-            Some(Either::Left((unsent, client, admission, received, tail))) => {
+            Some(Either::Left(ReplyOriginal {
+                construction: unsent,
+                client,
+                admission,
+                received,
+                tail,
+            })) => {
                 assert!(unsent.is_none() && refusal.is_none());
                 assert_eq!(scope.bombay.request_sequence, 257);
                 assert_eq!(scope.operation, CounterInput::Increment(257));
@@ -1415,7 +1447,13 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 assert_eq!(tail.len(), 1);
                 processed.push((key.expect("installed logical request"), original, client));
             }
-            Some(Either::Right(Either::Left((unsent, client, admission, received, tail)))) => {
+            Some(Either::Right(Either::Left(ReplyOriginal {
+                construction: unsent,
+                client,
+                admission,
+                received,
+                tail,
+            }))) => {
                 assert!(unsent.is_none() && refusal.is_none());
                 assert_eq!(scope.bombay.request_sequence, 263);
                 assert_eq!(scope.operation, CounterInput::Read);
@@ -1430,7 +1468,10 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                         .expect("actual value reply"),
                 ));
             }
-            Some(Either::Right(Either::Right((admission, retirement)))) => {
+            Some(Either::Right(Either::Right(StopOriginal {
+                admission,
+                retirement,
+            }))) => {
                 assert!(refusal.is_none());
                 assert_eq!(scope.bombay.request_sequence, 269);
                 assert_eq!(scope.operation, CounterInput::Stop);
@@ -1561,7 +1602,11 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 && refusal.is_none()
         );
         match native.expect("both Ledger operations were selected") {
-            Either::Left((unsent, sender, admission)) => {
+            Either::Left(SubmissionOriginal {
+                construction: unsent,
+                sender,
+                admission,
+            }) => {
                 assert_eq!(scope.bombay.request_sequence, 271);
                 let expected = LedgerInput::Append(Box::from([227, 229]));
                 assert_eq!(scope.operation, expected);
@@ -1572,7 +1617,13 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 append_sender = Some(sender.address());
                 append_key = key;
             }
-            Either::Right((unsent, client, admission, received, tail)) => {
+            Either::Right(ReplyOriginal {
+                construction: unsent,
+                client,
+                admission,
+                received,
+                tail,
+            }) => {
                 assert_eq!(scope.bombay.request_sequence, 277);
                 assert_eq!(scope.operation, LedgerInput::Read);
                 assert!(unsent.is_none() && matches!(client, Attempt::Returned(Ok(_))));

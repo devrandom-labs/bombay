@@ -10,6 +10,7 @@ use super::{peer, protocol, same_ledger, wire};
 use bombay::RetirementOutcome;
 use bombay::RootRetirement;
 use bombay::prelude::Application;
+use bombay::remote::SubmissionOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     NodeParts, ProducerPanics, RefusalRetention, json, submission,
@@ -502,7 +503,11 @@ async fn registered_originals(nesting: NonZeroUsize, expected: Result<(), json::
             }
         }
     ));
-    let (unsent, sender, admission) = request
+    let SubmissionOriginal {
+        construction: unsent,
+        sender,
+        admission,
+    } = request
         .native
         .as_ref()
         .expect("the actual Submission retains its native facts");

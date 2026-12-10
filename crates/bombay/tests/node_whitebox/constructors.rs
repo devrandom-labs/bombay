@@ -9,6 +9,7 @@ use crate::RetirementOutcome;
 use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
+use crate::remote::SubmissionOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
@@ -448,7 +449,11 @@ async fn constructor_refusal() {
         assert_eq!(scope.kind, declared.kind);
         assert_eq!(scope.operation, declared.operation);
         assert!(decoded.is_none() && request_refusal.is_none() && reply_refusal.is_none());
-        let (unsent, constructor, admission) = native.expect("actual native constructor result");
+        let SubmissionOriginal {
+            construction: unsent,
+            sender: constructor,
+            admission,
+        } = native.expect("actual native constructor result");
         match index {
             0 => {
                 let Attempt::Returned(Ok(native_sender)) = constructor else {

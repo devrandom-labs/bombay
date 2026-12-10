@@ -8,6 +8,7 @@ use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Step, Stopped, User};
 use bombay::prelude::Application;
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export,
     ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, ProducerPanics,
@@ -860,8 +861,13 @@ async fn read(fault: ProviderFault) {
                         }
                     )
                 );
-                let (constructor, client, admission, counter_reply, tail) =
-                    native.expect("actual native read custody");
+                let ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received: counter_reply,
+                    tail,
+                } = native.expect("actual native read custody");
                 assert!(
                     constructor.is_none()
                         && matches!(client, Attempt::Returned(Ok(_)))

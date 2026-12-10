@@ -2,6 +2,7 @@
 use super::{counter, custody, protocol};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
+use crate::remote::ReplyOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, CredentialSource, Export, ExportLimits, ExportPanics,
     ExportRefusals, Network, NetworkLayout, NodeParts, ProducerPanics, RefusalRetention,
@@ -525,8 +526,13 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
             assert_eq!(request_scope.bombay, claims);
             assert_eq!(request_scope.kind, Purpose::Request);
             assert_eq!(request_scope.operation, CounterOperation::Read);
-            let (constructor, allocated, admission, native_value, tail) =
-                native_reply.expect("actual Read native tuple is retained");
+            let ReplyOriginal {
+                construction: constructor,
+                client: allocated,
+                admission,
+                received: native_value,
+                tail,
+            } = native_reply.expect("actual Read native tuple is retained");
             assert!(constructor.is_none());
             assert!(matches!(&allocated, Attempt::Returned(Ok(_))));
             assert!(matches!(&admission, Attempt::Returned(Ok(()))));

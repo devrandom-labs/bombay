@@ -17,6 +17,7 @@ use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::{Application, MailAddr};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, Metadata,
     NodeParts, ProducerPanics, RefusalRetention, RequestParts, json, reply, try_retain, verify,
@@ -1078,7 +1079,7 @@ async fn cold_pending_protection<Receipt>(
     let second_native = rows
         .get(1)
         .and_then(|row| row.native.as_ref())
-        .and_then(|native| native.3.as_ref())
+        .and_then(|native| native.received.as_ref())
         .and_then(Option::as_ref)
         .map(|original| (original.from, original.message));
     assert_eq!(
@@ -1193,8 +1194,13 @@ async fn cold_pending_protection<Receipt>(
         ));
         assert!(refusals.request.is_none() && refusals.reply.is_none());
         if index < 2 {
-            let (constructor, client, admission, received, tail) =
-                native.expect("real native Read owner");
+            let ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            } = native.expect("real native Read owner");
             let received = received
                 .expect("actual first receive occurs")
                 .expect("actual User remains");
