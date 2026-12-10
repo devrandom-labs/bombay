@@ -267,6 +267,19 @@ HARNESS_LANES='nix fixture runtime' bash "$measure" "$work/lane copies" fixture-
 diff -u <(printf '%s\n' nix fixture runtime) <(lanes) || fail 'wrong lane override'
 expect 'fixture: no history'
 
+# A lead reports `merged #<pr>` and the run records `merged <pr>`: one merge.
+mkdir -p "$work/lane copies/signs/.cache"
+printf '%s\t%s\n' \
+  '2025-11-10 10:59' '#20 STEP merged 200 (the run)' \
+  '2025-11-10 11:01' '#20 STEP merged #200' \
+  '2025-11-10 12:00' '#21 STEP merged #210' \
+  '2025-11-10 12:10' '#22 STEP merged 220 (the run)' \
+  '2025-11-10 12:11' '#22 STEP merged #220' \
+  '2025-11-10 12:20' '#23 STEP merged #230' \
+  '2025-11-10 12:21' '#23 STEP merged 230' > "$work/lane copies/signs/.cache/run.history"
+HARNESS_LANES=signs bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'number sign report failed'
+expect 'signs: session starts 0, merged 3 (by the run 1, without a PR 0), planned 0, gate requests 0, gates 0 = 0 minutes (failed 0), main advanced during a gate 0, merge turn waits 0 = 0 minutes, later/waiting 0, set aside 0, failed/blocked 0, parks 0'
+
 printf 'time\tkalloc1024_elements\n2025-11-10 12:00:00\t42\n' > "$HARNESS_STATE/host-series.tsv"
 bash "$measure" "$work/lane copies" fixture-owner > "$work/out" || fail 'legacy host samples failed'
 expect '  free disk: 15.0 GiB (no disk samples in window)'
