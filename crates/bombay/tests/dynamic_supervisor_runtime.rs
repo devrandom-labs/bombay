@@ -11,7 +11,7 @@ mod templates;
 use std::time::Duration;
 
 use application_support::current_thread_host;
-use bombay::behavior::{Behavior, EstablishedRecipient, MessageProtocol};
+use bombay::behavior::{Behavior, ChildReport, EstablishedRecipient, MessageProtocol};
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
@@ -19,9 +19,10 @@ use bombay::prelude::{ActorRetirement, Crash, Exit, MailAddr, RootRetirement};
 use bombay::proxy::{InitialWorkerOutcome, ProxyDrain, ProxyOutcome, WorkerStartResult};
 use bombay::supervisor::directory::{
     self, CancelAuthority, CancellationOutcome, CancellationReceipt, DynamicCommand,
-    DynamicLifecycle, DynamicStatus, EntryCapacity, EntryRetirement, InterruptedWorker, QueryReply,
-    ReplaceRejection, ReplacementFailure, StartRejection, UnexpectedExit, WorkerChange,
-    WorkerChangeInterruption, WorkerChangeReceipt, WorkerChangeRejection,
+    DynamicDiagnostic, DynamicLifecycle, DynamicStatus, EntryCapacity, EntryRetirement,
+    InterruptedWorker, QueryReply, ReplaceRejection, ReplacementFailure, StartRejection,
+    UnexpectedExit, WorkerChange, WorkerChangeInterruption, WorkerChangeReceipt,
+    WorkerChangeRejection,
 };
 use bombay::worker::{StartupLimit, WorkerSubmission};
 use bombay::{
@@ -54,6 +55,7 @@ type Replacements = Inbox<Change<ReplaceRejection>>;
 type Queries = Inbox<QueryReply<Service, <SupervisedWorker as Behavior>::Protocol>>;
 type Cancellations = Inbox<CancellationReceipt<Service, SupervisedWorker, Activation>>;
 type Reads = Inbox<WorkerGeneration>;
+type Diagnostics = Inbox<DynamicDiagnostic<Service, SupervisedWorker, Activation>>;
 type Submission = WorkerSubmission<SupervisedWorker, Activation>;
 
 bombay::topology! {
@@ -85,6 +87,7 @@ enum Phase {
     AwaitingProxy,
     Ready,
     Empty,
+    CreatingProxy,
     WaitingForStartup,
     Other,
 }
@@ -98,6 +101,7 @@ struct Clients {
     queries: ExternalActor<Queries>,
     cancellations: ExternalActor<Cancellations>,
     reads: ExternalActor<Reads>,
+    diagnostics: ExternalActor<Diagnostics>,
 }
 
 impl Clients {
@@ -171,6 +175,8 @@ impl Clients {
             retired.push(key);
         }
         retired.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
         assert_eq!(retired, expected);
     }
 
@@ -235,9 +241,31 @@ fn phase_of(status: &DynamicStatus<<SupervisedWorker as Behavior>::Protocol>) ->
         DynamicStatus::AwaitingProxy => Phase::AwaitingProxy,
         DynamicStatus::Ready { .. } => Phase::Ready,
         DynamicStatus::Empty => Phase::Empty,
+        DynamicStatus::CreatingProxy => Phase::CreatingProxy,
         DynamicStatus::WaitingForStartup => Phase::WaitingForStartup,
         _ => Phase::Other,
     }
+}
+
+/// A requested replacement shuts its predecessor down, and the directory then
+/// rejects that stop as unexpected (bombay-behavior#140). Tolerate at most one
+/// such report per replaced ready worker and no other diagnostic.
+async fn only_departure_reports(diagnostics: &mut ExternalActor<Diagnostics>, replaced: usize) {
+    diagnostics.close_admission();
+    let mut reports = 0_usize;
+    while let Some(delivery) = diagnostics.receive().await {
+        assert!(matches!(
+            delivery.message,
+            DynamicDiagnostic::RejectedProxyOutcome {
+                report: ChildReport {
+                    report: ProxyOutcome::WorkerStopped { .. },
+                    ..
+                }
+            }
+        ));
+        reports = reports.checked_add(1).expect("a countable diagnostic");
+    }
+    assert!(reports <= replaced, "{reports} departure reports");
 }
 
 /// Run one directory as the application root while `scenario` drives it and
@@ -245,16 +273,17 @@ fn phase_of(status: &DynamicStatus<<SupervisedWorker as Behavior>::Protocol>) ->
 /// completed work and cleanup, no unread lifecycle publication, and a drained
 /// actor graph. Yields each retained proxy's worker endings in creation order.
 macro_rules! directed {
-    ($exit:expr, |$clients:ident, $application:ident| $scenario:block) => {{
+    ($exit:expr, replaced $replaced:expr, |$clients:ident, $application:ident| $scenario:block) => {{
         let scope = ApplicationScope::new();
         let lifecycle = scope.external::<Lifecycle>().expect("a lifecycle client");
+        let diagnostics = scope.external::<Diagnostics>().expect("a diagnostic client");
         let supervisor = directory::new(directory::Config {
             entries: EntryCapacity::new(3).expect("a bounded service table"),
             startup: StartupLimit::new(1).expect("one active startup"),
             exit: $exit,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             lifecycle: lifecycle.recipient(),
-            diagnostics: DiagnosticDisposition::terminate(),
+            diagnostics: DiagnosticDisposition::deliver_to(diagnostics.recipient()),
         });
         let run = scope
             .with_topology(supervisor, directory_application::Topology::new())
@@ -267,10 +296,12 @@ macro_rules! directed {
                     queries: $application.external().expect("a query client"),
                     cancellations: $application.external().expect("a cancellation client"),
                     reads: $application.external().expect("a worker client"),
+                    diagnostics,
                 };
                 $scenario
                 let termination = $application.termination().await;
                 assert_drained(&mut $clients.lifecycle).await;
+                only_departure_reports(&mut $clients.diagnostics, $replaced).await;
                 termination
             });
         // One bound covers the scenario and the cleanup that follows it.
@@ -317,24 +348,39 @@ macro_rules! directed {
     }};
 }
 
-#[test]
-fn replacing_a_ready_worker_keeps_its_proxy_and_routes_to_the_successor() {
-    let workers = directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+/// Replace a ready worker behind its proxy and yield the worker endings.
+fn ready_replacement(departure_reports: usize) -> Vec<Vec<Ending>> {
+    directed!(UnexpectedExit::KeepEmpty, replaced departure_reports, |clients, application| {
         let (_, proxy) = clients.ready(Service::Index, 1).await;
-        assert_eq!(clients.read(&proxy).await, WorkerGeneration(1));
+        let first = clients.read(&proxy).await;
+        assert_eq!(first, WorkerGeneration(1));
         let _retained = clients.replace(Service::Index, submission(2)).await;
         let replacement = clients.replaced(Service::Index).await;
         assert_eq!(replacement, proxy);
-        assert_eq!(clients.read(&proxy).await, WorkerGeneration(2));
-        assert_eq!(application.shutdown(), Ok(()));
+        let second = clients.read(&proxy).await;
+        assert_eq!(second, WorkerGeneration(2));
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
         clients.retired_by_shutdown(&[Service::Index]).await;
-    });
+    })
+}
+
+#[test]
+fn replacing_a_ready_worker_keeps_its_proxy_and_routes_to_the_successor() {
+    let workers = ready_replacement(1);
+    assert_eq!(workers, [vec![Ending::Stopped, Ending::Stopped]]);
+}
+
+#[test]
+#[ignore = "devrandom-labs/bombay-behavior#140: the predecessor's requested stop is reported as a rejected proxy outcome"]
+fn replacing_a_ready_worker_raises_no_diagnostic() {
+    let workers = ready_replacement(0);
     assert_eq!(workers, [vec![Ending::Stopped, Ending::Stopped]]);
 }
 
 #[test]
 fn an_unexpected_stop_under_keep_empty_leaves_an_entry_that_replace_refills() {
-    let workers = directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 0, |clients, application| {
         let (_, proxy) = clients.ready(Service::Index, 1).await;
         admit(&clients.reads, &proxy, WorkerCommand::Fail).await;
         let DynamicLifecycle::UnexpectedWorkerStopped {
@@ -349,12 +395,15 @@ fn an_unexpected_stop_under_keep_empty_leaves_an_entry_that_replace_refills() {
         assert_eq!(key, Service::Index);
         assert_eq!(stopped.outcome, Err(Crash::Failed));
         assert_eq!(disposition, UnexpectedExit::KeepEmpty);
-        assert_eq!(clients.phase(Service::Index).await, Phase::Empty);
+        let observed = clients.phase(Service::Index).await;
+        assert_eq!(observed, Phase::Empty);
         let _retained = clients.replace(Service::Index, submission(2)).await;
         let replacement = clients.replaced(Service::Index).await;
         assert_eq!(replacement, proxy);
-        assert_eq!(clients.read(&proxy).await, WorkerGeneration(2));
-        assert_eq!(application.shutdown(), Ok(()));
+        let observed = clients.read(&proxy).await;
+        assert_eq!(observed, WorkerGeneration(2));
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
         clients.retired_by_shutdown(&[Service::Index]).await;
     });
     assert_eq!(workers, [vec![Ending::Failed, Ending::Stopped]]);
@@ -362,7 +411,7 @@ fn an_unexpected_stop_under_keep_empty_leaves_an_entry_that_replace_refills() {
 
 #[test]
 fn an_unexpected_stop_under_retire_removes_the_entry() {
-    let workers = directed!(UnexpectedExit::Retire, |clients, application| {
+    let workers = directed!(UnexpectedExit::Retire, replaced 0, |clients, application| {
         let (_, proxy) = clients.ready(Service::Index, 1).await;
         admit(&clients.reads, &proxy, WorkerCommand::Fail).await;
         let DynamicLifecycle::UnexpectedWorkerStopped {
@@ -380,8 +429,10 @@ fn an_unexpected_stop_under_retire_removes_the_entry() {
         clients
             .retired(Service::Index, EntryRetirement::UnexpectedWorkerStopped)
             .await;
-        assert_eq!(clients.phase(Service::Index).await, Phase::Unknown);
-        assert_eq!(application.shutdown(), Ok(()));
+        let observed = clients.phase(Service::Index).await;
+        assert_eq!(observed, Phase::Unknown);
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
         clients.retired_by_shutdown(&[]).await;
     });
     assert_eq!(workers, [vec![Ending::Failed]]);
@@ -394,7 +445,7 @@ fn cancelling_a_held_start_is_pending_then_cancelled_then_stale() {
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 0, |clients, application| {
         let authority = clients
             .start(
                 Service::Index,
@@ -441,12 +492,12 @@ fn cancelling_a_held_start_is_pending_then_cancelled_then_stale() {
         clients
             .retired(Service::Index, EntryRetirement::Cancellation)
             .await;
-        assert!(matches!(
-            clients.cancel(authority).await,
-            CancellationReceipt::Stale { .. }
-        ));
-        assert_eq!(clients.phase(Service::Index).await, Phase::Unknown);
-        assert_eq!(application.shutdown(), Ok(()));
+        let receipt = clients.cancel(authority).await;
+        assert!(matches!(receipt, CancellationReceipt::Stale { .. }));
+        let observed = clients.phase(Service::Index).await;
+        assert_eq!(observed, Phase::Unknown);
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
         clients.retired_by_shutdown(&[]).await;
     });
     assert_eq!(workers, [vec![Ending::Stopped]]);
@@ -461,7 +512,7 @@ fn commands_on_other_keys_correlate_while_an_activation_is_held() {
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 1, |clients, application| {
         let (index_start, _) = clients.ready(Service::Index, 1).await;
         let (_, logs) = clients.ready(Service::Logs, 3).await;
         let _retained = clients
@@ -509,11 +560,10 @@ fn commands_on_other_keys_correlate_while_an_activation_is_held() {
         else {
             panic!("a queued replacement returns its submission");
         };
-        assert!(matches!(
-            clients.cancel(authority).await,
-            CancellationReceipt::Cancelled { .. }
-        ));
-        assert_eq!(clients.read(&logs).await, WorkerGeneration(3));
+        let receipt = clients.cancel(authority).await;
+        assert!(matches!(receipt, CancellationReceipt::Cancelled { .. }));
+        let observed = clients.read(&logs).await;
+        assert_eq!(observed, WorkerGeneration(3));
 
         decision
             .send(ActivationDecision::Ready)
@@ -522,8 +572,10 @@ fn commands_on_other_keys_correlate_while_an_activation_is_held() {
         let _retained = clients.replace(Service::Logs, submission).await;
         let replacement = clients.replaced(Service::Logs).await;
         assert_eq!(replacement, logs);
-        assert_eq!(clients.read(&logs).await, WorkerGeneration(4));
-        assert_eq!(application.shutdown(), Ok(()));
+        let observed = clients.read(&logs).await;
+        assert_eq!(observed, WorkerGeneration(4));
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
         clients
             .retired_by_shutdown(&[Service::Index, Service::Search, Service::Logs])
             .await;
@@ -554,7 +606,7 @@ fn failed_replacement(
     activation: Activation,
     expected: Refusal,
 ) -> Vec<Vec<Ending>> {
-    directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+    directed!(UnexpectedExit::KeepEmpty, replaced 1, |clients, application| {
         let _initial = clients.ready(Service::Index, 1).await;
         let _retained = clients
             .replace(Service::Index, scripted(2, initialization, activation))
@@ -577,8 +629,10 @@ fn failed_replacement(
             _ => None,
         };
         assert_eq!(refusal, Some(expected));
-        assert_eq!(clients.phase(Service::Index).await, Phase::Empty);
-        assert_eq!(application.shutdown(), Ok(()));
+        let observed = clients.phase(Service::Index).await;
+        assert_eq!(observed, Phase::Empty);
+        let shutdown = application.shutdown();
+        assert_eq!(shutdown, Ok(()));
         clients.retired_by_shutdown(&[Service::Index]).await;
     })
 }
@@ -604,7 +658,13 @@ fn a_replacement_rejected_by_its_startup_plan_is_not_ready() {
 /// proves a later release cannot overtake the shutdown.
 async fn shut_down_behind_held_activation(clients: &mut Clients, shutdown: impl FnOnce()) {
     let _queued = clients.start(Service::Search, submission(7)).await;
-    while clients.phase(Service::Search).await != Phase::WaitingForStartup {}
+    loop {
+        match clients.phase(Service::Search).await {
+            Phase::WaitingForStartup => break,
+            Phase::CreatingProxy => {}
+            phase => panic!("Search must queue behind the held activation, not be {phase:?}"),
+        }
+    }
     shutdown();
     let DynamicLifecycle::WorkerChangeInterrupted {
         key: Service::Search,
@@ -630,7 +690,7 @@ fn shutdown_while_a_start_is_held_drains_it_without_readiness() {
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 0, |clients, application| {
         let _retained = clients
             .start(
                 Service::Index,
@@ -639,7 +699,8 @@ fn shutdown_while_a_start_is_held_drains_it_without_readiness() {
             .await;
         reached.await.expect("the start is activating");
         shut_down_behind_held_activation(&mut clients, || {
-            assert_eq!(application.shutdown(), Ok(()));
+            let shutdown = application.shutdown();
+            assert_eq!(shutdown, Ok(()));
         })
         .await;
         decision
@@ -683,7 +744,7 @@ fn shutdown_while_a_replacement_is_held_drains_the_replacement() {
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, |clients, application| {
+    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 1, |clients, application| {
         let _initial = clients.ready(Service::Index, 1).await;
         let _retained = clients
             .replace(
@@ -693,7 +754,8 @@ fn shutdown_while_a_replacement_is_held_drains_the_replacement() {
             .await;
         reached.await.expect("the replacement is activating");
         shut_down_behind_held_activation(&mut clients, || {
-            assert_eq!(application.shutdown(), Ok(()));
+            let shutdown = application.shutdown();
+            assert_eq!(shutdown, Ok(()));
         })
         .await;
         decision
