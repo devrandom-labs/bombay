@@ -2,6 +2,8 @@
 
 use crate::templates::{Inbox, Route};
 use bombay::behavior::{Actions, BehaviorActed, EstablishedDelivery};
+use bombay::worker::StartupPlan;
+use tokio::sync::oneshot;
 
 /// Which construction of a role's worker answered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,8 +20,59 @@ pub(crate) enum WorkerCommand {
 #[error("the worker failed on command")]
 pub(crate) struct ScriptedFailure;
 
+/// What the worker's own `init` does.
+#[derive(Clone, Copy)]
+pub(crate) enum Initialization {
+    Succeeds,
+    Fails,
+}
+
+/// What the worker's startup plan does.
+pub(crate) enum Activation {
+    Ready,
+    Rejected,
+    Held(HeldActivation),
+}
+
+/// A startup plan that announces itself and waits for the test's decision.
+pub(crate) struct HeldActivation {
+    pub(crate) reached: oneshot::Sender<()>,
+    pub(crate) decision: oneshot::Receiver<ActivationDecision>,
+}
+
+pub(crate) enum ActivationDecision {
+    Ready,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the startup plan rejected the worker")]
+pub(crate) struct ActivationRejected;
+
+impl StartupPlan for Activation {
+    type Ready = ();
+    type Rejection = ActivationRejected;
+
+    async fn start(self) -> Result<(), ActivationRejected> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Rejected => Err(ActivationRejected),
+            Self::Held(held) => {
+                held.reached
+                    .send(())
+                    .expect("the test awaits the held activation");
+                let ActivationDecision::Ready = held
+                    .decision
+                    .await
+                    .expect("the test releases the activation");
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(crate) struct SupervisedWorker {
     pub(crate) generation: WorkerGeneration,
+    pub(crate) initialization: Initialization,
 }
 
 #[bombay::actor(
@@ -27,6 +80,13 @@ pub(crate) struct SupervisedWorker {
     sends = pub(crate) { reads: Vec<EstablishedDelivery<Inbox<WorkerGeneration>>> },
 )]
 impl SupervisedWorker {
+    fn init(&mut self) -> BehaviorActed<Self> {
+        match self.initialization {
+            Initialization::Succeeds => Ok(Actions::cont()),
+            Initialization::Fails => Err(ScriptedFailure),
+        }
+    }
+
     fn receive(&mut self, message: WorkerCommand) -> BehaviorActed<Self> {
         match message {
             WorkerCommand::Read(reply) => {
