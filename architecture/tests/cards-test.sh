@@ -519,4 +519,69 @@ jq -sc '.[1].data.organization.projectV2.items.nodes[2].id = "one" | .[]' "$work
 run 'duplicate board items' 1 env BOARD="$work/board-dupes.json" bash "$cards/close-merged.sh" close
 refused 'close-merged: duplicate item IDs'
 
-echo 'cards-test: new, sequence, status, release-dep and close-merged pass'
+jq -n '
+  def card($n; $status; $state; $reason; $closer; $repo):
+    {id: "\($repo)#\($n)", status: (if $status == null then null else {name: $status} end),
+     content: {number: $n, title: "Card \($n)", body: "", state: $state, stateReason: $reason,
+       repository: {nameWithOwner: $repo},
+       timelineItems: {nodes: (if $state == "OPEN" then [] else [{closer: $closer}] end)}}};
+  def pr: {merged: true};
+  "labcast/labcast-server" as $here
+  | [card(14; "Active"; "CLOSED"; "NOT_PLANNED"; pr; $here),
+     card(12; "Active"; "CLOSED"; "COMPLETED"; pr; $here),
+     card(11; "Distilled"; "CLOSED"; "COMPLETED"; null; $here),
+     card(13; "Active"; "CLOSED"; "COMPLETED"; {}; $here),
+     card(15; null; "CLOSED"; "COMPLETED"; pr; $here),
+     card(16; "Active"; "OPEN"; null; null; $here),
+     card(17; "Merged"; "CLOSED"; "COMPLETED"; pr; $here),
+     card(18; "Active"; "CLOSED"; "COMPLETED"; pr; "other/tools")] as $nodes
+  | {data: {organization: {projectV2: {items: {totalCount: ($nodes | length), nodes: $nodes}}}}}
+' > "$work/closed.json"
+sed 's/"options":\[{"id":"active","name":"Active"}\]/"options":[{"id":"merged","name":"Merged"}]/; s/"id":"sequence","dataType":"NUMBER"/"id":"status"/; s/"name":"Needs review"/"name":"Active"/' \
+  "$work/membership.json" > "$work/merged-membership.json"
+set_merged=(env BOARD="$work/closed.json" MEMBERSHIP="$work/merged-membership.json" bash "$cards/set-merged.sh")
+
+run 'set Merged only where a merged pull request closed the card' 0 "${set_merged[@]}"
+silent
+output <<'EXPECTED'
+#11 NOT CHANGED: Status Distilled, closed as COMPLETED, no merged pull request: Card 11
+#12 Status before: Active
+#12 Status Merged
+#13 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 13
+#14 NOT CHANGED: Status Active, closed as NOT_PLANNED, merged pull request: Card 14
+#15 Status before: Active
+#15 Status Merged
+EXPECTED
+writes <<'EXPECTED'
+["project","item-edit","--project-id","board","--id","our-item","--field-id","status","--single-select-option-id","merged"]
+["project","item-edit","--project-id","board","--id","our-item","--field-id","status","--single-select-option-id","merged"]
+EXPECTED
+for field in stateReason 'timelineItems(last: 1, itemTypes: [CLOSED_EVENT])'; do
+  grep -Fq "$field" "$work/calls" || fail 'the board read does not ask for the closing record'
+done
+
+run 'plan setting Merged without a write' 0 "${set_merged[@]}" --dry-run
+silent
+read_only
+output <<'EXPECTED'
+#11 NOT CHANGED: Status Distilled, closed as COMPLETED, no merged pull request: Card 11
+#12 Status before: Active
+Would run: gh project item-edit --project-id board --id our-item --field-id status --single-select-option-id merged
+#12 Status would be: Merged
+#13 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 13
+#14 NOT CHANGED: Status Active, closed as NOT_PLANNED, merged pull request: Card 14
+#15 Status before: Active
+Would run: gh project item-edit --project-id board --id our-item --field-id status --single-select-option-id merged
+#15 Status would be: Merged
+EXPECTED
+
+run 'a failed status write stops the tool' 7 env FAIL_WRITE='project item-edit' "${set_merged[@]}"
+[ "$(wc -l < "$work/writes")" -eq 1 ] || fail 'a write followed the failed write'
+jq -c '.errors = [{message:"unavailable"}]' "$work/closed.json" > "$work/closed-errors.json"
+run 'a board error stops before a write' 1 env BOARD="$work/closed-errors.json" bash "$cards/set-merged.sh"
+refused 'set-merged: GraphQL errors'
+run 'set-merged takes no argument' 2 bash "$cards/set-merged.sh" all
+refused 'Usage: set-merged.sh [--dry-run]'
+before_reads
+
+echo 'cards-test: new, sequence, status, release-dep, close-merged and set-merged pass'
