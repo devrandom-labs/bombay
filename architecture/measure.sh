@@ -171,8 +171,10 @@ history() {
   if summary=$(awk -F '\t' -v since="$since" -v now="$now" -v lane="$lane" '
     { in_window = ($1 >= since && $1 <= now); event = $2 }
     # The lead can later confirm a merge already logged by the run.
-    event ~ /^#[0-9]+ STEP merged ([0-9]+|no-PR-[^ ]+)( |$)/ {
+    event ~ /^#[0-9]+ STEP merged (#?[0-9]+|no-PR-[^ ]+)( |$)/ {
       split(event, words, " ")
+      # A lead writes the pull request with a number sign, the run without it.
+      sub(/^#/, "", words[4])
       has_pr = (words[4] ~ /^[0-9]+$/)
       # One Checks result can qualify several cards without a merge.
       key = (has_pr ? words[4] : words[1] " " words[4])
