@@ -199,12 +199,12 @@ summary() {
 choice() {
   local branch=""
   if open_change; then branch=$(${RUN_BRANCH:-git branch --show-current} 2> /dev/null) || branch=""; fi
-  jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode next --arg skip "$1" --arg branch "$branch" \
+  jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode next --arg skip "$1" --arg branch "$branch" \
     -f "$root/architecture/backlog.jq" <<< "$items"
 }
 
 card_state() {
-  jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode state --arg skip "" --arg number "$1" \
+  jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode state --arg skip "" --arg number "$1" \
     -f "$root/architecture/backlog.jq" <<< "$items"
 }
 
@@ -273,7 +273,7 @@ select_card() {
   selection=$(choice "$skip") || return 1
   IFS=$'\t' read -r owner first card <<< "$selection"
   if [ -z "$card" ]; then
-    for_joel=$(jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode joel --arg skip "$skip" \
+    for_joel=$(jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode joel --arg skip "$skip" \
       -f "$root/architecture/backlog.jq" <<< "$items") || return 1
   fi
   # Commit returns only after every board read for this selection succeeded.
@@ -616,7 +616,7 @@ take_card_turn() {
   else
     # A compatible restart can select a different card from the fresh board.
     leave_turn_queue
-    if ! count=$(jq -r --arg assignee "$assignee" --arg lane "$lane" --arg mode dependents --arg skip "" --arg number "$number" \
+    if ! count=$(jq -r --arg assignee "$assignee" --arg repository "$repo" --arg lane "$lane" --arg mode dependents --arg skip "" --arg number "$number" \
       -f "$root/architecture/backlog.jq" <<< "$items" 2> /dev/null) \
       || ! [[ $count =~ ^(0|[1-9][0-9]*)$ ]]; then
       note "merge turn for #$number: dependency count unavailable; using zero"
