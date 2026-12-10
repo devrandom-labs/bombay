@@ -274,6 +274,7 @@ case "${0##*/}" in
     fi ;;
   build.sh) echo 'fixture graph' ;;
   close-merged.sh) echo 'fixture open issue' ;;
+  set-merged.sh) echo 'fixture set merged' ;;
   open-prs.sh)
     [ "$*" = --check ]
     echo 'fixture stalled pull request' ;;
@@ -295,7 +296,7 @@ case "${0##*/}" in
   *) exit 98 ;;
 esac
 STUB
-for path in owner/facts-snapshot.sh graph/build.sh graph/q.sh open-prs.sh dx-audit.sh host-series.sh gate-times.sh harness.sh owner/session.sh; do
+for path in owner/facts-snapshot.sh graph/build.sh graph/q.sh open-prs.sh dx-audit.sh cards/set-merged.sh host-series.sh gate-times.sh harness.sh owner/session.sh; do
   cp "$work/check" "$tree/$path"
 done
 export CALLS="$work/calls" INPUT="$work/stdin" CHILD="$work/child"
@@ -309,6 +310,7 @@ unset HARNESS_STATE HARNESS_WORKTREES
 bash "$registry" list "$work/unused state" "$worktrees" > "$work/list"
 diff -u /dev/fd/3 "$work/list" 3<<'EXPECTED'
 facts|check|Design and quality facts of HEAD: totals, and what changed since the last check|tool owner/facts-snapshot.sh "$state"
+set-merged|check|Closed cards that are not Merged: set Merged when a merged pull request closed the card, list the others|tool cards/set-merged.sh
 graph|check|Build the graph from the board, the pull requests and both facts outputs|tool graph/build.sh "$state"
 loops|check|Open cards that wait for each other (none is the good state)|tool graph/q.sh "$state" loops | tail -n +2
 blockers|check|Open cards by the number of open cards that wait for them, through other cards too|tool graph/q.sh "$state" blockers 8 | tail -n +2
@@ -364,6 +366,8 @@ cp "$work/out" "$work/check-output"
 diff -u - "$work/check-output" <<EXPECTED
 == tool: facts — Design and quality facts of HEAD: totals, and what changed since the last check ==
   fixture facts
+== tool: set-merged — Closed cards that are not Merged: set Merged when a merged pull request closed the card, list the others ==
+  fixture set merged
 == tool: graph — Build the graph from the board, the pull requests and both facts outputs ==
   fixture graph
 == tool: loops — Open cards that wait for each other (none is the good state) ==
@@ -387,10 +391,12 @@ diff -u - "$work/check-output" <<EXPECTED
   fixture doctor: $state $worktrees
 == tool: owner-loop — The owner check loop is running ==
   fixture owner loop
-== tools run: 11 of 12; passed: 11; failed: 0; absent: 1 (merged-open) ==
+== tools run: 12 of 13; passed: 12; failed: 0; absent: 1 (merged-open) ==
 EXPECTED
 {
-  printf '%s\t%s\n' facts-snapshot.sh "$state" build.sh "$state"
+  printf '%s\t%s\n' facts-snapshot.sh "$state"
+  printf 'set-merged.sh\n'
+  printf '%s\t%s\n' build.sh "$state"
   printf '%s\t%s\t%s\n' q.sh "$state" loops
   printf '%s\t%s\t%s\t%s\n' q.sh "$state" blockers 8
   printf '%s\t%s\t%s\n' q.sh "$state" oracle q.sh "$state" hot-design
@@ -404,9 +410,9 @@ diff -u "$work/expected-calls" "$CALLS"
 
 : > "$CALLS"
 cp "$work/check" "$tree/cards/close-merged.sh"
-awk 'NR == 7 { printf "close-merged.sh\n" } { print }' "$work/expected-calls" > "$work/all-calls"
+awk 'NR == 8 { printf "close-merged.sh\n" } { print }' "$work/expected-calls" > "$work/all-calls"
 sed -e 's@  not in this tree (architecture/cards/close-merged.sh)@  fixture open issue@' \
-  -e 's/== tools run:.*/== tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==/' \
+  -e 's/== tools run:.*/== tools run: 13 of 13; passed: 13; failed: 0; absent: 0 ==/' \
   "$work/check-output" > "$work/passed"
 expect_error 0 '' bash "$registry" check "$state" "$worktrees"
 diff -u "$work/passed" "$work/out"
@@ -434,7 +440,7 @@ sed -e "s@$state@$default_state@g" -e "s@$worktrees@$root-worktrees@g" "$work/al
 [ -n "$(find "$default_state" -prune -perm 700 -print)" ]
 
 expect_error 1 '' env REGISTRY_FAIL=loop bash "$registry" check "$state" "$worktrees"
-sed 's/== tools run:.*/== tools run: 12 of 12; passed: 11; failed: 1 (owner-loop); absent: 0 ==/' \
+sed 's/== tools run:.*/== tools run: 13 of 13; passed: 12; failed: 1 (owner-loop); absent: 0 ==/' \
   "$work/passed" | diff -u - "$work/out"
 
 export REAL_AWK
@@ -442,34 +448,34 @@ REAL_AWK=$(command -v awk)
 printf "#!%s\n" "$BASH" > "$work/bin/awk"
 cat >> "$work/bin/awk" <<'STUB'
 if [ "${REGISTRY_COUNT_MISMATCH:-0}" = 1 ]; then
-  "$REAL_AWK" '{ next } END { print 13 }'
+  "$REAL_AWK" '{ next } END { print 14 }'
 else
   exec "$REAL_AWK" "$@"
 fi
 STUB
 chmod +x "$work/bin/awk"
 expect_error 1 '' env REGISTRY_COUNT_MISMATCH=1 bash "$registry" check "$state" "$worktrees"
-sed 's/tools run: 12 of 12/tools run: 12 of 13/' "$work/passed" | diff -u - "$work/out"
+sed 's/tools run: 13 of 13/tools run: 13 of 14/' "$work/passed" | diff -u - "$work/out"
 
 : > "$CALLS"
 expect_error 1 '' env REGISTRY_FAIL=1 bash "$registry" check "$state" "$worktrees"
 sed -e 's/  loops row/  fixture loops error/' \
   -e 's/  host-series is stopped/  fixture host error/' \
-  -e 's/== tools run:.*/== tools run: 12 of 12; passed: 10; failed: 2 (loops recorders); absent: 0 ==/' "$work/passed" |
+  -e 's/== tools run:.*/== tools run: 13 of 13; passed: 11; failed: 2 (loops recorders); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 
 : > "$CALLS"
 expect_error 1 '' env REGISTRY_FAIL=gate bash "$registry" check "$state" "$worktrees"
 sed -e 's/  gate-times is stopped/  fixture gate recorder error/' \
-  -e 's/== tools run:.*/== tools run: 12 of 12; passed: 11; failed: 1 (recorders); absent: 0 ==/' "$work/passed" |
+  -e 's/== tools run:.*/== tools run: 13 of 13; passed: 12; failed: 1 (recorders); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 
 : > "$CALLS"
 expect_error 1 '' env REGISTRY_HANG=1 OWNER_TOOL_TIMEOUT=2 bash "$registry" check "$state" "$worktrees"
 sed -e 's/  fixture facts/  timeout/' \
-  -e 's/== tools run:.*/== tools run: 12 of 12; passed: 11; failed: 1 (facts); absent: 0 ==/' "$work/passed" |
+  -e 's/== tools run:.*/== tools run: 13 of 13; passed: 12; failed: 1 (facts); absent: 0 ==/' "$work/passed" |
   diff -u - "$work/out"
 diff -u "$work/all-calls" "$CALLS"
 [ -s "$INPUT" ]
@@ -533,12 +539,12 @@ lock_recorder() {
 
 check_recorders() {
   local status=$1 host_status=$2 gate_status=$3
-  local summary='passed: 12; failed: 0'
-  if [ "$status" = 1 ]; then summary='passed: 11; failed: 1 (recorders)'; fi
+  local summary='passed: 13; failed: 0'
+  if [ "$status" = 1 ]; then summary='passed: 12; failed: 1 (recorders)'; fi
   expect_error "$status" '' bash "$registry" check "$state" "$worktrees" 6>&- 7>&-
   sed -e "s/  host-series is stopped/  host-series is $host_status/" \
     -e "s/  gate-times is stopped/  gate-times is $gate_status/" \
-    -e "s/passed: 12; failed: 0/$summary/" "$work/passed" | diff -u - "$work/out"
+    -e "s/passed: 13; failed: 0/$summary/" "$work/passed" | diff -u - "$work/out"
 }
 
 check_recorders 1 stopped 'not running'

@@ -16,7 +16,7 @@ for arg in "$@"; do
 done
 
 usage() {
-  printf 'Usage: %s %s [--dry-run]\n' "${0##*/}" "$1" >&2
+  printf 'Usage: %s %s[--dry-run]\n' "${0##*/}" "${1:+$1 }" >&2
   exit 2
 }
 
@@ -54,6 +54,56 @@ edit_field() {
 
 option_id() {
   jq -er --arg name "$2" '.options[]? | select(.name == $name) | .id | strings' <<< "$1"
+}
+
+# Check that every page of the board was read, then run a jq filter on each item
+# of this repository, in issue order. A jq error names the calling tool.
+# Call as: read_board <jq filter>
+read_board() {
+  local pages
+  # Read state with each issue to avoid a capped list of closed issues.
+  # shellcheck disable=SC2016 # GraphQL variables are passed with gh flags.
+  pages=$(gh api graphql --paginate -f login="$HARNESS_PROJECT_OWNER" -F number="$HARNESS_PROJECT_NUMBER" -f query='
+  query($login: String!, $number: Int!, $endCursor: String) {
+    organization(login: $login) {
+      projectV2(number: $number) {
+        items(first: 100, after: $endCursor) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            id
+            status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+            content {
+              ... on Issue {
+                number title body state repository { nameWithOwner }
+                stateReason
+                timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
+                  nodes { ... on ClosedEvent { closer { ... on PullRequest { merged } } } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }') || refuse 'the board could not be read'
+
+  jq -rs --arg repo "$HARNESS_REPO" --arg tool "${0##*/}" '
+  ($tool | rtrimstr(".sh")) as $tool
+  | if any(.[]; has("errors")) then error("\($tool): GraphQL errors") else . end
+  | map(.data.organization.projectV2.items) as $pages
+  | ($pages[0].totalCount // 0) as $total
+  | [$pages[].nodes[]?] as $nodes
+  | if $total == 0 then error("\($tool): the board could not be read")
+    elif any($pages[]; .totalCount != $total)
+      or ($nodes | length) != $total then error("\($tool): incomplete item count")
+    elif ($nodes | map(.id) | unique | length) != $total then error("\($tool): duplicate item IDs")
+    else $nodes end
+  | sort_by(.content.number)[]
+  | select(.content.repository.nameWithOwner == $repo)
+  # Callers print rows; a title must not add a row or a column.
+  | .content.title |= ((. // "") | gsub("[\\r\\n\\t]+"; " "))
+  | '"$1" <<< "$pages"
 }
 
 change_field() {

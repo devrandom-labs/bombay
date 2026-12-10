@@ -3,6 +3,7 @@
 # List the registry or run each check in order. The worktree parent holds the
 # lane worktrees. Checks write snapshots and a derived store in the state
 # folder. See facts-snapshot.sh and graph/build.sh for how to undo those writes.
+# One check writes the board; see cards/set-merged.sh.
 # Each check has OWNER_TOOL_TIMEOUT seconds to finish (default 300).
 set -uo pipefail
 export CDPATH=
@@ -34,6 +35,7 @@ registry() {
   local workflow workflows
   cat <<'REGISTRY'
 facts|check|Design and quality facts of HEAD: totals, and what changed since the last check|tool owner/facts-snapshot.sh "$state"
+set-merged|check|Closed cards that are not Merged: set Merged when a merged pull request closed the card, list the others|tool cards/set-merged.sh
 graph|check|Build the graph from the board, the pull requests and both facts outputs|tool graph/build.sh "$state"
 loops|check|Open cards that wait for each other (none is the good state)|tool graph/q.sh "$state" loops | tail -n +2
 blockers|check|Open cards by the number of open cards that wait for them, through other cards too|tool graph/q.sh "$state" blockers 8 | tail -n +2
