@@ -522,7 +522,7 @@ refused 'close-merged: duplicate item IDs'
 jq -n '
   def card($n; $status; $state; $reason; $closer; $repo):
     {id: "\($repo)#\($n)", status: (if $status == null then null else {name: $status} end),
-     content: {number: $n, title: "Card \($n)", body: "", state: $state, stateReason: $reason,
+     content: {number: $n, title: (if $n == 13 then "Card \($n) strips \\n" else "Card \($n)" end), body: "", state: $state, stateReason: $reason,
        repository: {nameWithOwner: $repo},
        timelineItems: {nodes: (if $state == "OPEN" then [] else [{closer: $closer}] end)}}};
   def pr: {merged: true};
@@ -547,7 +547,7 @@ output <<'EXPECTED'
 #11 NOT CHANGED: Status Distilled, closed as COMPLETED, no merged pull request: Card 11
 #12 Status before: Active
 #12 Status Merged
-#13 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 13
+#13 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 13 strips \n
 #14 NOT CHANGED: Status Active, closed as NOT_PLANNED, merged pull request: Card 14
 #15 Status before: Active
 #15 Status Merged
@@ -568,7 +568,7 @@ output <<'EXPECTED'
 #12 Status before: Active
 Would run: gh project item-edit --project-id board --id our-item --field-id status --single-select-option-id merged
 #12 Status would be: Merged
-#13 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 13
+#13 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 13 strips \n
 #14 NOT CHANGED: Status Active, closed as NOT_PLANNED, merged pull request: Card 14
 #15 Status before: Active
 Would run: gh project item-edit --project-id board --id our-item --field-id status --single-select-option-id merged

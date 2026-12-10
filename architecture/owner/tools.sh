@@ -3,6 +3,7 @@
 # List the registry or run each check in order. The worktree parent holds the
 # lane worktrees. Checks write snapshots and a derived store in the state
 # folder. See facts-snapshot.sh and graph/build.sh for how to undo those writes.
+# One check writes the board; see cards/set-merged.sh.
 # Each check has OWNER_TOOL_TIMEOUT seconds to finish (default 300).
 set -uo pipefail
 export CDPATH=

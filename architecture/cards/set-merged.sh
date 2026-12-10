@@ -2,7 +2,8 @@
 # Set the board Status to Merged on each closed card that a merged pull request
 # closed as completed. List each other closed card that is not Merged, unchanged.
 # Usage: set-merged.sh [--dry-run]
-# To reverse, set the old value with status.sh.
+# To reverse, set the old value with status.sh; clear one that was unset with
+# gh project item-edit --clear.
 set -euo pipefail
 # shellcheck source=architecture/cards/common.sh
 . "$(dirname -- "$0")/common.sh"
@@ -20,7 +21,7 @@ cards=$(read_retry read_board '
   | (.content.timelineItems.nodes[0].closer.merged == true) as $merged
   | [.content.number, ($merged and .content.stateReason == "COMPLETED"), .status.name // "unset",
      .content.stateReason // "unknown", (if $merged then "merged" else "no merged" end), .content.title]
-  | @tsv
+  | map(tostring) | join("\t")
 ') || exit 1
 
 while IFS=$'\t' read -r number done_by_merge status reason closer title && [ -n "$number" ]; do
