@@ -369,7 +369,7 @@ cards that block the most open Phase 1 tasks:
 EXPECTED
 
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
-  -f architecture/backlog.jq <<< '{"items":[]}' > "$work/out" || fail 'empty board report failed'
+  --arg repository fixture/measure -f architecture/backlog.jq <<< '{"items":[]}' > "$work/out" || fail 'empty board report failed'
 diff -u - <(sed -n '/^cards that open tasks wait for and no run can select:$/,/^cards that block the most/p' "$work/out") <<'EXPECTED' || fail 'wrong empty unselectable section'
 cards that open tasks wait for and no run can select:
   none

@@ -35,11 +35,18 @@ def done:
   if .status == "Merged" then "merged"
   elif (.labels // []) | index("linux-owed") then "linux-owed"
   else null end;
-# A link names its repository in the two path parts before /issues/. Any text
-# there is a repository, so a name this file does not expect is never a card.
+# A link is a run of characters with no space and none of the characters that
+# wrap a link in Markdown or HTML, and it ends in /issues/<number>. With nothing
+# before /issues/ it is a card of the project. Else the last two path parts
+# before /issues/ name its repository, so a host alone or one path part is
+# never a card. The host is not compared: the board gives a repository as
+# "owner/name" only.
+def link($prefix; $number):
+  if $prefix == "" then $number
+  else issue($prefix | split("/")[-2:] | join("/"); $number) end;
 def dependencies:
   (.content.body // "") | (split("## Dependencies")[1] // "") | (split("\n## ")[0] // "")
-  | [scan("([^/\\s]+/[^/\\s]+)?/issues/([0-9]+)") | issue(.[0]; .[1] | tonumber)];
+  | [scan("([^\\s()\\[\\]<>\"'`]*?)/issues/([0-9]+)") | link(.[0]; .[1] | tonumber)];
 def line: "#\(.content.number)\t\(.["task ID"] // "-")\t\(.title)";
 
 # The conditions under which a lane run can pick a card; `$owned` is the workstreams to accept.
@@ -145,11 +152,13 @@ def backlog($cards; $by):
         (.[] | "  #\(.number) waits for \(.waits | card_numbers)"))
   end;
 
-[.items[] | select(.content.number != null)] as $issues
+# A board with no issue must fail too when the repository is not set.
+target_repository as $project
+| [.items[] | select(.content.number != null)] as $issues
 | [$issues[] | select(card)] as $cards
 | ($issues | map({key: (issue(.content.repository; .content.number) | tostring), value: .}) | from_entries) as $by
 | if $mode == "measure" then measure($cards; $by; target_assignee)
   elif $mode == "dependents" then
-    ($by[$ARGS.named.number] // empty | .content.number) as $number
-    | [$cards[] | select(.status != "Merged" and (dependencies | index($number) != null))] | length
+    ($by[$ARGS.named.number] // empty | issue(.content.repository; .content.number)) as $key
+    | [$cards[] | select(.status != "Merged" and (dependencies | index($key) != null))] | length
   else backlog($cards; $by) end
