@@ -31,7 +31,7 @@ expect_code() {
 
 # 1. Status on an absent state directory writes nothing and reports defaults.
 unset HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT
-expect $'claude: 0/200 in 24h (ok)\nagy: 0/200 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
+expect $'claude: 0/800 in 24h (ok)\nagy: 0/300 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
 [ ! -e "$state" ]
 
 # 2. Rolling 24-hour reservation limits and expiry.
@@ -315,5 +315,75 @@ expect $'enter\tfirst\nexit\tfirst\nenter\tsecond\nexit\tsecond' "$(cat "$WORK_C
 grep -Fq 'waiting for the active-lane slot' "$work/serial2.out"
 # Second supervisor must finish well before the 10-second detached child of lead 1.
 [ "$((ended_second - started_second))" -lt 6 ]
+
+# 7. Two-slot concurrency under HARNESS_MAX_ACTIVE_LANES=2: first and second overlap, third waits.
+repo_c=$work/repo-c
+git clone -q "$repo_dir" "$repo_c"
+export WORK_A_IN=$work/slot-a-in WORK_B_IN=$work/slot-b-in REPO_C_STATUS=$repo_c/.cache/run.status
+rm -f "$WORK_A_IN" "$WORK_B_IN"
+: > "$WORK_CALLS"
+cat > "$work/bin/two-slot-lead" <<'STUB'
+#!/usr/bin/env bash
+if [ -e /dev/fd/7 ]; then
+  echo "fd7-leaked" >> "$WORK_CALLS"
+  exit 9
+fi
+printf 'enter\t%s\n' "$LANE_TAG" >> "$WORK_CALLS"
+case "$LANE_TAG" in
+  slot_a)
+    touch "$WORK_A_IN"
+    for ((w = 0; w < 500; w++)); do
+      if [ -e "$WORK_B_IN" ] && [ -r "$REPO_C_STATUS" ] && grep -Fxq 'waiting for the active-lane slot' "$REPO_C_STATUS"; then
+        break
+      fi
+      sleep 0.02
+    done
+    ;;
+  slot_b)
+    touch "$WORK_B_IN"
+    for ((w = 0; w < 500; w++)); do
+      if [ -e "$WORK_A_IN" ] && [ -r "$REPO_C_STATUS" ] && grep -Fxq 'waiting for the active-lane slot' "$REPO_C_STATUS"; then
+        break
+      fi
+      sleep 0.02
+    done
+    ;;
+esac
+printf 'exit\t%s\n' "$LANE_TAG" >> "$WORK_CALLS"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then
+    printf 'STEP planned\n' > "$2"
+    exit 0
+  fi
+  shift
+done
+exit 1
+STUB
+chmod +x "$work/bin/two-slot-lead"
+(
+  cd "$repo_dir"
+  LANE_TAG=slot_a HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 \
+    STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/two1.out" 2>&1
+) &
+pa=$!
+(
+  cd "$repo_b"
+  LANE_TAG=slot_b HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 \
+    STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/two2.out" 2>&1
+) &
+pb=$!
+for ((i = 0; i < 500; i++)); do [ -e "$WORK_A_IN" ] && [ -e "$WORK_B_IN" ] && break; sleep 0.02; done
+[ -e "$WORK_A_IN" ] && [ -e "$WORK_B_IN" ]
+(
+  cd "$repo_c"
+  LANE_TAG=slot_c HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 \
+    STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/two3.out" 2>&1
+)
+wait "$pa" "$pb"
+grep -Fq 'waiting for the active-lane slot' "$work/two3.out"
+expect $'enter\tslot_c\nexit\tslot_c' "$(tail -n 2 "$WORK_CALLS")"
 
 echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization and bounded batches pass'

@@ -52,7 +52,7 @@
 # RUN_MAX_STEPS merged or planned steps before the run exits cleanly; 0 = unbounded (3)
 # RUN_MAX_CHECKS_WAITS consecutive STEP later checks waits per card before parking; 0 = unbounded (2)
 # RUN_REVIEW    1 enables the weekly design review; 0 turns it off; the Nix lane has none (0)
-# HARNESS_MAX_ACTIVE_LANES 1 serializes active lead sessions across lanes; 0 disables (1)
+# HARNESS_MAX_ACTIVE_LANES max concurrent active lead sessions across lanes; 0 disables (2)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
 # The test also sets RUN_ITEMS, RUN_SYNC, RUN_QUICK, RUN_CLOCK, RUN_CLEAN,
 # RUN_FREE, RUN_OPEN, RUN_BRANCH, RUN_NOW, RUN_CHECKS, RUN_WEEK, RUN_GATE,
@@ -120,11 +120,11 @@ if ! [[ $max_checks_waits =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
   echo 'run: RUN_MAX_CHECKS_WAITS must be a nonnegative integer'
   exit 2
 fi
-max_active_lanes=${HARNESS_MAX_ACTIVE_LANES:-1}
-case "$max_active_lanes" in
-  0|1) ;;
-  *) echo 'run: HARNESS_MAX_ACTIVE_LANES must be 0 or 1'; exit 2 ;;
-esac
+max_active_lanes=${HARNESS_MAX_ACTIVE_LANES:-2}
+if ! [[ $max_active_lanes =~ ^[0-9]$ ]]; then
+  echo 'run: HARNESS_MAX_ACTIVE_LANES must be an integer between 0 and 9'
+  exit 2
+fi
 # Cap Cargo/rustc linker parallelism, test runtime threads, and debuginfo size so
 # lane sessions cannot exhaust unified memory or starve macOS swap on disk.
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-${HARNESS_CARGO_JOBS:-2}}
@@ -171,7 +171,7 @@ if [ "$lane" != turn ]; then
   fi
   if [ -z "${STEP_LEAD:-}" ]; then
     say "STEP_LEAD is not set. Set the lead command first, for example:"
-    say '  export STEP_LEAD="claude -p --model sonnet --strict-mcp-config --permission-mode auto"'
+    say '  export STEP_LEAD="claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto"'
     exit 2
   fi
   if [ -z "${RUN_ITEMS:-}" ]; then
@@ -731,25 +731,42 @@ lead_provider() {
 }
 
 active_lane_held=0
-acquire_active_lane() {
-  [ "${max_active_lanes:-0}" = 1 ] || return 0
-  [ -n "${HARNESS_STATE:-}" ] || return 0
-  (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
-  exec 7>> "$HARNESS_STATE/active-lane.control" || return 0
-  active_lane_held=1
+try_lock_active_slot() {
+  local slot=$1
+  exec 7>> "$HARNESS_STATE/active-lane.$slot.control" || return 1
   if [[ ${OSTYPE:-} == darwin* ]]; then
-    if ! /usr/bin/lockf -s -t 0 7 2>/dev/null; then
-      say "waiting for the active-lane slot"
-      echo "waiting for the active-lane slot" > "$status"
-      /usr/bin/lockf -s 7
+    if /usr/bin/lockf -s -t 0 7 2>/dev/null; then
+      active_lane_held=1
+      return 0
     fi
   else
-    if ! flock -n -x 7 2>/dev/null; then
-      say "waiting for the active-lane slot"
-      echo "waiting for the active-lane slot" > "$status"
-      flock -x 7
+    if flock -n -x 7 2>/dev/null; then
+      active_lane_held=1
+      return 0
     fi
   fi
+  exec 7>&-
+  return 1
+}
+
+acquire_active_lane() {
+  local slot waited=0
+  [ "${max_active_lanes:-0}" -gt 0 ] || return 0
+  [ -n "${HARNESS_STATE:-}" ] || return 0
+  (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
+  while true; do
+    for ((slot = 1; slot <= max_active_lanes; slot++)); do
+      if try_lock_active_slot "$slot"; then
+        return 0
+      fi
+    done
+    if [ "$waited" = 0 ]; then
+      waited=1
+      say "waiting for the active-lane slot"
+      echo "waiting for the active-lane slot" > "$status"
+    fi
+    sleep 0.2
+  done
 }
 
 release_active_lane() {
