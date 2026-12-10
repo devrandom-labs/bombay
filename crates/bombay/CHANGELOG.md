@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.3...bombay-rs-v0.9.4) - 2026-12-10
+
+### Fixed
+
+- *(remote)* start the native Session cancellably and prove startup leaks nothing ([#471](https://github.com/devrandom-labs/bombay/pull/471)) ([#767](https://github.com/devrandom-labs/bombay/pull/767))
+
+### Other
+
+- *(runtime)* live DynamicSupervisor replacement, cancellation and shutdown witnesses (#467 step 5) ([#763](https://github.com/devrandom-labs/bombay/pull/763))
+- *(runtime)* live FixedSupervisor backoff, failed replacement and shutdown witnesses (#467 step 4) ([#760](https://github.com/devrandom-labs/bombay/pull/760))
+
 ## [0.9.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.2...bombay-rs-v0.9.3) - 2026-12-09
 
 ### Other
