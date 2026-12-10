@@ -37,6 +37,8 @@ chmod +x "$work/bin/bash"
 export PATH="$work/bin:$PATH"
 # Keep defaults and overrides in this suite, including gates and restarts.
 export XDG_CACHE_HOME="$work/cache" RUN_TURN="$work/turn.lock" GATE_LOCK="$work/gate.lock"
+# Without it the supervisor asks git for the host state, which is not the fixture's.
+export HARNESS_STATE="$work/state"
 mkdir -p "$XDG_CACHE_HOME"
 # Any missed landing seam fails by case name; never reach the installed clients.
 RUN_TEST_GIT=$(command -v git)
@@ -3777,7 +3779,7 @@ for _ in 1 2 3 4 5 6; do script="$script|later checks r"; done
 script="$script|waiting 0 counted|waiting 0 counted|waiting 0 counted|waiting 0 counted|waiting 0 counted|waiting 0 counted|merged done"
 before 15 'jq '\''(.items[0].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
 checks_evidence=1
-RUN_OPEN=false run_case "$name" 1 "$script" RUN_ITEMS=items.json \
+RUN_OPEN=false run_case "$name" 1 "$script" RUN_MAX_CHECKS_WAITS=0 RUN_ITEMS=items.json \
   RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json RUN_NOW="bash $work/now.sh" RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
 sessions "$name" 15
 deadline_status=0; deadlines=$(grep -c '#1 waited 2160 minutes for a Checks run; none ended' "$dir/.cache/run.history") || deadline_status=$?
@@ -3787,6 +3789,15 @@ printf 'deadline count lookup status=%s\nninth session lookup status=%s\n' "$dea
 [ "$ninth_session" = 15120 ] || fail "$name: seven limits did not pass"
 ! grep -q 'parked #1' "$dir/out" || fail "$name: deadline returns raised the wait count"
 unset checks_evidence
+
+# A deadline return costs a lead session too, so the default cap counts it.
+name="Checks deadline returns count toward the default RUN_MAX_CHECKS_WAITS"
+checks_fixture
+RUN_OPEN=false run_case "$name" 1 'later checks r|blocked b|later checks r|later checks r' \
+  RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json RUN_NOW="bash $work/now.sh" RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
+sessions "$name" 4; order 1 2 1 1
+expect "$name" 'parked #1: waited 2 Checks runs without reproduction: r$'
+[ "$(grep -c '#1 waited 2160 minutes for a Checks run; none ended' "$dir/.cache/run.history")" -eq 2 ] || fail "$name: not both returns by deadline"
 
 for ending in run deadline; do
   name="a $ending return clears both entries before a plain timed wait"

@@ -106,6 +106,27 @@ jobs:
             .#checks.x86_64-linux.architecture-rules \
             .#checks.x86_64-linux.architecture-tests
 
+  harness_slow:
+    name: Slow harness self-tests
+    needs: scope
+    if: needs.scope.outputs.mode == 'harness' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Run supervisor and merge-turn self-tests
+        run: nix develop -c bash architecture/check.sh slow
+
   flake_shards:
     name: Flake shard (${{ matrix.shard }})
     needs: scope
@@ -343,6 +364,7 @@ jobs:
     needs:
       - scope
       - harness_checks
+      - harness_slow
       - flake_shards
       - fuzz_and_miri
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
@@ -357,6 +379,7 @@ jobs:
           echo "mode=$mode"
           echo "scope=${{ needs.scope.result }}"
           echo "harness_checks=${{ needs.harness_checks.result }}"
+          echo "harness_slow=${{ needs.harness_slow.result }}"
           echo "flake_shards=${{ needs.flake_shards.result }}"
           echo "fuzz_and_miri=${{ needs.fuzz_and_miri.result }}"
           if [[ "${{ needs.scope.result }}" != "success" ]]; then
@@ -364,10 +387,11 @@ jobs:
           fi
           case "$mode" in
             harness)
-              [[ "${{ needs.harness_checks.result }}" == "success" ]]
+              [[ "${{ needs.harness_checks.result }}" == "success" && "${{ needs.harness_slow.result }}" == "success" ]]
               ;;
             full)
               [[ "${{ needs.flake_shards.result }}" == "success" && "${{ needs.fuzz_and_miri.result }}" == "success" ]]
+              [[ "${{ needs.harness_slow.result }}" == @(success|skipped) ]]
               ;;
             *)
               exit 1
