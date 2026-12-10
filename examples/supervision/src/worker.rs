@@ -1,39 +1,38 @@
-use bombay::actors::ActorExt as _;
-use bombay::behavior::{Actions, BehaviorActed, Never};
-use bombay::prelude::StopOnShutdown;
-use bombay::worker::{StartupPlan, WorkerSubmission};
-use tokio::sync::mpsc;
+use bombay::behavior::{
+    Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol,
+};
+use bombay::prelude::MailAddr;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WorkerRole {
     Primary,
 }
 
+pub(super) type Quotes = MessageProtocol<MailAddr, u64>;
+
 pub(super) enum WorkerCommand {
-    Stop,
+    Quote(EstablishedRecipient<Quotes>),
+    Fail,
 }
 
-pub(super) struct Worker;
+#[derive(Debug)]
+pub(super) struct PricingUnavailable;
 
-#[bombay::actor]
+pub(super) struct Worker {
+    pub(super) price: u64,
+}
+
+#[bombay::actor(
+    error = PricingUnavailable,
+    sends = pub(super) { quotes: Vec<EstablishedDelivery<Quotes>> },
+)]
 impl Worker {
     fn receive(&mut self, message: WorkerCommand) -> BehaviorActed<Self> {
         match message {
-            WorkerCommand::Stop => Ok(Actions::stop()),
+            WorkerCommand::Quote(customer) => {
+                Ok(Actions::cont().send_quotes(EstablishedDelivery::new(customer, self.price)))
+            }
+            WorkerCommand::Fail => Err(PricingUnavailable),
         }
     }
-}
-
-pub(super) fn worker_submission(
-    role: WorkerRole,
-    activated: &mpsc::Sender<WorkerRole>,
-) -> WorkerSubmission<StopOnShutdown<Worker>, impl StartupPlan<Ready = (), Rejection = Never> + use<>>
-{
-    let activated = activated.clone();
-    WorkerSubmission::with_startup(Worker.stop_on_shutdown(), move || async move {
-        activated
-            .try_send(role)
-            .expect("the application observes each worker activation");
-        Ok(())
-    })
 }

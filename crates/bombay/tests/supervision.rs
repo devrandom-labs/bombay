@@ -21,7 +21,13 @@ use bombay::worker::{OrderedRoles, RestartLimit, RestartRelease, StartupLimit};
 use bombay::{Application, WorkerFactory};
 use tokio::sync::mpsc;
 
-#[path = "../../../examples/supervision/src/worker.rs"]
+#[path = "supervision/restart.rs"]
+mod restart;
+#[path = "application_support/supervised_worker.rs"]
+mod supervised_worker;
+#[path = "application_support/templates.rs"]
+mod templates;
+#[path = "supervision/worker.rs"]
 mod worker;
 use worker::{Worker, WorkerCommand, WorkerRole, worker_submission};
 

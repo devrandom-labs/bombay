@@ -1,5 +1,10 @@
 //! The scripted worker the supervisor witnesses put under recovery.
 
+#![allow(
+    dead_code,
+    reason = "each supervisor suite uses only its own fixture operations"
+)]
+
 use crate::templates::{Inbox, Route};
 use bombay::RetirementOutcome;
 use bombay::behavior::{
@@ -15,10 +20,6 @@ pub(crate) struct WorkerGeneration(pub(crate) u32);
 
 pub(crate) enum WorkerCommand {
     Read(Route<WorkerGeneration>),
-    #[allow(
-        dead_code,
-        reason = "integration tests compile their shared support independently"
-    )]
     Stop,
     Fail,
 }
