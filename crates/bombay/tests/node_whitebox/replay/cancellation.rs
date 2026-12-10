@@ -12,6 +12,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::composition::{StashRoute, StashStatus, UnlimitedStash};
 use bombay::prelude::{Application, MailAddr};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
     ProducerPanics, RefusalRetention, reply, verify,
@@ -505,7 +506,13 @@ async fn stashed_ledger_reads<Receipt>(
     }
     let mut recipients = Vec::new();
     for row in &rows[..2] {
-        let (constructor, client, admission, _, tail) = row.native.as_ref().unwrap();
+        let ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            tail,
+            ..
+        } = row.native.as_ref().unwrap();
         assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
         let Attempt::Returned(Ok(client)) = client else {
             panic!("the original native client remains");
@@ -520,7 +527,7 @@ async fn stashed_ledger_reads<Receipt>(
         .native
         .as_ref()
         .unwrap()
-        .3
+        .received
         .as_ref()
         .unwrap()
         .as_ref()
@@ -530,11 +537,14 @@ async fn stashed_ledger_reads<Receipt>(
         (origin.address(), &[sender_origin][..])
     );
     assert!(matches!(
-        rows[0].native.as_ref().unwrap().4.as_slice(),
+        rows[0].native.as_ref().unwrap().tail.as_slice(),
         [None]
     ));
-    assert!(matches!(rows[1].native.as_ref().unwrap().3, Some(None)));
-    assert_eq!(rows[1].native.as_ref().unwrap().4.as_slice(), []);
+    assert!(matches!(
+        rows[1].native.as_ref().unwrap().received,
+        Some(None)
+    ));
+    assert_eq!(rows[1].native.as_ref().unwrap().tail.as_slice(), []);
     assert!(rows[2].native.is_none() && rows[2].encoding.is_none() && rows[2].protection.is_none());
     assert_eq!(
         (decoded.get(), constructed.get(), protected.get()),

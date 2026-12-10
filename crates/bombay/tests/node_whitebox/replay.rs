@@ -6,6 +6,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, Never, User};
 use bombay::lifecycle::{TaskResult, TaskState};
 use bombay::prelude::{Application, MailAddr};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals,
     IngressError, Metadata, NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, json,
@@ -663,8 +664,13 @@ async fn read_counter<Receipt>(
             assert_eq!(actual, [7, 11]);
         }
     }
-    let (constructor, client, admission, received, tail) =
-        first.native.expect("the actual first native read remains");
+    let ReplyOriginal {
+        construction: constructor,
+        client,
+        admission,
+        received,
+        tail,
+    } = first.native.expect("the actual first native read remains");
     assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
     let Attempt::Returned(Ok(client)) = client else {
         panic!("the original native reply client remains");
@@ -1030,8 +1036,13 @@ async fn read_ledger<Receipt>(
             assert_eq!(actual, [7, 11]);
         }
     }
-    let (constructor, client, admission, received, tail) =
-        first.native.expect("the actual first native read remains");
+    let ReplyOriginal {
+        construction: constructor,
+        client,
+        admission,
+        received,
+        tail,
+    } = first.native.expect("the actual first native read remains");
     assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
     let Attempt::Returned(Ok(client)) = client else {
         panic!("the original native reply client remains");

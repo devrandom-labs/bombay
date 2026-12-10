@@ -10,6 +10,7 @@ use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
 use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NodeParts,
     ProducerPanics, RefusalRetention, RequestParts, reply,
@@ -809,7 +810,13 @@ async fn counter_permissions<Receipt>(
     let mut recipients = Vec::new();
     for position in [3, 7] {
         let row = &mut rows[position];
-        let (constructor, client, admission, received, tail) = row
+        let ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            received,
+            tail,
+        } = row
             .native
             .take()
             .expect("the actual native request remains");
@@ -1287,7 +1294,13 @@ async fn ledger_permissions<Receipt>(
     let mut recipients = Vec::new();
     for position in [3, 7] {
         let row = &mut rows[position];
-        let (constructor, client, admission, received, tail) = row
+        let ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            received,
+            tail,
+        } = row
             .native
             .take()
             .expect("the actual native request remains");
@@ -1440,6 +1453,7 @@ mod delegation {
     };
     use bombay::actors::ActorExt;
     use bombay::behavior::{Never, User};
+    use bombay::remote::ReplyOriginal;
     use bombay::remote::{
         Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, NodeParts,
         ProducerPanics, RefusalRetention, reply,
@@ -2134,12 +2148,14 @@ mod delegation {
                     serde_json::from_slice(&row.received.protected).unwrap();
                 let native = match &row.native {
                     None => NativeObservation::Absent,
-                    Some((_, _, Attempt::Returned(Ok(())), Some(Some(original)), _)) => {
-                        NativeObservation::Replied {
-                            from: original.from,
-                            value: original.message,
-                        }
-                    }
+                    Some(ReplyOriginal {
+                        admission: Attempt::Returned(Ok(())),
+                        received: Some(Some(original)),
+                        ..
+                    }) => NativeObservation::Replied {
+                        from: original.from,
+                        value: original.message,
+                    },
                     Some(_) => NativeObservation::SelectedWithoutReply,
                 };
                 (request.bombay.request_sequence, native)
@@ -2289,7 +2305,13 @@ mod delegation {
             assert_eq!(row.publications.len(), replies[position].len());
             assert!(row.publications.iter().all(Result::is_ok));
             if sequence == fresh_sequence {
-                let (constructor, client, admission, received, tail) = row
+                let ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                } = row
                     .native
                     .as_ref()
                     .expect("the permitted fresh query reaches the actual native request");

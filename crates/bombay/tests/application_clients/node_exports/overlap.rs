@@ -12,6 +12,7 @@ use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
 use bombay::prelude::Application;
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals,
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
@@ -492,8 +493,13 @@ async fn isolated_deployments() {
                             }
                         )
                 );
-                let (constructor, client, admission, received, tail) =
-                    native.expect("the own native increment remains");
+                let ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                } = native.expect("the own native increment remains");
                 assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
                 let Attempt::Returned(Ok(client)) = client else {
                     panic!("the real native reply client remains");
@@ -1196,7 +1202,13 @@ async fn overlapping_counters() {
         ));
         keys.push(key.expect("a real admitted operation issued its own key"));
         match native.expect("assigned native operation remains") {
-            Either::Left((constructor, client, admission, received, tail)) => {
+            Either::Left(ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            }) => {
                 let Attempt::Returned(Ok(client)) = client else {
                     panic!("actual processing client");
                 };
@@ -1212,7 +1224,13 @@ async fn overlapping_counters() {
                 assert!(matches!(tail.as_slice(), [None]));
                 clients.push(client.address());
             }
-            Either::Right((constructor, client, admission, received, tail)) => {
+            Either::Right(ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            }) => {
                 let Attempt::Returned(Ok(client)) = client else {
                     panic!("actual value client");
                 };

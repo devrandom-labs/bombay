@@ -86,8 +86,9 @@ pub mod remote {
         IdentityExportConfig, IdentityExportInputs, IdentityReplyRefusal, IdentityRequestRefusal,
         IngressError, Metadata, Network, NetworkLayout, NodeCloseError, NodeStartupRefusal,
         OperationDeclaration, OutgoingOperation, ProducerPanics, ReceivedPair, RefusalRetention,
-        Reply, Request, RequestKey, RequestParts, Response, Stop, Submission, SubmissionPermission,
-        json, reply, stop, submission, try_retain, verify,
+        Reply, ReplyOriginal, Request, RequestKey, RequestParts, Response, Stop, StopOriginal,
+        Submission, SubmissionOriginal, SubmissionPermission, json, reply, stop, submission,
+        try_retain, verify,
     };
     #[cfg(feature = "durable")]
     pub use crate::remote_adapter::{

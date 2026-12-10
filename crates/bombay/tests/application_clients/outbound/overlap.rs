@@ -14,6 +14,7 @@ use bombay::actors::ActorExt;
 use bombay::behavior::{Step, User};
 use bombay::composition::MessageAdapter;
 use bombay::prelude::Activate;
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export,
     ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, ProducerPanics,
@@ -1273,8 +1274,13 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         if index == repeat_row {
             assert!(native.is_none() && encoding.is_none() && protection.is_none());
         } else {
-            let (constructor, client, admission, reply, tail) =
-                native.expect("actual native increment owner remains");
+            let ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received: reply,
+                tail,
+            } = native.expect("actual native increment owner remains");
             let reply = reply
                 .expect("actual native receive returned")
                 .expect("actual processed User remains");

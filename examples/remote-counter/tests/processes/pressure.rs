@@ -16,6 +16,7 @@ use bombay::remote::{
     ExportLimits, ExportPanics, ExportRefusals, NodeOpenError, NodeParts, ProducerPanics,
     ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
+use bombay::remote::{ReplyOriginal, StopOriginal};
 use bombay::{
     ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailboxCapacity,
     RetirementAssessment, TrySendError,
@@ -540,7 +541,13 @@ async fn held_receiver() {
             }
         ));
         match native_reply.expect("the complete actual native reply lane") {
-            Either::Left((constructor, client, admission, received, tail)) => {
+            Either::Left(ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            }) => {
                 let received = received
                     .expect("actual Increment receive")
                     .expect("the actual processed User");
@@ -556,7 +563,13 @@ async fn held_receiver() {
                 assert_eq!(protection.as_ptr(), acknowledged.1);
                 assert_eq!(protection.as_ref(), acknowledged.2.as_ref());
             }
-            Either::Right((constructor, client, admission, received, tail)) => {
+            Either::Right(ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            }) => {
                 let received = received
                     .expect("actual Read receive")
                     .expect("the actual value User");
@@ -1663,7 +1676,13 @@ async fn mailbox_receiver() {
         match (operation, native.expect("the actual native lane remains")) {
             (
                 Operation::Increment,
-                Either::Left((constructor, client, admission, received, tail)),
+                Either::Left(ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                }),
             ) => {
                 assert!(
                     constructor.is_none()
@@ -1681,7 +1700,13 @@ async fn mailbox_receiver() {
             }
             (
                 Operation::Read,
-                Either::Right(Either::Left((constructor, client, admission, received, tail))),
+                Either::Right(Either::Left(ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                })),
             ) => {
                 assert!(
                     constructor.is_none()
@@ -1691,7 +1716,13 @@ async fn mailbox_receiver() {
                 assert_eq!(received, Some(Some(User::new(actor, 4))));
                 assert!(matches!(tail.as_slice(), [None]));
             }
-            (Operation::Stop, Either::Right(Either::Right((admission, stopped)))) => {
+            (
+                Operation::Stop,
+                Either::Right(Either::Right(StopOriginal {
+                    admission,
+                    retirement: stopped,
+                })),
+            ) => {
                 assert!(matches!(admission, Attempt::Returned(Ok(()))));
                 assert_eq!(stopped, Some(report));
             }

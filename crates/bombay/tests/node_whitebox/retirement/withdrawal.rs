@@ -10,6 +10,7 @@ use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
 use crate::actors::ActorExt;
 use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
 use crate::behavior::{EstablishedRecipient, Never, User};
+use crate::remote::ReplyOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
     ProducerPanics, RefusalRetention, reply,
@@ -418,7 +419,7 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         assert_eq!(recorded::identity(receipt).0, &binding);
         assert_eq!(recorded::projection(receipt).bombay.actor_generation, first_value.from.0);
         assert!(first.decoded.is_none());
-        let (construction, client, admission, processed, tail) = first.native.unwrap();
+        let ReplyOriginal { construction, client, admission, received: processed, tail } = first.native.unwrap();
         assert!(construction.is_none() && matches!(&client, Attempt::Returned(Ok(_))));
         assert!(matches!(&admission, Attempt::Returned(Ok(()))));
         assert_eq!(processed, Some(Some(User::new(first_value.from, CounterIncremented { request_sequence: 421 }))));
@@ -451,7 +452,7 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         assert_eq!(recorded::identity(receipt).0, &binding);
         assert_eq!((sibling.received.protected.as_ref(), sibling.received.proof.as_ref()), (requests[1].0.as_slice(), requests[1].1.as_slice()));
         assert!(sibling.decoded.is_none());
-        let (construction, client, admission, processed, tail) = sibling.native.unwrap();
+        let ReplyOriginal { construction, client, admission, received: processed, tail } = sibling.native.unwrap();
         assert!(construction.is_none() && matches!(&client, Attempt::Returned(Ok(_))));
         assert!(matches!(&admission, Attempt::Returned(Ok(()))));
         assert_eq!(processed, Some(Some(User::new(sibling_value.from, CounterIncremented { request_sequence: 431 }))));

@@ -14,6 +14,7 @@ use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
     ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
 };
+use bombay::remote::{ReplyOriginal, StopOriginal};
 use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
 use counter::{Counter, CounterMessage, CounterValue};
 use deployment::{Binding, Deployment, Operation, Purpose, Receipt, Role};
@@ -322,7 +323,13 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
         }
     ));
     match native_reply.expect("the complete native Increment remains owned") {
-        Either::Left((constructor, client, admission, received, tail)) => {
+        Either::Left(ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            received,
+            tail,
+        }) => {
             let received = received
                 .expect("actual native receive result")
                 .expect("actual processed User");
@@ -788,7 +795,13 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
             ) {
                 (
                     Operation::Increment,
-                    Either::Left((constructor, client, admission, received, tail)),
+                    Either::Left(ReplyOriginal {
+                        construction: constructor,
+                        client,
+                        admission,
+                        received,
+                        tail,
+                    }),
                 ) => {
                     let received = received
                         .expect("native receive completed")
@@ -802,7 +815,13 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
                 }
                 (
                     Operation::Read,
-                    Either::Right(Either::Left((constructor, client, admission, received, tail))),
+                    Either::Right(Either::Left(ReplyOriginal {
+                        construction: constructor,
+                        client,
+                        admission,
+                        received,
+                        tail,
+                    })),
                 ) => {
                     let received = received
                         .expect("native receive completed")
@@ -813,7 +832,13 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
                     assert_eq!((received.from, received.message), (origin, 1));
                     assert!(matches!(tail.as_slice(), [None]));
                 }
-                (Operation::Stop, Either::Right(Either::Right((admission, stopped)))) => {
+                (
+                    Operation::Stop,
+                    Either::Right(Either::Right(StopOriginal {
+                        admission,
+                        retirement: stopped,
+                    })),
+                ) => {
                     assert!(matches!(admission, Attempt::Returned(Ok(()))));
                     assert_eq!(stopped, Some(report));
                 }

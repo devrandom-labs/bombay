@@ -10,6 +10,7 @@ use super::{peer, protocol, same_counter, wire};
 use bombay::RootRetirement;
 use bombay::actors::ActorExt;
 use bombay::prelude::{Application, MailAddr};
+use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
@@ -347,7 +348,11 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
             });
             let observation = match row.native.as_ref() {
                 None => ReadObservation::Unselected,
-                Some((_, _, admission, received, _)) => {
+                Some(ReplyOriginal {
+                    admission,
+                    received,
+                    ..
+                }) => {
                     let reply = received
                         .as_ref()
                         .and_then(|received| received.as_ref())
@@ -536,8 +541,13 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
                 assert_eq!(scope.bombay.actor_generation, target.0);
                 assert_eq!(scope.bombay.request_sequence, [331, 332][index]);
                 assert_eq!(scope.operation, CounterInput::Read);
-                let (unsent, client, admission, received, tail) =
-                    native_reply.expect("actual canonical native reply");
+                let ReplyOriginal {
+                    construction: unsent,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                } = native_reply.expect("actual canonical native reply");
                 assert!(key.is_some() && unsent.is_none());
                 assert!(matches!(client, Attempt::Returned(Ok(_))));
                 assert!(matches!(admission, Attempt::Returned(Ok(()))));

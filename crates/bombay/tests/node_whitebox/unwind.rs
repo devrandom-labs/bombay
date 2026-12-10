@@ -10,6 +10,7 @@ use crate::actors::ActorExt;
 use crate::application::{
     Application, ApplicationClient, ApplicationParts, CompletedWork, MailboxCapacity,
 };
+use crate::remote::ReplyOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
     NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, submission,
@@ -1862,8 +1863,13 @@ fn retry_permission_unwind_preserves_the_second_native_full() {
                         }
                     }
                 ));
-                let (constructor, client, admission, received, tail) =
-                    native_reply.expect("the actual second Full remains outside its producer");
+                let ReplyOriginal {
+                    construction: constructor,
+                    client,
+                    admission,
+                    received,
+                    tail,
+                } = native_reply.expect("the actual second Full remains outside its producer");
                 let Attempt::Returned(Ok(client)) = client else {
                     panic!("the original actual reply client survives the guard unwind");
                 };

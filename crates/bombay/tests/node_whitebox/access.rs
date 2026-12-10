@@ -9,6 +9,7 @@ use super::protocol::{
 use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
 use crate::behavior::{Never, User};
+use crate::remote::ReplyOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
@@ -630,8 +631,13 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                         );
                     } else {
                         assert!(refusals.request.is_none() && key.is_some());
-                        let (constructor, allocated, admission, processed, tail) =
-                            native_reply.expect("the native increment custody is retained");
+                        let ReplyOriginal {
+                            construction: constructor,
+                            client: allocated,
+                            admission,
+                            received: processed,
+                            tail,
+                        } = native_reply.expect("the native increment custody is retained");
                         assert!(
                             constructor.is_none() && matches!(allocated, Attempt::Returned(Ok(_)))
                         );

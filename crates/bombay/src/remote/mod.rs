@@ -25,7 +25,8 @@ pub use export::{
     Attempt, CallbackExportInputs, Export, ExportClientError, ExportError, ExportLimits,
     ExportPanics, ExportProtocol, ExportRefusals, ExportRequest as Request, IdentityExport,
     IdentityExportConfig, IdentityExportInputs, OperationDeclaration, ReceivedPair,
-    RefusalRetention, Reply, RequestKey, RequestParts, Stop, Submission, reply, stop, submission,
+    RefusalRetention, Reply, ReplyOriginal, RequestKey, RequestParts, Stop, StopOriginal,
+    Submission, SubmissionOriginal, reply, stop, submission,
 };
 #[cfg(feature = "durable")]
 pub use export::{

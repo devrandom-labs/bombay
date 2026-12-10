@@ -13,6 +13,7 @@ use behavior::{
     Behavior, EstablishedActor, EstablishedRecipient, Ingress, InjectEvent, Protocol, User,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
+use core::fmt;
 use core::future::{Future, Ready, poll_fn};
 use core::marker::PhantomData;
 use core::mem;
@@ -70,32 +71,97 @@ pub fn stop<Input, Path, Projection, Encode>(
     }
 }
 
-type ReplyOriginal<Target, Replies, Constructor> = (
-    Option<Either<Constructor, <Target as Protocol>::Msg>>,
-    Attempt<
-        Result<
-            ApplicationClient<EstablishedRecipient<Target>, Replies>,
-            ClientTargetError<EstablishedRecipient<Target>>,
-        >,
+type ClientAcquisition<Target, Replies> = Attempt<
+    Result<
+        ApplicationClient<EstablishedRecipient<Target>, Replies>,
+        ClientTargetError<EstablishedRecipient<Target>>,
     >,
-    Attempt<Result<(), TrySendError<<Target as Protocol>::Msg>>>,
-    Option<Option<User<MailAddr, <Replies as Protocol>::Msg>>>,
-    Vec<Option<User<MailAddr, <Replies as Protocol>::Msg>>>,
-);
-type SubmissionOriginal<Target, Constructor> = (
-    Option<Either<Constructor, <Target as Protocol>::Msg>>,
-    Attempt<
-        Result<
-            ApplicationSender<EstablishedRecipient<Target>>,
-            ClientTargetError<EstablishedRecipient<Target>>,
-        >,
+>;
+type SenderAcquisition<Target> = Attempt<
+    Result<
+        ApplicationSender<EstablishedRecipient<Target>>,
+        ClientTargetError<EstablishedRecipient<Target>>,
     >,
-    Attempt<Result<(), TrySendError<<Target as Protocol>::Msg>>>,
-);
-type StopOriginal = (
-    Attempt<Result<(), ShutdownRejection>>,
-    Option<ActorRetirementReport>,
-);
+>;
+
+/// The values a reply operation retains: its command, native client and replies.
+pub struct ReplyOriginal<Target, Replies, Constructor>
+where
+    Target: Protocol<Addr = MailAddr>,
+    Replies: Protocol<Addr = MailAddr>,
+{
+    /// `Left` is the unused constructor, `Right` the built command that still awaits entry.
+    /// `None` once native entry was attempted: the command is then in the mailbox
+    /// (`admission` is `Returned(Ok(()))`), inside the returned `TrySendError` (`Full` or
+    /// `Closed`), or of unknown fate (`Uncertain`). Also `None`, with `admission` still
+    /// `Unattempted`, if the canonical publication or the constructor unwound.
+    pub construction: Option<Either<Constructor, Target::Msg>>,
+    /// Acquisition of the typed native client.
+    pub client: ClientAcquisition<Target, Replies>,
+    /// Nonwaiting native mailbox entry.
+    pub admission: Attempt<Result<(), TrySendError<Target::Msg>>>,
+    /// `None`: no reception completed. `Some(None)`: the reply channel ended without a reply.
+    pub received: Option<Option<User<MailAddr, Replies::Msg>>>,
+    /// Receptions drained when the export stops serving, in order: those after `received`,
+    /// or all of them if `received` is `None`. Ends with `None` only if draining completed.
+    pub tail: Vec<Option<User<MailAddr, Replies::Msg>>>,
+}
+
+/// The values a submission retains. It has no reply path.
+pub struct SubmissionOriginal<Target, Constructor>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    /// `Left` is the unused constructor, `Right` the built command that still awaits entry.
+    /// `None` once native entry was attempted: the command is then in the mailbox
+    /// (`admission` is `Returned(Ok(()))`), inside the returned `TrySendError` (`Full` or
+    /// `Closed`), or of unknown fate (`Uncertain`). Also `None`, with `admission` still
+    /// `Unattempted`, if the canonical publication or the constructor unwound.
+    pub construction: Option<Either<Constructor, Target::Msg>>,
+    /// Acquisition of the typed native sender.
+    pub sender: SenderAcquisition<Target>,
+    /// Nonwaiting native mailbox entry.
+    pub admission: Attempt<Result<(), TrySendError<Target::Msg>>>,
+}
+
+/// The values a stop operation retains.
+pub struct StopOriginal {
+    /// The shutdown request returned by the target's lifecycle capability.
+    pub admission: Attempt<Result<(), ShutdownRejection>>,
+    /// The target's retirement report, once it was received.
+    pub retirement: Option<ActorRetirementReport>,
+}
+
+impl<Target, Replies, Constructor> fmt::Debug for ReplyOriginal<Target, Replies, Constructor>
+where
+    Target: Protocol<Addr = MailAddr>,
+    Replies: Protocol<Addr = MailAddr>,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReplyOriginal")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<Target, Constructor> fmt::Debug for SubmissionOriginal<Target, Constructor>
+where
+    Target: Protocol<Addr = MailAddr>,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SubmissionOriginal")
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for StopOriginal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StopOriginal")
+            .finish_non_exhaustive()
+    }
+}
 
 impl<Message> Attempt<Result<(), TrySendError<Message>>> {
     fn is_full(&self) -> bool {
@@ -177,18 +243,15 @@ where
     type Native = ReplyOriginal<Target, Replies, Constructor>;
     type EncodingError = EncodingError;
     fn is_full(&self, native: &Self::Native) -> bool {
-        let (_, _, admission, _, _) = native;
-        admission.is_full()
+        native.admission.is_full()
     }
     fn select(&self, input: Input) -> Result<Self::Native, Input> {
-        (self.projection)(input).map(|constructor| {
-            (
-                Some(Either::Left(constructor)),
-                Attempt::Unattempted,
-                Attempt::Unattempted,
-                None,
-                Vec::new(),
-            )
+        (self.projection)(input).map(|constructor| ReplyOriginal {
+            construction: Some(Either::Left(constructor)),
+            client: Attempt::Unattempted,
+            admission: Attempt::Unattempted,
+            received: None,
+            tail: Vec::new(),
         })
     }
     fn prepare<'native>(
@@ -196,9 +259,9 @@ where
         native: &'native mut Self::Native,
         interface: &ActorInterface<EstablishedRecipient<Target>>,
     ) -> Option<Result<(), &'native ExternalActorError>> {
-        native.1 = Attempt::Uncertain;
-        native.1 = Attempt::Returned(interface.client_to(interface.api().clone()));
-        match &native.1 {
+        native.client = Attempt::Uncertain;
+        native.client = Attempt::Returned(interface.client_to(interface.api().clone()));
+        match &native.client {
             Attempt::Returned(Ok(_)) => Some(Ok(())),
             Attempt::Returned(Err(ClientTargetError { cause, .. })) => Some(Err(cause)),
             Attempt::Unattempted | Attempt::Uncertain => None,
@@ -209,8 +272,8 @@ where
         receipt: &Receipt,
         native: &Self::Native,
     ) -> Option<Result<Box<[u8]>, EncodingError>> {
-        let (_, _, _, received, _) = native;
-        received
+        native
+            .received
             .as_ref()?
             .as_ref()
             .map(|reply| (self.encode)(receipt, reply))
@@ -233,7 +296,12 @@ where
         _: &'native Control,
         canonical: impl FnOnce() + 'native,
     ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
-        let (construction, client, admission, _, _) = native;
+        let ReplyOriginal {
+            construction,
+            client,
+            admission,
+            ..
+        } = native;
         let Attempt::Returned(Ok(client)) = client else {
             return Ok(None);
         };
@@ -254,7 +322,12 @@ where
         control: &'native Control,
         ending: impl Future<Output = ActorRetirementReport> + 'native,
     ) -> Option<impl Future<Output = ()> + 'native> {
-        let (_, client, admission, received, _) = native;
+        let ReplyOriginal {
+            client,
+            admission,
+            received,
+            ..
+        } = native;
         if !matches!(admission, Attempt::Uncertain | Attempt::Returned(Ok(()))) {
             return None;
         }
@@ -293,7 +366,12 @@ where
         &'native self,
         native: &'native mut ReplyOriginal<Target, Replies, Constructor>,
     ) -> Option<impl Future<Output = ()> + 'native> {
-        let (_, client, _, received, tail) = native;
+        let ReplyOriginal {
+            client,
+            received,
+            tail,
+            ..
+        } = native;
         if matches!(received, Some(None)) {
             return None;
         }
@@ -332,16 +410,13 @@ where
     type Native = SubmissionOriginal<Target, Constructor>;
     type EncodingError = EncodingError;
     fn is_full(&self, native: &Self::Native) -> bool {
-        let (_, _, admission) = native;
-        admission.is_full()
+        native.admission.is_full()
     }
     fn select(&self, input: Input) -> Result<Self::Native, Input> {
-        (self.projection)(input).map(|constructor| {
-            (
-                Some(Either::Left(constructor)),
-                Attempt::Unattempted,
-                Attempt::Unattempted,
-            )
+        (self.projection)(input).map(|constructor| SubmissionOriginal {
+            construction: Some(Either::Left(constructor)),
+            sender: Attempt::Unattempted,
+            admission: Attempt::Unattempted,
         })
     }
     fn prepare<'native>(
@@ -349,9 +424,9 @@ where
         native: &'native mut Self::Native,
         interface: &ActorInterface<EstablishedRecipient<Target>>,
     ) -> Option<Result<(), &'native ExternalActorError>> {
-        native.1 = Attempt::Uncertain;
-        native.1 = Attempt::Returned(interface.sender_to(interface.api().clone()));
-        match &native.1 {
+        native.sender = Attempt::Uncertain;
+        native.sender = Attempt::Returned(interface.sender_to(interface.api().clone()));
+        match &native.sender {
             Attempt::Returned(Ok(_)) => Some(Ok(())),
             Attempt::Returned(Err(ClientTargetError { cause, .. })) => Some(Err(cause)),
             Attempt::Unattempted | Attempt::Uncertain => None,
@@ -362,8 +437,7 @@ where
         receipt: &Receipt,
         native: &Self::Native,
     ) -> Option<Result<Box<[u8]>, EncodingError>> {
-        let (_, _, admission) = native;
-        Some((self.encode)(receipt, admission))
+        Some((self.encode)(receipt, &native.admission))
     }
 }
 impl<Input, Target, Projection, Encode, Constructor, Control>
@@ -380,7 +454,11 @@ where
         _: &'native Control,
         canonical: impl FnOnce() + 'native,
     ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
-        let (construction, sender, admission) = native;
+        let SubmissionOriginal {
+            construction,
+            sender,
+            admission,
+        } = native;
         let Attempt::Returned(Ok(sender)) = sender else {
             return Ok(None);
         };
@@ -487,7 +565,10 @@ where
         false
     }
     fn select(&self, input: Input) -> Result<Self::Native, Input> {
-        (self.projection)(input).map(|()| (Attempt::Unattempted, None))
+        (self.projection)(input).map(|()| StopOriginal {
+            admission: Attempt::Unattempted,
+            retirement: None,
+        })
     }
     fn prepare<'native>(
         &self,
@@ -501,7 +582,11 @@ where
         receipt: &Receipt,
         native: &StopOriginal,
     ) -> Option<Result<Box<[u8]>, EncodingError>> {
-        Some((self.encode)(receipt, &native.0, &native.1))
+        Some((self.encode)(
+            receipt,
+            &native.admission,
+            &native.retirement,
+        ))
     }
 }
 impl<Input, Path, Projection, Encode, Control: Shutdown<Path>> Delivery<StopOriginal, Control>
@@ -513,7 +598,9 @@ impl<Input, Path, Projection, Encode, Control: Shutdown<Path>> Delivery<StopOrig
         control: &'native Control,
         canonical: impl FnOnce() + 'native,
     ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
-        control.prepare_shutdown(&mut native.0, canonical).map(Some)
+        control
+            .prepare_shutdown(&mut native.admission, canonical)
+            .map(Some)
     }
     fn receive<'native>(
         &'native self,
@@ -525,7 +612,7 @@ impl<Input, Path, Projection, Encode, Control: Shutdown<Path>> Delivery<StopOrig
             let mut retirement = pin!(retirement);
             poll_fn(|cx| match retirement.as_mut().poll(cx) {
                 Poll::Ready(original) => {
-                    native.1 = Some(original);
+                    native.retirement = Some(original);
                     Poll::Ready(())
                 }
                 Poll::Pending => Poll::Pending,

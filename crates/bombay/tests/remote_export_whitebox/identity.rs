@@ -1,5 +1,6 @@
 //! Typed proof routing through native Export and the actor mailbox.
 use super::super::super::RemoteRuntimeId;
+use super::super::super::export::SubmissionOriginal;
 use super::super::super::export::{
     Attempt, ExportProtocol, IdentityExportConfig, SubmissionPermission, reply, submission,
 };
@@ -1010,7 +1011,7 @@ async fn typed_attempts() {
             assert!(permitted.refusals.request.is_none());
             assert!(matches!(
                 &permitted.native,
-                Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
+                Some(Either::Left(SubmissionOriginal { admission: Attempt::Returned(Ok(())), .. }))
             ));
             assert!(matches!(&permitted.publications[..], [Ok(())]));
             assert!(rotated.key.is_none());
@@ -1020,15 +1021,11 @@ async fn typed_attempts() {
             assert!(matches!(rotated.refusals.request, Some(AuthorizationRefusal::Stale)));
             assert!(matches!(
                 rotated.native,
-                Some(Either::Left((
-                    _,
-                    Attempt::Unattempted,
-                    Attempt::Unattempted
-                )))
+                Some(Either::Left(SubmissionOriginal { sender: Attempt::Unattempted, admission: Attempt::Unattempted, .. }))
             ));
             assert!(matches!(
                 &entries[0].native,
-                Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
+                Some(Either::Left(SubmissionOriginal { admission: Attempt::Returned(Ok(())), .. }))
             ));
             assert_eq!(entries[0].key, entries[1].key);
             assert!(matches!(&entries[2].refusals.export, Some(ExportError::Conflict)));
@@ -1046,11 +1043,7 @@ async fn typed_attempts() {
             assert!(entries[7].key.is_some());
             assert!(matches!(
                 &entries[7].native,
-                Some(Either::Left((
-                    _,
-                    _,
-                    Attempt::Returned(Err(TrySendError::Full(CounterMessage::Increment)))
-                )))
+                Some(Either::Left(SubmissionOriginal { admission: Attempt::Returned(Err(TrySendError::Full(CounterMessage::Increment))), .. }))
             ));
             assert!(matches!(
                 &entries[7].refusals.request,
@@ -1072,7 +1065,7 @@ async fn typed_attempts() {
             assert_eq!(verification_panic.as_ptr(), verification_original);
             assert!(matches!(
                 &entries[9].native,
-                Some(Either::Left((_, _, Attempt::Returned(Ok(())))))
+                Some(Either::Left(SubmissionOriginal { admission: Attempt::Returned(Ok(())), .. }))
             ));
             let protection = entries[9].protection.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(protection.as_ptr(), proof_original);
@@ -1535,7 +1528,7 @@ async fn shared_replay() {
             ));
             assert!(matches!(
                 refused.native,
-                Some((_, Attempt::Unattempted, Attempt::Unattempted))
+                Some(SubmissionOriginal { sender: Attempt::Unattempted, admission: Attempt::Unattempted, .. })
             ));
             assert!(refused.key.is_none());
             assert_eq!(decoded.get(), 2);

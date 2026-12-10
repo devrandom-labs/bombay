@@ -18,6 +18,7 @@ use crate::remote::{
     NetworkLayout, NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
     stop, submission,
 };
+use crate::remote::{ReplyOriginal, StopOriginal, SubmissionOriginal};
 use crate::worker::{StartupPlan, WorkerStartup};
 use crate::{
     ActorFailureAssessment, ActorRetirement, ActorRetirementReport, Completion, MailAddr,
@@ -829,8 +830,13 @@ async fn startup_exports(initializations: u64) {
                 (&binding, declared.bombay.request_sequence)
             );
             assert_eq!(&recorded::projection(&verified).bombay, &declared.bombay);
-            let (constructor, client, admission, received, tail) =
-                native.expect("the actual native Read remains");
+            let ReplyOriginal {
+                construction: constructor,
+                client,
+                admission,
+                received,
+                tail,
+            } = native.expect("the actual native Read remains");
             assert!(
                 constructor.is_none()
                     && matches!(&client, Attempt::Returned(Ok(_)))
@@ -1390,7 +1396,11 @@ async fn reconnect_counter() {
     let sequence = claims.borrow().as_ref().unwrap().request_sequence;
     let admitted = [&first_request.native, &second_request.native].map(|row| {
         row.as_ref().and_then(
-            |(_, _, admission, received, _)| match (admission, received) {
+            |ReplyOriginal {
+                 admission,
+                 received,
+                 ..
+             }| match (admission, received) {
                 (Attempt::Returned(Ok(())), Some(Some(original))) => {
                     Some((original.from, original.message.request_sequence))
                 }
@@ -1544,7 +1554,13 @@ async fn reconnect_counter() {
         matches!(first_request.verified, Some(Ok(_)))
             && matches!(second_request.verified, Some(Ok(_)))
     );
-    let (constructor, client, admission, received, tail) = first_request
+    let ReplyOriginal {
+        construction: constructor,
+        client,
+        admission,
+        received,
+        tail,
+    } = first_request
         .native
         .expect("the original native operation is retained");
     assert!(
@@ -2572,7 +2588,10 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         recorded::projection(&receipt).operation,
         RetirementCommand::Stop
     );
-    let (admission, observed) = operation.expect("the actual Stop contract was selected");
+    let StopOriginal {
+        admission,
+        retirement: observed,
+    } = operation.expect("the actual Stop contract was selected");
     assert!(matches!(admission, Attempt::Returned(Ok(()))));
     assert_eq!(observed, Some(retired));
     let encoded = encoded.expect("the joined result was encoded").unwrap();
@@ -2855,7 +2874,10 @@ async fn replay_after_retirement() {
     assert_eq!(first.key, second.key);
     assert_eq!(first.received, second.received);
     assert!(matches!(first.verified, Some(Ok(_))) && matches!(second.verified, Some(Ok(_))));
-    let (_, _, admitted) = first.native.expect("the first native attempt is retained");
+    let SubmissionOriginal {
+        admission: admitted,
+        ..
+    } = first.native.expect("the first native attempt is retained");
     assert!(matches!(admitted, Attempt::Returned(Ok(()))));
     assert!(second.native.is_none() && second.encoding.is_none() && second.protection.is_none());
     assert!(
@@ -2934,6 +2956,7 @@ mod campaign {
     use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
     use crate::diagnostic::DiagnosticDisposition;
     use crate::lifecycle::ActorDrainPolicy;
+    use crate::remote::ReplyOriginal;
     use crate::remote::{
         Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NodeParts,
         ProducerPanics, RefusalRetention, reply,
@@ -3684,17 +3707,18 @@ mod campaign {
             .map(|row| {
                 let request: ReadRequest<ReconnectOperation> =
                     serde_json::from_slice(&row.received.protected).unwrap();
-                let admitted =
-                    row.native
-                        .as_ref()
-                        .and_then(
-                            |(_, _, admission, received, _)| match (admission, received) {
-                                (Attempt::Returned(Ok(())), Some(Some(original))) => {
-                                    Some((original.from, original.message.request_sequence))
-                                }
-                                _ => None,
-                            },
-                        );
+                let admitted = row.native.as_ref().and_then(
+                    |ReplyOriginal {
+                         admission,
+                         received,
+                         ..
+                     }| match (admission, received) {
+                        (Attempt::Returned(Ok(())), Some(Some(original))) => {
+                            Some((original.from, original.message.request_sequence))
+                        }
+                        _ => None,
+                    },
+                );
                 (request.bombay.request_sequence, admitted)
             })
             .collect::<Vec<_>>();
