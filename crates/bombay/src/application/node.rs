@@ -325,6 +325,13 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     /// those owned inputs. Native timeout/retry defaults establish no readiness or
     /// bounded startup guarantee.
     ///
+    /// Dropping this future requests cancellation of the native start. The SDK then
+    /// tears it down in a detached task, so resources are released after the drop
+    /// returns, not during it. The SDK finishes a handshake already in progress,
+    /// so its socket can live until the transport's open timeout (10 s by SDK
+    /// default). A panic inside the native open task arrives as
+    /// [`NodeStartupRefusal::Open`] rather than unwinding the caller.
+    ///
     /// # Errors
     /// Returns the original Application and Network with the actual mapping, host
     /// or native opening cause. Outer diagnostics omit credentials and native causes.
@@ -352,6 +359,8 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     /// each attached endpoint must agree with the deployment assurance and
     /// bind its local actor to this Application. Replay and sender sequences
     /// belong to the fresh runtime and are shared by composed endpoints.
+    ///
+    /// Cancellation and open-task panics behave as in [`Self::open_node`].
     ///
     /// # Errors
     /// Returns the original startup inputs and the observed refusal.
