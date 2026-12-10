@@ -35,9 +35,11 @@ def done:
   if .status == "Merged" then "merged"
   elif (.labels // []) | index("linux-owed") then "linux-owed"
   else null end;
+# A link names its repository in the two path parts before /issues/. Any text
+# there is a repository, so a name this file does not expect is never a card.
 def dependencies:
   (.content.body // "") | (split("## Dependencies")[1] // "") | (split("\n## ")[0] // "")
-  | [scan("([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?/issues/([0-9]+)") | issue(.[0]; .[1] | tonumber)];
+  | [scan("([^/\\s]+/[^/\\s]+)?/issues/([0-9]+)") | issue(.[0]; .[1] | tonumber)];
 def line: "#\(.content.number)\t\(.["task ID"] // "-")\t\(.title)";
 
 # The conditions under which a lane run can pick a card; `$owned` is the workstreams to accept.

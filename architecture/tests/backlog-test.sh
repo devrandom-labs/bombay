@@ -9,7 +9,8 @@ fail() { echo "backlog-test: $*" >&2; exit 1; }
 
 # The board of fixture/home also holds two issues of other/upstream. Each has
 # the number of a merged card of fixture/home: 137 comes before its card and
-# 138 after it, so no order of the items hides one behind the other.
+# 138 after it, so no order of the items hides one behind the other. GitHub
+# allows no "~" in a name; a link with one must still keep its repository.
 cat > "$work/board.json" <<'BOARD'
 {"items":[
   {"content":{"number":137,"repository":"other/upstream"},"title":"Upstream defect","assignees":["fixture-owner"]},
@@ -19,7 +20,7 @@ cat > "$work/board.json" <<'BOARD'
   {"content":{"number":201,"repository":"fixture/home","body":"## Dependencies\nhttps://github.com/Other/Upstream/issues/137"},"title":"Waits for the upstream defect","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]},
   {"content":{"number":202,"repository":"fixture/home","body":"## Dependencies\n/issues/137\nhttps://github.com/Fixture/Home/issues/138"},"title":"Waits for the merged home cards","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":2,"assignees":["fixture-owner"]},
   {"content":{"number":203,"repository":"fixture/home"},"title":"No kind","phase":"Phase 1","workstream":"DevOps","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":204,"repository":"fixture/home","body":"## Dependencies\nhttps://github.com/other/upstream/issues/138\nhttps://github.com/other/upstream/issues/999"},"title":"Waits for two upstream issues","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":3,"assignees":["fixture-owner"]}
+  {"content":{"number":204,"repository":"fixture/home","body":"## Dependencies\nhttps://github.com/other/upstream/issues/138\nhttps://github.com/other/upstream/issues/999\nhttps://github.com/other/up~stream/issues/137"},"title":"Waits for three upstream issues","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":3,"assignees":["fixture-owner"]}
 ]}
 BOARD
 
@@ -39,6 +40,7 @@ cards outside the run of this lane that block open cards:
   other/upstream#137 - - - fixture-owner blocks 1: Upstream defect
   other/upstream#138 Task DevOps Phase 1 fixture-owner blocks 1: Upstream task with every board field
   other/upstream#999 not in the project blocks 1
+  other/up~stream#137 not in the project blocks 1
 EXPECTED
 
 backlog next > "$work/out" || fail 'the selection did not run'
@@ -68,6 +70,7 @@ cards that block the most open Phase 1 tasks:
   other/upstream#137 (no status) blocks 1
   other/upstream#138 (Active) blocks 1
   other/upstream#999 (not on the board) blocks 1
+  other/up~stream#137 (not on the board) blocks 1
 open cards in a dependency loop:
   none
 EXPECTED
