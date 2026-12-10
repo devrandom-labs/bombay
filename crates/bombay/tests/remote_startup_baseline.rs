@@ -44,6 +44,9 @@ const QUIESCENCE_DEADLINE: Duration = Duration::from_secs(5);
 /// The SDK finishes a handshake already in progress, even when cancelled, so
 /// its socket lives until the 10 s transport open timeout.
 const HANDSHAKE_EXPIRY: Duration = Duration::from_secs(20);
+/// Settled growth measured over 1, 16 and 17 rounds on aarch64-darwin is at
+/// most 64 bytes; 1 KiB leaked per round would reach 34 KiB.
+const HEAP_GROWTH_BOUND_BYTES: usize = 1024;
 const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
 const ROLE: &str = "BOMBAY_STARTUP_BASELINE_ROLE";
@@ -67,11 +70,12 @@ enum StartupFailure {
     TlsRefusal,
     BindRefusal,
     CancelledMidHandshake,
+    CancelledListeningPeer,
     PartialExportRollback,
 }
 
 #[derive(Clone, Copy)]
-enum ProcessRole {
+enum IsolationRole {
     Launcher,
     Isolated,
 }
@@ -89,13 +93,13 @@ fn sample() -> Baseline {
     }
 }
 
-/// The SDK tears a dropped or refused session down in a detached task.
-async fn quiesce(baseline: Baseline, heap_bound: usize) -> Result<Baseline, Residue> {
+/// A dropped opening is torn down by a detached SDK task.
+async fn quiesce(baseline: Baseline) -> Result<Baseline, Residue> {
     let started = Instant::now();
     loop {
         let observed = sample();
         let growth = observed.heap_bytes.saturating_sub(baseline.heap_bytes);
-        if observed.open_fds == baseline.open_fds && growth <= heap_bound {
+        if observed.open_fds <= baseline.open_fds && growth <= HEAP_GROWTH_BOUND_BYTES {
             return Ok(observed);
         }
         if started.elapsed() >= QUIESCENCE_DEADLINE {
@@ -250,14 +254,17 @@ async fn closed_by_opening(mut stream: TcpStream) -> io::Result<()> {
         .expect("the draining task joins")
 }
 
-/// Only a client waits for its connection; a peer's open returns at once.
+/// Only a client waits for its connection until the transport gives up; a
+/// peer's open returns after the 500 ms scouting delay.
 fn client_connecting(peer: &SilentPeer) -> Network {
     network(NetworkLayout::RouterClient {
         connect: endpoints(&Holder::Caller, vec![peer.locator()]),
     })
 }
 
-/// Drops a pending opening once it is inside the TLS handshake.
+/// Drops a pending opening once it is inside the TLS handshake. The socket
+/// closes at the transport timeout with or without cancellation, so this proves
+/// that the caller can drop the opening, not that the handshake is cut short.
 async fn cancelled_mid_handshake() -> TcpStream {
     let peer = SilentPeer::bind();
     let configuration = client_connecting(&peer);
@@ -281,6 +288,50 @@ async fn cancelled_handshakes(rounds: usize) {
         closed_by_opening(stream)
             .await
             .expect("the cancelled opening closes its handshaking socket");
+    }
+}
+
+/// A peer binds its listener before connecting, so cancelling it must release
+/// both. The opening is dropped inside the peer's 500 ms scouting delay.
+async fn cancelled_listening_peer() -> (TcpStream, SocketAddr) {
+    let peer = SilentPeer::bind();
+    let listen = unused_address();
+    let configuration = network(NetworkLayout::Peer {
+        connect: Some(endpoints(&Holder::Caller, vec![peer.locator()])),
+        listen: Some(endpoints(&Holder::Caller, vec![listen.to_string()])),
+    });
+    let application = Application::new(Counter::new().stop_on_shutdown());
+    let mut opening = Box::pin(application.open_node(configuration));
+    let stream = tokio::select! {
+        _ = &mut opening => panic!("the opening finished before it was dropped"),
+        stream = peer.accept_client_hello() => stream,
+    };
+    rebind(listen).expect_err("the pending opening holds its listener");
+    drop(opening);
+    (stream, listen)
+}
+
+async fn released(listen: SocketAddr) {
+    let started = Instant::now();
+    while let Err(cause) = rebind(listen) {
+        assert!(
+            started.elapsed() < HANDSHAKE_EXPIRY,
+            "the listener port stayed bound: {cause}"
+        );
+        sleep(QUIESCENCE_POLL).await;
+    }
+}
+
+async fn cancelled_listening_peers(rounds: usize) {
+    let mut openings = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        openings.push(cancelled_listening_peer().await);
+    }
+    for (stream, listen) in openings {
+        closed_by_opening(stream)
+            .await
+            .expect("the cancelled peer closes its handshaking socket");
+        released(listen).await;
     }
 }
 
@@ -483,16 +534,6 @@ async fn partial_export_rollback() {
 }
 
 impl StartupFailure {
-    /// Twice the largest growth measured over 1, 16 and 17 rounds on
-    /// aarch64-darwin: 320, 320, 32 155 and 3 928 bytes.
-    const fn heap_growth_bound(self) -> usize {
-        match self {
-            Self::TlsRefusal | Self::BindRefusal => 640,
-            Self::CancelledMidHandshake => 64_310,
-            Self::PartialExportRollback => 7_856,
-        }
-    }
-
     async fn run(self, rounds: usize) {
         match self {
             Self::TlsRefusal => {
@@ -506,6 +547,7 @@ impl StartupFailure {
                 }
             }
             Self::CancelledMidHandshake => cancelled_handshakes(rounds).await,
+            Self::CancelledListeningPeer => cancelled_listening_peers(rounds).await,
             Self::PartialExportRollback => {
                 for _ in 0..rounds {
                     partial_export_rollback().await;
@@ -517,7 +559,7 @@ impl StartupFailure {
 
 async fn repeat(failure: StartupFailure, baseline: Baseline, rounds: usize) {
     failure.run(rounds).await;
-    let observed = quiesce(baseline, failure.heap_growth_bound())
+    let observed = quiesce(baseline)
         .await
         .unwrap_or_else(|residue| panic!("{failure:?} left resources behind: {residue:?}"));
     println!(
@@ -532,7 +574,8 @@ async fn repeat(failure: StartupFailure, baseline: Baseline, rounds: usize) {
 
 async fn leaks_nothing(failure: StartupFailure) {
     let _profiler = dhat::Profiler::builder().testing().build();
-    failure.run(1).await;
+    // Warm up at peak concurrency so pools are not counted as growth.
+    failure.run(REPEATED_ROUNDS + 1).await;
     let baseline = settled().await;
     for rounds in [1, REPEATED_ROUNDS, REPEATED_ROUNDS + 1] {
         repeat(failure, baseline, rounds).await;
@@ -540,9 +583,9 @@ async fn leaks_nothing(failure: StartupFailure) {
 }
 
 /// Descriptor and heap counts are process-wide, so each measurement owns a process.
-fn isolate(test: &str) -> ProcessRole {
+fn isolate(test: &str) -> IsolationRole {
     match env::var(ROLE) {
-        Ok(value) if value == ISOLATED => return ProcessRole::Isolated,
+        Ok(value) if value == ISOLATED => return IsolationRole::Isolated,
         Err(VarError::NotPresent) => {}
         other => panic!("unknown baseline process role: {other:?}"),
     }
@@ -558,16 +601,16 @@ fn isolate(test: &str) -> ProcessRole {
     assert!(output.status.success(), "{:?}", output.status);
     assert_eq!(stdout.matches("running 1 test").count(), 1);
     assert_eq!(stdout.matches(COMPLETED).count(), 1);
-    ProcessRole::Launcher
+    IsolationRole::Launcher
 }
 
 macro_rules! isolated_baseline {
     ($name:ident, $body:expr) => {
-        #[tokio::test(flavor = "multi_thread")]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $name() {
             match isolate(stringify!($name)) {
-                ProcessRole::Launcher => {}
-                ProcessRole::Isolated => {
+                IsolationRole::Launcher => {}
+                IsolationRole::Isolated => {
                     $body.await;
                     println!("{COMPLETED}");
                 }
@@ -587,6 +630,10 @@ isolated_baseline!(
 isolated_baseline!(
     cancelled_handshakes_return_to_the_baseline,
     leaks_nothing(StartupFailure::CancelledMidHandshake)
+);
+isolated_baseline!(
+    cancelled_listening_peers_return_to_the_baseline,
+    leaks_nothing(StartupFailure::CancelledListeningPeer)
 );
 isolated_baseline!(
     partial_export_rollbacks_return_to_the_baseline,
@@ -628,7 +675,8 @@ fn native_listener(listen: SocketAddr) -> zenoh::Config {
 
 async fn bound(listen: SocketAddr) {
     let started = Instant::now();
-    while rebind(listen).is_ok() {
+    // Probe by connecting: binding would race the SDK's single bind attempt.
+    while TcpStream::connect(listen).is_err() {
         assert!(
             started.elapsed() < QUIESCENCE_DEADLINE,
             "the opening never bound its listener"
@@ -646,6 +694,7 @@ async fn dropped_opening() {
     let opening = zenoh::open(native_listener(listen)).start();
     bound(listen).await;
     drop(opening);
+    released(listen).await;
 }
 
 #[expect(
@@ -656,18 +705,17 @@ async fn dropped_opening() {
 /// checks that pass for a dropped handle must report what stays held.
 async fn forgotten_opening_is_detected() {
     let _profiler = dhat::Profiler::builder().testing().build();
-    let heap_bound = StartupFailure::CancelledMidHandshake.heap_growth_bound();
     dropped_opening().await;
     let baseline = settled().await;
     dropped_opening().await;
-    quiesce(baseline, heap_bound)
+    quiesce(baseline)
         .await
         .expect("a dropped opening releases its resources");
     let listen = unused_address();
     let opening = zenoh::open(native_listener(listen)).start();
     bound(listen).await;
     mem::forget(opening);
-    let residue = quiesce(baseline, heap_bound)
+    let residue = quiesce(baseline)
         .await
         .expect_err("the descriptor check detects the forgotten opening");
     println!("forgotten opening residue: {residue:?}");

@@ -327,9 +327,10 @@ impl<Root, Spaces, Members, Families> Application<Root, Spaces, Members, Familie
     ///
     /// Dropping this future requests cancellation of the native start. The SDK then
     /// tears it down in a detached task, so resources are released after the drop
-    /// returns, not during it. The SDK finishes a handshake already in progress,
-    /// so its socket can live until the transport's open timeout (10 s by SDK
-    /// default). A panic inside the native open task arrives as
+    /// returns, not during it. A handshake already in progress is still finished,
+    /// so the opening, its socket and a peer's listener can live until the
+    /// transport's open timeout (10 s by SDK default). A panic inside the native
+    /// open task arrives as
     /// [`NodeStartupRefusal::Open`] rather than unwinding the caller.
     ///
     /// # Errors
