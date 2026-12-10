@@ -9,15 +9,15 @@ mod supervised_worker;
 mod templates;
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use application_support::current_thread_host;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BehaviorSettlements,
-    EstablishedRecipient, InitializationTurn, ItemSettlement, MessageProtocol, Never, Protocol,
-    SendEffects as _, SettledItem, Step, delegate_transition, initialize,
+    EstablishedDelivery, EstablishedRecipient, EventLayer, InitializationTurn, ItemSettlement,
+    MessageProtocol, Never, Protocol, SendEffects as _, SendLayer, SettledItem, Step,
+    delegate_transition, initialize,
 };
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
@@ -40,8 +40,8 @@ use supervised_worker::{
     Activation, ActivationDecision, HeldActivation, Initialization, SupervisedWorker,
     WorkerCommand, WorkerGeneration,
 };
-use templates::{Inbox, admit, assert_drained, assert_pending, exchange, reply};
-use tokio::sync::{Notify, oneshot};
+use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
+use tokio::sync::oneshot;
 
 const BOUND: Duration = Duration::from_secs(5);
 
@@ -588,18 +588,22 @@ enum ElapsedDelivery {
     Twice,
 }
 
-/// The restart timer's two boundaries, announced after the supervisor acted.
-#[derive(Clone, Default)]
-struct TimerBoundaries {
-    scheduled: Arc<Notify>,
-    elapsed: Arc<Notify>,
+/// What the supervisor did with its restart timer.
+#[derive(Debug, PartialEq)]
+enum TimerNotice {
+    Scheduled,
+    ElapsedReleasingReplacement,
+    ElapsedReleasingNothing,
 }
 
-/// The supervisor under test, announcing its restart timer.
+type Notices = Inbox<TimerNotice>;
+type TimedSends = SendLayer<Vec<EstablishedDelivery<Notices>>, <Supervisor as Behavior>::Sends>;
+
+/// The supervisor under test, reporting its restart timer to the test.
 struct Timed {
     supervisor: Supervisor,
     delivery: ElapsedDelivery,
-    boundaries: TimerBoundaries,
+    notices: Route<TimerNotice>,
 }
 
 /// Require that a replayed timer requested only a diagnostic, and add it to `released`.
@@ -638,45 +642,59 @@ impl BehaviorBase for Timed {
 
 impl Behavior for Timed {
     type Protocol = <Supervisor as Behavior>::Protocol;
-    type Event = <Supervisor as Behavior>::Event;
-    type Sends = <Supervisor as Behavior>::Sends;
+    // The empty owned lane is what lets `SendLayer` add the notice lane.
+    type Event = EventLayer<Never, <Supervisor as Behavior>::Event>;
+    type Sends = TimedSends;
     type Ph = <Supervisor as Behavior>::Ph;
     type Error = <Supervisor as Behavior>::Error;
     type Birth = <Supervisor as Behavior>::Birth;
 
     fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
         initialize(&mut self.supervisor)
+            .map(|actions| actions.map_sends(|inner| SendLayer::new(Vec::new(), inner)))
     }
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        match event {
+        let event = match event {
+            EventLayer::Inner(event) => event,
+            EventLayer::Owned(never) => match never {},
+        };
+        let (actions, notice) = match event {
             FixedSupervisorEvent::RestartScheduleSettled(
                 input @ SettledItem::Attempted(ItemSettlement::Accepted(_)),
             ) => {
                 let actions = delegate_transition(
                     &mut self.supervisor,
                     FixedSupervisorEvent::RestartScheduleSettled(input),
-                );
-                self.boundaries.scheduled.notify_one();
-                actions
+                )?;
+                (actions, Some(TimerNotice::Scheduled))
             }
             FixedSupervisorEvent::RestartElapsed(elapsed) => {
-                let mut actions = delegate_transition(
+                let mut released = delegate_transition(
                     &mut self.supervisor,
                     FixedSupervisorEvent::RestartElapsed(elapsed),
-                );
-                if let (ElapsedDelivery::Twice, Ok(released)) = (self.delivery, &mut actions) {
+                )?;
+                let notice = if released.sends.proxy_operations.is_empty() {
+                    TimerNotice::ElapsedReleasingNothing
+                } else {
+                    TimerNotice::ElapsedReleasingReplacement
+                };
+                if let ElapsedDelivery::Twice = self.delivery {
                     let replayed = delegate_transition(
                         &mut self.supervisor,
                         FixedSupervisorEvent::RestartElapsed(elapsed),
                     )?;
                     absorb_replay(&mut released.sends, replayed);
                 }
-                self.boundaries.elapsed.notify_one();
-                actions
+                (released, Some(notice))
             }
-            event => delegate_transition(&mut self.supervisor, event),
-        }
+            event => (delegate_transition(&mut self.supervisor, event)?, None),
+        };
+        let notices = notice
+            .map(|notice| EstablishedDelivery::new(self.notices.clone(), notice))
+            .into_iter()
+            .collect();
+        Ok(actions.map_sends(|inner| SendLayer::new(notices, inner)))
     }
 }
 
@@ -688,7 +706,7 @@ fn a_backoff_delays_the_replacement_while_the_sibling_serves() {
     let mut diagnostics = scope
         .external::<Diagnostics>()
         .expect("a diagnostic client");
-    let timer = TimerBoundaries::default();
+    let mut timer = scope.external::<Notices>().expect("a timer client");
     let supervisor = Timed {
         supervisor: retiring_supervisor!(
             second_generation(),
@@ -697,18 +715,18 @@ fn a_backoff_delays_the_replacement_while_the_sibling_serves() {
             diagnostics
         ),
         delivery: ElapsedDelivery::Once,
-        boundaries: timer.clone(),
+        notices: timer.recipient(),
     };
     let workers = supervised!(
         scope,
         supervisor,
-        drains[lifecycle, diagnostics],
+        drains[lifecycle, diagnostics, timer],
         |clients| {
             started(&mut lifecycle).await;
             // Taken before the failure, so it can only overstate the wait it bounds.
             let failing = Instant::now();
             clients.command(Role::Primary, WorkerCommand::Fail).await;
-            timer.scheduled.notified().await;
+            assert_eq!(reply(&mut timer).await, TimerNotice::Scheduled);
             let sibling = clients.generation(Role::Secondary).await;
             assert_eq!(sibling, WorkerGeneration(1));
             let members = clients.members().await;
@@ -717,6 +735,8 @@ fn a_backoff_delays_the_replacement_while_the_sibling_serves() {
                 [MemberStatus::Recovering, MemberStatus::Ready { .. }]
             ));
             assert_pending(&mut lifecycle).await;
+            let elapsed = reply(&mut timer).await;
+            assert_eq!(elapsed, TimerNotice::ElapsedReleasingReplacement);
             let admitted = published(&mut lifecycle).await;
             assert!(failing.elapsed() >= DELAY);
             assert_eq!(
@@ -745,6 +765,7 @@ fn a_replayed_restart_timer_is_unexpected_input_and_replaces_once() {
     let mut diagnostics = scope
         .external::<Diagnostics>()
         .expect("a diagnostic client");
+    let mut timer = scope.external::<Notices>().expect("a timer client");
     let supervisor = Timed {
         supervisor: retiring_supervisor!(
             second_generation(),
@@ -753,15 +774,18 @@ fn a_replayed_restart_timer_is_unexpected_input_and_replaces_once() {
             diagnostics
         ),
         delivery: ElapsedDelivery::Twice,
-        boundaries: TimerBoundaries::default(),
+        notices: timer.recipient(),
     };
     let workers = supervised!(
         scope,
         supervisor,
-        drains[lifecycle, diagnostics],
+        drains[lifecycle, diagnostics, timer],
         |clients| {
             started(&mut lifecycle).await;
             fail_primary(&mut clients, &mut lifecycle).await;
+            assert_eq!(reply(&mut timer).await, TimerNotice::Scheduled);
+            let elapsed = reply(&mut timer).await;
+            assert_eq!(elapsed, TimerNotice::ElapsedReleasingReplacement);
             let diagnostic = reply(&mut diagnostics).await;
             assert!(matches!(
                 diagnostic,
@@ -880,7 +904,7 @@ fn shutdown_during_a_backoff_drains_without_waiting_for_the_timer() {
     let mut diagnostics = scope
         .external::<MessageProtocol<MailAddr, _>>()
         .expect("a diagnostic client");
-    let timer = TimerBoundaries::default();
+    let mut timer = scope.external::<Notices>().expect("a timer client");
     let supervisor = Timed {
         supervisor: retiring_supervisor!(
             second_generation(),
@@ -889,16 +913,16 @@ fn shutdown_during_a_backoff_drains_without_waiting_for_the_timer() {
             diagnostics
         ),
         delivery: ElapsedDelivery::Once,
-        boundaries: timer.clone(),
+        notices: timer.recipient(),
     };
     let workers = supervised!(
         scope,
         supervisor,
-        drains[lifecycle, diagnostics],
+        drains[lifecycle, diagnostics, timer],
         |clients| {
             started(&mut lifecycle).await;
             clients.command(Role::Primary, WorkerCommand::Fail).await;
-            timer.scheduled.notified().await;
+            assert_eq!(reply(&mut timer).await, TimerNotice::Scheduled);
             clients.shut_down().await;
         }
     );
@@ -983,7 +1007,7 @@ fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
         .external::<MessageProtocol<MailAddr, _>>()
         .expect("a diagnostic client");
     let mut secondary = Some(activation);
-    let timer = TimerBoundaries::default();
+    let mut timer = scope.external::<Notices>().expect("a timer client");
     let supervisor = roster::new(
         move |role: &Role| match role {
             Role::Primary => submission(1),
@@ -1008,27 +1032,22 @@ fn a_restart_timer_elapsing_during_a_drain_is_not_unexpected_input() {
     let supervisor = Timed {
         supervisor,
         delivery: ElapsedDelivery::Once,
-        boundaries: timer.clone(),
+        notices: timer.recipient(),
     };
     let workers = supervised!(
         scope,
         supervisor,
-        drains[lifecycle, diagnostics],
+        drains[lifecycle, diagnostics, timer],
         |clients| {
             let first = published(&mut lifecycle).await;
             assert_eq!(first, Published::Started(Role::Primary));
             reached.await.expect("the sibling is activating");
             clients.command(Role::Primary, WorkerCommand::Fail).await;
-            timer.scheduled.notified().await;
+            assert_eq!(reply(&mut timer).await, TimerNotice::Scheduled);
             clients.shut_down().await;
-            clients.members().await;
-            // Shutdown was handled first, so the timer elapses during the drain.
-            tokio::select! {
-                biased;
-                () = timer.elapsed.notified() => panic!("shutdown precedes the timer"),
-                () = core::future::ready(()) => {}
-            }
-            timer.elapsed.notified().await;
+            // A delivery before shutdown would release the replacement.
+            let elapsed = reply(&mut timer).await;
+            assert_eq!(elapsed, TimerNotice::ElapsedReleasingNothing);
             decision
                 .send(ActivationDecision::Ready)
                 .unwrap_or_else(|_| panic!("the activation is still held"));
