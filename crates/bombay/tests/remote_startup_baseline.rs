@@ -569,27 +569,39 @@ impl StartupFailure {
     }
 }
 
-/// Growth past the bound is rechecked once: from a new anchor, as many rounds
-/// again as have already run. A container that grows by doubling reallocates
-/// within that, and so does a steady leak; a one-time allocation stays flat.
+/// Heap growth past the bound is rechecked once: from a new anchor, at least as
+/// many rounds again as have already run, no more at once than the warm-up. A
+/// container that grows by doubling reallocates within that, and so does a
+/// steady leak; a one-time allocation stays flat. The batches that remain are
+/// then held to the new anchor. A held descriptor is never rechecked.
 async fn batches(run: impl AsyncFn(usize)) -> Result<(), Residue> {
     run(WARM_UP_ROUNDS).await;
     let baseline = settled().await;
     let mut completed = WARM_UP_ROUNDS;
-    for rounds in [1, REPEATED_ROUNDS, REPEATED_ROUNDS + 1] {
+    let mut remaining = [1, REPEATED_ROUNDS, REPEATED_ROUNDS + 1].into_iter();
+    while let Some(rounds) = remaining.next() {
         run(rounds).await;
         completed += rounds;
         let Err(residue) = quiesce(baseline).await else {
             continue;
         };
+        if residue.observed.open_fds > baseline.open_fds {
+            return Err(residue);
+        }
         let anchor = settled().await;
-        println!("rechecking {residue:?} over {completed} rounds from {anchor:?}");
         let growth = anchor.heap_bytes.saturating_sub(baseline.heap_bytes);
         if anchor.open_fds > baseline.open_fds || growth > RECHECKED_GROWTH_BOUND_BYTES {
             return Err(residue);
         }
-        run(completed).await;
-        return quiesce(anchor).await.map(drop);
+        println!("rechecking {residue:?} over {completed} rounds from {anchor:?}");
+        for _ in 0..completed.div_ceil(WARM_UP_ROUNDS) {
+            run(WARM_UP_ROUNDS).await;
+        }
+        quiesce(anchor).await?;
+        for rounds in remaining.by_ref() {
+            run(rounds).await;
+            quiesce(anchor).await?;
+        }
     }
     Ok(())
 }
@@ -633,21 +645,39 @@ async fn the_batch_rule_separates_leaks_from_one_allocation() {
     .expect_err("a descriptor held per round");
 
     // Round 40 falls in the last batch, as the Linux observation did.
-    let completed = Cell::new(0_usize);
-    batches(async |rounds| {
-        for _ in 0..rounds {
-            completed.set(completed.get() + 1);
-            if completed.get() == 40 {
-                vec![0_u8; 2_211].leak();
-            }
-        }
-    })
-    .await
-    .expect("one late allocation");
+    let completed = Cell::new(0);
+    allocating(&completed, &[40], 2_211)
+        .await
+        .expect("one late allocation");
     assert!(
         completed.get() > 2 * 40,
         "the late allocation was rechecked"
     );
+
+    let completed = Cell::new(0);
+    allocating(&completed, &[40], RECHECKED_GROWTH_BOUND_BYTES + 1)
+        .await
+        .expect_err("one allocation above the recheck ceiling");
+    assert_eq!(completed.get(), 3 * WARM_UP_ROUNDS, "it was not rechecked");
+
+    // Round 60 falls inside the recheck.
+    let completed = Cell::new(0);
+    allocating(&completed, &[40, 60], 2_211)
+        .await
+        .expect_err("a second allocation during the recheck");
+}
+
+/// Retains `bytes` once at each of the named rounds.
+async fn allocating(completed: &Cell<usize>, at: &[usize], bytes: usize) -> Result<(), Residue> {
+    batches(async |rounds| {
+        for _ in 0..rounds {
+            completed.set(completed.get() + 1);
+            if at.contains(&completed.get()) {
+                vec![0_u8; bytes].leak();
+            }
+        }
+    })
+    .await
 }
 
 /// Descriptor and heap counts are process-wide, so each measurement owns a process.
