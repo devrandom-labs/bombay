@@ -15,8 +15,10 @@ A decision is on the card that it changes. These hold for every card:
   completed Bombay worktrees and unused owned build outputs after checking for
   consumers. Keep the canonical lanes, active work, evidence, other projects and
   shared caches intact. OpenAI Codex is retired; `architecture/budget.sh`,
-  `--max-steps 3`, `HARNESS_MAX_ACTIVE_LANES=1`, and 0-token `on-change` checks
-  pace Claude Code and Antigravity usage (#680). Older owner questions are
+  `--max-steps 3` (`RUN_MAX_STEPS=0` for continuous runs),
+  `HARNESS_MAX_ACTIVE_LANES=2` (revert to `1` if swap pressure rises), and
+  0-token `on-change` checks pace Claude Code (`fable` + `opus`) and Antigravity
+  (`gemini-4-neon-high`) usage (#680). Older owner questions are
   history. [Decision on #636](https://github.com/devrandom-labs/bombay/issues/636#issuecomment-7410668852).
 - When approved cleanup cannot reach the disk floor, leave the running
   supervisors to retry. Finish the check by reporting free space, which

@@ -732,31 +732,59 @@ lead_provider() {
 
 active_lane_held=0
 try_lock_active_slot() {
-  local slot=$1
-  exec 7>> "$HARNESS_STATE/active-lane.$slot.control" || return 1
+  local slot=$1 rc=0
+  exec 7>> "$HARNESS_STATE/active-lane.$slot.control" 2>/dev/null || return 2
   if [[ ${OSTYPE:-} == darwin* ]]; then
-    if /usr/bin/lockf -s -t 0 7 2>/dev/null; then
+    /usr/bin/lockf -s -t 0 7 2>/dev/null || rc=$?
+    if [ "$rc" = 0 ]; then
       active_lane_held=1
       return 0
     fi
+    exec 7>&-
+    # EX_TEMPFAIL (75) means another process holds the slot; anything else fails open.
+    [ "$rc" = 75 ] && return 1
+    return 2
   else
-    if flock -n -x 7 2>/dev/null; then
+    flock -n -x 7 2>/dev/null || rc=$?
+    if [ "$rc" = 0 ]; then
       active_lane_held=1
       return 0
     fi
+    exec 7>&-
+    [ "$rc" = 1 ] && return 1
+    return 2
   fi
-  exec 7>&-
-  return 1
 }
 
 acquire_active_lane() {
-  local slot waited=0
+  local slot rc waited=0 poll=${RUN_SLOT_POLL:-5}
   [ "${max_active_lanes:-0}" -gt 0 ] || return 0
   [ -n "${HARNESS_STATE:-}" ] || return 0
   (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
+  if [ "$max_active_lanes" = 1 ]; then
+    rc=0
+    try_lock_active_slot 1 || rc=$?
+    [ "$rc" = 0 ] && return 0
+    [ "$rc" = 2 ] && { say "active-lane lock unavailable; continuing unlocked"; return 0; }
+    exec 7>> "$HARNESS_STATE/active-lane.1.control" 2>/dev/null || return 0
+    active_lane_held=1
+    say "waiting for the active-lane slot"
+    echo "waiting for the active-lane slot" > "$status"
+    if [[ ${OSTYPE:-} == darwin* ]]; then
+      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0; }
+    else
+      flock -x 7 || { exec 7>&-; active_lane_held=0; }
+    fi
+    return 0
+  fi
   while true; do
     for ((slot = 1; slot <= max_active_lanes; slot++)); do
-      if try_lock_active_slot "$slot"; then
+      rc=0
+      try_lock_active_slot "$slot" || rc=$?
+      if [ "$rc" = 0 ]; then
+        return 0
+      elif [ "$rc" = 2 ]; then
+        say "active-lane lock unavailable; continuing unlocked"
         return 0
       fi
     done
@@ -765,7 +793,7 @@ acquire_active_lane() {
       say "waiting for the active-lane slot"
       echo "waiting for the active-lane slot" > "$status"
     fi
-    sleep 0.2
+    sleep "$poll"
   done
 }
 

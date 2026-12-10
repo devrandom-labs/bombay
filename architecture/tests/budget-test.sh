@@ -362,28 +362,36 @@ STUB
 chmod +x "$work/bin/two-slot-lead"
 (
   cd "$repo_dir"
-  LANE_TAG=slot_a HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 \
+  LANE_TAG=slot_a HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 RUN_SLOT_POLL=1 \
     STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
     "$BASH" "$supervisor" runtime --once > "$work/two1.out" 2>&1
 ) &
 pa=$!
 (
   cd "$repo_b"
-  LANE_TAG=slot_b HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 \
+  LANE_TAG=slot_b HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 RUN_SLOT_POLL=1 \
     STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
     "$BASH" "$supervisor" runtime --once > "$work/two2.out" 2>&1
 ) &
 pb=$!
-for ((i = 0; i < 500; i++)); do [ -e "$WORK_A_IN" ] && [ -e "$WORK_B_IN" ] && break; sleep 0.02; done
-[ -e "$WORK_A_IN" ] && [ -e "$WORK_B_IN" ]
+for ((i = 0; i < 500; i++)); do
+  if [ -e "$WORK_A_IN" ] && [ -e "$WORK_B_IN" ]; then break; fi
+  sleep 0.02
+done
+[ -e "$WORK_A_IN" ]
+[ -e "$WORK_B_IN" ]
 (
   cd "$repo_c"
-  LANE_TAG=slot_c HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 \
+  LANE_TAG=slot_c HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=2 RUN_SLOT_POLL=1 \
     STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
     "$BASH" "$supervisor" runtime --once > "$work/two3.out" 2>&1
 )
 wait "$pa" "$pb"
 grep -Fq 'waiting for the active-lane slot' "$work/two3.out"
-expect $'enter\tslot_c\nexit\tslot_c' "$(tail -n 2 "$WORK_CALLS")"
+expect '2 3 3 2' "$(awk '
+  $1 == "enter" { enters++; active++; if (NR <= 2) first_two++; if (active > peak) peak = active }
+  $1 == "exit" { exits++; active-- }
+  END { printf "%d %d %d %d\n", first_two + 0, enters + 0, exits + 0, peak + 0 }
+' "$WORK_CALLS")"
 
 echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization and bounded batches pass'

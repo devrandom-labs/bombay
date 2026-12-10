@@ -342,7 +342,7 @@ check_args() {
   local perm=(--dangerously-skip-permissions)
   if [ "$1" != auto ]; then perm=(--mode "$1"); fi
   printf 'cwd=<%s> stdin=<EOF>\n' "$checkout"
-  printf 'arg=<%s>\n' --agent harness-owner --model gemini-4-carbon-high --settings "$agy_settings" \
+  printf 'arg=<%s>\n' --agent harness-owner --model gemini-4-neon-high --settings "$agy_settings" \
     "${perm[@]}" -p 'Run one harness check and stop.'
 }
 
@@ -778,7 +778,7 @@ agy_args() {
   printf 'arg=<%s>\n' --agent harness-owner "$@"
 }
 expected_env=$(printf '%s\n' 1 "$checkout")
-default_agy=(--model gemini-4-carbon-high --settings "$agy_settings")
+default_agy=(--model gemini-4-neon-high --settings "$agy_settings")
 check_prompt=(-p 'Run one harness check and stop.')
 budget_prompt=(-p 'Run one harness check and stop within 15 minutes. Record any long repair, full gate, or merge on its card for a separate session.')
 unset CLAUDE_TEST_MODE HARNESS_OWNER_SESSION CLAUDE_PROJECT_DIR
