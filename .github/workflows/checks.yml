@@ -22,6 +22,7 @@ jobs:
       contents: read
     outputs:
       mode: ${{ steps.classify.outputs.mode }}
+      harness_slow: ${{ steps.classify.outputs.harness_slow }}
     steps:
       - name: Checkout repository
         if: github.event_name == 'pull_request'
@@ -38,28 +39,31 @@ jobs:
           set -euo pipefail
           if [[ "$EVENT_NAME" != "pull_request" ]] \
             || ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
-            echo "mode=full" >> "$GITHUB_OUTPUT"
+            printf 'mode=full\nharness_slow=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           range="HEAD^1..HEAD"
           if ! git -c core.quotepath=false diff --no-renames --name-only -z "$range" \
             > "$RUNNER_TEMP/changed.paths" || [[ ! -s "$RUNNER_TEMP/changed.paths" ]]; then
-            echo "mode=full" >> "$GITHUB_OUTPUT"
+            printf 'mode=full\nharness_slow=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          mode=$(LC_ALL=C awk -v RS='\0' -v range="$range" '
+          read -r mode harness_slow < <(LC_ALL=C awk -v RS='\0' -v range="$range" '
             {
               if ($0 !~ /^(architecture\/|\.agents\/|\.claude\/|\.gitignore$)/) {
                 full = 1
+              }
+              if ($0 ~ /^(architecture\/|\.github\/workflows\/checks\.yml$)/) {
+                slow = 1
               }
             }
             END {
               selected = (NR > 0 && !full) ? "harness" : "full"
               printf "Classified %d changed path(s) (%s): mode=%s\n", NR, range, selected > "/dev/stderr"
-              print selected
+              print selected, (slow ? "true" : "false")
             }
           ' "$RUNNER_TEMP/changed.paths")
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          printf 'mode=%s\nharness_slow=%s\n' "$mode" "$harness_slow" >> "$GITHUB_OUTPUT"
 
   harness_checks:
     name: Flake shard (harness-only)
@@ -105,6 +109,27 @@ jobs:
           nix build --no-link -L \
             .#checks.x86_64-linux.architecture-rules \
             .#checks.x86_64-linux.architecture-tests
+
+  harness_slow:
+    name: Slow harness self-tests
+    needs: scope
+    if: needs.scope.outputs.harness_slow == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+        with:
+          nix_conf: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: Run supervisor and merge-turn self-tests
+        run: nix develop .#harness -c bash architecture/check.sh slow
 
   flake_shards:
     name: Flake shard (${{ matrix.shard }})
@@ -343,6 +368,7 @@ jobs:
     needs:
       - scope
       - harness_checks
+      - harness_slow
       - flake_shards
       - fuzz_and_miri
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
@@ -357,11 +383,17 @@ jobs:
           echo "mode=$mode"
           echo "scope=${{ needs.scope.result }}"
           echo "harness_checks=${{ needs.harness_checks.result }}"
+          echo "harness_slow=${{ needs.harness_slow.result }}"
           echo "flake_shards=${{ needs.flake_shards.result }}"
           echo "fuzz_and_miri=${{ needs.fuzz_and_miri.result }}"
           if [[ "${{ needs.scope.result }}" != "success" ]]; then
             exit 1
           fi
+          expected_slow=skipped
+          if [[ "${{ needs.scope.outputs.harness_slow }}" == "true" ]]; then
+            expected_slow=success
+          fi
+          [[ "${{ needs.harness_slow.result }}" == "$expected_slow" ]]
           case "$mode" in
             harness)
               [[ "${{ needs.harness_checks.result }}" == "success" ]]

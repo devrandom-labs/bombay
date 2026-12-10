@@ -14,6 +14,10 @@ architecture:
 architecture-tests:
     bash architecture/check.sh tests
 
+# Run the slow supervisor and merge-turn self-tests (about 25 minutes).
+architecture-slow-tests:
+    bash architecture/check.sh slow
+
 # Run step non-regression checks against STEP_BASE (default origin/main).
 step-check:
     bash architecture/step.sh

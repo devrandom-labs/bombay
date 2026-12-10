@@ -34,3 +34,12 @@ suites=(
   trybuild-group
   dx-audit
 )
+
+# Too slow for every pull request (about 25 minutes). CI runs them nightly, on
+# manual dispatch and on pull requests that change architecture/ or checks.yml
+# (checks.yml, harness_slow). Run them with `just architecture-slow-tests`.
+# run-test.sh runs turn-test.sh as its last step.
+# shellcheck disable=SC2034 # The runner reads slow_suites.
+slow_suites=(
+  run
+)
