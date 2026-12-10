@@ -386,7 +386,8 @@ done
     STEP_LEAD='two-slot-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
     "$BASH" "$supervisor" runtime --once > "$work/two3.out" 2>&1
 )
-wait "$pa" "$pb"
+wait "$pa"
+wait "$pb"
 grep -Fq 'waiting for the active-lane slot' "$work/two3.out"
 expect '2 3 3 2' "$(awk '
   $1 == "enter" { enters++; active++; if (NR <= 2) first_two++; if (active > peak) peak = active }

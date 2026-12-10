@@ -53,6 +53,7 @@
 # RUN_MAX_CHECKS_WAITS consecutive STEP later checks waits per card before parking; 0 = unbounded (2)
 # RUN_REVIEW    1 enables the weekly design review; 0 turns it off; the Nix lane has none (0)
 # HARNESS_MAX_ACTIVE_LANES max concurrent active lead sessions across lanes; 0 disables (2)
+# RUN_SLOT_POLL seconds between multi-slot lock polls       (5)
 # RUN_NOTIFY    command that tells Joel one line; a macOS notification by default
 # The test also sets RUN_ITEMS, RUN_SYNC, RUN_QUICK, RUN_CLOCK, RUN_CLEAN,
 # RUN_FREE, RUN_OPEN, RUN_BRANCH, RUN_NOW, RUN_CHECKS, RUN_WEEK, RUN_GATE,
@@ -123,6 +124,11 @@ fi
 max_active_lanes=${HARNESS_MAX_ACTIVE_LANES:-2}
 if ! [[ $max_active_lanes =~ ^[0-9]$ ]]; then
   echo 'run: HARNESS_MAX_ACTIVE_LANES must be an integer between 0 and 9'
+  exit 2
+fi
+slot_poll=${RUN_SLOT_POLL:-5}
+if ! [[ $slot_poll =~ ^[1-9][0-9]{0,3}$ ]]; then
+  echo 'run: RUN_SLOT_POLL must be a positive integer between 1 and 9999'
   exit 2
 fi
 # Cap Cargo/rustc linker parallelism, test runtime threads, and debuginfo size so
@@ -757,7 +763,7 @@ try_lock_active_slot() {
 }
 
 acquire_active_lane() {
-  local slot rc waited=0 poll=${RUN_SLOT_POLL:-5}
+  local slot rc waited=0
   [ "${max_active_lanes:-0}" -gt 0 ] || return 0
   [ -n "${HARNESS_STATE:-}" ] || return 0
   (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
@@ -771,9 +777,9 @@ acquire_active_lane() {
     say "waiting for the active-lane slot"
     echo "waiting for the active-lane slot" > "$status"
     if [[ ${OSTYPE:-} == darwin* ]]; then
-      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0; }
+      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0; say "active-lane lock unavailable; continuing unlocked"; }
     else
-      flock -x 7 || { exec 7>&-; active_lane_held=0; }
+      flock -x 7 || { exec 7>&-; active_lane_held=0; say "active-lane lock unavailable; continuing unlocked"; }
     fi
     return 0
   fi
@@ -793,7 +799,7 @@ acquire_active_lane() {
       say "waiting for the active-lane slot"
       echo "waiting for the active-lane slot" > "$status"
     fi
-    sleep "$poll"
+    sleep "$slot_poll"
   done
 }
 
