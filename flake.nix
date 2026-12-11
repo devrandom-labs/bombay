@@ -443,7 +443,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                cargo test --locked -p bombay-rs --features remote --lib --test remote_verification --test remote_ingress --test remote_metadata --test remote_json --test remote_surface --test remote_node --test application_clients --test node_outcome --test node_borrowing --test actor_interface --test fixed_supervisor_recovery -- --nocapture > "remote-debug.stdout.log" 2> "remote-debug.stderr.log" || {
+                cargo test --locked -p bombay-rs --features remote --lib --test remote_verification --test remote_ingress --test remote_metadata --test remote_json --test remote_surface --test remote_node --test remote_startup_baseline --test application_clients --test node_outcome --test node_borrowing --test actor_interface --test fixed_supervisor_recovery -- --nocapture > "remote-debug.stdout.log" 2> "remote-debug.stderr.log" || {
                   cargo_status=$?
                   cat "remote-debug.stdout.log"
                   cat "remote-debug.stderr.log"
@@ -467,7 +467,7 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                cargo test --locked --release -p bombay-rs --features remote --lib --test remote_verification --test remote_ingress --test remote_metadata --test remote_json --test remote_surface --test remote_node --test application_clients --test node_outcome --test node_borrowing --test actor_interface --test fixed_supervisor_recovery > "remote-release.log" 2>&1 || {
+                cargo test --locked --release -p bombay-rs --features remote --lib --test remote_verification --test remote_ingress --test remote_metadata --test remote_json --test remote_surface --test remote_node --test remote_startup_baseline --test application_clients --test node_outcome --test node_borrowing --test actor_interface --test fixed_supervisor_recovery > "remote-release.log" 2>&1 || {
                   cargo_status=$?
                   cat "remote-release.log"
                   exit "$cargo_status"
