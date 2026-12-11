@@ -1,19 +1,18 @@
-//! Real elapsed reports establish readiness in both timer/shutdown orders.
+//! Real elapsed reports reach the parent in both timer/shutdown wrapper orders.
 
-use bombay::ActorCustody;
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+mod application_support;
+
+use application_support::{retired, within};
+use behavior_actors::{OneShot, StopOnShutdown};
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BirthMode, ChildReport,
-    CreationSequence, EventIngress, InterpreterRequests, MessageProtocol, Never, NoBirths, NoSends,
-    ReportToParent, Step, User, UserEvent,
+    CreateChild, CreationSequence, Creations, EventIngress, InitializationTurn,
+    InterpreterRequests, MessageProtocol, Never, NoSends, ReportToParent, RetirementBirths, Step,
+    User, UserEvent,
 };
 use bombay::prelude::Exit;
-use bombay::{
-    ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts, CompletedWork,
-    MailAddr,
-};
+use bombay::{ActorFailureAssessment, App, MailAddr, RetirementAssessment};
 use core::time::Duration;
 use std::collections::BTreeSet;
 
@@ -23,16 +22,15 @@ enum WrapperOrder {
     ShutdownOutside,
 }
 
-struct TimerOutside;
-struct ShutdownOutside;
-
 struct TimedWorker {
     order: WrapperOrder,
-    payload: Box<[u8]>,
 }
 
 #[bombay::actor(message = Never, sends = { elapsed: InterpreterRequests<ReportToParent<WrapperOrder>> })]
 impl TimedWorker {}
+
+type TimerOutside = OneShot<StopOnShutdown<TimedWorker>>;
+type ShutdownOutside = StopOnShutdown<OneShot<TimedWorker>>;
 
 enum TimedParentEvent {
     Elapsed(ChildReport<WrapperOrder>),
@@ -57,22 +55,26 @@ impl<Source: BirthMode> EventIngress<Source, ChildReport<WrapperOrder>> for Time
     }
 }
 
-struct TimedParent {
+/// A parent that bears one timed child and stops once every awaited wrapper
+/// order has reported its elapsed timer.
+struct TimedParent<Child> {
     outstanding: BTreeSet<WrapperOrder>,
+    unborn: Option<Child>,
 }
 
-impl TimedParent {
-    fn new() -> Self {
+impl<Child> TimedParent<Child> {
+    fn awaiting<const ORDERS: usize>(
+        orders: [WrapperOrder; ORDERS],
+        unborn: Option<Child>,
+    ) -> Self {
         Self {
-            outstanding: BTreeSet::from([
-                WrapperOrder::TimerOutside,
-                WrapperOrder::ShutdownOutside,
-            ]),
+            outstanding: BTreeSet::from(orders),
+            unborn,
         }
     }
 }
 
-impl BehaviorBase for TimedParent {
+impl<Child> BehaviorBase for TimedParent<Child> {
     type Base = Self;
 
     fn base(&self) -> &Self {
@@ -80,13 +82,23 @@ impl BehaviorBase for TimedParent {
     }
 }
 
-impl Behavior for TimedParent {
+impl<Child> Behavior for TimedParent<Child> {
     type Protocol = MessageProtocol<MailAddr, Never>;
     type Event = TimedParentEvent;
     type Sends = NoSends;
     type Ph = Never;
     type Error = Never;
-    type Birth = NoBirths;
+    type Birth = RetirementBirths<Child>;
+
+    fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
+        let children = self.unborn.take().map_or_else(Creations::empty, |child| {
+            let child_id = CreationSequence::new()
+                .issue()
+                .expect("one timed child fits a fresh creation sequence");
+            Creations::one(CreateChild::birth(child_id, child))
+        });
+        Ok(Actions::create(children))
+    }
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
         match event {
@@ -102,11 +114,15 @@ impl Behavior for TimedParent {
     }
 }
 
+#[test]
 fn replayed_elapsed_report_cannot_discharge_the_other_wrapper_order() {
     let mut sequence = CreationSequence::new();
     let timer = sequence.issue().expect("two report sources fit");
     let shutdown = sequence.issue().expect("two report sources fit");
-    let mut parent = TimedParent::new();
+    let mut parent = TimedParent::<TimerOutside>::awaiting(
+        [WrapperOrder::TimerOutside, WrapperOrder::ShutdownOutside],
+        None,
+    );
     let first = bombay::behavior::delegate_transition(
         &mut parent,
         TimedParentEvent::Elapsed(ChildReport::new(timer, WrapperOrder::TimerOutside)),
@@ -136,157 +152,58 @@ fn replayed_elapsed_report_cannot_discharge_the_other_wrapper_order() {
     assert!(parent.outstanding.is_empty());
 }
 
-bombay::topology! {
-    timed_application {
-        root: TimedParent {}
-        members {
-            Timer(TimerOutside) => timer;
-            Shutdown(ShutdownOutside) => shutdown;
-        }
-        timer {}
-        shutdown {}
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "both native wrapper orders receive actual elapsed reports before returning original actors and both independently typed retirements"
-)]
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-async fn actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_custody() {
-    let timer_payload: Box<[u8]> = Box::from([3, 7]);
-    let timer_allocation = timer_payload.as_ptr();
-    let shutdown_payload: Box<[u8]> = Box::from([11, 13]);
-    let shutdown_allocation = shutdown_payload.as_ptr();
-    let timer = TimedWorker {
+#[tokio::test(flavor = "current_thread")]
+async fn actual_elapsed_reports_stop_each_parent_in_both_wrapper_orders() {
+    let timer: TimerOutside = TimedWorker {
         order: WrapperOrder::TimerOutside,
-        payload: timer_payload,
     }
     .stop_on_shutdown()
     .with_one_shot(Duration::ZERO, |worker| {
         Actions::cont().with_send(ReportToParent::new(worker.base().order))
     });
-    let shutdown = TimedWorker {
+    let shutdown: ShutdownOutside = TimedWorker {
         order: WrapperOrder::ShutdownOutside,
-        payload: shutdown_payload,
     }
     .with_one_shot(Duration::ZERO, |worker| {
         Actions::cont().with_send(ReportToParent::new(worker.order))
     })
     .stop_on_shutdown();
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = Application::with_topology(
-        TimedParent::new().stop_on_shutdown(),
-        timed_application::Topology::new(),
-    )
-    .child(TimerOutside, timer)
-    .child(ShutdownOutside, shutdown)
-    .run_with(|application| async move {
-        tokio::time::timeout(Duration::from_secs(5), application.termination())
-            .await
-            .expect("both actual timer reports must arrive")
-    })
-    .await
-    .unwrap_or_else(|original| {
-        drop(original);
-        panic!("entered the actual application host");
-    })
-    .into_parts();
-    let CompletedWork {
-        output: termination,
-        cleanup,
-    } = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("work returns only after both real elapsed reports");
-    });
-    assert_eq!(termination, Ok(Exit::Normal));
-    let () = cleanup.expect("application cleanup completes");
-    let ActorNotificationReceipts {
-        termination,
-        retirement: retirement_notification,
-    } = notifications.expect("independent original notification receipts");
-    assert!(termination.is_ok());
-    assert!(retirement_notification.is_ok());
-    let RootRetirement { retirement, .. } = native.expect("joined root and exact child custody");
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                behavior,
-                descendants,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { .. },
-    } = retirement
-    else {
-        panic!("the reunion completed the root");
-    };
-    assert!(behavior.base().outstanding.is_empty());
-    assert_eq!(descendants.len(), 2);
-    let mut orders = BTreeSet::new();
-    for report in descendants {
-        let retirement = match report {
-            timed_application::RootRetirements::Timer { origin, retirement } => {
-                assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-                let ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            descendants,
-                            child_failures,
-                            ..
-                        },
-                    outcome: RetirementOutcome::OwnerCancelled { .. },
-                } = *retirement
-                else {
-                    panic!("timer reaction continued, so owner cancellation returns its actor");
-                };
-                assert_eq!(descendants, []);
-                assert_eq!(child_failures, []);
-                assert_eq!(behavior.base().payload.as_ptr(), timer_allocation);
-                assert_eq!(&*behavior.base().payload, &[3, 7]);
-                let _new_order = orders.insert(behavior.base().order);
-                continue;
-            }
-            timed_application::RootRetirements::Shutdown { origin, retirement } => {
-                assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-                retirement
-            }
-        };
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    descendants,
-                    child_failures,
-                    ..
-                },
-            outcome: RetirementOutcome::OwnerCancelled { .. },
-        } = *retirement
-        else {
-            panic!("shutdown outside preserves the same cancellation custody");
-        };
-        assert_eq!(descendants, []);
-        assert_eq!(child_failures, []);
-        assert_eq!(behavior.base().payload.as_ptr(), shutdown_allocation);
-        assert_eq!(&*behavior.base().payload, &[11, 13]);
-        let _new_order = orders.insert(behavior.base().order);
-    }
+    let mut app = App::new()
+        .start()
+        .await
+        .expect("an application without registrations starts");
+    let timer_parent = app
+        .launch(TimedParent::awaiting([WrapperOrder::TimerOutside], Some(timer)).stop_on_shutdown())
+        .await
+        .expect("the parent of the timer-outside worker starts");
+    let shutdown_parent = app
+        .launch(
+            TimedParent::awaiting([WrapperOrder::ShutdownOutside], Some(shutdown))
+                .stop_on_shutdown(),
+        )
+        .await
+        .expect("the parent of the shutdown-outside worker starts");
+    // Each parent stops only when its child's actual elapsed report arrives;
+    // the timer reaction continued, so the stopping parent cancels its child.
+    assert_eq!(within(timer_parent.termination()).await, Ok(Exit::Normal));
     assert_eq!(
-        orders,
-        BTreeSet::from([WrapperOrder::TimerOutside, WrapperOrder::ShutdownOutside])
+        within(shutdown_parent.termination()).await,
+        Ok(Exit::Normal)
     );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn native_projection_keeps_timer_and_shutdown_orders_and_original_actor_custody() {
-    replayed_elapsed_report_cannot_discharge_the_other_wrapper_order();
-    actual_elapsed_reports_complete_both_orders_and_return_cancelled_child_custody().await;
+    let report = retired(app).await;
+    let [first, second] = report.actors() else {
+        panic!("both launched parents are the application's actors");
+    };
+    assert_eq!(first.address(), timer_parent.address());
+    assert_eq!(second.address(), shutdown_parent.address());
+    for parent in [first, second] {
+        assert_eq!(
+            parent.retirement().retirement(),
+            RetirementAssessment::Established
+        );
+        assert_eq!(
+            parent.retirement().failures(),
+            ActorFailureAssessment::NoFailuresFound
+        );
+    }
 }

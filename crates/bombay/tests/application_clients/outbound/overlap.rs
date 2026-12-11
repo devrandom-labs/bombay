@@ -9,20 +9,19 @@ use super::super::counter::CounterIncremented;
 use super::custody::completed_actor;
 use super::requester::{CounterProofPurpose, CounterRequests, CounterServiceInput};
 use super::{Counter, CounterMessage, CounterValue};
-use bombay::RootRetirement;
 use bombay::actors::ActorExt;
-use bombay::behavior::{Step, User};
+use bombay::behavior::{Never, Step, User};
 use bombay::composition::MessageAdapter;
-use bombay::prelude::Activate;
+use bombay::prelude::{Activate, App, StopOnShutdown};
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export,
-    ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, ProducerPanics,
-    RefusalRetention, RequestParts, reply,
+    ExportLimits, ExportPanics, ExportRefusals, Metadata, Node, NodeHandle, NodeOpenError,
+    NodeParts, NodeRun, NodeWork, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
 use bombay::{
-    ActorFailureAssessment, Application, ApplicationParts, ApplicationScope, CompletedWork,
-    MailAddr, RetirementAssessment,
+    ActorFailureAssessment, MailAddr, RegisteredActor, RetirementAssessment, RunningApp,
+    ShutdownError, ShutdownReport,
 };
 use futures_util::future::Either;
 use proptest::arbitrary::any;
@@ -33,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::future::{Future, poll_fn};
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::task::Poll;
@@ -82,10 +82,45 @@ fn consume(input: Either<u64, CounterIncremented>) -> CounterServiceInput {
     }
 }
 
+/// The registered type of one root value whose behavior stack cannot be spelled.
+fn registered<Actor>(_: &Actor) -> PhantomData<fn() -> Actor> {
+    PhantomData
+}
+
+/// Attach exports for the registered root named by `registered`.
+fn exports_of<Actor, Exports, BindingFn, Targets, BindError, Actors, Families>(
+    node: Node<(), (), (), Never, Actors, Families>,
+    _registered: PhantomData<fn() -> Actor>,
+    exports: Exports,
+    binding: BindingFn,
+) -> Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Families>
+where
+    Actor: RegisteredActor,
+    BindingFn: for<'handle> AsyncFnOnce(&'handle NodeHandle<Actor>) -> Result<Targets, BindError>,
+{
+    node.exports::<Actor, _, _, _, _>(exports, binding)
+}
+
+/// The joined root row of one application: its retirement and failure assessments.
+fn root_evidence(
+    cleanup: &Result<ShutdownReport, ShutdownError>,
+) -> Option<(RetirementAssessment, ActorFailureAssessment)> {
+    cleanup
+        .as_ref()
+        .ok()
+        .and_then(|report| report.actors().first())
+        .map(|actor| {
+            (
+                actor.retirement().retirement(),
+                actor.retirement().failures(),
+            )
+        })
+}
+
 #[test]
 fn caller_actions_preserve_submitted_and_processed_correlations() {
-    let scope = ApplicationScope::new();
-    let requests = scope
+    let application = App::new();
+    let requests = application
         .external::<CounterRequests>()
         .expect("the actual outgoing source supplies its established recipient");
     let destination = requests.recipient();
@@ -443,7 +478,8 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     let mut receiver_network = configuration(&address, &EndpointRole::Receiver);
     receiver_network.max_retained_queries = maximum;
     println!("Client await receiver Node opening: {deliveries:?}");
-    let receiver = Application::new(Counter::new().stop_on_shutdown())
+    let receiver = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(receiver_network)
         .await
         .unwrap_or_else(|NodeOpenError { cause, .. }| {
@@ -458,12 +494,14 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         .expect("the receiver owns one actual TLS listener");
     let address = format!("tls/{address}");
     let receiver_id = receiver.runtime_id();
-    let scope = ApplicationScope::new();
-    let requests = scope.external::<CounterRequests>().unwrap();
+    let application = App::new();
+    let requests = application.external::<CounterRequests>().unwrap();
     let source_address = requests.address();
     println!("Client await caller Node opening: {deliveries:?}");
-    let caller = scope
-        .with_root(MessageAdapter::new(requests.recipient(), consume).stop_on_shutdown())
+    let adapter = MessageAdapter::new(requests.recipient(), consume).stop_on_shutdown();
+    let caller_root = registered(&adapter);
+    let caller = application
+        .actor(adapter)
         .open_node({
             let mut network = configuration(&address, &EndpointRole::Caller);
             network.max_retained_queries = maximum;
@@ -633,39 +671,40 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             },
         ),
     );
-    let mut receiver = receiver.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let target_address = application.actor_address(&target)?;
-        for &sequence in &expected_effects {
-            let mut declared = metadata(
-                ProviderProfile::Recorded,
-                "counter",
-                caller_id.clone(),
-                receiver_id.clone(),
-            );
-            declared.actor_generation = target_address.0;
-            declared.request_sequence = sequence;
-            if lost_replies.is_some() {
-                if sequence == 23 {
-                    current_authority.set(Some(declared.authority_generation));
+    let mut receiver =
+        receiver.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let target_address = application.actor_address(&target)?;
+            for &sequence in &expected_effects {
+                let mut declared = metadata(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    caller_id.clone(),
+                    receiver_id.clone(),
+                );
+                declared.actor_generation = target_address.0;
+                declared.request_sequence = sequence;
+                if lost_replies.is_some() {
+                    if sequence == 23 {
+                        current_authority.set(Some(declared.authority_generation));
+                    }
+                    if Some(sequence) == stable_request {
+                        declared.authority_generation += 1;
+                    }
                 }
-                if Some(sequence) == stable_request {
-                    declared.authority_generation += 1;
-                }
+                claims.borrow_mut().push(declared);
             }
-            claims.borrow_mut().push(declared);
-        }
-        let reader = application
-            .client::<CounterValue>()
-            .unwrap_or_else(|_| panic!("the independent FIFO Counter reader allocates"));
-        configured
-            .send(())
-            .unwrap_or_else(|()| panic!("caller binding retains configuration receiving"));
-        ready
-            .send((reader, application.lifecycle()))
-            .unwrap_or_else(|_| panic!("caller Work retains the actual independent reader"));
-        Ok::<_, bombay::remote::ExportError>(target)
-    });
+            let reader = application
+                .client::<CounterValue>()
+                .unwrap_or_else(|_| panic!("the independent FIFO Counter reader allocates"));
+            configured
+                .send(())
+                .unwrap_or_else(|()| panic!("caller binding retains configuration receiving"));
+            ready
+                .send((reader, application.lifecycle()))
+                .unwrap_or_else(|_| panic!("caller Work retains the actual independent reader"));
+            Ok::<_, bombay::remote::ExportError>(target)
+        });
     let client = Client::new(
         requests,
         CallbackClientInputs {
@@ -817,7 +856,10 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             },
         },
     );
-    let mut caller = caller.exports(client, async |application| {
+    let caller_handle = RefCell::new(None);
+    let caller_work_handle = &caller_handle;
+    let mut caller = exports_of(caller, caller_root, client, async |application| {
+        *caller_handle.borrow_mut() = Some(application.clone());
         configuration_ready
             .await
             .map_err(VerificationError::Unavailable)?;
@@ -828,7 +870,11 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         caller_address.set(Some(actual));
         Ok::<_, VerificationError>(target)
     });
-    let outgoing = caller.run_with(|application| async move {
+    let outgoing = caller.run_with(async move |_: &RunningApp<_, _>| {
+        let application = caller_work_handle
+            .borrow_mut()
+            .take()
+            .expect("the actual binding retains the caller handle before Work");
         println!("Client await receiver binding: {deliveries:?}");
         let (mut reader, receiver_lifecycle) = receiver_ready
             .await
@@ -959,7 +1005,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             lost_publications,
         )
     });
-    let incoming = receiver.run_with(|_| receiver_finished);
+    let incoming = receiver.run_with(async move |_: &RunningApp<_, _>| receiver_finished.await);
     println!("Client await Node runs: {deliveries:?}");
     let (incoming, outgoing) = tokio::join!(incoming, outgoing);
     println!("Client Node runs returned: {deliveries:?}");
@@ -970,7 +1016,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         binding: receiver_bound,
         close: receiver_closed,
         execution_poll_panic: receiver_poll,
-        execution_disposal_panic: receiver_drop,
+        execution_disposal_panics: receiver_drop,
         withdrawal_poll_panic: receiver_withdrawal_polling,
         withdrawal_disposal_panic: receiver_withdrawal_disposal,
     } = receiver
@@ -981,38 +1027,26 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         binding: caller_bound,
         close: caller_closed,
         execution_poll_panic: caller_poll,
-        execution_disposal_panic: caller_drop,
+        execution_disposal_panics: caller_drop,
         withdrawal_poll_panic: caller_withdrawal_polling,
         withdrawal_disposal_panic: caller_withdrawal_disposal,
     } = caller
         .into_parts()
         .unwrap_or_else(|_| panic!("caller Node owns actual withdrawal and close"));
-    let ApplicationParts {
-        disposition: incoming_work,
-        root_report: incoming_report,
-        root: incoming_native,
-        notifications: incoming_notes,
-        families: (),
-    } = incoming.into_parts();
-    let ApplicationParts {
-        disposition: outgoing_work,
-        root_report: outgoing_report,
-        root: outgoing_native,
-        notifications: outgoing_notes,
-        families: (),
-    } = outgoing.into_parts();
-    let CompletedWork {
-        output: receiver_finished,
-        cleanup: incoming_cleanup,
-    } = incoming_work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("receiving Work original survives its joined cleanup"));
-    let CompletedWork {
-        output: observations,
-        cleanup: outgoing_cleanup,
-    } = outgoing_work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("all original caller observations survive joined cleanup"));
+    let NodeRun {
+        work: incoming_work,
+        shutdown: incoming_cleanup,
+    } = incoming;
+    let NodeRun {
+        work: outgoing_work,
+        shutdown: outgoing_cleanup,
+    } = outgoing;
+    let NodeWork::Completed(receiver_finished) = incoming_work else {
+        panic!("receiving Work original survives its joined cleanup");
+    };
+    let NodeWork::Completed(observations) = outgoing_work else {
+        panic!("all original caller observations survive joined cleanup");
+    };
     let (
         first,
         held,
@@ -1037,7 +1071,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     // Both Node futures, original Work/native products and native closes are
     // acquired. This is the first semantic assertion, independent of replay labels.
     eprintln!(
-        "deliveries={deliveries:?} acknowledgements_before_release={before_release:?} acknowledgements_received={acknowledgements_received:?} counter_read={} cleanup={}/{} close={}/{} poll_panic_absent={}/{} disposal_panic_absent={}/{} native_completed={}/{} reports={:?}/{:?} notifications={:?}/{:?}",
+        "deliveries={deliveries:?} acknowledgements_before_release={before_release:?} acknowledgements_received={acknowledgements_received:?} counter_read={} cleanup={}/{} close={}/{} poll_panic_absent={}/{} disposal_panic_absent={}/{} roots={:?}/{:?}",
         value.message,
         incoming_cleanup.is_ok(),
         outgoing_cleanup.is_ok(),
@@ -1045,26 +1079,10 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         caller_closed.is_ok(),
         receiver_poll.is_none(),
         caller_poll.is_none(),
-        receiver_drop.is_none(),
-        caller_drop.is_none(),
-        incoming_native
-            .as_ref()
-            .is_ok_and(|RootRetirement { retirement, .. }| retirement.completion().is_some()),
-        outgoing_native
-            .as_ref()
-            .is_ok_and(|RootRetirement { retirement, .. }| retirement.completion().is_some()),
-        incoming_report
-            .as_ref()
-            .map(|report| (report.retirement(), report.failures())),
-        outgoing_report
-            .as_ref()
-            .map(|report| (report.retirement(), report.failures())),
-        incoming_notes
-            .as_ref()
-            .map(|notes| (notes.termination.is_ok(), notes.retirement.is_ok())),
-        outgoing_notes
-            .as_ref()
-            .map(|notes| (notes.termination.is_ok(), notes.retirement.is_ok())),
+        receiver_drop.is_empty(),
+        caller_drop.is_empty(),
+        root_evidence(&incoming_cleanup),
+        root_evidence(&outgoing_cleanup),
     );
     assert_eq!(
         value.message, expected_value,
@@ -1081,9 +1099,9 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     );
     assert!(
         receiver_poll.is_none()
-            && receiver_drop.is_none()
+            && receiver_drop.is_empty()
             && caller_poll.is_none()
-            && caller_drop.is_none()
+            && caller_drop.is_empty()
     );
     assert!(receiver_withdrawal_polling.is_none() && receiver_withdrawal_disposal.is_none());
     assert!(caller_withdrawal_polling.is_none() && caller_withdrawal_disposal.is_none());
@@ -1126,30 +1144,29 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     );
     assert!(receiver_finished.is_ok() && read_tail.is_none());
     assert_ne!(caller_id, receiver_id);
-    let incoming_report = incoming_report.expect("receiving report remains acquired");
-    let outgoing_report = outgoing_report.expect("caller report remains acquired");
+    let incoming_shutdown = incoming_cleanup.expect("receiving report remains acquired");
+    let outgoing_shutdown = outgoing_cleanup.expect("caller report remains acquired");
+    let [counter_root] = incoming_shutdown.actors() else {
+        panic!("the complete native Counter remains");
+    };
+    let [adapter_root] = outgoing_shutdown.actors() else {
+        panic!("the complete native caller remains");
+    };
+    let incoming_report = counter_root.retirement();
+    let outgoing_report = adapter_root.retirement();
     assert_eq!(incoming_report, receiver_report);
     for report in [incoming_report, outgoing_report] {
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     }
-    for notes in [incoming_notes, outgoing_notes] {
-        let notes = notes.expect("both original notification receipts remain");
+    for notes in [counter_root.notifications(), adapter_root.notifications()] {
         assert!(notes.termination.is_ok() && notes.retirement.is_ok());
     }
-    let RootRetirement {
-        origin: counter_origin,
-        retirement: counter,
-    } = incoming_native.expect("the complete native Counter remains");
-    let RootRetirement {
-        origin: adapter_origin,
-        retirement: adapter,
-    } = outgoing_native.expect("the complete native caller remains");
-    let _counter = completed_actor(counter_origin, counter);
-    let _adapter = completed_actor(adapter_origin, adapter);
-    assert_eq!(value.from, counter_origin.address());
-    assert_eq!(caller_address.get(), Some(adapter_origin.address()));
-    assert_ne!(work_sender, adapter_origin.address());
+    completed_actor(&incoming_shutdown, counter_root.address());
+    completed_actor(&outgoing_shutdown, adapter_root.address());
+    assert_eq!(value.from, counter_root.address());
+    assert_eq!(caller_address.get(), Some(adapter_root.address()));
+    assert_ne!(work_sender, adapter_root.address());
     assert!(matches!(receiver_bound, Some(Ok(_))) && matches!(caller_bound, Some(Ok(_))));
     let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
@@ -1193,7 +1210,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         emitted.borrow().as_slice(),
         expected_effects
             .iter()
-            .map(|sequence| (counter_origin.address(), *sequence))
+            .map(|sequence| (counter_root.address(), *sequence))
             .collect::<Vec<_>>()
     );
     assert_eq!(reply_protections.len(), expected_effects.len());
@@ -1309,10 +1326,10 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
             assert_eq!(
                 (reply.from, reply.message.request_sequence),
-                (counter_origin.address(), sequence)
+                (counter_root.address(), sequence)
             );
             assert!(matches!(tail.as_slice(), [None]));
-            assert_ne!(client.address(), counter_origin.address());
+            assert_ne!(client.address(), counter_root.address());
             reply_addresses.push(client.address());
             assert_eq!(encoded_reply.bombay, *expected);
             assert_eq!(
@@ -1354,7 +1371,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         expected_acknowledgements
             .iter()
             .map(|correlation| (
-                adapter_origin.address(),
+                adapter_root.address(),
                 *correlation,
                 CounterProofPurpose::IncrementProcessed,
             ))
@@ -1364,7 +1381,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
         checked.borrow().as_slice(),
         expected_acknowledgements
             .iter()
-            .map(|correlation| (adapter_origin.address(), *correlation, *correlation,))
+            .map(|correlation| (adapter_root.address(), *correlation, *correlation,))
             .collect::<Vec<_>>()
     );
     assert_eq!(
@@ -1399,7 +1416,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
             operation_panics,
             completed,
         ) = row;
-        assert_eq!(original.from, adapter_origin.address());
+        assert_eq!(original.from, adapter_root.address());
         assert!(
             refusal.is_none() && permission.is_none() && capacity.is_none() && callback.is_none()
         );
@@ -1531,7 +1548,7 @@ async fn counter_trace(deliveries: &[Delivery], lost_replies: Option<[u64; 2]>) 
     let protected = protected.borrow();
     for (index, (sequence, bytes, proof, _completed)) in requests.iter().enumerate() {
         assert_eq!(
-            (adapter_origin.address(), *sequence, bytes.as_ptr()),
+            (adapter_root.address(), *sequence, bytes.as_ptr()),
             encoded[index]
         );
         assert_eq!(

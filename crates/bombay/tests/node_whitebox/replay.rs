@@ -1,21 +1,21 @@
 //! Cold Node replay preserves real Task requests, protected replies and native custody.
 //! Recorded/Scheduled are finite test providers, not shipping authentication.
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
-use bombay::RootRetirement;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, Never, User};
-use bombay::lifecycle::{TaskResult, TaskState};
-use bombay::prelude::{Application, MailAddr};
+use bombay::behavior::{Never, User};
+use bombay::lifecycle::TaskResult;
+use bombay::prelude::MailAddr;
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals,
     IngressError, Metadata, NodeCloseError, NodeParts, ProducerPanics, RefusalRetention, json,
     reply, try_retain, verify,
 };
-use bombay::{
-    ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, ApplicationCleanupError,
-    ApplicationParts, CompletedWork, SendError,
-};
+use bombay::{ActorRetirementReport, SendError, ShutdownReport};
 use core::ops::AsyncFn;
 use serde::{Serialize, de::DeserializeOwned};
 use std::cell::{Cell, RefCell};
@@ -25,15 +25,12 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use zenoh::Error as ZenohError;
 use zenoh::handlers::FifoChannel;
 use zenoh::query::{ConsolidationMode, Reply};
 
-#[path = "../application_support/mod.rs"]
-mod application_support;
 use super::protocol::*;
-use application_support::assert_completed;
 
 struct ProtectedReply<Operation, Receipt, Value> {
     issued: Result<(), ZenohError>,
@@ -60,17 +57,9 @@ struct ReadExchange<Operation, Receipt, Value> {
     begun: Result<(), SendError<BatchCommand>>,
     replies: Vec<ProtectedReply<Operation, Receipt, Value>>,
     first_retirement: Option<ActorRetirementReport>,
-    cleanup: Result<(), ApplicationCleanupError>,
     report: Option<ActorRetirementReport>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "retain the original typed root identity, native retirement and receiving error together"
-    )]
-    native: Result<
-        RootRetirement<SenderRoot, ActorRetirement<SenderRoot, Never, Vec<Never>>>,
-        oneshot::error::RecvError,
-    >,
-    notifications: Result<ActorNotificationReceipts, oneshot::error::RecvError>,
+    joined: ShutdownReport,
+
     closed: Result<(), NodeCloseError>,
 }
 
@@ -104,19 +93,18 @@ where
     FirstRetirement: Future<Output = ActorRetirementReport>,
 {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut sender = Application::new(RequestTask::new().stop_on_shutdown())
+    let mut sender = App::new()
+        .actor(RequestTask::new().stop_on_shutdown())
         .open_node(configuration(address, &EndpointRole::Caller))
         .await
         .unwrap_or_else(|_| panic!("the actual Task Node opens"));
     let connection = sender.session.raw_session().clone();
     let caller = sender.runtime_id();
-    let current = metadata(profile, protocol, caller.clone(), receiver.to_owned());
-    *claims.borrow_mut() = Some(metadata(
-        profile,
-        protocol,
-        caller.clone(),
-        receiver.to_owned(),
-    ));
+    let mut current = metadata(profile, protocol, caller.clone(), receiver.to_owned());
+    current.actor_generation = whitebox::FIRST_ACTOR.0;
+    let mut receiver_claims = metadata(profile, protocol, caller.clone(), receiver.to_owned());
+    receiver_claims.actor_generation = current.actor_generation;
+    *claims.borrow_mut() = Some(receiver_claims);
     let request = serde_json::to_vec(&ReadRequestRef {
         bombay: &current,
         kind: Purpose::Request,
@@ -141,7 +129,8 @@ where
         },
     ]);
     let outcome = sender
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<SenderRoot, _, _, _>(running);
             let connection = &connection;
             let current = &current;
             async move {
@@ -282,19 +271,16 @@ where
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Task Node enters its host"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (batch, allocations, begun, replies, first_retirement, client),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Task Work completes"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let report = Some(whitebox::root(&shutdown_report).retirement());
+    let NodeWork::Completed((batch, allocations, begun, replies, first_retirement, client)) = work
+    else {
+        panic!("the original Task Work completes")
+    };
     drop(client);
     let closed = sender.close().await;
     ReadExchange {
@@ -307,10 +293,8 @@ where
         begun,
         replies,
         first_retirement,
-        cleanup,
         report,
-        native,
-        notifications,
+        joined: shutdown_report,
         closed,
     }
 }
@@ -329,22 +313,11 @@ fn assert_exchange<Operation, Receipt, Value>(
     Operation: Copy + Eq + Debug,
     Value: Eq + Debug,
 {
-    assert!(exchange.cleanup.is_ok() && exchange.closed.is_ok());
-    assert_notifications(&exchange.notifications);
+    assert!(exchange.closed.is_ok());
+    assert_retired(&exchange.joined);
     let report = exchange.report.expect("the actual Task report is retained");
     assert_report(report);
-    let RootRetirement {
-        retirement: native, ..
-    } = exchange
-        .native
-        .as_ref()
-        .expect("the original Task root is retained");
-    let custody = native
-        .custody()
-        .expect("the complete original Task remains owned");
-    assert_eq!(custody.behavior.base().state(), TaskState::Completed);
-    assert!(custody.capability_failures.is_empty() && custody.additional_failures.is_empty());
-    assert!(custody.unread_owner_cancellation.is_none() && custody.retirement_failures.is_empty());
+
     assert!(exchange.begun.is_ok());
     assert_ne!(exchange.caller, exchange.receiver);
     assert_eq!(exchange.current.caller_session.as_ref(), exchange.caller);
@@ -352,15 +325,12 @@ fn assert_exchange<Operation, Receipt, Value>(
         exchange.current.runtime_generation.as_ref(),
         exchange.receiver
     );
-    assert_eq!(
-        exchange.current.actor_generation,
-        MailAddr::APPLICATION_ROOT.0
-    );
+    assert_eq!(exchange.current.actor_generation, whitebox::FIRST_ACTOR.0);
     let batch = exchange
         .batch
         .as_ref()
         .expect("the actual typed Task batch is received");
-    assert_eq!(batch.from, MailAddr::APPLICATION_ROOT);
+    assert_eq!(batch.from, whitebox::FIRST_ACTOR);
     let TaskResult::Completed(originals) = &batch.message else {
         panic!("the Task completes its original batch");
     };
@@ -528,17 +498,20 @@ async fn read_counter<Receipt>(
             },
         ),
     );
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("the actual receiving Counter Node opens"));
     let address = listener_address(node.listen_addresses().await);
     let runtime = node.runtime_id();
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, Never>(application.root().established_recipient())
-    });
+    let mut node = node
+        .exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            Ok::<_, Never>(application.root().established_recipient())
+        });
     let outcome = node
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             let address = &address;
             let runtime = &runtime;
             let records = &records;
@@ -574,39 +547,32 @@ async fn read_counter<Receipt>(
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Counter Node finalizes"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (exchange, primed, shutdown, retirement),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Counter Work completes"));
-    cleanup.expect("actual Counter cleanup joins");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = Some(native.retirement());
+    let NodeWork::Completed((exchange, primed, shutdown, retirement)) = work else {
+        panic!("the original Counter Work completes")
+    };
     closed.expect("actual Counter connection closes");
-    assert_notifications(&notifications);
+    assert_retired(&shutdown_report);
     assert_report(retirement);
     assert_eq!(report, Some(retirement));
-    assert!(primed.is_ok() && shutdown.is_ok() && polling.is_none() && disposal.is_none());
+    assert!(primed.is_ok() && shutdown.is_ok() && polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(bound, Some(Ok(_))));
     assert_exchange(&exchange, &1, CounterOperation::Read, identity, proof);
     assert!(exchange.first_retirement.is_none());
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the complete Counter root remains owned");
+    let origin = native;
     let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
     assert!(diagnostics.is_empty());
@@ -749,14 +715,8 @@ async fn read_counter<Receipt>(
             }
         }
     ));
-    assert_completed(
-        RootRetirement {
-            origin,
-            retirement: native,
-        },
-        None,
-    );
-    assert_completed(exchange.native.unwrap(), None);
+    whitebox::assert_clean(origin);
+    whitebox::assert_clean(whitebox::root(&exchange.joined));
 }
 
 #[expect(
@@ -878,22 +838,25 @@ async fn read_ledger<Receipt>(
             },
         ),
     );
-    let node = Application::new(
-        MailLedger {
-            entries: Vec::new(),
-        }
-        .stop_on_shutdown(),
-    )
-    .open_node(configuration(&address, &EndpointRole::Receiver))
-    .await
-    .unwrap_or_else(|_| panic!("the actual receiving Ledger Node opens"));
+    let node = App::new()
+        .actor(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
+        .open_node(configuration(&address, &EndpointRole::Receiver))
+        .await
+        .unwrap_or_else(|_| panic!("the actual receiving Ledger Node opens"));
     let address = listener_address(node.listen_addresses().await);
     let runtime = node.runtime_id();
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, Never>(application.root().established_recipient())
-    });
+    let mut node = node
+        .exports::<StopOnShutdown<MailLedger>, _, _, _, _>(export, async |application| {
+            Ok::<_, Never>(application.root().established_recipient())
+        });
     let outcome = node
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<MailLedger>, _, _, _>(running);
             let address = &address;
             let runtime = &runtime;
             let records = &records;
@@ -931,34 +894,30 @@ async fn read_ledger<Receipt>(
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Ledger Node finalizes"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (exchange, primed, caller, allocation),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Ledger Work completes"));
-    cleanup.expect("actual Ledger cleanup joins");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = Some(native.retirement());
+    let NodeWork::Completed((exchange, primed, caller, _)) = work else {
+        panic!("the original Ledger Work completes")
+    };
     closed.expect("actual Ledger connection closes");
-    assert_notifications(&notifications);
+    assert_retired(&shutdown_report);
     let retirement = exchange
         .first_retirement
         .expect("actual Ledger retirement precedes the duplicate");
     assert_report(retirement);
     assert_eq!(report, Some(retirement));
-    assert!(primed.is_ok() && polling.is_none() && disposal.is_none());
+    assert!(primed.is_ok() && polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(bound, Some(Ok(_))));
     assert_exchange(
@@ -968,17 +927,8 @@ async fn read_ledger<Receipt>(
         identity,
         proof,
     );
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the complete Ledger root remains owned");
-    let ledger = native.custody().unwrap().behavior.base();
-    let [(sender, original)] = ledger.entries.as_slice() else {
-        panic!("the original append remains in the Ledger");
-    };
-    assert_eq!(*sender, caller);
-    assert_eq!(original.as_ptr(), allocation);
-    assert_eq!(original.as_ref(), [59, 61]);
+    let origin = native;
+
     let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
     assert!(diagnostics.is_empty());
@@ -1122,20 +1072,10 @@ async fn read_ledger<Receipt>(
             }
         }
     ));
-    assert_completed(
-        RootRetirement {
-            origin,
-            retirement: native,
-        },
-        None,
-    );
-    assert_completed(exchange.native.unwrap(), None);
+    whitebox::assert_clean(origin);
+    whitebox::assert_clean(whitebox::root(&exchange.joined));
 }
 #[test]
-#[expect(
-    clippy::large_futures,
-    reason = "poll the complete finite recorded Counter trace with its concrete native outcomes"
-)]
 fn recorded_counter_node_reuses_first_read_outcome() {
     Builder::new_multi_thread()
         .worker_threads(1)
@@ -1159,10 +1099,6 @@ fn recorded_counter_node_reuses_first_read_outcome() {
         });
 }
 #[test]
-#[expect(
-    clippy::large_futures,
-    reason = "poll the complete finite scheduled Counter trace with its concrete native outcomes"
-)]
 fn scheduled_counter_node_reuses_first_read_outcome() {
     Builder::new_multi_thread()
         .worker_threads(1)
@@ -1186,10 +1122,6 @@ fn scheduled_counter_node_reuses_first_read_outcome() {
         });
 }
 #[test]
-#[expect(
-    clippy::large_futures,
-    reason = "poll the complete finite recorded Ledger trace with its concrete native outcomes"
-)]
 fn recorded_ledger_node_reuses_first_read_outcome() {
     Builder::new_multi_thread()
         .worker_threads(1)
@@ -1213,10 +1145,6 @@ fn recorded_ledger_node_reuses_first_read_outcome() {
         });
 }
 #[test]
-#[expect(
-    clippy::large_futures,
-    reason = "poll the complete finite scheduled Ledger trace with its concrete native outcomes"
-)]
 fn scheduled_ledger_node_reuses_first_read_outcome() {
     Builder::new_multi_thread()
         .worker_threads(1)

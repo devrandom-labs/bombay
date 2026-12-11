@@ -1,0 +1,5 @@
+error: an actor method is a synchronous state transition; remove `async`
+ --> tests/compile/fail/actor_method_async.rs:7:5
+  |
+7 |     async fn increment(&mut self) -> u64 {
+  |     ^^^^^

@@ -5,24 +5,18 @@
 )]
 
 use super::super::counter::{CounterMessage, CounterProcessed, CounterValue};
-use super::actors::{ActorExports, Counters, CountersRole, Creator, Exports, topology};
-use super::{assert_exports, assert_retirement};
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+use super::actors::{ActorExports, Counters, Creator, Exports};
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, User};
+use bombay::behavior::User;
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
-use bombay::prelude::Completion;
+use bombay::prelude::{App, StopOnShutdown};
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
-    NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply, stop,
-    submission,
+    NodeOpenError, NodeParts, NodeRun, NodeWork, ProducerPanics, RefusalRetention, RequestParts,
+    reply, stop, submission,
 };
 use bombay::remote::{ReplyOriginal, StopOriginal, SubmissionOriginal};
-use bombay::{
-    ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork,
-    MailAddr, RetirementAssessment, TrySendError,
-};
+use bombay::{ActorFailureAssessment, MailAddr, RetirementAssessment, RunningApp, TrySendError};
 use futures_util::future::Either;
 use std::cell::RefCell;
 use std::error::Error;
@@ -33,6 +27,8 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::oneshot;
 
+#[path = "authority.rs"]
+mod authority;
 #[path = "bytes.rs"]
 mod bytes;
 #[path = "overlap.rs"]
@@ -118,14 +114,7 @@ async fn stop_permissions() {
         (sender, [CounterInput::Increment(401), CounterInput::Read]),
         (owner, [CounterInput::Read, CounterInput::Stop]),
     ];
-    let scope = ApplicationScope::new();
-    let mut exports = scope.external::<Exports>().unwrap();
-    let mut values = scope.external::<CounterValue>().unwrap();
-    let mut sibling_values = scope.external::<CounterValue>().unwrap();
-    let application = scope.with_topology(
-        Creator::default().stop_on_shutdown(),
-        topology::Topology::new(),
-    );
+    let application = App::new().actor(Creator::default().stop_on_shutdown());
     let maximum = NonZeroUsize::new(4).unwrap();
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     network.max_retained_queries = maximum;
@@ -144,6 +133,7 @@ async fn stop_permissions() {
     let prepared = RefCell::new(Vec::new());
     let protected_replies = RefCell::new(Vec::new());
     let bound = RefCell::new(None);
+    let lifecycle = RefCell::new(None);
     let deadline = Instant::now() + Duration::from_secs(30);
     let current = |receipt: &recorded::Receipt<CounterInput>, runtime: &str, target: MailAddr| {
         let (principal, allowed) = permissions
@@ -207,77 +197,81 @@ async fn stop_permissions() {
             ),
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        let admission = exports
-            .send(
-                &application.root().established_recipient(),
-                exports.recipient(),
-            )
-            .await;
-        let original = exports
-            .receive()
-            .await
-            .expect("the actual Creator publishes its children");
-        let counter = original.message.counter.recipient();
-        let sibling = original.message.sibling.recipient();
-        let ledger = original.message.ledger.recipient();
-        let addresses = (
-            application
-                .actor_address(&counter)
-                .expect("the actual Counter is certified"),
-            application
-                .actor_address(&sibling)
-                .expect("the actual sibling is certified"),
-            application
-                .actor_address(&ledger)
-                .expect("the actual Ledger is certified"),
-        );
-        for (principal, sequence, operation) in [
-            (sender, 401, CounterInput::Increment(401)),
-            (sender, 403, CounterInput::Read),
-            (sender, 407, CounterInput::Stop),
-            (owner, 409, CounterInput::Stop),
-        ] {
-            let mut claims = wire::claims(
-                ProviderProfile::Recorded,
-                "counter",
-                &caller,
-                &runtime,
-                addresses.0,
-                sequence,
+    let mut node =
+        node.exports::<StopOnShutdown<Creator>, _, _, _, _>(export, async |application| {
+            let mut exports = application.external::<Exports>().unwrap();
+            let admission = exports
+                .send(
+                    &application.root().established_recipient(),
+                    exports.recipient(),
+                )
+                .await;
+            let original = exports
+                .receive()
+                .await
+                .expect("the actual Creator publishes its children");
+            let counter = original.message.counter.recipient();
+            let sibling = original.message.sibling.recipient();
+            let ledger = original.message.ledger.recipient();
+            let addresses = (
+                application
+                    .actor_address(&counter)
+                    .expect("the actual Counter is certified"),
+                application
+                    .actor_address(&sibling)
+                    .expect("the actual sibling is certified"),
+                application
+                    .actor_address(&ledger)
+                    .expect("the actual Ledger is certified"),
             );
-            claims.caller = principal.caller.into();
-            let original = ProtectedMessage {
-                protected: serde_json::to_vec(&wire::Request {
-                    bombay: claims,
-                    kind: protocol::Purpose::Request,
-                    operation,
-                })
-                .unwrap()
-                .into_boxed_slice(),
-                proof: Box::from([181_u8, 191]),
-            };
-            catalog.borrow_mut().push((
-                principal,
-                ProtectedMessage {
-                    protected: original.protected.clone(),
-                    proof: original.proof.clone(),
-                },
-            ));
-            prepared.borrow_mut().push(original);
-        }
-        let target = original.message.counter.clone();
-        *bound.borrow_mut() = Some((admission, original, addresses));
-        Ok::<_, Refusal>(target)
-    });
+            *lifecycle.borrow_mut() = Some(application.clone());
+            for (principal, sequence, operation) in [
+                (sender, 401, CounterInput::Increment(401)),
+                (sender, 403, CounterInput::Read),
+                (sender, 407, CounterInput::Stop),
+                (owner, 409, CounterInput::Stop),
+            ] {
+                let mut claims = wire::claims(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    &caller,
+                    &runtime,
+                    addresses.0,
+                    sequence,
+                );
+                claims.caller = principal.caller.into();
+                let original = ProtectedMessage {
+                    protected: serde_json::to_vec(&wire::Request {
+                        bombay: claims,
+                        kind: protocol::Purpose::Request,
+                        operation,
+                    })
+                    .unwrap()
+                    .into_boxed_slice(),
+                    proof: Box::from([181_u8, 191]),
+                };
+                catalog.borrow_mut().push((
+                    principal,
+                    ProtectedMessage {
+                        protected: original.protected.clone(),
+                        proof: original.proof.clone(),
+                    },
+                ));
+                prepared.borrow_mut().push(original);
+            }
+            let target = original.message.counter.clone();
+            *bound.borrow_mut() = Some((admission, original, addresses));
+            Ok::<_, Refusal>(target)
+        });
     let outcome = node
-        .run_with(|application| {
-            let prepared = &prepared;
-            let bound = &bound;
-            let peer = &peer;
-            let values = &mut values;
-            let sibling_values = &mut sibling_values;
-            async move {
+        .run_with(async |application: &RunningApp<_, _>| {
+            {
+                let mut values = application.external::<CounterValue>().unwrap();
+                let mut sibling_values = application.external::<CounterValue>().unwrap();
+                let lifecycle = lifecycle
+                    .borrow_mut()
+                    .take()
+                    .expect("the actual binding retains the root lifecycle before Work");
                 let [increment, read, denied_stop, owner_stop] =
                     <[_; 4]>::try_from(prepared.borrow_mut().drain(..).collect::<Vec<_>>())
                         .unwrap_or_else(|_| panic!("four actual registered requests precede Work"));
@@ -328,7 +322,7 @@ async fn stop_permissions() {
                     Ok(()) => Attempt::Returned(sibling_values.receive().await),
                     Err(TrySendError::Full(_) | TrySendError::Closed(_)) => Attempt::Unattempted,
                 };
-                let shutdown = application.shutdown();
+                let shutdown = lifecycle.shutdown();
                 (
                     observations,
                     target_read,
@@ -350,37 +344,31 @@ async fn stop_permissions() {
         binding: binding_result,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposals,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node binding and cleanup originals return"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                observations,
-                target_read,
-                target_value,
-                first_increment,
-                first_read,
-                first_value,
-                second_increment,
-                second_read,
-                second_value,
-                shutdown,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("all four real Queries and conditional probes complete"));
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed((
+        observations,
+        target_read,
+        target_value,
+        first_increment,
+        first_read,
+        first_value,
+        second_increment,
+        second_read,
+        second_value,
+        shutdown,
+    )) = work
+    else {
+        panic!("all four real Queries and conditional probes complete");
+    };
     let peer = peer.close().await;
     let (inputs, declarations, startup, withdrawal, diagnostics, rows) = export.into_parts();
     drop((inputs, declarations));
@@ -392,7 +380,7 @@ async fn stop_permissions() {
         })
         .collect::<Vec<_>>();
     let bound = bound.borrow();
-    let (binding_admission, exported, (counter, sibling, ledger)) =
+    let (binding_admission, exported, (counter, sibling, _)) =
         bound.as_ref().expect("actual binder originals remain");
     let target_value = match &target_value {
         Attempt::Returned(Some(original)) => Some(original),
@@ -455,7 +443,7 @@ async fn stop_permissions() {
         )
     );
     let owner_report = owner_report.copied();
-    cleanup.expect("actual Application cleanup joins");
+    let report = cleanup.expect("actual Application cleanup joins");
     closed.expect("actual Node Session closes");
     peer.closed.expect("actual peer Session closes");
     assert!(shutdown.is_ok() && binding_admission.is_ok());
@@ -468,7 +456,7 @@ async fn stop_permissions() {
     );
     assert!(
         polling.is_none()
-            && disposal.is_none()
+            && disposals.is_empty()
             && withdrawal_polling.is_none()
             && withdrawal_disposal.is_none()
     );
@@ -490,49 +478,23 @@ async fn stop_permissions() {
         let refused = refused.lock().unwrap();
         assert!(refused.is_none());
     }
-    let report = report.expect("the actual root report remains");
+    let [creator] = report.actors() else {
+        panic!("exactly the registered Creator retires with the application");
+    };
+    assert_eq!(creator.address(), exported.from);
     assert_eq!(
-        (report.retirement(), report.failures()),
+        (
+            creator.retirement().retirement(),
+            creator.retirement().failures()
+        ),
         (
             RetirementAssessment::Established,
             ActorFailureAssessment::NoFailuresFound
         )
     );
-    let notifications = notifications.expect("both original notification receipts remain");
+    let notifications = creator.notifications();
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the entire original Creator and descendants remain");
-    assert_eq!(origin.address(), exported.from);
-    assert_retirement(&native);
-    let custody = native.custody().expect("complete Creator custody remains");
-    assert_exports(custody.behavior.base(), &exported.message);
-    assert_eq!(custody.descendants.len(), 3);
-    let mut retired = Vec::new();
-    for child in &custody.descendants {
-        match child {
-            topology::RootRetirements::Counter { origin, retirement } => {
-                assert_retirement(retirement);
-                retired.push(origin.address());
-                if origin.address() == *counter {
-                    assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-                }
-            }
-            topology::RootRetirements::MailLedger { origin, retirement } => {
-                assert_retirement(retirement);
-                assert_eq!(origin.address(), *ledger);
-                assert_eq!(
-                    retirement.custody().unwrap().behavior.base().entries.len(),
-                    0
-                );
-            }
-        }
-    }
-    retired.sort_unstable();
-    let mut expected = [*counter, *sibling];
-    expected.sort_unstable();
-    assert_eq!(retired.as_slice(), expected.as_slice());
+    protocol::assert_retired(&report);
     let catalog = catalog.borrow();
     for RequestParts {
         key,
@@ -775,17 +737,9 @@ async fn pending_verification_allows_other_actor_requests() {
 async fn complete(presence: Presence, pending: ProviderStage) {
     let address = "tls/localhost:0".to_owned();
     let reports = Arc::new(Mutex::new(Vec::new()));
-    let scope = ApplicationScope::new();
-    let mut exports = scope.external::<Exports>().unwrap();
-    let mut values = scope.external::<CounterValue>().unwrap();
-    let mut sibling_values = scope.external::<CounterValue>().unwrap();
-    let application = scope
-        .with_topology(
-            Creator::default().stop_on_shutdown(),
-            topology::Topology::new(),
-        )
+    let application = App::new()
+        .actor(Creator::default().stop_on_shutdown())
         .entity_family(
-            CountersRole,
             Counters {
                 reports: Arc::clone(&reports),
             },
@@ -1008,97 +962,108 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     let bound = RefCell::new(None);
     let (configured, configured_requests) = oneshot::channel();
     let (lifecycle, root_lifecycle) = oneshot::channel();
-    let mut node = node.exports((counter, ledger), async |application| {
-        let admitted = exports
-            .send(
-                &application.root().established_recipient(),
-                exports.recipient(),
-            )
-            .await;
-        let original = exports
-            .receive()
-            .await
-            .expect("actual Creator returns its established child proofs");
-        let ActorExports {
-            counter,
-            sibling,
-            ledger,
-        } = &original.message;
-        let sibling_admission = sibling_values
-            .send(
-                &sibling.recipient(),
-                CounterMessage::Read(sibling_values.recipient()),
-            )
-            .await;
-        let sibling_value = sibling_values.receive().await;
-        let counter_address = application
-            .actor_address(&counter.recipient())
-            .expect("actual owned Counter address");
-        let ledger_address = application
-            .actor_address(&ledger.recipient())
-            .expect("actual owned Ledger address");
-        let message = |profile, protocol, actor, sequence| {
-            wire::claims(profile, protocol, &caller_id, &receiver_id, actor, sequence)
-        };
-        let increment = wire::register(
-            message(ProviderProfile::Recorded, "counter", counter_address, 257),
-            CounterInput::Increment(257),
-            &requests,
-        );
-        let conflict = wire::conflict(&increment, &requests);
-        let read = wire::register(
-            message(ProviderProfile::Recorded, "counter", counter_address, 263),
-            CounterInput::Read,
-            &requests,
-        );
-        let stop = wire::register(
-            message(ProviderProfile::Recorded, "counter", counter_address, 269),
-            CounterInput::Stop,
-            &requests,
-        );
-        let append = wire::register(
-            message(ProviderProfile::Scheduled, "ledger", ledger_address, 271),
-            LedgerInput::Append(Box::from([227, 229])),
-            &ledger_requests,
-        );
-        let ledger_read = wire::register(
-            message(ProviderProfile::Scheduled, "ledger", ledger_address, 277),
-            LedgerInput::Read,
-            &ledger_requests,
-        );
-        let publication = configured.send(peer::Requests {
-            increment,
-            conflict,
-            read,
-            stop,
-            append,
-            ledger_read,
-        });
-        publication.unwrap_or_else(|_| panic!("the native peer awaits actual scopes"));
-        let publication = lifecycle.send(application.lifecycle());
-        publication.unwrap_or_else(|_| panic!("the independent lifecycle consumer remains owned"));
-        let interface = application.interface(());
-        let account = application.entities(CountersRole).entity(281);
-        let mut family = interface
-            .client_to::<_, CounterProcessed>(account)
-            .unwrap_or_else(|_| panic!("the actual family reply client allocates"));
-        let family_admission = family
-            .send(CounterMessage::IncrementAndReply {
-                request_sequence: 283,
-                reply_to: family.recipient(),
-            })
-            .await;
-        let family_reply = family.receive().await;
-        let targets = (counter.clone(), ledger.clone());
-        *bound.borrow_mut() = Some((
-            admitted,
-            original,
-            family_admission,
-            family_reply,
-            (sibling_admission, sibling_value),
-        ));
-        Ok::<_, Refusal>(targets)
-    });
+    let supplied_lifecycle = RefCell::new(None);
+    let mut node = node.exports::<StopOnShutdown<Creator>, _, _, _, _>(
+        (counter, ledger),
+        async |application| {
+            let mut exports = application.external::<Exports>().unwrap();
+            let mut sibling_values = application.external::<CounterValue>().unwrap();
+            let admitted = exports
+                .send(
+                    &application.root().established_recipient(),
+                    exports.recipient(),
+                )
+                .await;
+            let original = exports
+                .receive()
+                .await
+                .expect("actual Creator returns its established child proofs");
+            let ActorExports {
+                counter,
+                sibling,
+                ledger,
+            } = &original.message;
+            let sibling_admission = sibling_values
+                .send(
+                    &sibling.recipient(),
+                    CounterMessage::Read(sibling_values.recipient()),
+                )
+                .await;
+            let sibling_value = sibling_values.receive().await;
+            let counter_address = application
+                .actor_address(&counter.recipient())
+                .expect("actual owned Counter address");
+            let ledger_address = application
+                .actor_address(&ledger.recipient())
+                .expect("actual owned Ledger address");
+            let message = |profile, protocol, actor, sequence| {
+                wire::claims(profile, protocol, &caller_id, &receiver_id, actor, sequence)
+            };
+            let increment = wire::register(
+                message(ProviderProfile::Recorded, "counter", counter_address, 257),
+                CounterInput::Increment(257),
+                &requests,
+            );
+            let conflict = wire::conflict(&increment, &requests);
+            let read = wire::register(
+                message(ProviderProfile::Recorded, "counter", counter_address, 263),
+                CounterInput::Read,
+                &requests,
+            );
+            let stop = wire::register(
+                message(ProviderProfile::Recorded, "counter", counter_address, 269),
+                CounterInput::Stop,
+                &requests,
+            );
+            let append = wire::register(
+                message(ProviderProfile::Scheduled, "ledger", ledger_address, 271),
+                LedgerInput::Append(Box::from([227, 229])),
+                &ledger_requests,
+            );
+            let ledger_read = wire::register(
+                message(ProviderProfile::Scheduled, "ledger", ledger_address, 277),
+                LedgerInput::Read,
+                &ledger_requests,
+            );
+            let publication = configured.send(peer::Requests {
+                increment,
+                conflict,
+                read,
+                stop,
+                append,
+                ledger_read,
+            });
+            publication.unwrap_or_else(|_| panic!("the native peer awaits actual scopes"));
+            let publication = lifecycle.send(application.lifecycle());
+            publication
+                .unwrap_or_else(|_| panic!("the independent lifecycle consumer remains owned"));
+            *supplied_lifecycle.borrow_mut() = Some(application.lifecycle());
+            let interface = application.interface(());
+            let account = application
+                .entities::<Counters>()
+                .expect("the application declares the Counter family")
+                .entity(281);
+            let mut family = interface
+                .client_to::<_, CounterProcessed>(account)
+                .unwrap_or_else(|_| panic!("the actual family reply client allocates"));
+            let family_admission = family
+                .send(CounterMessage::IncrementAndReply {
+                    request_sequence: 283,
+                    reply_to: family.recipient(),
+                })
+                .await;
+            let family_reply = family.receive().await;
+            let targets = (counter.clone(), ledger.clone());
+            *bound.borrow_mut() = Some((
+                admitted,
+                original,
+                family_admission,
+                family_reply,
+                (sibling_admission, sibling_value),
+            ));
+            Ok::<_, Refusal>(targets)
+        },
+    );
     let (finished, peer_finished) = oneshot::channel();
     let (server_closed, server_retired) = oneshot::channel();
     let exchange = async {
@@ -1133,9 +1098,10 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                 let configuration = &configuration;
                 let bound = &bound;
                 let work_observations = &work_observations;
-                let values = &mut values;
+                let supplied_lifecycle = &supplied_lifecycle;
                 let outcome = node
-                    .run_with(move |application| async move {
+                    .run_with(async move |application: &RunningApp<_, _>| {
+                        let mut values = application.external::<CounterValue>().unwrap();
                         peer_finished
                             .await
                             .expect("real peer completed without a Work-owned service loop");
@@ -1150,57 +1116,37 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                             .await;
                         let value = values.receive().await;
                         work_observations.borrow_mut().push((admission, value));
-                        let shutdown = application.shutdown();
+                        let shutdown = supplied_lifecycle
+                            .borrow_mut()
+                            .take()
+                            .expect("the actual binding retains the root lifecycle before Work")
+                            .shutdown();
                         (configuration.as_str(), shutdown)
                     })
                     .await
                     .unwrap_or_else(|_| panic!("supplied Node execution is issued"));
-                let ApplicationParts {
-                    disposition: work,
-                    root_report,
-                    root: native,
-                    notifications: notes,
-                    families,
-                } = outcome.into_parts();
-                let CompletedWork {
-                    output: (configuration, shutdown),
-                    cleanup,
-                } = work
-                    .try_into_completed()
-                    .unwrap_or_else(|_| panic!("original borrowed Work result remains complete"));
-                (
-                    Some(configuration),
-                    Some(shutdown),
-                    cleanup,
-                    root_report,
-                    native,
-                    notes,
-                    families,
-                )
+                let NodeRun {
+                    work,
+                    shutdown: cleanup,
+                } = outcome;
+                let NodeWork::Completed((configuration, shutdown)) = work else {
+                    panic!("original borrowed Work result remains complete");
+                };
+                (Some(configuration), Some(shutdown), cleanup)
             }
             Presence::Absent => {
                 let outcome = node
-                    .run()
+                    .run_with(async |application: &RunningApp<_, _>| application.stopped().await)
                     .await
                     .unwrap_or_else(|_| panic!("genuine absent Node execution is issued"));
-                let ApplicationParts {
-                    disposition: work,
-                    root_report,
-                    root: native,
-                    notifications: notes,
-                    families,
-                } = outcome.into_parts();
-                let CompletedWork {
-                    output: absence,
-                    cleanup,
-                } = work
-                    .try_into_completed()
-                    .unwrap_or_else(|_| panic!("actual startup grant retains work absence"));
-                match absence {
-                    None => {}
-                    Some(never) => match never {},
-                }
-                (None, None, cleanup, root_report, native, notes, families)
+                let NodeRun {
+                    work,
+                    shutdown: cleanup,
+                } = outcome;
+                let NodeWork::Completed(()) = work else {
+                    panic!("the serving Node ends with its application");
+                };
+                (None, None, cleanup)
             }
         };
         let publication = server_closed.send(());
@@ -1214,39 +1160,43 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         binding: binding_result,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposals,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node.into_parts().unwrap_or_else(|_| {
         panic!("actual joined Node has transferred its application and binder")
     });
-    let (work, supplied_shutdown, cleanup, root_report, native, notifications, (family, ())) =
-        execution;
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("original joined root and descendant reports");
-    let notifications = notifications.expect("both original notification results");
-    let (_, family) = family.expect("the original nonempty family report");
-    let (family_shutdown, family_metrics, family_disposal) = family.into_parts();
+    let (work, supplied_shutdown, cleanup) = execution;
     let bound = bound.borrow();
     let bound = bound
         .as_ref()
         .expect("original binding observations remain independent");
     let counter_parts = counter.into_parts();
     let ledger_parts = ledger.into_parts();
-    cleanup.expect("application cleanup joins");
+    let report = cleanup.expect("application cleanup joins");
     closed.expect("actual Node connection closes");
     peer.closed
         .as_ref()
         .expect("actual peer closes independently");
-    let root_report = root_report.expect("the joined root retains its runtime report");
+    let [creator] = report.actors() else {
+        panic!("exactly the registered Creator retires with the application");
+    };
+    let root_report = creator.retirement();
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert!(polling.is_none() && disposal.is_none());
+    let [family] = report.families() else {
+        panic!("the original nonempty family report");
+    };
+    let family_evidence = family
+        .evidence::<Counters>()
+        .expect("the Counter family retains its typed shutdown evidence");
+    let family_metrics = family_evidence.metrics();
+    let family_shutdown = family_evidence.shutdown();
+    let family_disposal = family_evidence.disposal_failure();
+    assert!(polling.is_none() && disposals.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     let (counter_target, ledger_target) = binding_result
         .expect("actual binding was acquired")
@@ -1275,15 +1225,17 @@ async fn complete(presence: Presence, pending: ProviderStage) {
             .request_sequence,
         283
     );
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_retirement(&native);
-    assert_eq!(native.completion(), Some(&Completion::Stopped));
+    assert_eq!(creator.address(), bound.1.from);
+    let notifications = creator.notifications();
     notifications
         .termination
+        .as_ref()
         .expect("actual termination notification");
     notifications
         .retirement
+        .as_ref()
         .expect("actual retirement notification");
+    protocol::assert_retired(&report);
     match presence {
         Presence::Supplied => {
             assert_eq!(work, Some(configuration.as_str()));
@@ -1304,7 +1256,7 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         }
     }
     assert_eq!(
-        family_metrics,
+        *family_metrics,
         EntityMetrics {
             activations: 1,
             hydration_failures: 0,
@@ -1322,8 +1274,8 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     else {
         panic!("the exact family reaches its real shutdown barrier");
     };
-    assert_eq!(represented, 1);
-    assert_eq!(entities, [EntityId::new(281)]);
+    assert_eq!(*represented, 1);
+    assert_eq!(entities.as_slice(), [EntityId::new(281)]);
     assert!(family_disposal.is_none());
     // Consuming extraction transfers the original native operation values only
     // after every independent application/family/notification/close fact is owned.
@@ -1714,67 +1666,17 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     let observed_value: serde_json::Value =
         serde_json::from_slice(&wire_replies[4].protected).unwrap();
     assert_eq!(observed_value["value"], 1);
-    let custody = native
-        .custody()
-        .expect("original Creator behavior and children");
-    assert_exports(custody.behavior.base(), &bound.1.message);
-    assert_eq!(custody.descendants.len(), 3);
-    let allocation = *decoded_allocation.borrow();
-    let allocation = allocation.expect("one actual selected Append allocation was decoded");
-    let mut counter_origins = Vec::new();
-    let mut ledger_origins = Vec::new();
-    for child in &custody.descendants {
-        match child {
-            topology::RootRetirements::Counter { origin, retirement } => {
-                assert_retirement(retirement);
-                counter_origins.push(origin.address());
-                if origin.address() == processed[0].1.from {
-                    assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-                } else {
-                    assert!(matches!(
-                        retirement.as_ref(),
-                        ActorRetirement::Retained {
-                            outcome: RetirementOutcome::OwnerCancelled { .. },
-                            ..
-                        }
-                    ));
-                }
-            }
-            topology::RootRetirements::MailLedger { origin, retirement } => {
-                ledger_origins.push(origin.address());
-                assert_eq!(origin.address(), ledger_reply.from);
-                assert_retirement(retirement);
-                assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-                let [(sender, original)] = retirement
-                    .custody()
-                    .expect("original terminal ledger")
-                    .behavior
-                    .base()
-                    .entries
-                    .as_slice()
-                else {
-                    panic!("one actual original append");
-                };
-                assert_eq!(original.as_ptr(), allocation);
-                assert_eq!(original.as_ref(), [227, 229]);
-                assert_eq!(*sender, append_sender.unwrap());
-            }
-        }
-    }
-    counter_origins.sort_unstable();
-    let mut expected_counters = vec![processed[0].1.from, sibling_value.from];
-    expected_counters.sort_unstable();
-    assert_eq!(counter_origins, expected_counters);
-    assert_eq!(ledger_origins, [ledger_reply.from]);
+    assert!(decoded_allocation.borrow().is_some());
+    drop(report);
     let reports = Arc::try_unwrap(reports)
         .unwrap_or_else(|_| panic!("joined family releases its definition"))
         .into_inner()
         .unwrap();
-    let [super::actors::CounterReport::Retired(id, _, native, report)] = reports.as_slice() else {
+    let [super::actors::CounterReport::Retired(id, _, joined, report)] = reports.as_slice() else {
         panic!("the original family callback receives exactly one actual retirement");
     };
     assert_eq!(*id.get(), 281);
-    assert_retirement(native.as_ref().expect("actual native family original"));
+    assert!(joined.is_ok());
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     let counter_loans = counter_construction.borrow();

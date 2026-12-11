@@ -17,8 +17,6 @@ use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey, p
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::Application;
-use crate::actors::ActorExt;
 use crate::domain::durable::Horizon;
 use crate::durable::{DeduplicationRefusal, HorizonError};
 use crate::entity::{DirectoryConfig, DrainStage, EntityCapacity, EntityId, RetirementMode};
@@ -27,11 +25,11 @@ use super::super::super::command::record;
 use super::super::super::ledger;
 use super::super::super::{
     AdoptionError, AdvanceError, Answer, AuthorityError, CommandGeneration, CommandOffer, Decision,
-    DeduplicationStop, DurableCall, DurableEntity, DurableProtocol, DurableRequest, Evidence,
-    IssueError, LegacyIssuance, LegacyStream, Mnesis, Model, Receipts, RecordError,
-    RecordedEvidence, Resolution, ResultOf, Retry,
+    DeduplicationStop, DurableCall, DurableEntity, DurableRequest, Evidence, IssueError,
+    LegacyIssuance, LegacyStream, Mnesis, Model, Receipts, RecordError, RecordedEvidence,
+    Resolution, ResultOf, Retry,
 };
-use super::super::{DEADLINE, Root};
+use super::super::{DEADLINE, Live};
 use super::inbox::{Acknowledgement, Commit, Counts, Cursor, Fault, Observed, Pending};
 use super::{
     CHANGE, FIRST, NO_OP, Observations, REJECT, ResultEncoding, WalletModel, WalletReply, command,
@@ -41,16 +39,6 @@ use super::{
 type Port = Mnesis<Observed, WalletModel>;
 type Response = ResultOf<Observed, WalletModel>;
 type ResultKind = Resolution<Observed, WalletModel, core::convert::Infallible>;
-
-#[derive(Clone, Copy)]
-struct Wallets;
-
-crate::topology! {
-    topology {
-        root: Root {}
-        hosts { wallets: DurableProtocol<Port>; }
-    }
-}
 
 fn execute(offer: CommandOffer, retry: Retry) -> DurableRequest {
     DurableRequest::Execute { offer, retry }
@@ -65,29 +53,16 @@ fn settle(answer: Answer<DurableRequest, Response>) -> Response {
 }
 
 async fn visit(port: Port, id: EntityId<String>, request: DurableRequest) -> Response {
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Wallets, DurableEntity::new(port));
-    let result = app
-        .run_with(move |live| async move {
-            let answer = settle(
-                live.entities(Wallets)
-                    .entity(id.into_inner())
-                    .call(&live, |reply| DurableCall::new(request, reply))
-                    .await
-                    .expect("native call"),
-            );
-            assert_eq!(live.shutdown(), Ok(()));
-            answer
-        })
-        .await;
-    let Ok(result) = result else {
-        panic!("application starts")
-    };
-    let Ok(work) = result.try_into_completed() else {
-        panic!("application completes")
-    };
-    assert!(work.retirement.cleanup().is_ok());
-    work.output
+    let live = Live::start(DurableEntity::new(port)).await;
+    let answer = settle(
+        live.family()
+            .entity(id.into_inner())
+            .call(&live, |reply| DurableCall::new(request, reply))
+            .await
+            .expect("native call"),
+    );
+    live.shut_down().await;
+    answer
 }
 
 mod timelines;
@@ -516,11 +491,11 @@ enum Order {
 async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
     for bytes in [CHANGE, NO_OP, REJECT] {
         let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
-        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(service.port.clone()));
+        let definition = DurableEntity::new(service.port.clone());
         let id = service.id.clone();
-        let calls = app.run_with(move |live| async move {
-            let wallet = live.entities(Wallets).entity(id.into_inner());
+        let calls = async move {
+            let live = Live::start(definition).await;
+            let wallet = live.family().entity(id.into_inner());
             let first = settle(
                 wallet
                     .call(&live, |reply| {
@@ -541,9 +516,9 @@ async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
                     .await
                     .expect("retry native call"),
             );
-            assert_eq!(live.shutdown(), Ok(()));
+            live.shut_down().await;
             answer
-        });
+        };
         let (reply, receipt) = tokio::join!(calls, async {
             let Pending {
                 write: original,
@@ -560,13 +535,6 @@ async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
             assert!(ack.send(result).is_ok());
             receipt
         });
-        let Ok(reply) = reply else {
-            panic!("native application starts")
-        };
-        let Ok(reply) = reply.try_into_completed() else {
-            panic!("both native calls finish")
-        };
-        let reply = reply.output;
         assert!(matches!(&reply.result, Resolution::Recovered(_)));
         assert_eq!(reply.offer.original(), bytes);
         original(reply.result, bytes, 0, receipt);
@@ -959,37 +927,19 @@ mod fjall {
     type DiskResponse = ResultOf<FjallStore, DiskModel>;
     type DiskReceipt = CommandReceipt<<FjallStore as RawEventStore>::AllPosition>;
 
-    crate::topology! {
-        topology {
-            root: Root {}
-            hosts { wallets: DurableProtocol<DiskPort>; }
-        }
-    }
-
     async fn call(port: DiskPort, key: StreamKey, request: DurableRequest) -> DiskResponse {
-        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(port));
-        let result = app
-            .run_with(move |live| async move {
-                let answer = live
-                    .entities(Wallets)
-                    .entity(key)
-                    .call(&live, |reply| DurableCall::new(request, reply))
-                    .await
-                    .expect("Fjall Entity call");
-                assert_eq!(live.shutdown(), Ok(()));
-                let Answer::Outcome(answer) = answer else {
-                    panic!("durable outcome")
-                };
-                answer
-            })
+        let live = Live::start(DurableEntity::new(port)).await;
+        let answer = live
+            .family()
+            .entity(key)
+            .call(&live, |reply| DurableCall::new(request, reply))
             .await
-            .unwrap_or_else(|_| panic!("Fjall application starts"));
-        let completed = result
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("Fjall call completes"));
-        assert!(completed.retirement.cleanup().is_ok());
-        completed.output
+            .expect("Fjall Entity call");
+        live.shut_down().await;
+        let Answer::Outcome(answer) = answer else {
+            panic!("durable outcome")
+        };
+        answer
     }
 
     #[tokio::test]
@@ -1455,47 +1405,43 @@ async fn quarantine_keeps_the_first_incompatible_envelope_while_recovery_stays_a
         .await
         .expect("the storage frames still have valid envelopes");
 
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Wallets, DurableEntity::new(service.port.clone()));
-    let result = app
-        .run_with(|live| async move {
-            let wallet = live.entities(Wallets).entity("wallet".to_owned());
-            let mut quarantined = Vec::new();
-            for id in [10, 12] {
-                let outcome = settle(
-                    wallet
-                        .call(&live, |reply| {
-                            DurableCall::new(execute(offer(FIRST, id, CHANGE), Retry::Once), reply)
-                        })
-                        .await
-                        .expect("fresh native call"),
-                );
-                let Resolution::Quarantined(record) = outcome.result else {
-                    panic!("fresh work must stop at corrupt history")
-                };
-                assert_eq!(record.original().version(), Version::INITIAL);
-                assert_eq!(record.original().payload(), b"corrupt first event");
-                assert_eq!(record.target(), mnesis_store::SchemaVersion::INITIAL);
-                assert!(matches!(
-                    record.cause(),
-                    crate::durable::IncompatibleEvent::Decode(_)
-                ));
-                quarantined.push(record);
-            }
-            assert!(Arc::ptr_eq(&quarantined[0], &quarantined[1]));
-            let recovered = settle(
+    {
+        let live = Live::start(DurableEntity::new(service.port.clone())).await;
+        let wallet = live.family().entity("wallet".to_owned());
+        let mut quarantined = Vec::new();
+        for id in [10, 12] {
+            let outcome = settle(
                 wallet
                     .call(&live, |reply| {
-                        DurableCall::new(DurableRequest::Recover(command(NO_OP)), reply)
+                        DurableCall::new(execute(offer(FIRST, id, CHANGE), Retry::Once), reply)
                     })
                     .await
-                    .expect("point lookup on quarantined writer"),
+                    .expect("fresh native call"),
             );
-            original(recovered.result, NO_OP, 0, receipt);
-            assert_eq!(live.shutdown(), Ok(()));
-        })
-        .await;
-    assert!(result.is_ok());
+            let Resolution::Quarantined(record) = outcome.result else {
+                panic!("fresh work must stop at corrupt history")
+            };
+            assert_eq!(record.original().version(), Version::INITIAL);
+            assert_eq!(record.original().payload(), b"corrupt first event");
+            assert_eq!(record.target(), mnesis_store::SchemaVersion::INITIAL);
+            assert!(matches!(
+                record.cause(),
+                crate::durable::IncompatibleEvent::Decode(_)
+            ));
+            quarantined.push(record);
+        }
+        assert!(Arc::ptr_eq(&quarantined[0], &quarantined[1]));
+        let recovered = settle(
+            wallet
+                .call(&live, |reply| {
+                    DurableCall::new(DurableRequest::Recover(command(NO_OP)), reply)
+                })
+                .await
+                .expect("point lookup on quarantined writer"),
+        );
+        original(recovered.result, NO_OP, 0, receipt);
+        live.shut_down().await;
+    }
     assert_eq!(service.counts.scans.load(Ordering::Relaxed), 2);
     assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
     assert_eq!(service.observe.decisions(), 1);
@@ -1535,65 +1481,57 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
     };
     let receipt = answer.receipt;
 
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Wallets, DurableEntity::new(port));
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let wallets = live.entities(Wallets);
-            let mut pending = Vec::new();
-            for id in ["first", "second", "third"] {
-                let client = live.clone();
-                let wallet = wallets.entity(id.to_owned());
-                pending.push(tokio::spawn(async move {
-                    let request = DurableRequest::execute(command(NO_OP));
-                    settle(
-                        wallet
-                            .call(&client, |reply| DurableCall::new(request, reply))
-                            .await
-                            .expect("healthy writer answers"),
-                    )
-                }));
-            }
-            scans.entered(2).await;
-            let recovered = wallets
-                .entity("recovered".to_owned())
-                .call(&live, |reply| {
-                    DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
-                })
-                .await
-                .expect("point lookup while the writer scans are held");
-            original(settle(recovered).result, CHANGE, 0, receipt);
-            assert_eq!(scans.calls(), 2);
-            assert_eq!(counts.scans.load(Ordering::Relaxed), 2);
-            assert_eq!(counts.submits.load(Ordering::Relaxed), 0);
-            scans.release.add_permits(1);
-            scans.entered(1).await;
-            scans.release.add_permits(2);
-            for call in pending {
-                let answer = call.await.expect("writer call joined");
-                original(
-                    answer.result,
-                    NO_OP,
-                    0,
-                    CommandReceipt {
-                        version: None,
-                        position: None,
-                    },
-                );
-            }
-            assert_eq!(counts.scans.load(Ordering::Relaxed), 3);
-            assert_eq!(counts.submits.load(Ordering::Relaxed), 3);
-            assert_eq!(live.shutdown(), Ok(()));
-        }),
-    )
+    let definition = DurableEntity::new(port);
+    let family = timeout(DEADLINE, async move {
+        let live = Live::start(definition).await;
+        let wallets = live.family();
+        let mut pending = Vec::new();
+        for id in ["first", "second", "third"] {
+            let client = live.caller();
+            let wallet = wallets.entity(id.to_owned());
+            pending.push(tokio::spawn(async move {
+                let request = DurableRequest::execute(command(NO_OP));
+                settle(
+                    wallet
+                        .call(&client, |reply| DurableCall::new(request, reply))
+                        .await
+                        .expect("healthy writer answers"),
+                )
+            }));
+        }
+        scans.entered(2).await;
+        let recovered = wallets
+            .entity("recovered".to_owned())
+            .call(&live, |reply| {
+                DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
+            })
+            .await
+            .expect("point lookup while the writer scans are held");
+        original(settle(recovered).result, CHANGE, 0, receipt);
+        assert_eq!(scans.calls(), 2);
+        assert_eq!(counts.scans.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.submits.load(Ordering::Relaxed), 0);
+        scans.release.add_permits(1);
+        scans.entered(1).await;
+        scans.release.add_permits(2);
+        for call in pending {
+            let answer = call.await.expect("writer call joined");
+            original(
+                answer.result,
+                NO_OP,
+                0,
+                CommandReceipt {
+                    version: None,
+                    position: None,
+                },
+            );
+        }
+        assert_eq!(counts.scans.load(Ordering::Relaxed), 3);
+        assert_eq!(counts.submits.load(Ordering::Relaxed), 3);
+        live.retire().await
+    })
     .await
     .expect("replay and point lookup finish");
-    let Ok(result) = result else {
-        panic!("application runs")
-    };
-    let (family, ()) = result.into_parts().families;
-    let (_, family) = family.expect("family cleanup publishes");
     assert_eq!(family.metrics().peak_hydrations, 2);
     assert_eq!(family.metrics().hydration_failures, 0);
 }
@@ -1659,16 +1597,11 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
     let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
     let one = core::num::NonZeroUsize::MIN;
     let capacity = EntityCapacity::new(one, one).expect("one resident and one durable job");
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entity_family(
-            Wallets,
-            DurableEntity::new(service.port.clone()).losing_fence(),
-            DirectoryConfig::default(),
-            capacity,
-        );
-    let calls = app.run_with(|live| async move {
-        let wallet = live.entities(Wallets).entity("wallet".to_owned());
-        let client = live.clone();
+    let definition = DurableEntity::new(service.port.clone()).losing_fence();
+    let calls = async move {
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let wallet = live.family().entity("wallet".to_owned());
+        let client = live.caller();
         let first = wallet.clone();
         let writer = tokio::spawn(async move {
             settle(
@@ -1682,7 +1615,8 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
         });
         let Pending { write, ack } = service.pending().await;
         let retirement = live
-            .retire_entity(Wallets, wallet.id())
+            .family()
+            .retire_entity(wallet.id())
             .await
             .expect("force retirement");
         assert!(matches!(retirement, RetirementMode::Forced(failed)
@@ -1722,12 +1656,11 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
         assert_eq!(service.counts.scans.load(Ordering::Relaxed), 1);
         assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
         assert_eq!(service.observe.decisions(), 1);
-        assert_eq!(live.shutdown(), Ok(()));
-    });
-    let result = timeout(DEADLINE, calls)
+        live.shut_down().await;
+    };
+    timeout(DEADLINE, calls)
         .await
         .expect("retirement and native commit both settle");
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
@@ -1859,10 +1792,10 @@ impl ModelPanic {
 async fn real_apply_and_losing_reply_panics_keep_the_confirmed_original_result() {
     for fault in [ModelPanic::Apply, ModelPanic::LosingReply] {
         let mut service = Service::new(fault.result_encoding(), Receipts::Record).await;
-        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(service.port.clone()));
-        let app = app.run_with(move |live| async move {
-            let wallet = live.entities(Wallets).entity("wallet".to_owned());
+        let definition = DurableEntity::new(service.port.clone());
+        let app = async move {
+            let live = Live::start(definition).await;
+            let wallet = live.family().entity("wallet".to_owned());
             let original_offer = command(fault.body());
             let call = wallet.call(&live, |reply| {
                 DurableCall::new(execute(original_offer.clone(), Retry::Once), reply)
@@ -1888,16 +1821,11 @@ async fn real_apply_and_losing_reply_panics_keep_the_confirmed_original_result()
             );
             assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
             assert_eq!(service.observe.decisions(), 1);
-            assert_eq!(live.shutdown(), Ok(()));
-        });
-        let Ok(ended) = timeout(DEADLINE, app)
-            .await
-            .expect("panic application settles")
-        else {
-            panic!("native application starts");
+            live.retire().await
         };
-        let (family, ()) = ended.into_parts().families;
-        let (_, family) = family.expect("family collects the model panic");
+        let family = timeout(DEADLINE, app)
+            .await
+            .expect("panic application settles");
         let (shutdown, _, _) = family.into_parts();
         let crate::entity::EntityShutdown::Unsettled { mut failures, .. } = shutdown else {
             panic!("native detached job retains its original panic");
@@ -2023,138 +1951,128 @@ async fn adoption_checks_the_attestation_and_rereads_after_the_original_compare_
 #[tokio::test]
 async fn dropping_only_the_caller_after_backend_acceptance_keeps_the_real_commit() {
     let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Wallets, DurableEntity::new(service.port.clone()));
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let wallet = live.entities(Wallets).entity("wallet".to_owned());
-            let caller = wallet.clone();
-            let client = live.clone();
-            let waiting = tokio::spawn(async move {
-                caller
-                    .call(&client, |reply| {
-                        DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
-                    })
-                    .await
-            });
-            let Pending { write, ack } = service.pending().await;
-            waiting.abort();
-            assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
-            let native = write.apply(service.raw.raw()).await;
-            let saved = committed(&native);
-            assert!(ack.send(native).is_ok());
-            let recovered = wallet
-                .call(&live, |reply| {
-                    DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
+    let definition = DurableEntity::new(service.port.clone());
+    timeout(DEADLINE, async move {
+        let live = Live::start(definition).await;
+        let wallet = live.family().entity("wallet".to_owned());
+        let caller = wallet.clone();
+        let client = live.caller();
+        let waiting = tokio::spawn(async move {
+            caller
+                .call(&client, |reply| {
+                    DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
                 })
                 .await
-                .expect("same host recovers after caller cancellation");
-            original(settle(recovered).result, CHANGE, 0, saved);
-            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
-            assert_eq!(service.observe.decisions(), 1);
-            assert_eq!(service.events().await, [Version::INITIAL]);
-            assert_eq!(live.shutdown(), Ok(()));
-        }),
-    )
+        });
+        let Pending { write, ack } = service.pending().await;
+        waiting.abort();
+        assert!(matches!(waiting.await, Err(error) if error.is_cancelled()));
+        let native = write.apply(service.raw.raw()).await;
+        let saved = committed(&native);
+        assert!(ack.send(native).is_ok());
+        let recovered = wallet
+            .call(&live, |reply| {
+                DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
+            })
+            .await
+            .expect("same host recovers after caller cancellation");
+        original(settle(recovered).result, CHANGE, 0, saved);
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(service.observe.decisions(), 1);
+        assert_eq!(service.events().await, [Version::INITIAL]);
+        live.shut_down().await;
+    })
     .await
     .expect("caller cancellation and native commit settle");
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
 async fn a_normal_fence_waits_behind_the_admitted_write_and_keeps_its_original_receipt() {
     let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Wallets, DurableEntity::new(service.port.clone()));
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let wallet = live.entities(Wallets).entity("wallet".to_owned());
-            let caller = wallet.clone();
-            let client = live.clone();
-            let waiting = tokio::spawn(async move {
-                settle(
-                    caller
-                        .call(&client, |reply| {
-                            DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
-                        })
-                        .await
-                        .expect("accepted writer answers"),
-                )
-            });
-            let Pending { write, ack } = service.pending().await;
-            let mut retiring = core::pin::pin!(live.retire_entity(Wallets, wallet.id()));
-            assert!(futures_util::poll!(retiring.as_mut()).is_pending());
-            assert!(matches!(
-                live.passivate_entity(Wallets, wallet.id()),
-                crate::entity::Passivation::AlreadyPassivating
-            ));
-            assert!(!waiting.is_finished());
-            assert_eq!(service.events().await, [] as [Version; 0]);
-            let native = write.apply(service.raw.raw()).await;
-            let saved = committed(&native);
-            assert!(ack.send(native).is_ok());
-            let (reported, fenced) = tokio::join!(waiting, retiring);
-            original(
-                reported.expect("the original caller joins").result,
-                CHANGE,
-                0,
-                saved,
-            );
-            assert!(matches!(fenced, Ok(RetirementMode::Graceful)));
-            assert!(
-                matches!(service.lookup(&command(CHANGE)).await, CommandLookup::Recorded(record)
+    let definition = DurableEntity::new(service.port.clone());
+    timeout(DEADLINE, async move {
+        let live = Live::start(definition).await;
+        let wallet = live.family().entity("wallet".to_owned());
+        let caller = wallet.clone();
+        let client = live.caller();
+        let waiting = tokio::spawn(async move {
+            settle(
+                caller
+                    .call(&client, |reply| {
+                        DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
+                    })
+                    .await
+                    .expect("accepted writer answers"),
+            )
+        });
+        let Pending { write, ack } = service.pending().await;
+        let wallets = live.family();
+        let mut retiring = core::pin::pin!(wallets.retire_entity(wallet.id()));
+        assert!(futures_util::poll!(retiring.as_mut()).is_pending());
+        assert!(matches!(
+            wallets.passivate(wallet.id()),
+            crate::entity::Passivation::AlreadyPassivating
+        ));
+        assert!(!waiting.is_finished());
+        assert_eq!(service.events().await, [] as [Version; 0]);
+        let native = write.apply(service.raw.raw()).await;
+        let saved = committed(&native);
+        assert!(ack.send(native).is_ok());
+        let (reported, fenced) = tokio::join!(waiting, retiring);
+        original(
+            reported.expect("the original caller joins").result,
+            CHANGE,
+            0,
+            saved,
+        );
+        assert!(matches!(fenced, Ok(RetirementMode::Graceful)));
+        assert!(
+            matches!(service.lookup(&command(CHANGE)).await, CommandLookup::Recorded(record)
             if super::inbox::receipt(record.receipt) == saved)
-            );
-            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
-            assert_eq!(live.shutdown(), Ok(()));
-        }),
-    )
+        );
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+        live.shut_down().await;
+    })
     .await
     .expect("ordinary fence and native commit settle");
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
 async fn capacity_one_can_reenter_immediately_after_a_normal_durable_reply() {
     let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
     let one = core::num::NonZeroUsize::MIN;
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entity_family(
-            Wallets,
-            DurableEntity::new(service.port.clone()),
+    let definition = DurableEntity::new(service.port.clone());
+    timeout(DEADLINE, async move {
+        let live = Live::start_family(
+            definition,
             DirectoryConfig::default(),
             EntityCapacity::new(one, one).expect("one resident and durable job"),
-        );
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let wallet = live.entities(Wallets).entity("wallet".to_owned());
-            for offered in [offer(FIRST, 8, NO_OP), offer(FIRST, 10, NO_OP)] {
-                let call = wallet.call(&live, |reply| {
-                    DurableCall::new(DurableRequest::execute(offered), reply)
-                });
-                let (answer, saved) = tokio::join!(call, async {
-                    let Pending { write, ack } = service.pending().await;
-                    let native = write.apply(service.raw.raw()).await;
-                    let saved = committed(&native);
-                    assert!(ack.send(native).is_ok());
-                    saved
-                });
-                original(
-                    settle(answer.expect("no Busy on a normal handoff")).result,
-                    NO_OP,
-                    0,
-                    saved,
-                );
-            }
-            assert_eq!(service.counts.transfers.load(Ordering::Relaxed), 1);
-            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 2);
-            assert_eq!(live.shutdown(), Ok(()));
-        }),
-    )
+            None,
+        )
+        .await;
+        let wallet = live.family().entity("wallet".to_owned());
+        for offered in [offer(FIRST, 8, NO_OP), offer(FIRST, 10, NO_OP)] {
+            let call = wallet.call(&live, |reply| {
+                DurableCall::new(DurableRequest::execute(offered), reply)
+            });
+            let (answer, saved) = tokio::join!(call, async {
+                let Pending { write, ack } = service.pending().await;
+                let native = write.apply(service.raw.raw()).await;
+                let saved = committed(&native);
+                assert!(ack.send(native).is_ok());
+                saved
+            });
+            original(
+                settle(answer.expect("no Busy on a normal handoff")).result,
+                NO_OP,
+                0,
+                saved,
+            );
+        }
+        assert_eq!(service.counts.transfers.load(Ordering::Relaxed), 1);
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 2);
+        live.shut_down().await;
+    })
     .await
     .expect("normal reentry settles");
-    assert!(result.is_ok());
 }

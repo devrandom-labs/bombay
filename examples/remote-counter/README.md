@@ -93,8 +93,8 @@ resend an uncertain operation or claim that it never executed. A refusal or
 execution failure prints a bounded error and exits1.
 
 Failure output reports the first applicable refusal. Complete native outcomes
-remain with the runtime owners until application scope exit; this example's
-exit message is a summary of that execution.
+remain with the runtime owners until the application shuts down; this
+example's exit message is a summary of that execution.
 
 The actor remains pure: requests and the customer's useful result are typed
 Actions. The application awaits its result while Node owns routine resource

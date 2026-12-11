@@ -1,16 +1,14 @@
-//! Mechanical derives for Bombay's concrete local runtime composition.
-
-mod topology;
+//! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor.
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
-use syn::punctuated::Punctuated;
 use syn::{
-    Attribute, Data, DeriveInput, Error, Fields, FnArg, Ident, ImplItem, ItemImpl, Meta, Result,
-    Token, Type, Variant, Visibility, braced, parse_macro_input, parse_quote,
+    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, Pat,
+    PathArguments, ReceiverKind, Result, ReturnType, Safety, Token, Type, Visibility, braced,
+    parse_macro_input, parse_quote,
 };
 
 fn crate_path(found: FoundCrate) -> TokenStream2 {
@@ -50,6 +48,12 @@ fn bombay_crate() -> syn::Result<TokenStream2> {
 struct ActorArgs {
     message: Option<Type>,
     forwarded: Vec<TokenStream2>,
+}
+
+impl ActorArgs {
+    const fn is_empty(&self) -> bool {
+        self.message.is_none() && self.forwarded.is_empty()
+    }
 }
 
 impl Parse for ActorArgs {
@@ -129,12 +133,19 @@ fn typed_argument(argument: &FnArg, message: &str) -> Result<Type> {
     Ok((*argument.ty).clone())
 }
 
-/// Turn an ordinary state fold into the exact Behavior-owned actor type.
+/// Turn an ordinary `impl` into a Bombay actor.
 ///
-/// This facade infers the message and optional sender types from `receive`,
-/// supplies Bombay's `MailAddr` for a sender-free fold, and delegates all
-/// protocol, effect, birth, error, and transition semantics to the selected
-/// `#[behavior]` macro.
+/// An `impl` of plain `&self` and `&mut self` methods becomes an actor whose
+/// messages are calls to those methods. The methods stay untouched, so tests
+/// call them directly. The macro adds the call type, the `MethodCalls` and
+/// `RegisteredActor` implementations, and a client with one `async` method
+/// per actor method returning `Result<Output, LocalCallError>`.
+///
+/// An `impl` that defines `receive` (or names an uninhabited `message`) is a
+/// raw behavior instead: the facade infers the message and optional sender
+/// types from `receive`, supplies Bombay's `MailAddr` for a sender-free fold,
+/// and delegates all protocol, effect, birth, error, and transition
+/// semantics to the `#[behavior]` macro.
 #[proc_macro_attribute]
 pub fn actor(arguments: TokenStream, item: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ActorArgs);
@@ -153,6 +164,13 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
     }
 
     let bombay = bombay_crate()?;
+    let defines_receive = implementation
+        .items
+        .iter()
+        .any(|item| matches!(item, ImplItem::Fn(method) if method.sig.ident == "receive"));
+    if !defines_receive && arguments.is_empty() {
+        return expand_method_calls(&implementation, &bombay);
+    }
     let (addr, message) = actor_signature(&arguments, &mut implementation, &bombay)?;
     allow_structural_init_lints(&mut implementation);
     let forwarded = arguments.forwarded;
@@ -268,290 +286,393 @@ fn actor_signature(
     }
 }
 
-/// Derive `Hosts<P>` for each field explicitly marked `#[actor_space(P)]`.
-/// Rust checks the declared field type and rejects duplicate protocol impls.
-#[proc_macro_derive(ActorSpaces, attributes(actor_space))]
-pub fn actor_spaces(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_actor_spaces(&input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+/// One `&self` or `&mut self` method projected into a call.
+struct CallMethod<'a> {
+    method: &'a ImplItemFn,
+    /// The `#[cfg]` attributes that gate the method and everything generated
+    /// for it.
+    conditions: Vec<&'a Attribute>,
+    arguments: Vec<&'a Ident>,
+    argument_types: Vec<Type>,
+    output: Type,
 }
 
-/// Derive the exact terminal projection implemented by every enum variant.
-///
-/// Each variant must contain exactly the named fields `origin` and `terminal`.
-/// The derive adds no terminal policy; it only maps each declared pair to its
-/// owning variant through standard owned `From` inclusion. This optional
-/// presentation does not select native descendant custody or creation authority;
-/// the application topology owns those protocols.
-#[proc_macro_derive(
-    TerminalProjection,
-    attributes(application_actor, structural_child, declared_child)
-)]
-pub fn terminal_projection(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    expand_terminal_projection(&input)
-        .unwrap_or_else(Error::into_compile_error)
-        .into()
+const NOT_OWNED: &str = "actor call arguments and return values must be owned concrete types";
+
+/// The trait through which `ActorRef` already answers a method named `name`
+/// before its `Deref` reaches the client.
+fn shadowing_trait(name: &Ident) -> Option<&'static str> {
+    match name.to_string().as_str() {
+        "clone" | "clone_from" => Some("Clone"),
+        "clone_into" | "to_owned" => Some("ToOwned"),
+        "into" => Some("Into"),
+        "try_into" => Some("TryInto"),
+        _ => None,
+    }
 }
 
-fn expand_terminal_projection(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let Data::Enum(data) = &input.data else {
-        return Err(Error::new_spanned(
-            input,
-            "TerminalProjection can be derived only for an enum",
-        ));
-    };
-    let bombay = bombay_crate()?;
-    let name = &input.ident;
-    let mut projections = Vec::with_capacity(data.variants.len());
-
-    for variant in &data.variants {
-        let (origin, terminal) = terminal_projection_fields(&variant.fields)?;
-        let variant_name = &variant.ident;
-        let mut generics = input.generics.clone();
-        let (source, declared_origin, projected_terminal) = match origin_projection(variant)? {
-            OriginProjection::ApplicationChild | OriginProjection::StructuralChild => (
-                quote!(#origin),
-                quote!({
-                    let _: u64 = origin.nonce();
-                    origin
-                }),
-                quote!(terminal),
-            ),
-            OriginProjection::DeclaredChild(attribute) => {
-                let arguments =
-                    attribute.parse_args_with(Punctuated::<Type, Token![,]>::parse_terminated)?;
-                let arguments = arguments.iter().collect::<Vec<_>>();
-                let [owner, role, actor] = arguments.as_slice() else {
-                    return Err(Error::new_spanned(
-                        attribute,
-                        format!(
-                            "declared_child requires owner, role, and actor types, got {} arguments",
-                            arguments.len()
-                        ),
-                    ));
-                };
-                generics.make_where_clause().predicates.push(parse_quote!(
-                    #role: #bombay::behavior::ChildRole<#owner, Child = #actor>
-                ));
-                (
-                    quote!(#bombay::ChildOrigin<#owner, <#role as #bombay::behavior::ChildRole<#owner>>::Position>),
-                    quote!({
-                        let declared: #bombay::ChildOrigin<#owner, #role> = origin.into_declared_child();
-                        let declared: #origin = declared;
-                        declared
-                    }),
-                    quote!({
-                        let exact: #bombay::ActorRetirement<#actor, _, _> = terminal;
-                        exact
-                    }),
-                )
+/// Refuse a type a call cannot carry: a borrow, an opaque `impl Trait`, or
+/// a lifetime other than `'static`.
+fn owned(ty: &Type) -> Result<()> {
+    match ty {
+        Type::Reference(reference) => match &reference.lifetime {
+            Some(lifetime) if lifetime.ident == "static" => owned(&reference.elem),
+            Some(_) | None => Err(Error::new_spanned(ty, NOT_OWNED)),
+        },
+        Type::ImplTrait(_) => Err(Error::new_spanned(ty, NOT_OWNED)),
+        Type::Array(array) => owned(&array.elem),
+        Type::Slice(slice) => owned(&slice.elem),
+        Type::Group(group) => owned(&group.elem),
+        Type::Paren(paren) => owned(&paren.elem),
+        Type::Ptr(pointer) => owned(&pointer.elem),
+        Type::Tuple(tuple) => tuple.elems.iter().try_for_each(owned),
+        Type::Path(path) => {
+            if let Some(qualified) = &path.qself {
+                owned(&qualified.ty)?;
             }
-            OriginProjection::Root => (
-                quote!(#origin),
-                quote!({
-                    let root: #bombay::RootOrigin<_> = origin;
-                    let declared: #origin = root;
-                    declared
-                }),
-                quote!(terminal),
-            ),
-        };
-        let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
-        projections.push(quote! {
-            impl #impl_generics ::core::convert::From<(#source, #terminal)>
-                for #name #type_generics #where_clause
-            {
-                fn from((origin, terminal): (#source, #terminal)) -> Self {
-                    Self::#variant_name {
-                        origin: #declared_origin,
-                        terminal: #projected_terminal,
+            path.path
+                .segments
+                .iter()
+                .try_for_each(|segment| owned_arguments(&segment.arguments))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn owned_arguments(arguments: &PathArguments) -> Result<()> {
+    let PathArguments::AngleBracketed(generic) = arguments else {
+        return Ok(());
+    };
+    generic.args.iter().try_for_each(|argument| match argument {
+        GenericArgument::Lifetime(lifetime) if lifetime.ident != "static" => {
+            Err(Error::new_spanned(lifetime, NOT_OWNED))
+        }
+        GenericArgument::Type(ty) => owned(ty),
+        GenericArgument::AssocType(associated) => owned(&associated.ty),
+        _ => Ok(()),
+    })
+}
+
+/// Name the actor wherever `ty` says `Self`: the generated call and client
+/// are types of their own.
+fn without_self(ty: &Type, actor: &Type) -> Type {
+    match ty {
+        Type::Path(path) if path.qself.is_none() && path.path.is_ident("Self") => actor.clone(),
+        Type::Path(path) => {
+            let mut path = path.clone();
+            if let Some(qualified) = &mut path.qself {
+                *qualified.ty = without_self(&qualified.ty, actor);
+            }
+            for segment in &mut path.path.segments {
+                if let PathArguments::AngleBracketed(generic) = &mut segment.arguments {
+                    for argument in &mut generic.args {
+                        match argument {
+                            GenericArgument::Type(inner) => *inner = without_self(inner, actor),
+                            GenericArgument::AssocType(associated) => {
+                                associated.ty = without_self(&associated.ty, actor);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
-        });
+            Type::Path(path)
+        }
+        Type::Array(array) => {
+            let mut array = array.clone();
+            *array.elem = without_self(&array.elem, actor);
+            Type::Array(array)
+        }
+        Type::Group(group) => without_self(&group.elem, actor),
+        Type::Paren(paren) => without_self(&paren.elem, actor),
+        Type::Tuple(tuple) => {
+            let mut tuple = tuple.clone();
+            for element in &mut tuple.elems {
+                *element = without_self(element, actor);
+            }
+            Type::Tuple(tuple)
+        }
+        _ => ty.clone(),
     }
-
-    Ok(quote!(#(#projections)*))
 }
 
-enum OriginProjection<'a> {
-    Root,
-    ApplicationChild,
-    StructuralChild,
-    DeclaredChild(&'a Attribute),
-}
-
-fn origin_projection(variant: &Variant) -> Result<OriginProjection<'_>> {
-    let mut projection = None;
-    for attribute in &variant.attrs {
-        let selected = if attribute.path().is_ident("application_actor") {
-            if !matches!(&attribute.meta, Meta::Path(_)) {
-                return Err(Error::new_spanned(
-                    attribute,
-                    "application_actor takes no arguments",
-                ));
-            }
-            OriginProjection::ApplicationChild
-        } else if attribute.path().is_ident("structural_child") {
-            if !matches!(&attribute.meta, Meta::Path(_)) {
-                return Err(Error::new_spanned(
-                    attribute,
-                    "structural_child takes no arguments",
-                ));
-            }
-            OriginProjection::StructuralChild
-        } else if attribute.path().is_ident("declared_child") {
-            OriginProjection::DeclaredChild(attribute)
-        } else {
-            continue;
+fn call_method<'a>(method: &'a ImplItemFn, actor: &Type) -> Result<Option<CallMethod<'a>>> {
+    let signature = &method.sig;
+    let Some(receiver) = signature.receiver() else {
+        return Ok(None);
+    };
+    if !matches!(receiver.kind, ReceiverKind::Reference(..)) {
+        return Ok(None);
+    }
+    if let Some(asyncness) = &signature.asyncness {
+        return Err(Error::new_spanned(
+            asyncness,
+            "an actor method is a synchronous state transition; remove `async`",
+        ));
+    }
+    if let Safety::Unsafe(unsafety) = &signature.safety {
+        return Err(Error::new_spanned(
+            unsafety,
+            "an actor method is called from a message and cannot be `unsafe`",
+        ));
+    }
+    if !signature.generics.params.is_empty() {
+        return Err(Error::new_spanned(
+            &signature.generics,
+            "an actor method cannot be generic: its call is one concrete message",
+        ));
+    }
+    if let Some(shadowing) = shadowing_trait(&signature.ident) {
+        return Err(Error::new_spanned(
+            &signature.ident,
+            format!(
+                "`ActorRef` implements `{shadowing}`, which would shadow an actor method named `{}`; rename this method",
+                signature.ident
+            ),
+        ));
+    }
+    let mut arguments = Vec::new();
+    let mut argument_types = Vec::new();
+    for input in signature.inputs.iter().skip(1) {
+        let FnArg::Typed(argument) = input else {
+            return Err(Error::new_spanned(input, "unexpected second receiver"));
         };
-        if projection.replace(selected).is_some() {
+        let Pat::Ident(name) = &*argument.pat else {
             return Err(Error::new_spanned(
-                attribute,
-                "choose one child-origin source marker",
+                &argument.pat,
+                "name each actor method argument with a plain identifier",
+            ));
+        };
+        if name.by_ref.is_some() || name.subpat.is_some() {
+            return Err(Error::new_spanned(
+                name,
+                "name each actor method argument with a plain identifier",
             ));
         }
+        owned(&argument.ty)?;
+        arguments.push(&name.ident);
+        argument_types.push(without_self(&argument.ty, actor));
     }
-    Ok(projection.unwrap_or(OriginProjection::Root))
-}
-
-fn terminal_projection_fields(fields: &Fields) -> syn::Result<(&Type, &Type)> {
-    let Fields::Named(fields) = fields else {
-        return Err(Error::new_spanned(
-            fields,
-            "terminal variants require named `origin` and `terminal` fields",
-        ));
-    };
-    let origin_name = Ident::new("origin", Span::call_site());
-    let terminal_name = Ident::new("terminal", Span::call_site());
-    let origin = fields
-        .named
-        .iter()
-        .find(|field| field.ident.as_ref() == Some(&origin_name));
-    let terminal = fields
-        .named
-        .iter()
-        .find(|field| field.ident.as_ref() == Some(&terminal_name));
-
-    match (origin, terminal, fields.named.len()) {
-        (Some(origin), Some(terminal), 2) => Ok((&origin.ty, &terminal.ty)),
-        _ => Err(Error::new_spanned(
-            fields,
-            "terminal variants require exactly named `origin` and `terminal` fields",
-        )),
-    }
-}
-
-fn expand_actor_spaces(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let Data::Struct(data) = &input.data else {
-        return Err(Error::new_spanned(
-            &input.ident,
-            "ActorSpaces can be derived only for a struct with named fields",
-        ));
-    };
-    let Fields::Named(fields) = &data.fields else {
-        return Err(Error::new_spanned(
-            &input.ident,
-            "ActorSpaces requires named fields",
-        ));
-    };
-    let bombay = bombay_crate()?;
-    let name = &input.ident;
-    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
-    let mut implementations = Vec::new();
-
-    for field in &fields.named {
-        let Some(attribute) = field
-            .attrs
-            .iter()
-            .find(|attribute| attribute.path().is_ident("actor_space"))
-        else {
-            continue;
-        };
-        if field
-            .attrs
-            .iter()
-            .filter(|attribute| attribute.path().is_ident("actor_space"))
-            .count()
-            != 1
-        {
-            return Err(Error::new_spanned(
-                field,
-                "one actor_space protocol per field",
-            ));
+    let output = match &signature.output {
+        ReturnType::Default => parse_quote!(()),
+        ReturnType::Type(_, output) => {
+            owned(output)?;
+            without_self(output, actor)
         }
-        let protocol: Type = attribute.parse_args()?;
-        let field_name = field.ident.as_ref().expect("named fields have identifiers");
-        implementations.push(quote! {
-            impl #impl_generics #bombay::Hosts<#protocol> for #name #type_generics #where_clause {
-                fn space(&self) -> &#bombay::ActorSpace<#protocol> {
-                    let space: &#bombay::ActorSpace<#protocol> = &self.#field_name;
-                    space
-                }
-            }
-            impl #impl_generics #bombay::RootRegistration<#protocol> for #name #type_generics #where_clause {
-                fn root_space(&self) -> &#bombay::ActorSpace<#protocol> {
-                    &self.#field_name
-                }
-            }
-        });
-    }
-
-    Ok(quote!(#(#implementations)*))
+    };
+    Ok(Some(CallMethod {
+        method,
+        conditions: method
+            .attrs
+            .iter()
+            .filter(|attribute| attribute.path().is_ident("cfg"))
+            .collect(),
+        arguments,
+        argument_types,
+        output,
+    }))
 }
 
-/// Derive exact application hosting and native recursive custody from one closed graph.
-///
-/// The declaration names actor classes, their existing child roles and required
-/// logical protocol hosts. The constructor supplies the actual root type;
-/// incoming birth rows, named roles or supplied cold members determine child types.
-/// `families { profile: Profiles; }` declares an independent hydrated class whose
-/// actual actor comes from `Profiles::Behavior` through `EntityDefinition`.
-/// Declare its logical protocol host in `hosts`; the definition still owns
-/// hydration and retirement callbacks. Its generated `ProfileRetirements` owns
-/// ordinary descendants, using the same custody derivation as other classes.
-/// A definition supplies the actor anchor even for a recursive family class;
-/// its existing child roles determine positions without a repeated `for` type.
-/// It derives concrete registration spaces,
-/// nominal recursive custody and exhaustive child failures; actor construction,
-/// policy and effect interpretation retain their existing owners.
-///
-/// Singleton finite chains can use `root { Worker => worker; } worker {}`.
-/// Cold members or multiple root roles require a nominal root declaration,
-/// `root: Root { ... }`; actual root decorations remain inferred. Cold classes
-/// use the actual actors supplied by `.child(role, actor)` without annotations.
-/// Their finite descendants are inferred from the actual birth types too. A class
-/// can name its nominal role owner with `node for Node { Next(Next) => node; }`,
-/// preserving recursive inference on the supported Rust version without naming
-/// the wrapped child type. Its selected actor must have exactly that Base.
-/// Unanchored recursive graphs and `for` declarations without named roles are
-/// rejected. Explicit actual child annotations remain available to advanced callers.
-///
-/// Declaration visibility controls the generated scope, constructor and owned
-/// custody. An omitted visibility permits access from the invocation's scope.
-/// Registration fields and caller-resolution aliases remain private. Exported
-/// declarations must use actor and protocol types valid at that same visibility.
-///
-/// Actor labels use conventional Rust type casing for custody names, ignoring a
-/// raw identifier prefix. Labels must produce distinct custody names: `root_node`
-/// and `root__node` cannot coexist. Duplicate roles, absent targets, unreachable
-/// classes and such naming collisions are rejected before expansion. Actual
-/// decorated creation rows and required hosting are checked by Rust's type system.
-/// `worker: ManagedWorker in jobs {}` registers that class in the declared
-/// `jobs` protocol host. Omit `in` for exact-only children. This selection shares
-/// registration, never creator-local correlations or lifecycle authority.
-/// An explicit logical `root` host shares the root registration namespace.
-#[proc_macro]
-pub fn topology(input: TokenStream) -> TokenStream {
-    let declaration = parse_macro_input!(input as topology::TopologyDeclaration);
-    bombay_crate()
-        .map_or_else(Error::into_compile_error, |bombay| {
-            declaration.expand(&bombay)
+fn documentation(attributes: &[Attribute]) -> impl Iterator<Item = &Attribute> {
+    attributes
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("doc"))
+}
+
+/// One hygienic binding per call argument, so no argument name can collide
+/// with the generated reply token.
+fn positions(call: &CallMethod<'_>) -> Vec<Ident> {
+    (0..call.arguments.len())
+        .map(|index| Ident::new(&format!("__bombay_arg_{index}"), Span::mixed_site()))
+        .collect()
+}
+
+/// Project every `&self` / `&mut self` method into one call, leaving the
+/// authored `impl` untouched.
+fn expand_method_calls(implementation: &ItemImpl, bombay: &TokenStream2) -> Result<TokenStream2> {
+    if !implementation.generics.params.is_empty() {
+        return Err(Error::new_spanned(
+            &implementation.generics,
+            "a method-call actor cannot be generic; write `receive` for a generic actor",
+        ));
+    }
+    let actor = &implementation.self_ty;
+    let calls = implementation
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ImplItem::Fn(method) => call_method(method, actor).transpose(),
+            _ => None,
         })
-        .into()
+        .collect::<Result<Vec<_>>>()?;
+    if calls.is_empty() {
+        return Err(Error::new_spanned(
+            actor,
+            "#[actor] requires a `&self` or `&mut self` method, a `receive` fold, or an explicit uninhabited `message`",
+        ));
+    }
+    let reply = Ident::new("__bombay_reply_token", Span::mixed_site());
+    let call_type = call_type(&calls, actor, bombay, &reply);
+    let client = client(&calls, actor, bombay, &reply);
+
+    Ok(quote! {
+        #implementation
+
+        const _: () = {
+            #call_type
+            #client
+
+            impl #bombay::RegisteredActor for #actor {
+                type Behavior = #bombay::prelude::StopOnShutdown<#bombay::MethodActor<#actor>>;
+                type Client = Client;
+
+                fn into_behavior(self) -> Self::Behavior {
+                    #bombay::prelude::StopOnShutdown::new(#bombay::MethodActor::new(self))
+                }
+
+                fn settle_unread(
+                    unread: &mut ::std::vec::Vec<
+                        #bombay::behavior::User<#bombay::MailAddr, #bombay::MessageOf<Self>>,
+                    >,
+                ) {
+                    for unread in unread.iter_mut() {
+                        <#actor as #bombay::MethodCalls>::settle_unread(&mut unread.message);
+                    }
+                }
+            }
+        };
+    })
+}
+
+/// The call enum and the `MethodCalls` dispatch that runs each method.
+fn call_type(
+    calls: &[CallMethod<'_>],
+    actor: &Type,
+    bombay: &TokenStream2,
+    reply: &Ident,
+) -> TokenStream2 {
+    let variants = calls.iter().map(|call| {
+        let name = &call.method.sig.ident;
+        let conditions = &call.conditions;
+        let argument_types = &call.argument_types;
+        let output = &call.output;
+        quote! {
+            #(#conditions)*
+            #name(#(#argument_types,)* #bombay::CallReply<#output>)
+        }
+    });
+    let answers = calls.iter().map(|call| {
+        let name = &call.method.sig.ident;
+        let conditions = &call.conditions;
+        let positions = positions(call);
+        quote! {
+            #(#conditions)*
+            Call::#name(#(#positions,)* #reply) => {
+                #reply.respond(<#actor>::#name(self #(, #positions)*))
+            }
+        }
+    });
+    let unread = calls.iter().map(|call| {
+        let name = &call.method.sig.ident;
+        let conditions = &call.conditions;
+        quote! {
+            #(#conditions)*
+            Call::#name(.., #reply) => #reply.settle_unread(),
+        }
+    });
+    quote! {
+        #[doc(hidden)]
+        #[allow(
+            missing_docs,
+            non_camel_case_types,
+            reason = "one generated call per actor method, named after it"
+        )]
+        pub enum Call {
+            #(#variants,)*
+        }
+
+        impl #bombay::MethodCalls for #actor {
+            type Call = Call;
+
+            fn answer(&mut self, call: Call) -> #bombay::Answer {
+                match call {
+                    #(#answers)*
+                }
+            }
+
+            fn settle_unread(call: &mut Call) {
+                match call {
+                    #(#unread)*
+                }
+            }
+        }
+    }
+}
+
+/// The client whose methods mirror the actor's own.
+fn client(
+    calls: &[CallMethod<'_>],
+    actor: &Type,
+    bombay: &TokenStream2,
+    reply: &Ident,
+) -> TokenStream2 {
+    let methods = calls.iter().map(|call| {
+        let name = &call.method.sig.ident;
+        let visibility = &call.method.vis;
+        let conditions = &call.conditions;
+        let documentation = documentation(&call.method.attrs);
+        let arguments = &call.arguments;
+        let argument_types = &call.argument_types;
+        let output = &call.output;
+        quote! {
+            #(#conditions)*
+            #(#documentation)*
+            ///
+            /// # Errors
+            /// Returns the `LocalCallError` when the call was not delivered,
+            /// was left unread, or the actor ended it without answering.
+            #[allow(dead_code, reason = "the client mirrors every actor method")]
+            #visibility async fn #name(
+                &self
+                #(, #arguments: #argument_types)*
+            ) -> ::core::result::Result<#output, #bombay::LocalCallError> {
+                self.local
+                    .call_method(move |#reply| Call::#name(#(#arguments,)* #reply))
+                    .await
+            }
+        }
+    });
+    quote! {
+        #[doc(hidden)]
+        #[allow(missing_docs, reason = "generated client reached through `ActorRef`")]
+        pub struct Client {
+            local: #bombay::LocalClient<#actor>,
+        }
+
+        impl ::core::clone::Clone for Client {
+            fn clone(&self) -> Self {
+                Self {
+                    local: ::core::clone::Clone::clone(&self.local),
+                }
+            }
+        }
+
+        impl ::core::convert::From<#bombay::LocalClient<#actor>> for Client {
+            fn from(local: #bombay::LocalClient<#actor>) -> Self {
+                Self { local }
+            }
+        }
+
+        impl ::core::convert::AsRef<#bombay::LocalClient<#actor>> for Client {
+            fn as_ref(&self) -> &#bombay::LocalClient<#actor> {
+                &self.local
+            }
+        }
+
+        impl Client {
+            #(#methods)*
+        }
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ mod reports;
 pub(crate) mod timers;
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::children::{NoChildBindings, RetireChildTasks, StructuralOrigins};
+use crate::capabilities::children::{NoChildBindings, RetireChildTasks};
 use crate::local::execution::ActivationTasks;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::observation::TerminationObservations;
@@ -29,7 +29,6 @@ use behavior::{
 use behavior_actors::ObservationId;
 use bombay_engine::ActionsOf;
 use communication::{ControlClosed, ControlSender};
-use core::marker::PhantomData;
 
 use interpreters::InterpreterStartup;
 use observation::ObservationRegistration;
@@ -42,7 +41,7 @@ use std::time::Instant;
 use tokio::task::{JoinError, coop};
 
 #[cfg(test)]
-impl<C, N, Bindings, Origins> ApplicationCapabilities<C, N, NoParent, Bindings, Origins>
+impl<C, N, Bindings> ApplicationCapabilities<C, N, NoParent, Bindings>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
 {
@@ -54,8 +53,7 @@ where
     }
 }
 
-impl<C, N, Bindings, Origins, Services>
-    ApplicationCapabilities<C, N, NoParent, Bindings, Origins, Services>
+impl<C, N, Bindings, Services> ApplicationCapabilities<C, N, NoParent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
 {
@@ -83,13 +81,11 @@ where
             exact_observations: Arc::new(Mutex::new(Some(HashMap::new()))),
             terminal_reports: inputs.terminal_reports,
             parent_reports: NoParent,
-            origins: PhantomData,
         }
     }
 }
 
-impl<C, N, P, Bindings, Origins, Services>
-    ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+impl<C, N, P, Bindings, Services> ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
 {
@@ -102,7 +98,7 @@ where
     fn with_parent<Parent>(
         self,
         parent_reports: Parent,
-    ) -> ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services> {
+    ) -> ApplicationCapabilities<C, N, Parent, Bindings, Services> {
         ApplicationCapabilities {
             services: self.services,
             #[cfg(feature = "durable")]
@@ -122,7 +118,6 @@ where
             exact_observations: self.exact_observations,
             terminal_reports: self.terminal_reports,
             parent_reports,
-            origins: PhantomData,
         }
     }
 
@@ -151,7 +146,6 @@ where
             exact_observations,
             terminal_reports,
             parent_reports,
-            origins,
         } = self;
         // Dispose actor-local services while their construction owner is still
         // retained. Independent user destructors must never unwind together.
@@ -177,7 +171,6 @@ where
                 exact_observations,
                 terminal_reports,
                 parent_reports,
-                origins,
             ));
         })) {
             failures.push(payload);
@@ -198,18 +191,17 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Services> RetireCapabilities
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+impl<C, N, P, Bindings, Services> RetireCapabilities
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: Send + 'static,
     BehaviorMessage<C>: Send,
     Bindings: RetireChildTasks + Send,
-    BindingTerminal<Bindings>: Send,
     Self: Send,
 {
     type Event = C::Event;
-    type Descendants = (Vec<BindingTerminal<Bindings>>, Bindings::Failures);
+    type Descendants = ();
 
     async fn next_local_event(&mut self) -> Result<Self::Event, JoinError> {
         loop {
@@ -257,14 +249,13 @@ where
             (Some(_), Some(_)) | (None, None) => return,
             (None, Some(_)) => {}
             (Some(_), None) => {
-                let failures = Bindings::retirement_failures();
                 let activation_tasks = owner
                     .activation_tasks
                     .take()
                     .expect("the original activation task owner was just observed");
                 *received = Some(CapabilityRetirement {
                     activation_tasks,
-                    descendants: (Vec::new(), failures),
+                    descendants: (),
                     operation_failures: owner.operation_failures,
                     descendant_report: ActorRetirementReport::new(
                         RetirementAssessment::Established,
@@ -297,8 +288,6 @@ where
             .expect("acquired capability lanes remain outside retirement");
         Bindings::receive_retirement(
             &mut owner.child_bindings,
-            &mut retirement.descendants.0,
-            &mut retirement.descendants.1,
             &mut retirement.descendant_report,
             &mut retirement.retirement_failures,
         )
@@ -377,10 +366,8 @@ impl<Capabilities> ActionInterpreter<Capabilities> {
     }
 }
 
-impl<B, Actor, Spaces, Parent, Bindings, Origins, Services> CommitActions<B>
-    for ActionInterpreter<
-        ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
-    >
+impl<B, Actor, Spaces, Parent, Bindings, Services> CommitActions<B>
+    for ActionInterpreter<ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>>
 where
     Services: InterpreterStartup<Spaces>,
     Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
@@ -397,36 +384,36 @@ where
     BehaviorAddr<B>: Send,
     B::Birth: InterpretCreations<
             BehaviorAddr<B>,
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
             behavior::Here,
         >,
     <B::Birth as behavior::BirthMode>::Child: Send,
     <B::Birth as CreationSettlements<BehaviorAddr<B>>>::Settlements: SourceSettlementCustody<
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
             Custody = <B::Birth as CreationSettlements<BehaviorAddr<B>>>::SourceCustody,
         > + Send,
     <B::Sends as SendSettlements>::Settlements: SourceSettlementCustody<
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
             Custody = <B::Sends as SendSettlements>::SourceCustody,
         > + Send,
     B::Sends: InterpretSends<
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
             behavior::Here,
         > + Send,
     ActionSettlementOf<B>: SourceSettlementCustody<
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
             Custody = B::SourceCustody,
         > + ClassifySettlement
         + Send,
-    ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>:
+    ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>:
         RetireCapabilities<Event = B::Event> + TerminalReportTransaction + Send,
 {
-    type Retired = <ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services> as RetireCapabilities>::Descendants;
+    type Retired = <ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services> as RetireCapabilities>::Descendants;
 
     fn initialize(&mut self) {
         let capabilities = self.capabilities_mut();
@@ -482,18 +469,18 @@ where
         progress: &mut Option<SourceProgress<ActionSettlementOf<B>, B::SourceCustody>>,
     ) {
         <ActionSettlementOf<B> as SourceSettlementCustody<
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
         >>::prepare_source(progress);
         if let Some(SourceProgress::Offering(custody)) = progress {
             <ActionSettlementOf<B> as SourceSettlementCustody<
-                ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+                ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
                 B::Event,
             >>::offer_next_to_source(custody, self.capabilities_mut())
             .await;
         }
         <ActionSettlementOf<B> as SourceSettlementCustody<
-            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>,
+            ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
             B::Event,
         >>::finish_source(progress);
     }
@@ -512,10 +499,10 @@ where
 
     async fn receive_retirement(
         interpreter: &mut Option<Self>,
-        received: &mut Option<CapabilityRetirement<B::Event, <ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services> as RetireCapabilities>::Descendants>>,
+        received: &mut Option<CapabilityRetirement<B::Event, <ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services> as RetireCapabilities>::Descendants>>,
     ) where
         B::Event: Send,
-        <ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services> as RetireCapabilities>::Descendants: Send,
+        <ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services> as RetireCapabilities>::Descendants: Send,
 {
         let Some(owner) = interpreter.as_mut() else {
             return;
@@ -535,8 +522,6 @@ impl<Capabilities> ActionInterpreter<Capabilities> {
             .expect("live original capabilities remain installed")
     }
 }
-
-type BindingTerminal<Bindings> = <Bindings as RetireChildTasks>::Root;
 
 pub(crate) struct ApplicationCapabilityInputs<C, N>
 where
@@ -562,7 +547,6 @@ pub(crate) struct ApplicationCapabilities<
     Spaces,
     Parent = NoParent,
     Bindings = NoChildBindings,
-    Origins = StructuralOrigins<Actor>,
     Services = (),
 > where
     Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
@@ -585,7 +569,6 @@ pub(crate) struct ApplicationCapabilities<
     exact_observations: Arc<Mutex<Option<HashMap<ObservationId, ObservationRegistration>>>>,
     terminal_reports: LocalTerminalReports,
     parent_reports: Parent,
-    origins: PhantomData<fn() -> Origins>,
 }
 
 pub(crate) struct NoParent;
@@ -597,9 +580,7 @@ pub(crate) struct ActionInterpreter<Capabilities> {
 
 #[cfg(test)]
 mod atomic_interpretation_contract {
-    use crate::ActorCustody;
     use crate::MailboxCapacity;
-    use crate::RetirementOutcome;
 
     use core::convert::Infallible;
     use core::future::Future;
@@ -626,14 +607,13 @@ mod atomic_interpretation_contract {
         TimerGeneration, TimerId,
     };
     use bombay_engine::{Completion, Driver};
-    use communication::{Config, Received, mailbox_channel};
+    use communication::{Config, Drained, Received, mailbox_channel};
     use tokio::sync::oneshot;
 
     use crate::actor;
     use crate::address::{ApplicationAddresses, MailAddr};
     use crate::capabilities::children::ChildBinding;
     use crate::capabilities::children::NoChildBindings;
-    use crate::capabilities::children::StructuralOrigins;
     use crate::capabilities::observation::EstablishedObservationInterpreter;
     use crate::capabilities::{ActionInterpreter, RetireCapabilities};
     use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
@@ -648,7 +628,7 @@ mod atomic_interpretation_contract {
     use crate::local::settlement::CommitActions;
     use crate::local::timers::LocalTimers;
     use crate::observe::{self, pair};
-    use crate::terminal::{ActorRetirement, LocalOutcome};
+    use crate::terminal::LocalOutcome;
     use crate::topology::Hosts;
     use crate::{ActorExecutionOutcome, ActorSpace};
     use crate::{ActorFailureAssessment, RetirementAssessment};
@@ -687,10 +667,6 @@ mod atomic_interpretation_contract {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one complete settlement and retirement trace retains every independent owned lane"
-    )]
     async fn retirement_keeps_refusal_assessment_after_exact_settlement_is_discharged() {
         let (control, owner, mailbox, receiver) =
             mailbox_channel::<User<MailAddr, Never>, User<MailAddr, Never>>(Config::new(1));
@@ -707,7 +683,7 @@ mod atomic_interpretation_contract {
                     observations: TerminationObservations::new(),
                     terminal_reports: LocalTerminalReports::new(terminal_sender),
                 },
-                NoChildBindings::<Never>::default(),
+                NoChildBindings,
             );
         let mut interpreter = ActionInterpreter::new(capabilities);
         let mut empty = Some(InterpretationProgress::Original(Actions::cont()));
@@ -790,8 +766,6 @@ mod atomic_interpretation_contract {
             ActorFailureAssessment::NoFailuresFound
         );
         assert!(retirement.activation_tasks.is_empty());
-        assert_eq!(retirement.descendants.0.len(), 0);
-        assert_eq!(retirement.descendants.1, []);
         assert!(retirement.terminal_report.is_none());
         assert!(retirement.retirement_failures.is_empty());
         drop((owner, mailbox, receiver, terminal_receiver));
@@ -821,7 +795,7 @@ mod atomic_interpretation_contract {
                 observations: TerminationObservations::new(),
                 terminal_reports: LocalTerminalReports::new(terminal_sender),
             },
-            NoChildBindings::default(),
+            NoChildBindings,
         );
         let absent = vec![11, 13];
         let absent_allocation = absent.as_ptr();
@@ -1106,10 +1080,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let mut source_input = Some(47);
         let mut admitted = None;
         SourceAdmission::<SourceControlEvent, SourceOwner, u64>::admit_source(
@@ -1148,10 +1120,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let interface = ActorInterface::new(
             (),
             ApplicationAddresses::new(),
@@ -1214,9 +1184,6 @@ mod atomic_interpretation_contract {
         assert!(Arc::ptr_eq(&registered, original_relationship.identity()));
         assert!(returned.is_empty());
         assert!(failures.is_empty());
-        let (descendants, native_failures) = retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(descendants, []);
         assert!(retirement.terminal_report.is_none());
         assert!(retirement.retirement_failures.is_empty());
         drop(external);
@@ -1244,10 +1211,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let interface = ActorInterface::new(
             (),
             ApplicationAddresses::new(),
@@ -1330,9 +1295,6 @@ mod atomic_interpretation_contract {
         assert_eq!(failures.len(), 0);
         assert!(retirement.terminal_report.is_none());
         assert!(retirement.retirement_failures.is_empty());
-        let (descendants, native_failures) = &retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(descendants.len(), 0);
         assert!(Arc::ptr_eq(&registered, original_relationship.identity()));
         let Some(Received::Control(SourceControlEvent::Observation(
             EstablishedObservation::Stopped {
@@ -1402,10 +1364,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let interface = ActorInterface::new(
             (),
             ApplicationAddresses::new(),
@@ -1476,9 +1436,6 @@ mod atomic_interpretation_contract {
         assert_eq!(late_failures.len(), 0);
         assert!(retirement.terminal_report.is_none());
         assert!(retirement.retirement_failures.is_empty());
-        let (descendants, native_failures) = &retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(descendants.len(), 0);
         assert_eq!(first_relationship.id(), ObservationId(51));
         assert_eq!(second_relationship.id(), ObservationId(52));
         let Some(Received::Control(SourceControlEvent::Observation(
@@ -1545,10 +1502,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let interface = ActorInterface::new(
             (),
             ApplicationAddresses::new(),
@@ -1621,9 +1576,6 @@ mod atomic_interpretation_contract {
         assert_eq!(failures.len(), 0);
         assert!(retirement.terminal_report.is_none());
         assert!(retirement.retirement_failures.is_empty());
-        let (descendants, native_failures) = &retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(descendants.len(), 0);
         assert!(replay.is_pending());
         drop((
             first_authority,
@@ -1676,7 +1628,7 @@ mod atomic_interpretation_contract {
             };
             let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
                 inputs,
-                NoChildBindings::default(),
+                NoChildBindings,
             );
             let interface = ActorInterface::new(
                 (),
@@ -1753,9 +1705,6 @@ mod atomic_interpretation_contract {
             assert_eq!(failures.len(), 0);
             assert!(retirement.terminal_report.is_none());
             assert!(retirement.retirement_failures.is_empty());
-            let (descendants, native_failures) = &retirement.descendants;
-            assert_eq!(native_failures.as_slice(), []);
-            assert_eq!(descendants.len(), 0);
             assert!(replay.is_pending());
             match admission {
                 CompletionAdmission::BeforeCancellation
@@ -1836,10 +1785,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let interface = ActorInterface::new(
             (),
             ApplicationAddresses::new(),
@@ -1883,9 +1830,6 @@ mod atomic_interpretation_contract {
         assert_eq!(retirement_failures.len(), 0);
         assert!(retirement.terminal_report.is_none());
         assert!(retirement.retirement_failures.is_empty());
-        let (descendants, native_failures) = &retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(descendants.len(), 0);
         assert_eq!(returned.len(), 1);
         let mut returned = returned.into_iter();
         let original = returned.next();
@@ -1952,7 +1896,7 @@ mod atomic_interpretation_contract {
                         observations,
                         terminal_reports: LocalTerminalReports::new(reports),
                     },
-                    NoChildBindings::default(),
+                    NoChildBindings,
                 ))
             },
         );
@@ -1981,58 +1925,41 @@ mod atomic_interpretation_contract {
                 panic!("original actor must complete its Driver retirement");
             }
         };
-        let outcome: LocalOutcome<Root, (Vec<Never>, Vec<Never>)> = driver_retirement.into();
+        let outcome: LocalOutcome<Root, ()> = driver_retirement.into();
         let ActorExecutionOutcome::Completed {
             behavior,
             residual,
-            additional_failures,
+            additional_failures: retirement_additional_failures,
             completion,
         } = outcome
         else {
             panic!("real standard shutdown returns its completed outcome");
         };
         let residual = residual.settle_activation_tasks().await;
-        let retirement = ActorRetirement::<Root, Never, Vec<Never>>::from_local(
-            ActorExecutionOutcome::Completed {
-                behavior,
-                residual,
-                additional_failures,
-                completion,
-            },
-        );
         // Every gate, task and source owner settled before custody assertions.
         assert!(admitted.is_ok());
         assert!(released.is_ok());
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    received_interpretation: retirement_received_interpretation,
-                    received_source: retirement_received_source,
-                    source_index: retirement_source_index,
-                    acquired_ingress: retirement_acquired_ingress,
+        let LocalResidual::Retired {
+            interpretation: retirement_interpretation,
+            source: retirement_source,
+            settlements,
+            received_interpretation: retirement_received_interpretation,
+            received_source: retirement_received_source,
+            source_index: retirement_source_index,
+            acquired_ingress: retirement_acquired_ingress,
+            resources:
+                RetirementResources {
+                    ingress: Drained { control, user },
                     terminal_report: retirement_terminal_report,
                     retirement_failures: retirement_native_failures,
-                    additional_failures: retirement_additional_failures,
-                    child_failures,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
                     capability_failures,
                     unread_owner_cancellation,
+                    ..
                 },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation: retirement_interpretation,
-                    source: retirement_source,
-                    settlements,
-                    completion,
-                },
-        } = retirement
+        } = residual
         else {
             panic!("real completed actor retirement owns returned notification");
         };
-        assert_eq!(child_failures.as_slice(), []);
         assert!(retirement_interpretation.is_none());
         assert!(retirement_source.is_none());
         assert!(retirement_received_interpretation.is_none());
@@ -2053,7 +1980,6 @@ mod atomic_interpretation_contract {
             assert!(matches!(settlement.become_, Step::Stop(_)));
         }
         assert_eq!(user.len(), 0);
-        assert_eq!(descendants.len(), 0);
         assert_eq!(capability_failures.len(), 0);
         assert!(unread_owner_cancellation.is_none());
         assert_eq!(control.len(), 1);
@@ -2104,10 +2030,8 @@ mod atomic_interpretation_contract {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal_sender),
         };
-        let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
-            inputs,
-            NoChildBindings::default(),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(inputs, NoChildBindings);
         let first_deadline = Instant::now() + Duration::from_secs(1);
         let first_id = TimerId(7);
         let first_generation = TimerGeneration(2);
@@ -2256,14 +2180,7 @@ mod atomic_interpretation_contract {
                 ProxyParent,
                 (),
                 super::NoParent,
-                ChildBinding<
-                    behavior::ChildHead,
-                    Proxy,
-                    Never,
-                    StructuralOrigins<ProxyParent>,
-                    NoChildBindings,
-                    Never,
-                >,
+                ChildBinding<behavior::ChildHead, Proxy, NoChildBindings>,
             >,
         >();
     }
@@ -2299,7 +2216,7 @@ mod atomic_interpretation_contract {
                     observations: TerminationObservations::new(),
                     terminal_reports: LocalTerminalReports::new(reports),
                 },
-                NoChildBindings::default(),
+                NoChildBindings,
             );
             let endpoint = target.recipient().interpret(&mut ExtractLocalEndpoint);
             let request = ObserveEstablished::new(ObservationId(171), target.recipient());
@@ -2422,14 +2339,8 @@ mod atomic_interpretation_contract {
         assert_eq!(late_second_failures.len(), 0);
         assert!(first_retirement.terminal_report.is_none());
         assert!(first_retirement.retirement_failures.is_empty());
-        let (first_descendants, native_failures) = &first_retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(first_descendants.len(), 0);
         assert!(second_retirement.terminal_report.is_none());
         assert!(second_retirement.retirement_failures.is_empty());
-        let (second_descendants, native_failures) = &second_retirement.descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(second_descendants.len(), 0);
         assert!(first_replay.is_pending());
         assert!(second_replay.is_pending());
         drop((
@@ -2574,7 +2485,7 @@ mod atomic_interpretation_contract {
                     observations: TerminationObservations::new(),
                     terminal_reports: LocalTerminalReports::new(reports),
                 },
-                NoChildBindings::default(),
+                NoChildBindings,
             );
             EstablishedObservationInterpreter::<_, Here>::new(&mut source)
                 .observe(original, endpoint);
@@ -2653,9 +2564,6 @@ mod atomic_interpretation_contract {
             assert_eq!(source_failures.len(), 0);
             assert!(source_retirement.terminal_report.is_none());
             assert!(source_retirement.retirement_failures.is_empty());
-            let (source_descendants, native_failures) = &source_retirement.descendants;
-            assert_eq!(native_failures.as_slice(), []);
-            assert_eq!(source_descendants.len(), 0);
             drop((owner, mailbox, receiver, report_received));
             let (root_publication, termination) = observe::pair();
             let (_cancel, cancellation) = oneshot::channel();
@@ -2681,7 +2589,7 @@ mod atomic_interpretation_contract {
                             observations,
                             terminal_reports: LocalTerminalReports::new(reports),
                         },
-                        NoChildBindings::default(),
+                        NoChildBindings,
                     ))
                 },
             );
@@ -2773,7 +2681,7 @@ mod atomic_interpretation_contract {
                         retirement_failures: retirement_native_failures,
                         ingress,
                         activation_tasks,
-                        descendants,
+                        descendants: (),
                         capability_failures,
                         unread_owner_cancellation,
                         ..
@@ -2805,9 +2713,6 @@ mod atomic_interpretation_contract {
             assert_eq!(ingress.user.len(), 0);
             assert_eq!(remaining_controls.len(), 0);
             assert_eq!(remaining_failures.len(), 0);
-            let (descendants, native_failures) = descendants;
-            assert_eq!(native_failures.as_slice(), []);
-            assert_eq!(descendants.len(), 0);
             assert_eq!(capability_failures.len(), 0);
             assert!(unread_owner_cancellation.is_none());
 
@@ -2908,7 +2813,7 @@ mod atomic_interpretation_contract {
                     observations: TerminationObservations::new(),
                     terminal_reports: LocalTerminalReports::new(reports),
                 },
-                NoChildBindings::default(),
+                NoChildBindings,
             );
             EstablishedObservationInterpreter::<_, Here>::new(&mut source)
                 .observe(original, endpoint);
@@ -2987,9 +2892,6 @@ mod atomic_interpretation_contract {
             assert_eq!(source_failures.len(), 0);
             assert!(source_retirement.terminal_report.is_none());
             assert!(source_retirement.retirement_failures.is_empty());
-            let (source_descendants, native_failures) = &source_retirement.descendants;
-            assert_eq!(native_failures.as_slice(), []);
-            assert_eq!(source_descendants.len(), 0);
             drop((owner, mailbox, receiver, report_received));
             let (root_publication, termination) = observe::pair();
             let (_cancel, cancellation) = oneshot::channel();
@@ -3015,7 +2917,7 @@ mod atomic_interpretation_contract {
                             observations,
                             terminal_reports: LocalTerminalReports::new(reports),
                         },
-                        NoChildBindings::default(),
+                        NoChildBindings,
                     ))
                 },
             );
@@ -3108,7 +3010,7 @@ mod atomic_interpretation_contract {
                         retirement_failures: retirement_native_failures,
                         ingress,
                         activation_tasks,
-                        descendants,
+                        descendants: (),
                         capability_failures,
                         unread_owner_cancellation,
                         ..
@@ -3140,9 +3042,6 @@ mod atomic_interpretation_contract {
             assert_eq!(ingress.user.len(), 0);
             assert_eq!(remaining_controls.len(), 0);
             assert_eq!(remaining_failures.len(), 0);
-            let (descendants, native_failures) = descendants;
-            assert_eq!(native_failures.as_slice(), []);
-            assert_eq!(descendants.len(), 0);
             assert_eq!(capability_failures.len(), 0);
             assert!(unread_owner_cancellation.is_none());
 
@@ -3302,7 +3201,7 @@ mod live_capability_retirement {
                             observations,
                             terminal_reports: LocalTerminalReports::new(reports),
                         },
-                        NoChildBindings::default(),
+                        NoChildBindings,
                     );
                 EstablishedObservationInterpreter::<_, Here>::new(&mut capabilities).observe(
                     ObserveEstablished::new(ObservationId(1), recipient),
@@ -3356,7 +3255,7 @@ mod live_capability_retirement {
                     retirement_failures: retirement_native_failures,
                     ingress,
                     activation_tasks,
-                    descendants,
+                    descendants: (),
                     capability_failures,
                     unread_owner_cancellation,
                     ..
@@ -3379,9 +3278,6 @@ mod live_capability_retirement {
         assert!(ingress.control.is_empty());
         assert_eq!(ingress.user.len(), 0);
         assert!(activation_tasks.is_empty());
-        let (descendants, native_failures) = descendants;
-        assert_eq!(native_failures.as_slice(), []);
-        assert_eq!(descendants.len(), 0);
         assert!(capability_failures.is_empty());
         assert!(unread_owner_cancellation.is_none());
         assert!(failure.is_panic());
@@ -3398,31 +3294,32 @@ mod live_capability_retirement {
 
 #[cfg(test)]
 mod capability_task_retirement {
-    use crate::ActorCustody;
     use crate::MailboxCapacity;
-    use crate::RetirementOutcome;
 
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::capabilities::children::StructuralOrigins;
     use crate::capabilities::children::{ChildBindings, ChildBindingsIn};
     use crate::capabilities::reports::TerminalReportTransaction;
     use crate::capabilities::{ActionInterpreter, RetireCapabilities};
     use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
     use crate::launch::{ActorSpace, spawn_local_execution};
+    use crate::local::environment::{LocalResidual, RetirementResources};
+    use crate::local::execution::LocalRetirementRequest;
     use crate::local::ingress::StandardIngress;
     use crate::local::settlement::CapabilityRetirement;
-    use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
     use crate::termination::TerminalReportDisposition;
+    use crate::topology::AppSpaces;
     use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};
+    use crate::{
+        ActorExecutionOutcome, ActorFailureAssessment, ActorRetirementReport, RetirementAssessment,
+    };
     use behavior::{
         ActionItem, ActionItemResult, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorAddr,
-        BehaviorBase, ChildCons, ChildCreationOutcome, ChildHead, ChildProduct, Children,
-        ComposedEvent, CreateChild, CreationId, CreationRejection, CreationSequence, Creations,
-        EndpointAddress, EstablishChild, EstablishedRecipient, EventIngress, Here,
-        InitializationTurn, InjectEvent, Inside, InterpretItem, InterpreterRequests,
-        ItemSettlement, MessageProtocol, Never, NoBirths, NoChildren, NoSends, Protocol,
-        RetirementBirths, RoutedCreation, SendEffects, SendLayer, SourceActions, SourceAdmission,
-        Step, Stopped, User, UserEvent,
+        BehaviorBase, ChildCons, ChildCreationOutcome, ChildProduct, Children, ComposedEvent,
+        CreateChild, CreationId, CreationRejection, CreationSequence, Creations, EndpointAddress,
+        EstablishChild, EstablishedRecipient, EventIngress, Here, InitializationTurn, InjectEvent,
+        Inside, InterpretItem, InterpreterRequests, ItemSettlement, MessageProtocol, Never,
+        NoBirths, NoChildren, NoSends, Protocol, RetirementBirths, RoutedCreation, SendEffects,
+        SendLayer, SourceActions, SourceAdmission, Step, Stopped, User, UserEvent,
     };
     use behavior_actors::ShutdownRequested;
     use behavior_actors::worker::{
@@ -3431,7 +3328,7 @@ mod capability_task_retirement {
         WorkerStartup, WorkerStartupGrant,
     };
     use bombay_engine::Completion;
-    use communication::{Config, ControlClosed, ControlSender};
+    use communication::{Config, ControlClosed, ControlSender, Drained};
     use core::future::{Future, poll_fn};
     use core::ops::ControlFlow;
     use core::task::Poll;
@@ -3994,15 +3891,15 @@ mod capability_task_retirement {
         }
     }
 
-    impl<C, N, Parent, Bindings, Origins, W, P, Preparation, Path>
+    impl<C, N, Parent, Bindings, W, P, Preparation, Path>
         InterpretItem<StartWorker<W, P>, C::Event, Path>
         for ActionInterpreter<(
-            Option<ApplicationCapabilities<C, N, Parent, Bindings, Origins>>,
+            Option<ApplicationCapabilities<C, N, Parent, Bindings>>,
             Arc<Mutex<Vec<Arc<TaskCustody<WorkerStartupCustody<W, P, C::Event>>>>>>,
             Preparation,
             Option<CapabilityRetirement<
-                <ApplicationCapabilities<C, N, Parent, Bindings, Origins> as RetireCapabilities>::Event,
-                <ApplicationCapabilities<C, N, Parent, Bindings, Origins> as RetireCapabilities>::Descendants,
+                <ApplicationCapabilities<C, N, Parent, Bindings> as RetireCapabilities>::Event,
+                <ApplicationCapabilities<C, N, Parent, Bindings> as RetireCapabilities>::Descendants,
             >>,
         )>
     where
@@ -4014,7 +3911,7 @@ mod capability_task_retirement {
         StartupPermit<W>: Send,
         P: StartupPlan + 'static,
         Preparation: Send,
-        ApplicationCapabilities<C, N, Parent, Bindings, Origins>: RetireCapabilities,
+        ApplicationCapabilities<C, N, Parent, Bindings>: RetireCapabilities,
         Self: Send,
     {
         #[expect(
@@ -4074,10 +3971,10 @@ mod capability_task_retirement {
         }
     }
 
-    impl<C, N, Parent, Bindings, Origins, Source, Role, W, P, Activation, Path>
+    impl<C, N, Parent, Bindings, Source, Role, W, P, Activation, Path>
         InterpretItem<PrepareWorkers<Source, Role, W, P>, C::Event, Path>
         for ActionInterpreter<(
-            Option<ApplicationCapabilities<C, N, Parent, Bindings, Origins>>,
+            Option<ApplicationCapabilities<C, N, Parent, Bindings>>,
             Activation,
             Arc<
                 Mutex<
@@ -4085,8 +3982,8 @@ mod capability_task_retirement {
                 >,
             >,
             Option<CapabilityRetirement<
-                <ApplicationCapabilities<C, N, Parent, Bindings, Origins> as RetireCapabilities>::Event,
-                <ApplicationCapabilities<C, N, Parent, Bindings, Origins> as RetireCapabilities>::Descendants,
+                <ApplicationCapabilities<C, N, Parent, Bindings> as RetireCapabilities>::Event,
+                <ApplicationCapabilities<C, N, Parent, Bindings> as RetireCapabilities>::Descendants,
             >>,
         )>
     where
@@ -4097,7 +3994,7 @@ mod capability_task_retirement {
         W: Behavior + Send + 'static,
         P: StartupPlan + 'static,
         Activation: Send,
-        ApplicationCapabilities<C, N, Parent, Bindings, Origins>: RetireCapabilities,
+        ApplicationCapabilities<C, N, Parent, Bindings>: RetireCapabilities,
         Self: Send,
     {
         #[expect(
@@ -4989,7 +4886,6 @@ mod capability_task_retirement {
         );
         assert_eq!(released, (0, 0));
     }
-    use crate::local::endpoint::ExtractLocalEndpoint;
     use activation_declaration::{
         ActivationEndpoint, ActivationWork, ActivationWorker, initialize_activation,
     };
@@ -4997,6 +4893,10 @@ mod capability_task_retirement {
     use grouped_preparation::{PreparationSource, ReplacementWorker, WorkerRole, admitted_group};
 
     struct CapabilityChild {
+        #[expect(
+            dead_code,
+            reason = "the child owns its original allocation; the test observes its disposal through a weak owner"
+        )]
         original: Arc<Vec<u8>>,
     }
     impl BehaviorBase for CapabilityChild {
@@ -5163,72 +5063,6 @@ mod capability_task_retirement {
         }
     }
 
-    impl crate::RetirementSchema for CapabilityChildTerminal {
-        type Failure =
-            crate::ChildFailure<ChildOrigin<CapabilityParent, ChildHead>, CapabilityChild>;
-    }
-    impl
-        crate::NativeChild<
-            CapabilityParent,
-            ChildHead,
-            CapabilityChild,
-            CapabilityChildTerminal,
-            Never,
-        > for ActorSpace<MessageProtocol<MailAddr, Never>>
-    {
-        fn registration(
-            &self,
-        ) -> crate::ActorSpace<<CapabilityChild as behavior::Behavior>::Protocol> {
-            crate::ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: crate::PendingChild<
-                '_,
-                CapabilityParent,
-                Self,
-                ChildHead,
-                CapabilityChild,
-                CapabilityChildTerminal,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl core::future::Future<
-            Output = behavior::ItemSettlement<
-                behavior::RoutedCreation<crate::MailAddr, CapabilityChild>,
-                behavior::ChildCreationOutcome<CapabilityChild, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            CapabilityChildTerminal: crate::ProjectTerminal<Origin, CapabilityChild, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(crate::MailAddr, u64, behavior::CreationId, behavior::CreationKind) -> Origin
-                + Send,
-        {
-            <Self as crate::EstablishNativeChild<CapabilityParent, CapabilityChild, Never>>::establish_native_child::<ChildHead, CapabilityChildTerminal, Origin, OriginFn>(pending)
-        }
-    }
-    struct CapabilityChildTerminal {
-        origin: ChildOrigin<CapabilityParent, ChildHead>,
-        retirement: ActorRetirement<CapabilityChild, Never, Vec<Never>>,
-    }
-    impl ProjectTerminal<ChildOrigin<CapabilityParent, ChildHead>, CapabilityChild>
-        for CapabilityChildTerminal
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<CapabilityParent, ChildHead>,
-            retirement: ActorRetirement<CapabilityChild, Never, Vec<Never>>,
-        ) -> Self {
-            // This total conversion moves the exact input; it performs no
-            // assertion, callback, lookup or independent task spawning.
-            Self { origin, retirement }
-        }
-    }
-
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -5280,7 +5114,7 @@ mod capability_task_retirement {
         let mut creations = CreationSequence::new();
         let creation = creations.issue().expect("actual parent namespace");
         let roots = ActorSpace::<MessageProtocol<MailAddr, Never>>::new();
-        let actor_spaces = Arc::new(roots.clone());
+        let actor_spaces = Arc::new(AppSpaces::default());
         let allocations = ApplicationAddresses::new();
         let activation_lane = Arc::new(Mutex::new(Vec::new()));
         let preparation_lane = Arc::new(Mutex::new(Vec::new()));
@@ -5307,14 +5141,9 @@ mod capability_task_retirement {
                 move |control, terminal_reports, timers, observations| {
                     let capabilities = ApplicationCapabilities::<
                         CapabilityParent,
-                        ActorSpace<MessageProtocol<MailAddr, Never>>,
+                        AppSpaces,
                         NoParent,
-                        ChildBindings<
-                            CapabilityParent,
-                            CapabilityChildTerminal,
-                            StructuralOrigins<CapabilityParent>,
-                        >,
-                        StructuralOrigins<CapabilityParent>,
+                        ChildBindings<CapabilityParent>,
                     >::new_with_bindings(
                         ApplicationCapabilityInputs {
                             address: MailAddr::APPLICATION_ROOT,
@@ -5326,11 +5155,9 @@ mod capability_task_retirement {
                             observations,
                             terminal_reports,
                         },
-                        ChildBindings::<
-                            CapabilityParent,
-                            CapabilityChildTerminal,
-                            StructuralOrigins<CapabilityParent>,
-                        >::new_in(actor_spaces.as_ref()),
+                        ChildBindingsIn::<CapabilityParent, AppSpaces>::new_in(
+                            actor_spaces.as_ref(),
+                        ),
                     );
                     ActionInterpreter::new((
                         Some(capabilities),
@@ -5365,123 +5192,20 @@ mod capability_task_retirement {
             Ok(outcome) => outcome,
             Err(error) => panic!("unexpected raw root fault {error:?}"),
         };
-        let (retirement, acquired) = ActorRetirement::from_capability_local(outcome);
-        let Some((returned_activation, returned_preparation)) = acquired else {
-            panic!("normal joined residual owns its actual lane product")
-        };
-        assert!(Arc::ptr_eq(&activation_lane, &returned_activation));
-        assert!(Arc::ptr_eq(&preparation_lane, &returned_preparation));
-        drop((returned_activation, returned_preparation));
-        let (
-            mut behavior,
-            interpretation,
-            source,
-            received_interpretation,
-            received_source,
-            source_index,
-            acquired_ingress,
-            terminal_report,
-            retirement_failures,
-            additional_failures,
-            settlements,
-            control,
-            user,
-            mut descendants,
-            child_failures,
-            mut capability_failures,
-            unread,
-            disposition,
-        ) = match retirement {
-            ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        terminal_report,
-                        retirement_failures,
-                        additional_failures,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                    },
-                outcome:
-                    RetirementOutcome::Completed {
-                        interpretation,
-                        source,
-                        settlements,
-                        completion,
-                    },
-            } => (
+        let (mut behavior, residual, additional_failures, disposition) = match outcome {
+            ActorExecutionOutcome::Completed {
                 behavior,
-                interpretation,
-                source,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                terminal_report,
-                retirement_failures,
+                residual,
                 additional_failures,
-                settlements,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                unread_owner_cancellation,
-                Ok(completion),
-            ),
-            ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        terminal_report,
-                        retirement_failures,
-                        additional_failures,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                    },
-                outcome:
-                    RetirementOutcome::CapabilityFailed {
-                        interpretation,
-                        source,
-                        settlements,
-                        error,
-                    },
-            } => (
+                completion:
+                    Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(error)),
+            } => (behavior, residual, additional_failures, Err(error)),
+            ActorExecutionOutcome::Completed {
                 behavior,
-                interpretation,
-                source,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                terminal_report,
-                retirement_failures,
+                residual,
                 additional_failures,
-                settlements,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                unread_owner_cancellation,
-                Err(error),
-            ),
+                completion,
+            } => (behavior, residual, additional_failures, Ok(completion)),
             other => {
                 drop(other);
                 panic!(
@@ -5489,6 +5213,32 @@ mod capability_task_retirement {
                 )
             }
         };
+        let LocalResidual::Retired {
+            interpretation,
+            source,
+            settlements,
+            received_interpretation,
+            received_source,
+            source_index,
+            acquired_ingress,
+            resources:
+                RetirementResources {
+                    ingress: Drained { control, user },
+                    descendants: ((), (returned_activation, returned_preparation)),
+                    descendant_report,
+                    mut capability_failures,
+                    terminal_report,
+                    retirement_failures,
+                    unread_owner_cancellation: unread,
+                    ..
+                },
+        } = residual
+        else {
+            panic!("normal joined residual owns its actual lane product")
+        };
+        assert!(Arc::ptr_eq(&activation_lane, &returned_activation));
+        assert!(Arc::ptr_eq(&preparation_lane, &returned_preparation));
+        drop((returned_activation, returned_preparation));
         assert!(interpretation.is_none());
         assert!(source.is_none());
         assert!(received_interpretation.is_none());
@@ -5502,7 +5252,7 @@ mod capability_task_retirement {
         // without priority. Preserve its actual primary cause, never predict it.
         match disposition {
             Ok(completion) => {
-                assert_eq!(completion, Completion::Stopped);
+                assert!(matches!(completion, Completion::Stopped));
                 assert_eq!(behavior.received.len(), 1);
                 assert_eq!(control.len(), 1);
                 assert_eq!(settlements.len(), 2);
@@ -5576,71 +5326,14 @@ mod capability_task_retirement {
         };
         let extra_input = observed_inputs.next();
         assert!(extra_input.is_none());
-        let failures = child_failures;
-        assert_eq!(failures.len(), 0);
-        assert_eq!(descendants.len(), 1);
-        let child = descendants
-            .pop()
-            .expect("whole genuine child result after parent join");
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    received_interpretation: child_retirement_received_interpretation,
-                    received_source: child_retirement_received_source,
-                    source_index: child_retirement_source_index,
-                    acquired_ingress: child_retirement_acquired_ingress,
-                    terminal_report: child_retirement_terminal_report,
-                    retirement_failures: child_retirement_native_failures,
-                    additional_failures: child_retirement_additional_failures,
-                    behavior: child_behavior,
-                    control: child_control,
-                    user: child_user,
-                    descendants: child_descendants,
-                    child_failures: native_failures,
-                    capability_failures: child_capabilities,
-                    unread_owner_cancellation: child_unread,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation: child_retirement_interpretation,
-                    source: child_retirement_source,
-                    settlements: child_settlements,
-                    completion: child_completion,
-                },
-        } = child.retirement
-        else {
-            panic!("pure stop leaf has its original completed result")
-        };
-        assert_eq!(native_failures.as_slice(), []);
-        assert!(child_retirement_interpretation.is_none());
-        assert!(child_retirement_source.is_none());
-        assert!(child_retirement_received_interpretation.is_none());
-        assert!(child_retirement_received_source.is_none());
-        assert!(child_retirement_source_index.is_none());
-        assert!(child_retirement_acquired_ingress.is_none());
-        assert!(child_retirement_terminal_report.is_none());
-        assert!(child_retirement_native_failures.is_empty());
-        assert!(child_retirement_additional_failures.is_empty());
-
-        assert_eq!(child_behavior.original.as_slice(), [31, 37]);
-        assert_eq!(child_completion, Completion::Stopped);
-        assert_eq!(child_settlements.len(), 1);
-        assert_eq!(child_control.len(), 0);
-        assert_eq!(child_user.len(), 0);
-        assert_eq!(child_descendants.len(), 0);
-        assert_eq!(child_capabilities.len(), 0);
-        // The standard parent drain issues cancellation to each child before
-        // joining. Depending on whether this stopped child had already retired,
-        // its exact unread request is absent or is the accepted original unit.
-        // Both are explicitly discharged here, never reclassified as its cause.
-        match child_unread {
-            None | Some(()) => {}
-        }
-        for settlement in &child_settlements {
-            assert_eq!(settlement.creations.len(), 0);
-            assert_eq!(settlement.sends, NoSends);
-            assert!(matches!(settlement.become_, Step::Stop(Stopped)));
-        }
+        assert_eq!(
+            descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound
+            ),
+            "the pure stop leaf joins into its parent's report without a failure"
+        );
         // Stop adds one actual front settlement; a primary task failure does
         // not. In either case preserve the whole original initialization row.
         let mut rows = settlements.into_iter();
@@ -5693,12 +5386,6 @@ mod capability_task_retirement {
         };
         assert_eq!(committed.id(), creation);
         assert_eq!(committed.kind(), CreationKind::Birth);
-        let mut endpoint_conversion = ExtractLocalEndpoint;
-        let child_endpoint = committed
-            .actor()
-            .recipient()
-            .interpret(&mut endpoint_conversion);
-        assert_eq!(child_endpoint.address(), child.origin.address());
         assert_eq!(capability_failures.len(), 2);
         assert!(capability_failures.iter().all(JoinError::is_panic));
         let ids: Vec<_> = capability_failures.iter().map(JoinError::id).collect();
@@ -5772,9 +5459,6 @@ mod capability_task_retirement {
             initial_preparation,
             initial_activation,
             behavior,
-            child_behavior,
-            child_settlements,
-            child_endpoint,
             committed,
             publication,
         ));

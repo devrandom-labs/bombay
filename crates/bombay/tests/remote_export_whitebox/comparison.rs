@@ -11,13 +11,14 @@ use super::super::query::Exports;
 use super::super::request::Identity;
 use super::super::{Attempt, Export, ExportError, ExportLimits, RefusalRetention, submission};
 use super::counter::{Counter, CounterMessage, CounterValue};
+use crate::App;
 use crate::actors::ActorExt;
-use crate::{
-    ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
-    RetirementAssessment, TrySendError,
-};
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment, TrySendError};
 use behavior::{EstablishedRecipient, Never};
-use bombay::RootRetirement;
+use behavior_actors::StopOnShutdown;
 use core::future::{Future, poll_fn};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
@@ -137,7 +138,7 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
         runtime.clone(),
         runtime.clone(),
     );
-    claims.actor_generation = MailAddr::APPLICATION_ROOT.0;
+    claims.actor_generation = whitebox::FIRST_ACTOR.0;
     let binding = Binding {
         deployment: "two-node-read-study",
         caller: "caller",
@@ -173,11 +174,9 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
     // This fixture input never publishes cancellation or claims Application completion.
     let (cancellation, uncancelled) = oneshot::channel::<()>();
     let uncancelled = uncancelled.shared();
-    let scope = ApplicationScope::new();
-    let mut values = scope.external::<CounterValue>().unwrap();
-    let application = scope.with_root(Counter::new().stop_on_shutdown());
-    let outcome = application
-        .run_with(|application| {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+        App::new().actor(Counter::new().stop_on_shutdown()),
+        |application: NodeHandle<StopOnShutdown<Counter>>| {
             let session = &session;
             let runtime = &runtime;
             let records = &records;
@@ -189,8 +188,9 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
             let gate = &gate;
             let proof = &proof;
             let disposal = &disposal;
-            let values = &mut values;
             async move {
+                let mut values = application.external::<CounterValue>().unwrap();
+                let values = &mut values;
                 let maximum = NonZeroUsize::new(4).unwrap();
                 let mut export =
                         Export::new(
@@ -329,44 +329,33 @@ async fn compare(disposal: Option<Box<[u8; 2]>>) {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Application host is entered"));
-    let ApplicationParts {
-        disposition: work,
-        root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                export,
-                (allocation, declared_owners),
-                first,
-                snapshot,
-                (released, (replies, admission, value, shutdown)),
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("actual Work and native cleanup complete"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let root_report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        export,
+        (allocation, declared_owners),
+        first,
+        snapshot,
+        (released, (replies, admission, value, shutdown)),
+    )) = work
+    else {
+        panic!("actual Work and native cleanup complete")
+    };
     let closed = session.close().await;
     drop(cancellation);
-    cleanup.expect("the actual Application cleanup joins");
     closed.expect("the independent native Session closes");
     let retained_allocation = allocation.upgrade().map(|owner| owner.available_permits());
-    let RootRetirement {
-        origin,
-        retirement: root,
-    } = native.expect("original native root remains acquired");
-    let root_report = root_report.expect("the runtime retains its actual root report");
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert!(root.custody().is_some());
-    let notifications = notifications.expect("both actual receipts remain acquired");
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
     let (_, _, startup, withdrawal, diagnostics, entries) = export.into_parts();
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));

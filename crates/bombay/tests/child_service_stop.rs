@@ -1,19 +1,14 @@
 mod application_support;
-use application_support::current_thread_host;
+use application_support::{retired_clean, within};
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
-use bombay::RetirementOutcome;
 use bombay::behavior::{
-    ActiveTurn, Behavior, BehaviorBase, Births, ChildCreationOutcome, ClassifySettlement,
-    CreateChild, CreationEvent, CreationSequence, CreationSettlement, CreationSettlements,
-    Creations, EstablishedActor, EstablishedDelivery, Here, Ingress, InitializationTurn,
-    InterpretInstalledActor, ItemSettlement, MessageProtocol, NoSends, SettledItem,
-    SettlementStatus,
+    ActiveTurn, Behavior, BehaviorBase, Births, ChildCreationOutcome, CreateChild, CreationEvent,
+    CreationSequence, CreationSettlement, CreationSettlements, Creations, EstablishedActor,
+    EstablishedDelivery, Here, Ingress, InitializationTurn, InterpretInstalledActor,
+    ItemSettlement, MessageProtocol, SettledItem,
 };
 use bombay::prelude::*;
-use bombay::{
-    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ApplicationParts,
-    InstalledActor, RetirementAssessment, WorkOutcome,
-};
+use bombay::{ActorFailureAssessment, InstalledActor, RetirementAssessment};
 use core::{
     future::Future,
     task::{Context, Poll, Waker},
@@ -168,429 +163,134 @@ impl InterpretInstalledActor<Worker> for ChildService {
     }
 }
 
-bombay::topology! {
-    child_service {
-        root { Worker => worker; }
-        worker {}
-    }
+/// Ask one child for its amount and return it beside the reply's origin.
+async fn inspect(
+    replies: &mut ExternalActor<ServiceReplies>,
+    child: &EstablishedRecipient<ChildLedger>,
+) -> (MailAddr, u64) {
+    let inspected = replies
+        .send(child, ChildCommand::Inspect(replies.recipient()))
+        .await;
+    assert!(inspected.is_ok(), "the live child admits its inspection");
+    let reply = within(replies.receive())
+        .await
+        .expect("the live child's complete typed reply");
+    let ServiceReply::Processed(amount) = reply.message else {
+        panic!("a child's typed reply")
+    };
+    (reply.from, amount)
 }
 
+#[tokio::test(flavor = "current_thread")]
 #[expect(
     clippy::too_many_lines,
-    reason = "one actual Application trace and its complete native custody oracle remain contiguous"
+    reason = "one actual application trace keeps each refusal, the permitted stop and the joined report contiguous"
 )]
-#[test]
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn service_requests_exact_child_stop_and_waits_for_joined_report() {
-    let host = current_thread_host();
-    let originals = host
-        .block_on(
-            Application::with_topology(
-                Creator::default().stop_on_shutdown(),
-                child_service::Topology::new(),
-            )
-            .run_with(|application| async move {
-                let interface = application.interface(());
-                let mut replies = interface
-                    .external::<ServiceReplies>()
-                    .expect("the actual service mailbox");
-                let creator = application.root().established_recipient();
-                let creator_address = application.root().address();
-                let exported = replies
-                    .send(&creator, CreatorCommand::Export(replies.recipient()))
-                    .await;
-                assert!(exported.is_ok());
-                let exports = replies
-                    .receive()
-                    .await
-                    .expect("real creator Actions exports");
-                assert_eq!(exports.from, creator_address);
-                let ServiceReply::Exported(target_actor, sibling_actor) = exports.message else {
-                    panic!("both full actor proofs")
-                };
-                let mut service = ChildService {
-                    installed: None,
-                    permission: Permission::Granted,
-                    now: 0,
-                };
-                target_actor.clone().interpret_actor(&mut service);
-                let installed = service
-                    .installed
-                    .as_ref()
-                    .expect("the actual installed target");
-                let mut retirement = Box::pin(installed.retirement());
-                let mut borrowing = Box::pin(async { retirement.as_mut().await });
-                let pending = borrowing
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()));
-                assert!(matches!(pending, Poll::Pending));
-                drop(borrowing);
-                let target_inspect = replies
-                    .send(
-                        &target_actor.recipient(),
-                        ChildCommand::Inspect(replies.recipient()),
-                    )
-                    .await;
-                assert!(target_inspect.is_ok());
-                let target_before = replies
-                    .receive()
-                    .await
-                    .expect("A performs useful typed work");
-                let target_address = target_before.from;
-                let ServiceReply::Processed(amount) = target_before.message else {
-                    panic!("A's typed reply")
-                };
-                assert_eq!(amount, 11);
-                let sibling_recipient = sibling_actor.recipient();
-                let before = replies
-                    .send(
-                        &sibling_recipient,
-                        ChildCommand::Inspect(replies.recipient()),
-                    )
-                    .await;
-                assert!(before.is_ok());
-                let before = replies.receive().await.expect("B progresses before A stop");
-                let ServiceReply::Processed(amount) = before.message else {
-                    panic!("B's typed reply")
-                };
-                assert_eq!(amount, 17);
-                let sibling_address = before.from;
-                let mut refused_attempts = Vec::new();
-                let mut target_replies = Vec::new();
-                let mut pending_reports = Vec::new();
-                for (permission, now, expected) in [
-                    (Permission::Revoked, 0, StopRejection::Revoked),
-                    (Permission::Granted, 10, StopRejection::Expired),
-                ] {
-                    service.permission = permission;
-                    service.now = now;
-                    let attempted = request_permitted_shutdown(&mut service, 10);
-                    refused_attempts.push((expected, attempted));
-                    let inspected = replies
-                        .send(
-                            &target_actor.recipient(),
-                            ChildCommand::Inspect(replies.recipient()),
-                        )
-                        .await;
-                    let target_reply = match inspected {
-                        Ok(()) => Ok(replies.receive().await.expect("A's complete typed reply")),
-                        Err(original) => Err(original),
-                    };
-                    target_replies.push(target_reply);
-                    let inspected = replies
-                        .send(
-                            &sibling_recipient,
-                            ChildCommand::Inspect(replies.recipient()),
-                        )
-                        .await;
-                    assert!(inspected.is_ok());
-                    let reply = replies
-                        .receive()
-                        .await
-                        .expect("B progresses after each refusal");
-                    let ServiceReply::Processed(amount) = reply.message else {
-                        panic!("B's complete typed reply")
-                    };
-                    assert_eq!(amount, 17);
-                    assert_eq!(reply.from, sibling_address);
-                    let mut joined = Box::pin(
-                        service
-                            .installed
-                            .as_ref()
-                            .expect("the same installed A")
-                            .retirement(),
-                    );
-                    let pending = joined
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()));
-                    pending_reports.push(pending);
-                }
-                let permitted = request_permitted_shutdown(&mut service, 20);
-                let report = match &permitted {
-                    Ok(()) => Some(retirement.await),
-                    Err(_) => None,
-                };
-                let after = replies
-                    .send(
-                        &sibling_recipient,
-                        ChildCommand::Inspect(replies.recipient()),
-                    )
-                    .await;
-                assert!(after.is_ok());
-                let after = replies
-                    .receive()
-                    .await
-                    .expect("B progresses after A joined report");
-                let ServiceReply::Processed(amount) = after.message else {
-                    panic!("B's typed reply")
-                };
-                assert_eq!(amount, 17);
-                assert_eq!(after.from, sibling_address);
-                let repeated = report.as_ref().map(|_| {
-                    service
-                        .installed
-                        .as_ref()
-                        .expect("the original installed A remains owned")
-                        .request_shutdown(Ingress::<ShutdownRequested, Here>::new())
-                });
-                let stopped = application.lifecycle().shutdown();
-                assert_eq!(stopped, Ok(()));
-                (
-                    target_address,
-                    sibling_address,
-                    refused_attempts,
-                    target_replies,
-                    pending_reports,
-                    permitted,
-                    report,
-                    repeated,
-                )
-            }),
+async fn service_requests_exact_child_stop_and_waits_for_joined_report() {
+    let mut app = App::new().start().await.expect("the application starts");
+    let root = app
+        .launch(Creator::default().stop_on_shutdown())
+        .await
+        .expect("the creator launches");
+    let mut replies = app
+        .external::<ServiceReplies>()
+        .expect("the actual service mailbox");
+    let exported = replies
+        .send(
+            &root.established_recipient(),
+            CreatorCommand::Export(replies.recipient()),
         )
-        .unwrap_or_else(|failed| {
-            drop(failed);
-            panic!("the exact native Application remains available")
-        })
-        .into_parts();
-    drop(host);
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output:
-                    (
-                        target_address,
-                        sibling_address,
-                        refused_attempts,
-                        target_replies,
-                        pending_reports,
-                        permitted,
-                        report,
-                        repeated,
-                    ),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement {
-            origin,
-            retirement: native,
-        }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = originals
-    else {
-        panic!("all original actor and notification products remain independent")
+        .await;
+    assert!(exported.is_ok());
+    let exports = within(replies.receive())
+        .await
+        .expect("real creator Actions exports");
+    assert_eq!(exports.from, root.address());
+    let ServiceReply::Exported(target_actor, sibling_actor) = exports.message else {
+        panic!("both full actor proofs")
     };
-    assert_eq!(refused_attempts.len(), 2);
-    for (expected, attempted) in refused_attempts {
+    let mut service = ChildService {
+        installed: None,
+        permission: Permission::Granted,
+        now: 0,
+    };
+    target_actor.clone().interpret_actor(&mut service);
+    let installed = service
+        .installed
+        .clone()
+        .expect("the actual installed target");
+    let mut retirement = Box::pin(installed.retirement());
+    let pending = retirement
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(pending, Poll::Pending));
+
+    let target_recipient = target_actor.recipient();
+    let sibling_recipient = sibling_actor.recipient();
+    let (target_address, amount) = inspect(&mut replies, &target_recipient).await;
+    assert_eq!(amount, 11);
+    let (sibling_address, amount) = inspect(&mut replies, &sibling_recipient).await;
+    assert_eq!(amount, 17);
+    assert_ne!(target_address, sibling_address);
+
+    for (permission, now, expected) in [
+        (Permission::Revoked, 0, StopRejection::Revoked),
+        (Permission::Granted, 10, StopRejection::Expired),
+    ] {
+        service.permission = permission;
+        service.now = now;
         assert_eq!(
-            attempted,
+            request_permitted_shutdown(&mut service, 10),
             Err(expected),
-            "the fresh stop check refuses after cleanup"
+            "the fresh stop check refuses"
+        );
+        assert_eq!(
+            inspect(&mut replies, &target_recipient).await,
+            (target_address, 11),
+            "a refused stop preserves the target's user admission"
+        );
+        assert_eq!(
+            inspect(&mut replies, &sibling_recipient).await,
+            (sibling_address, 17),
+            "the sibling progresses after each refusal"
+        );
+        let pending = retirement
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(pending, Poll::Pending),
+            "a refused stop publishes no retirement"
         );
     }
-    assert_eq!(target_replies.len(), 2);
-    for original in target_replies {
-        let Ok(reply) = original else {
-            panic!("a refused stop preserves A's user admission")
-        };
-        assert_eq!(reply.from, target_address);
-        let ServiceReply::Processed(amount) = reply.message else {
-            panic!("A's independent Actions reply remains exact")
-        };
-        assert_eq!(amount, 11);
-    }
-    assert_eq!(pending_reports.len(), 2);
-    for pending in pending_reports {
-        assert!(matches!(pending, Poll::Pending));
-    }
-    assert_eq!(permitted, Ok(()), "permitted stop succeeds after cleanup");
-    let Some(report) = report else {
-        panic!("the actual permitted retirement report remains owned")
-    };
+
+    assert_eq!(
+        request_permitted_shutdown(&mut service, 20),
+        Ok(()),
+        "the permitted stop is submitted"
+    );
+    let report = within(retirement).await;
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert_eq!(repeated, Some(Err(ShutdownRejection::AlreadyStopped)));
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                behavior,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                additional_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-                terminal_report,
-                unread_owner_cancellation,
-            },
-        outcome:
-            RetirementOutcome::Completed {
-                interpretation,
-                source,
-                settlements,
-                completion,
-            },
-    } = native
-    else {
-        panic!("the full original root completes")
-    };
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(behavior.base().committed_children.len(), 2);
-    assert_eq!(behavior.base().returned_creations.len(), 1);
-    let CreationSettlement::Settled(creation_batch) = &behavior.base().returned_creations[0] else {
-        panic!("the exact full creation batch remains owned")
-    };
-    assert_eq!(creation_batch.len(), 2);
-    assert!(interpretation.is_none() && source.is_none() && control.is_empty() && user.is_empty());
-    assert!(
-        child_failures.is_empty()
-            && capability_failures.is_empty()
-            && additional_failures.is_empty()
+    assert_eq!(
+        inspect(&mut replies, &sibling_recipient).await,
+        (sibling_address, 17),
+        "the sibling progresses after the target's joined report"
     );
-    assert!(
-        received_interpretation.is_none() && received_source.is_none() && source_index.is_none()
+    let refused = replies
+        .send(
+            &target_recipient,
+            ChildCommand::Inspect(replies.recipient()),
+        )
+        .await;
+    assert!(refused.is_err(), "the joined target admits nothing more");
+    assert_eq!(
+        installed.request_shutdown(Ingress::<ShutdownRequested, Here>::new()),
+        Err(ShutdownRejection::AlreadyStopped)
     );
-    assert!(
-        acquired_ingress.is_none()
-            && retirement_failures.is_empty()
-            && terminal_report.is_none()
-            && unread_owner_cancellation.is_none()
-    );
-    assert_eq!(completion, Completion::Stopped);
-    let [settlement] = settlements.as_slice() else {
-        panic!("the final root Stop settlement")
-    };
-    assert_eq!(settlement.settlement_status(), SettlementStatus::Accepted);
-    let CreationSettlement::Settled(creations) = &settlement.creations else {
-        panic!("the final creation product remains total")
-    };
-    assert!(creations.is_empty());
-    assert!(matches!(settlement.sends.owned, NoSends));
-    assert!(settlement.sends.inner.is_empty());
-    assert!(matches!(settlement.become_, Step::Stop(_)));
-    assert_eq!(descendants.len(), 2);
-    for child_service::RootRetirements { origin, retirement } in &descendants {
-        let terminal = retirement.as_ref();
-        match terminal {
-            ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::Completed { completion, .. },
-            } => {
-                assert_eq!(behavior.base().amount, 11);
-                assert_eq!(origin.address(), target_address);
-                assert_eq!(*completion, Completion::Stopped);
-            }
-            ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::OwnerCancelled { .. },
-            } => {
-                assert_eq!(behavior.base().amount, 17);
-                assert_eq!(origin.address(), sibling_address);
-            }
-            _ => panic!("A stopped; only B was cancelled during later parent cleanup"),
-        }
-        assert_child_native(terminal);
-    }
-}
 
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn assert_child_native(terminal: &ActorRetirement<Worker, Never, Vec<Never>>) {
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                behavior: _,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                additional_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-                terminal_report,
-                unread_owner_cancellation,
-            },
-        outcome:
-            RetirementOutcome::Completed {
-                interpretation,
-                source,
-                settlements,
-                completion: _,
-            }
-            | RetirementOutcome::OwnerCancelled {
-                interpretation,
-                source,
-                settlements,
-            },
-    } = terminal
-    else {
-        panic!("the acquired original child phase")
+    let report = retired_clean(app).await;
+    let [creator] = report.actors() else {
+        panic!("the launched creator is the only reported actor");
     };
-    assert!(
-        interpretation.is_none()
-            && source.is_none()
-            && control.is_empty()
-            && user.is_empty()
-            && descendants.is_empty()
-    );
-    assert!(capability_failures.is_empty() && additional_failures.is_empty());
-    assert_eq!(child_failures.as_slice(), []);
-    assert!(
-        received_interpretation.is_none() && received_source.is_none() && source_index.is_none()
-    );
-    // The Driver moved the original cancellation into Completion before retirement.
-    assert!(acquired_ingress.is_none());
-    assert!(
-        retirement_failures.is_empty()
-            && terminal_report.is_none()
-            && unread_owner_cancellation.is_none()
-    );
-    if matches!(
-        terminal,
-        ActorRetirement::Retained {
-            outcome: RetirementOutcome::Completed { .. },
-            ..
-        }
-    ) {
-        assert_eq!(settlements.len(), 1, "the final Stop product survives");
-    }
-    for settlement in settlements {
-        assert_eq!(settlement.settlement_status(), SettlementStatus::Accepted);
-        assert!(settlement.creations.is_empty());
-        assert!(matches!(settlement.sends.owned, NoSends));
-        assert!(settlement.sends.inner.replies.is_empty());
-        match terminal {
-            ActorRetirement::Retained {
-                outcome: RetirementOutcome::Completed { .. },
-                ..
-            } => {
-                assert!(matches!(settlement.become_, Step::Stop(_)));
-            }
-            ActorRetirement::Retained {
-                outcome: RetirementOutcome::OwnerCancelled { .. },
-                ..
-            } => {
-                assert!(matches!(settlement.become_, Step::Continue));
-            }
-            _ => unreachable!("only the acquired terminal phases"),
-        }
-    }
+    assert_eq!(creator.address(), root.address());
 }

@@ -72,7 +72,7 @@ async fn fairness_ready_observations_and_startup_results_alternate_without_loss(
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal),
         },
-        NoChildBindings::default(),
+        NoChildBindings,
     );
     let mut expected = Vec::new();
     for sequence in 0..256 {
@@ -135,7 +135,7 @@ async fn fairness_delayed_startup_survives_losing_selection_and_pending_cancella
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal),
         },
-        NoChildBindings::default(),
+        NoChildBindings,
     );
     let (release, released) = oneshot::channel();
     let (started, entered) = oneshot::channel();
@@ -205,7 +205,7 @@ async fn fairness_observation_flood_yields_to_the_executor() {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal),
         },
-        NoChildBindings::default(),
+        NoChildBindings,
     );
     let mut expected = Vec::new();
     for sequence in 0..512 {
@@ -255,7 +255,7 @@ async fn fairness_child_stop_follows_admitted_reports() {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(terminal),
         },
-        NoChildBindings::default(),
+        NoChildBindings,
     );
     let mut creations = CreationSequence::new();
     let child = creations.issue().unwrap();

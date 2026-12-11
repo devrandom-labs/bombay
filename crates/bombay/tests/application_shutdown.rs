@@ -1,16 +1,19 @@
-use bombay::ActorNotificationReceipts;
-use bombay::RetirementOutcome;
-use bombay::behavior::{BehaviorSettlements, ClassifySettlement, Protocol, SettlementStatus};
+//! Application shutdown retires a launched actor through its shutdown lane;
+//! an actor that completes on its own ends the application's wait.
+
+mod application_support;
+#[path = "counter/raw.rs"]
+mod raw;
+
+use application_support::{retired_clean, within};
 #[cfg(feature = "axum")]
 use bombay::http::Router;
 use bombay::prelude::*;
-use bombay::{ActorSpace, ApplicationLifecycle, ApplicationParts, CompletedWork};
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-
-#[path = "../../../examples/counter/src/counter.rs"]
-mod counter;
-
-use counter::{Counter, CounterError, CounterMessage, CounterValue};
+use raw::{Counter, CounterError, CounterMessage, CounterValue};
 
 struct CounterSession {
     value: u64,
@@ -39,70 +42,34 @@ impl CounterSession {
     }
 }
 
-async fn increment_counter<Event>(
-    application: ApplicationHandle<Counter, Event>,
-) -> ApplicationLifecycle<Counter, Event> {
-    let lifecycle = application.lifecycle();
-    let interface = application.interface(application.root().established_recipient());
-    let mut customer = interface.external::<CounterValue>().expect("live customer");
-    customer
-        .send(interface.api(), CounterMessage::Increment)
+async fn running() -> RunningApp {
+    within(App::new().start())
         .await
-        .expect("counter accepts increment");
-    customer
-        .send(interface.api(), CounterMessage::Read(customer.recipient()))
-        .await
-        .expect("counter accepts reply capability");
-    let reply = customer
-        .receive()
-        .await
-        .expect("counter returns business reply");
-    assert_eq!(reply.message, 1);
-    lifecycle
+        .expect("the application starts")
 }
 
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn assert_counter_retirement<Actor>(retirement: ActorRetirement<Actor, Never, Vec<Never>>)
+/// Increment the counter once and read the new value back as a customer.
+async fn increment_counter<Target>(application: &RunningApp, counter: &Target, origin: MailAddr)
 where
-    Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-    Actor::Settlements: ClassifySettlement,
+    Target: ExternalTarget<Message = CounterMessage> + Sync,
+    Target::Error: Send,
 {
-    assert!(retirement.behavior().is_some());
-    assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                settlements,
-                interpretation,
-                source,
-                completion,
-            },
-    } = retirement
-    else {
-        panic!("the original complete counter retirement must return");
-    };
-    assert_eq!(completion, Completion::Stopped);
-    assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-    assert_eq!(custody.child_failures, []);
-    assert!(custody.control.is_empty());
-    assert!(custody.user.is_empty());
-    assert_eq!(custody.descendants, []);
-    assert!(custody.additional_failures.is_empty());
-    assert!(custody.capability_failures.is_empty());
-    assert!(custody.retirement_failures.is_empty());
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    drop(custody.behavior);
+    let mut customer = application
+        .external::<CounterValue>()
+        .expect("live customer");
+    customer
+        .send(counter, CounterMessage::Increment)
+        .await
+        .unwrap_or_else(|_| panic!("counter accepts increment"));
+    customer
+        .send(counter, CounterMessage::Read(customer.recipient()))
+        .await
+        .unwrap_or_else(|_| panic!("counter accepts reply capability"));
+    let reply = within(customer.receive())
+        .await
+        .expect("counter returns business reply");
+    assert_eq!(reply.from, origin);
+    assert_eq!(reply.message, 1);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -110,50 +77,21 @@ async fn shutdown_outside_timer_keeps_business_and_complete_retirement() {
     let root = Counter::new()
         .with_one_shot(Duration::from_secs(60), |_| Actions::stop())
         .stop_on_shutdown();
-    let outcome = Application::with_topology(root, ActorSpace::new())
-        .run_with(|application| async move {
-            let lifecycle = increment_counter(application).await;
-            let shutdown = lifecycle.shutdown();
-            assert_eq!(shutdown, Ok(()));
-            let repeated_shutdown = lifecycle.shutdown();
-            assert!(matches!(
-                repeated_shutdown,
-                Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped)
-            ));
-            let termination = lifecycle.termination().await;
-            assert_eq!(termination, Ok(Exit::Normal));
-        })
+    let mut application = running().await;
+    let counter = within(application.launch(root))
         .await
-        .unwrap_or_else(|original| {
-            drop(original);
-            panic!("live application host");
-        })
-        .into_parts();
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome;
-    let Ok(ActorNotificationReceipts {
-        termination: Ok(()),
-        retirement: Ok(()),
-    }) = notifications
-    else {
-        panic!("both original actor notifications succeed");
-    };
-    let CompletedWork {
-        output: (),
-        cleanup,
-    } = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("business work completes");
-    });
-    cleanup.expect("actual application cleanup completes");
-    let RootRetirement { origin, retirement } = native.expect("independent complete cleanup");
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_counter_retirement(retirement);
+        .expect("the timed counter launches");
+    increment_counter(
+        &application,
+        &counter.established_recipient(),
+        counter.address(),
+    )
+    .await;
+
+    let report = retired_clean(application).await;
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(report.actors()[0].address(), counter.address());
+    assert_eq!(counter.termination().await, Ok(Exit::Normal));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -161,139 +99,124 @@ async fn timer_outside_shutdown_infers_the_actual_lifecycle_lane() {
     let root = Counter::new()
         .stop_on_shutdown()
         .with_one_shot(Duration::from_secs(60), |_| Actions::stop());
-    let outcome = Application::with_topology(root, ActorSpace::new())
-        .run_with(|application| async move {
-            let lifecycle = increment_counter(application).await;
-            let shutdown = lifecycle.shutdown();
-            assert_eq!(shutdown, Ok(()));
-            let repeated_shutdown = lifecycle.shutdown();
-            assert!(matches!(
-                repeated_shutdown,
-                Err(ShutdownRejection::AlreadyStopping | ShutdownRejection::AlreadyStopped)
-            ));
-            let termination = lifecycle.termination().await;
-            assert_eq!(termination, Ok(Exit::Normal));
-        })
+    let mut application = running().await;
+    let counter = within(application.launch(root))
         .await
-        .unwrap_or_else(|original| {
-            drop(original);
-            panic!("live application host");
-        })
-        .into_parts();
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome;
-    let Ok(ActorNotificationReceipts {
-        termination: Ok(()),
-        retirement: Ok(()),
-    }) = notifications
-    else {
-        panic!("both original actor notifications succeed");
-    };
-    let CompletedWork {
-        output: (),
-        cleanup,
-    } = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("business work completes");
-    });
-    cleanup.expect("actual application cleanup completes");
-    let RootRetirement { origin, retirement } = native.expect("independent complete cleanup");
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_counter_retirement(retirement);
+        .expect("the counter under its timer launches");
+    increment_counter(
+        &application,
+        &counter.established_recipient(),
+        counter.address(),
+    )
+    .await;
+
+    let report = retired_clean(application).await;
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(report.actors()[0].address(), counter.address());
+    assert_eq!(counter.termination().await, Ok(Exit::Normal));
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn natural_completion_needs_no_unused_shutdown_capability() {
-    let root = CounterSession { value: 0 };
-    let outcome = Application::with_topology(root, ActorSpace::new())
-        .run_with(|application| async move {
-            let lifecycle = application.lifecycle();
-            let interface = application.interface(application.root().established_recipient());
-            let mut customer = interface.external::<CounterValue>().expect("live customer");
-            customer
-                .send(interface.api(), CounterSessionCommand::Increment)
-                .await
-                .expect("session accepts increment");
-            customer
-                .send(
-                    interface.api(),
-                    CounterSessionCommand::Finish(customer.recipient()),
-                )
-                .await
-                .expect("session accepts its domain completion command");
-            let reply = customer.receive().await.expect("complete business reply");
-            assert_eq!(reply.message, 1);
-            let termination = lifecycle.termination().await;
-            assert_eq!(termination, Ok(Exit::Normal));
-        })
+async fn natural_completion_ends_the_application_wait_and_retires_clean() {
+    let mut application = running().await;
+    let session = within(application.launch(CounterSession { value: 0 }.stop_on_shutdown()))
         .await
-        .unwrap_or_else(|original| {
-            drop(original);
-            panic!("live application host");
-        })
-        .into_parts();
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome;
-    let Ok(ActorNotificationReceipts {
-        termination: Ok(()),
-        retirement: Ok(()),
-    }) = notifications
-    else {
-        panic!("both original actor notifications succeed");
-    };
-    let CompletedWork {
-        output: (),
-        cleanup,
-    } = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("business work completes");
-    });
-    cleanup.expect("actual application cleanup completes");
-    let RootRetirement { origin, retirement } = native.expect("independent complete cleanup");
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(retirement.behavior().expect("original session").value, 1);
-    assert_counter_retirement(retirement);
+        .expect("the session launches");
+    let target = session.established_recipient();
+    let mut customer = application
+        .external::<CounterValue>()
+        .expect("live customer");
+    customer
+        .send(&target, CounterSessionCommand::Increment)
+        .await
+        .unwrap_or_else(|_| panic!("session accepts increment"));
+    customer
+        .send(&target, CounterSessionCommand::Finish(customer.recipient()))
+        .await
+        .unwrap_or_else(|_| panic!("session accepts its domain completion command"));
+    let reply = within(customer.receive())
+        .await
+        .expect("complete business reply");
+    assert_eq!(reply.from, session.address());
+    assert_eq!(reply.message, 1);
+    within(application.stopped()).await;
+    assert_eq!(session.termination().await, Ok(Exit::Normal));
+
+    let report = retired_clean(application).await;
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(report.actors()[0].address(), session.address());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_request_ends_the_wait_without_shutting_any_actor_down() {
+    let mut application = running().await;
+    let counter = within(application.launch(Counter::new().stop_on_shutdown()))
+        .await
+        .expect("the counter launches");
+    let stop = application.stop_handle();
+    stop.clone().stop();
+    within(application.stopped()).await;
+    increment_counter(
+        &application,
+        &counter.established_recipient(),
+        counter.address(),
+    )
+    .await;
+
+    let report = retired_clean(application).await;
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(counter.termination().await, Ok(Exit::Normal));
 }
 
 #[test]
+fn starting_outside_a_runtime_is_refused_before_any_actor_starts() {
+    let mut starting = pin!(App::new().start());
+    let mut context = Context::from_waker(Waker::noop());
+    let Poll::Ready(Err(StartupError::NoRuntime(_))) = starting.as_mut().poll(&mut context) else {
+        panic!("startup outside a Tokio runtime must be refused at once");
+    };
+}
+
+#[test]
+#[cfg_attr(
+    feature = "durable",
+    ignore = "these snapshots are recorded for the workspace features; durable adds crates that change the paths and impl lists rustc prints (#779)"
+)]
 fn shutdown_requires_a_present_unambiguous_lane() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/application_shutdown_absent.rs");
     cases.compile_fail("tests/compile/fail/application_shutdown_ambiguous.rs");
+    cases.compile_fail("tests/compile/fail/app_launch_requires_a_shutdown_lane.rs");
 }
 
 #[cfg(feature = "axum")]
 #[tokio::test(flavor = "current_thread")]
-async fn http_ends_with_the_domain_session_without_a_shutdown_lane() {
+async fn http_serving_ends_when_the_domain_session_completes() {
     let (customer_publication, customer_receiving) = tokio::sync::oneshot::channel();
-    let outcome = Application::with_topology(CounterSession { value: 0 }, ActorSpace::new())
-        .run_axum::<_>(
+    let served = App::new()
+        .actor(CounterSession { value: 0 }.stop_on_shutdown())
+        .serve(
             "127.0.0.1:0".parse().expect("local listener address"),
             move |application| {
-                let interface = application.interface(application.root().established_recipient());
+                let session = application
+                    .actor::<StopOnShutdown<CounterSession>, _>()
+                    .recipient()
+                    .expect("a single actor has an exact recipient");
+                let mut customer = application
+                    .external::<CounterValue>()
+                    .expect("live customer");
                 let customer = tokio::spawn(async move {
-                    let mut customer = interface.external::<CounterValue>().expect("live customer");
                     customer
-                        .send(interface.api(), CounterSessionCommand::Increment)
+                        .send(&session, CounterSessionCommand::Increment)
                         .await
-                        .expect("session accepts increment");
+                        .unwrap_or_else(|_| panic!("session accepts increment"));
                     customer
                         .send(
-                            interface.api(),
+                            &session,
                             CounterSessionCommand::Finish(customer.recipient()),
                         )
                         .await
-                        .expect("session accepts domain completion");
+                        .unwrap_or_else(|_| panic!("session accepts domain completion"));
                     let reply = customer.receive().await.expect("complete business reply");
                     assert_eq!(reply.message, 1);
                 });
@@ -303,42 +226,11 @@ async fn http_ends_with_the_domain_session_without_a_shutdown_lane() {
                 Router::new()
             },
         )
-        .await
-        .unwrap_or_else(|original| {
-            drop(original);
-            panic!("live local HTTP host");
-        })
-        .into_parts();
+        .await;
+    served.expect("serving ends cleanly once the session completes");
     customer_receiving
         .await
         .expect("original customer task returns")
         .await
         .expect("customer completes independently");
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome;
-    let Ok(ActorNotificationReceipts {
-        termination: Ok(()),
-        retirement: Ok(()),
-    }) = notifications
-    else {
-        panic!("both original actor notifications succeed");
-    };
-    let CompletedWork {
-        output: serving,
-        cleanup,
-    } = outcome.try_into_completed().unwrap_or_else(|original| {
-        drop(original);
-        panic!("graceful serving completes");
-    });
-    serving.expect("original serving result");
-    cleanup.expect("actual application cleanup completes");
-    let RootRetirement { origin, retirement } = native.expect("independent complete root cleanup");
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(retirement.behavior().expect("original session").value, 1);
-    assert_counter_retirement(retirement);
 }

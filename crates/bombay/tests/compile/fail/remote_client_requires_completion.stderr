@@ -1,62 +1,33 @@
-error[E0271]: type mismatch resolving `<Caller as Protocol>::Msg == u64`
-   --> tests/compile/fail/remote_client_requires_completion.rs:119:24
+error[E0599]: the method `run_with` exists for struct `Node<StopOnShutdown<ReceiveTimeout<Caller>>, Client<MessageProtocol<bombay::MailAddr, Operation>, CallbackClientInputs<{closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:70:21: 70:81}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:78:22: 78:73}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:81:21: 81:55}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:82:21: 82:92}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:94:30: 94:101}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:104:28: 107:31}>, Receipt, u64, Either<deployment::Refusal, protocol::Refusal>, deployment::Refusal, deployment::Refusal, protocol::Refusal, protocol::Refusal, deployment::Refusal>, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:122:65: 122:84}, Result<behavior::EstablishedRecipient<Caller>, behavior::Never>, (StopOnShutdown<ReceiveTimeout<Caller>>, ())>`, but its trait bounds were not satisfied
+   --> tests/compile/fail/remote_client_requires_completion.rs:125:24
     |
-119 |     let outcome = node.run().await.unwrap_or_else(|original| {
-    |                        ^^^ type mismatch resolving `<Caller as Protocol>::Msg == u64`
+125 |       let outcome = node.run_with(async |_: &RunningApp<_, _>| ()).await.unwrap_or_else(|original| {
+    |                          ^^^^^^^^ method cannot be called due to unsatisfied trait bounds
     |
-note: expected this to be `u64`
-   --> tests/compile/fail/../../../../../examples/remote-counter/src/protocol.rs
+   ::: tests/compile/fail/../../../../../examples/remote-counter/src/protocol.rs
     |
-    |     fn receive(&mut self, reply: Reply) -> BehaviorActed<Self> {
-    |                                  ^^^^^
-    = note: required for `Client<MessageProtocol<bombay::MailAddr, Operation>, CallbackClientInputs<{closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:64:21: 64:81}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:72:22: 72:73}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:75:21: 75:55}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:76:21: 76:92}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:88:30: 88:101}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:98:28: 101:31}>, Receipt, u64, Either<deployment::Refusal, protocol::Refusal>, deployment::Refusal, deployment::Refusal, protocol::Refusal, protocol::Refusal, deployment::Refusal>` to implement `bombay::remote_adapter::export::query::Exports<Caller, EventLayer<behavior_actors::protocol::timer::TimerElapsed<Here>, behavior::User<bombay::MailAddr, protocol::Reply>>, (), behavior::EstablishedRecipient<Caller>>`
-note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
-   --> src/application/node.rs
+    |   pub(crate) struct Caller {
+    |   ------------------------ doesn't satisfy `<Caller as behavior::Protocol>::Msg = u64`
     |
-    |     pub async fn run(
-    |                  --- required by a bound in this associated function
+   ::: src/remote/client.rs
+    |
+    | / pub struct Client<
+    | |     Requests,
+    | |     Inputs,
+    | |     Receipt,
+...   |
+    | |     ReplyError,
+    | | > where
+    | |_- doesn't satisfy `_: Exports<Caller, EventLayer<ShutdownRequested, EventLayer<TimerElapsed<Here>, User<MailAddr, Reply>>>, InstalledFamilies, EstablishedRecipient<Caller>>`
+    |
+note: there's an earlier shadowed binding `node` of type `Node<(), (), (), behavior::Never, (StopOnShutdown<ReceiveTimeout<Caller>>, ())>` that has method `run_with` available
+   --> tests/compile/fail/remote_client_requires_completion.rs:55:9
+    |
+ 55 |     let node = application
+    |         ^^^^ `node` of type `Node<(), (), (), behavior::Never, (StopOnShutdown<ReceiveTimeout<Caller>>, ())>` that has method `run_with` defined earlier here
 ...
-    |         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
-    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
-
-error[E0271]: type mismatch resolving `<Caller as Protocol>::Msg == u64`
-   --> tests/compile/fail/remote_client_requires_completion.rs:119:19
-    |
-119 |     let outcome = node.run().await.unwrap_or_else(|original| {
-    |                   ^^^^^^^^^^ type mismatch resolving `<Caller as Protocol>::Msg == u64`
-    |
-note: expected this to be `u64`
-   --> tests/compile/fail/../../../../../examples/remote-counter/src/protocol.rs
-    |
-    |     fn receive(&mut self, reply: Reply) -> BehaviorActed<Self> {
-    |                                  ^^^^^
-    = note: required for `Client<MessageProtocol<bombay::MailAddr, Operation>, CallbackClientInputs<{closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:64:21: 64:81}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:72:22: 72:73}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:75:21: 75:55}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:76:21: 76:92}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:88:30: 88:101}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:98:28: 101:31}>, Receipt, u64, Either<deployment::Refusal, protocol::Refusal>, deployment::Refusal, deployment::Refusal, protocol::Refusal, protocol::Refusal, deployment::Refusal>` to implement `bombay::remote_adapter::export::query::Exports<Caller, EventLayer<behavior_actors::protocol::timer::TimerElapsed<Here>, behavior::User<bombay::MailAddr, protocol::Reply>>, (), behavior::EstablishedRecipient<Caller>>`
-note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
-   --> src/application/node.rs
-    |
-    |     pub async fn run(
-    |                  --- required by a bound in this associated function
-...
-    |         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
-    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
-
-error[E0271]: type mismatch resolving `<Caller as Protocol>::Msg == u64`
-   --> tests/compile/fail/remote_client_requires_completion.rs:119:30
-    |
-119 |     let outcome = node.run().await.unwrap_or_else(|original| {
-    |                              ^^^^^ type mismatch resolving `<Caller as Protocol>::Msg == u64`
-    |
-note: expected this to be `u64`
-   --> tests/compile/fail/../../../../../examples/remote-counter/src/protocol.rs
-    |
-    |     fn receive(&mut self, reply: Reply) -> BehaviorActed<Self> {
-    |                                  ^^^^^
-    = note: required for `Client<MessageProtocol<bombay::MailAddr, Operation>, CallbackClientInputs<{closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:64:21: 64:81}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:72:22: 72:73}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:75:21: 75:55}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:76:21: 76:92}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:88:30: 88:101}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:98:28: 101:31}>, Receipt, u64, Either<deployment::Refusal, protocol::Refusal>, deployment::Refusal, deployment::Refusal, protocol::Refusal, protocol::Refusal, deployment::Refusal>` to implement `bombay::remote_adapter::export::query::Exports<Caller, EventLayer<behavior_actors::protocol::timer::TimerElapsed<Here>, behavior::User<bombay::MailAddr, protocol::Reply>>, (), behavior::EstablishedRecipient<Caller>>`
-note: required by a bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
-   --> src/application/node.rs
-    |
-    |     pub async fn run(
-    |                  --- required by a bound in this associated function
-...
-    |         Exports: ActorExports<Root::Protocol, Actor::Event, Families::Receptionists, Targets>,
-    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Node::<Root, Spaces, Members, Families, Exports, BindingFn, Result<Targets, BindError>>::run`
+122 |     let mut node = node.exports::<Customer, _, _, _, _>(client, async |application| {
+    |         -------- earlier `node` shadowed here with type `Node<StopOnShutdown<ReceiveTimeout<Caller>>, Client<MessageProtocol<bombay::MailAddr, Operation>, CallbackClientInputs<{closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:70:21: 70:81}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:78:22: 78:73}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:81:21: 81:55}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:82:21: 82:92}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:94:30: 94:101}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:104:28: 107:31}>, Receipt, u64, Either<deployment::Refusal, protocol::Refusal>, deployment::Refusal, deployment::Refusal, protocol::Refusal, protocol::Refusal, deployment::Refusal>, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:122:65: 122:84}, Result<behavior::EstablishedRecipient<Caller>, behavior::Never>, (StopOnShutdown<ReceiveTimeout<Caller>>, ())>`
+    = note: the following trait bounds were not satisfied:
+            `<Caller as behavior::Protocol>::Msg = u64`
+            which is required by `Client<MessageProtocol<bombay::MailAddr, Operation>, CallbackClientInputs<{closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:70:21: 70:81}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:78:22: 78:73}, {async closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:81:21: 81:55}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:82:21: 82:92}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:94:30: 94:101}, {closure@$DIR/tests/compile/fail/remote_client_requires_completion.rs:104:28: 107:31}>, Receipt, u64, Either<deployment::Refusal, protocol::Refusal>, deployment::Refusal, deployment::Refusal, protocol::Refusal, protocol::Refusal, deployment::Refusal>: bombay::remote_adapter::export::query::Exports<Caller, EventLayer<behavior_actors::protocol::ShutdownRequested, EventLayer<behavior_actors::protocol::timer::TimerElapsed<Here>, behavior::User<bombay::MailAddr, protocol::Reply>>>, InstalledFamilies, behavior::EstablishedRecipient<Caller>>`

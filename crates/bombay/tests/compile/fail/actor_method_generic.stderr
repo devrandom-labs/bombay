@@ -1,0 +1,5 @@
+error: an actor method cannot be generic: its call is one concrete message
+ --> tests/compile/fail/actor_method_generic.rs:7:17
+  |
+7 |     fn increment<Step: Into<u64>>(&mut self, by: Step) -> u64 {
+  |                 ^^^^^^^^^^^^^^^^^

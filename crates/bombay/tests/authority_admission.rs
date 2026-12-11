@@ -1,22 +1,57 @@
 //! Private local admission/replay evidence; no production identity or networking contract.
-use application_support::current_thread_host;
-use bombay::RetirementOutcome;
-use bombay::behavior::{BehaviorBase, EstablishedDelivery, MessageProtocol, Protocol};
+use bombay::TrySendError;
+use bombay::behavior::{EstablishedDelivery, MessageProtocol, Protocol};
 use bombay::prelude::*;
-use bombay::{
-    ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
-};
 use core::ops::AsyncFn;
 use std::collections::{TryReserveError, VecDeque};
 use std::future::Future;
-use std::mem::{replace, size_of, size_of_val};
+use std::mem::{replace, size_of, size_of_val, take};
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
 mod application_support;
-use application_support::assert_completed;
+use application_support::{retired_clean, within};
+
+/// The explicit current-thread host a synchronous caller owns: each case measures
+/// allocations around its own `block_on`, which an entered test runtime cannot do.
+fn current_thread_host() -> Runtime {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the synchronous caller owns its explicit current-thread host")
+}
+
+/// Read the actor's complete state as its last command, then join the application.
+async fn joined<P, State>(
+    app: RunningApp,
+    target: &EstablishedRecipient<P>,
+    address: MailAddr,
+    audit: fn(EstablishedRecipient<MessageProtocol<MailAddr, State>>) -> P::Msg,
+) -> State
+where
+    P: Protocol<Addr = MailAddr>,
+    P::Msg: Send + 'static,
+    State: Send + 'static,
+{
+    let mut auditor = app
+        .external::<MessageProtocol<MailAddr, State>>()
+        .expect("the audit endpoint");
+    let admitted = auditor.send(target, audit(auditor.recipient())).await;
+    assert!(admitted.is_ok(), "the live actor accepts its audit");
+    let audit = within(auditor.receive())
+        .await
+        .expect("the actor surrenders its complete state");
+    assert_eq!(audit.from, address);
+    let report = retired_clean(app).await;
+    let [retired] = report.actors() else {
+        panic!("the audited actor is the application's only actor")
+    };
+    assert_eq!(retired.address(), address);
+    audit.message
+}
 
 #[global_allocator]
 static ALLOCATION_PROFILE: dhat::Alloc = dhat::Alloc;
@@ -491,14 +526,20 @@ enum CounterCommand {
     Prefix(usize),
     Protected(ProtectedCommand, record_provider::Receipt),
     Snapshot(EstablishedRecipient<Replies>),
+    Audit(EstablishedRecipient<CounterAudits>),
 }
+/// The Counter's complete state, surrendered as its last command.
+type CounterAudits = MessageProtocol<MailAddr, Counter>;
 #[derive(Default)]
 struct Counter {
     prefix: Vec<(MailAddr, usize)>,
     protected: Vec<(MailAddr, ProtectedCommand, record_provider::Receipt)>,
     value: u64,
 }
-#[bombay::actor(sends = { replies: Vec<EstablishedDelivery<Replies>>, })]
+#[bombay::actor(sends = {
+    replies: Vec<EstablishedDelivery<Replies>>,
+    audits: Vec<EstablishedDelivery<CounterAudits>>,
+})]
 impl Counter {
     fn receive(&mut self, from: MailAddr, command: CounterCommand) -> BehaviorActed<Self> {
         match command {
@@ -522,6 +563,10 @@ impl Counter {
                     },
                 ),
             )),
+            CounterCommand::Audit(reply_to) => Ok(CounterActions::send_audits(
+                Actions::cont(),
+                EstablishedDelivery::new(reply_to, take(self)),
+            )),
         }
     }
 }
@@ -529,13 +574,19 @@ enum ArithmeticCommand {
     Prefix(usize),
     Protected(ProtectedCommand, scheduled_provider::Receipt),
     Snapshot(EstablishedRecipient<Replies>),
+    Audit(EstablishedRecipient<ArithmeticAudits>),
 }
+/// The Arithmetic's complete state, surrendered as its last command.
+type ArithmeticAudits = MessageProtocol<MailAddr, Arithmetic>;
 struct Arithmetic {
     prefix: Vec<(MailAddr, usize)>,
     protected: Vec<(MailAddr, ProtectedCommand, scheduled_provider::Receipt)>,
     value: u64,
 }
-#[bombay::actor(sends = { replies: Vec<EstablishedDelivery<Replies>>, })]
+#[bombay::actor(sends = {
+    replies: Vec<EstablishedDelivery<Replies>>,
+    audits: Vec<EstablishedDelivery<ArithmeticAudits>>,
+})]
 impl Arithmetic {
     fn receive(&mut self, from: MailAddr, command: ArithmeticCommand) -> BehaviorActed<Self> {
         match command {
@@ -559,6 +610,17 @@ impl Arithmetic {
                     },
                 ),
             )),
+            ArithmeticCommand::Audit(reply_to) => {
+                let surrendered = Self {
+                    prefix: take(&mut self.prefix),
+                    protected: take(&mut self.protected),
+                    value: self.value,
+                };
+                Ok(ArithmeticActions::send_audits(
+                    Actions::cont(),
+                    EstablishedDelivery::new(reply_to, surrendered),
+                ))
+            }
         }
     }
 }
@@ -933,10 +995,6 @@ fn assert_authority_progress(
     }
 }
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the concrete Application retains Work, native state and both notification receipts"
-)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
@@ -944,78 +1002,44 @@ fn assert_authority_progress(
 fn record_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
         let host = current_thread_host();
-        let received = host
-            .block_on(
-                Application::new(Counter::default().stop_on_shutdown()).run_with(
-                    |application| async move {
-                        let mut service = application
-                            .interface(())
-                            .external::<Replies>()
-                            .expect("typed service");
-                        let target = application.root().established_recipient();
-                        let result = exercise(
-                            case,
-                            timing,
-                            Scope::Counter,
-                            &mut service,
-                            &target,
-                            record_provider::verify,
-                            record_provider::projection,
-                            CounterCommand::Prefix,
-                            CounterCommand::Protected,
-                            counter_recovery,
-                            CounterCommand::Snapshot,
-                        )
-                        .await;
-                        service.close_admission();
-                        let drained = service.receive().await;
-                        assert!(drained.is_none());
-                        let stopped = application.lifecycle().shutdown();
-                        assert_eq!(stopped, Ok(()));
-                        (result, service.address())
-                    },
-                ),
+        let (observations, sender, counter) = host.block_on(async {
+            let mut app = App::new()
+                .start()
+                .await
+                .expect("successful application startup");
+            let root = app
+                .launch(Counter::default().stop_on_shutdown())
+                .await
+                .expect("the Counter starts");
+            let mut service = app.external::<Replies>().expect("typed service");
+            let target = root.established_recipient();
+            let result = exercise(
+                case,
+                timing,
+                Scope::Counter,
+                &mut service,
+                &target,
+                record_provider::verify,
+                record_provider::projection,
+                CounterCommand::Prefix,
+                CounterCommand::Protected,
+                counter_recovery,
+                CounterCommand::Snapshot,
             )
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("successful Application startup")
-            })
-            .into_parts();
+            .await;
+            service.close_admission();
+            let drained = service.receive().await;
+            assert!(drained.is_none());
+            let sender = service.address();
+            let counter = joined(app, &target, root.address(), CounterCommand::Audit).await;
+            (result, sender, counter)
+        });
         drop(host);
-        let ApplicationParts {
-            disposition:
-                WorkOutcome::Completed {
-                    output: (observations, sender),
-                    cleanup: Ok(()),
-                },
-            root_report: _root_report,
-            root:
-                Ok(RootRetirement {
-                    origin,
-                    retirement: terminal,
-                }),
-            notifications:
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-            families: (),
-        } = received
-        else {
-            panic!("all actual native and notification receipts")
-        };
         let ((disposition, snapshot, allocation, first_attempt, final_attempt), progress) =
             observations;
-        let ActorRetirement::Retained {
-            custody: ActorCustody { behavior, .. },
-            outcome: RetirementOutcome::Completed { .. },
-        } = &terminal
-        else {
-            panic!("native completed Counter")
-        };
         let expected = usize::from(matches!(case, AdmissionCase::Granted));
         assert_eq!(
-            behavior.base().protected.len(),
+            counter.protected.len(),
             expected,
             "fresh retry refuses protected admission"
         );
@@ -1027,12 +1051,12 @@ fn record_provider_consumer_uses_exclusive_admission() {
                 value: 2 * expected as u64
             }
         );
-        assert_eq!(behavior.base().value, snapshot.value);
-        for (sequence, &(from, observed)) in behavior.base().prefix.iter().enumerate() {
+        assert_eq!(counter.value, snapshot.value);
+        for (sequence, &(from, observed)) in counter.prefix.iter().enumerate() {
             assert_eq!((from, observed), (sender, sequence));
         }
-        assert_eq!(behavior.base().prefix.len(), 1_024);
-        for (from, original, receipt) in &behavior.base().protected {
+        assert_eq!(counter.prefix.len(), 1_024);
+        for (from, original, receipt) in &counter.protected {
             assert_eq!(*from, sender);
             assert_eq!(original.payload.as_ptr(), allocation.0);
             assert_eq!(original.proof.as_ptr(), allocation.1);
@@ -1055,20 +1079,9 @@ fn record_provider_consumer_uses_exclusive_admission() {
             );
         }
         assert_disposition(case, disposition, allocation);
-        assert_completed(
-            RootRetirement {
-                origin,
-                retirement: terminal,
-            },
-            None,
-        );
     }
 }
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the concrete Application retains Work, native state and both notification receipts"
-)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
@@ -1076,9 +1089,13 @@ fn record_provider_consumer_uses_exclusive_admission() {
 fn scheduled_provider_consumer_uses_exclusive_admission() {
     for (case, timing) in admission_cases() {
         let host = current_thread_host();
-        let received = host
-            .block_on(
-                Application::new(
+        let (observations, sender, arithmetic) = host.block_on(async {
+            let mut app = App::new()
+                .start()
+                .await
+                .expect("successful application startup");
+            let root = app
+                .launch(
                     Arithmetic {
                         prefix: Vec::new(),
                         protected: Vec::new(),
@@ -1086,74 +1103,37 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
                     }
                     .stop_on_shutdown(),
                 )
-                .run_with(|application| async move {
-                    let mut service = application
-                        .interface(())
-                        .external::<Replies>()
-                        .expect("typed service");
-                    let target = application.root().established_recipient();
-                    let result = exercise(
-                        case,
-                        timing,
-                        Scope::Arithmetic,
-                        &mut service,
-                        &target,
-                        scheduled_provider::verify,
-                        scheduled_provider::projection,
-                        ArithmeticCommand::Prefix,
-                        ArithmeticCommand::Protected,
-                        arithmetic_recovery,
-                        ArithmeticCommand::Snapshot,
-                    )
-                    .await;
-                    service.close_admission();
-                    let drained = service.receive().await;
-                    assert!(drained.is_none());
-                    let stopped = application.lifecycle().shutdown();
-                    assert_eq!(stopped, Ok(()));
-                    (result, service.address())
-                }),
+                .await
+                .expect("the Arithmetic starts");
+            let mut service = app.external::<Replies>().expect("typed service");
+            let target = root.established_recipient();
+            let result = exercise(
+                case,
+                timing,
+                Scope::Arithmetic,
+                &mut service,
+                &target,
+                scheduled_provider::verify,
+                scheduled_provider::projection,
+                ArithmeticCommand::Prefix,
+                ArithmeticCommand::Protected,
+                arithmetic_recovery,
+                ArithmeticCommand::Snapshot,
             )
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("successful Application startup")
-            })
-            .into_parts();
+            .await;
+            service.close_admission();
+            let drained = service.receive().await;
+            assert!(drained.is_none());
+            let sender = service.address();
+            let arithmetic = joined(app, &target, root.address(), ArithmeticCommand::Audit).await;
+            (result, sender, arithmetic)
+        });
         drop(host);
-        let ApplicationParts {
-            disposition:
-                WorkOutcome::Completed {
-                    output: (observations, sender),
-                    cleanup: Ok(()),
-                },
-            root_report: _root_report,
-            root:
-                Ok(RootRetirement {
-                    origin,
-                    retirement: terminal,
-                }),
-            notifications:
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-            families: (),
-        } = received
-        else {
-            panic!("all actual native and notification receipts")
-        };
         let ((disposition, snapshot, allocation, first_attempt, final_attempt), progress) =
             observations;
-        let ActorRetirement::Retained {
-            custody: ActorCustody { behavior, .. },
-            outcome: RetirementOutcome::Completed { .. },
-        } = &terminal
-        else {
-            panic!("native completed Arithmetic")
-        };
         let expected = usize::from(matches!(case, AdmissionCase::Granted));
         assert_eq!(
-            behavior.base().protected.len(),
+            arithmetic.protected.len(),
             expected,
             "fresh retry refuses protected admission"
         );
@@ -1168,12 +1148,12 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
                 }
             }
         );
-        assert_eq!(behavior.base().value, snapshot.value);
-        for (sequence, &(from, observed)) in behavior.base().prefix.iter().enumerate() {
+        assert_eq!(arithmetic.value, snapshot.value);
+        for (sequence, &(from, observed)) in arithmetic.prefix.iter().enumerate() {
             assert_eq!((from, observed), (sender, sequence));
         }
-        assert_eq!(behavior.base().prefix.len(), 1_024);
-        for (from, original, receipt) in &behavior.base().protected {
+        assert_eq!(arithmetic.prefix.len(), 1_024);
+        for (from, original, receipt) in &arithmetic.protected {
             assert_eq!(*from, sender);
             assert_eq!(original.payload.as_ptr(), allocation.0);
             assert_eq!(original.proof.as_ptr(), allocation.1);
@@ -1196,13 +1176,6 @@ fn scheduled_provider_consumer_uses_exclusive_admission() {
             );
         }
         assert_disposition(case, disposition, allocation);
-        assert_completed(
-            RootRetirement {
-                origin,
-                retirement: terminal,
-            },
-            None,
-        );
     }
 }
 #[allow(
@@ -1295,19 +1268,16 @@ mod replay {
     use super::{
         Admission, AdmissionCase, AdmissionService, Arithmetic, ArithmeticCommand, Counter,
         CounterCommand, Instant, PendingAdmission, ProtectedCommand, Refusal, Replies, Scope,
-        Snapshot, VerificationError, allocated_storage, arithmetic_recovery, assert_completed,
-        attempt_pending, counter_recovery, current_thread_host, nonzero, record_provider,
+        Snapshot, VerificationError, allocated_storage, arithmetic_recovery, attempt_pending,
+        counter_recovery, current_thread_host, joined, nonzero, record_provider,
         scheduled_provider, size_of_val,
     };
     use super::{
         CASES, INCOMING_RESERVATION, LOCAL_STORAGE_CEILING, Permission, protected_command, reject,
     };
-    use bombay::RetirementOutcome;
-    use bombay::behavior::{BehaviorBase, Protocol};
+    use bombay::TrySendError;
+    use bombay::behavior::Protocol;
     use bombay::prelude::*;
-    use bombay::{
-        ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
-    };
     use core::ops::AsyncFn;
     use std::collections::TryReserveError;
     use std::env::{self, VarError};
@@ -2939,10 +2909,6 @@ mod replay {
         );
     }
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "actual old owner retirement, replacement and full Counter originals precede replay assertions"
-    )]
     fn counter_retains_live_binding_replay() {
         let mut retired = None;
         for case in [Case::Live, Case::Replacement, Case::Exhaustion] {
@@ -2951,96 +2917,51 @@ mod replay {
                 Case::Replacement => retired.as_ref(),
                 _ => None,
             };
-            let received = host
-                .block_on(
-                    Application::new(Counter::default().stop_on_shutdown()).run_with(
-                        |application| async move {
-                            let mut service = application
-                                .interface(())
-                                .external::<Replies>()
-                                .expect("typed service");
-                            let target = application.root().established_recipient();
-                            let observations = exercise(
-                                case,
-                                Scope::Counter,
-                                &mut service,
-                                &target,
-                                previous,
-                                || {
-                                    application
-                                        .interface(())
-                                        .external::<Replies>()
-                                        .expect("new local service connection")
-                                },
-                                record_provider::verify_replay,
-                                async |original, deadline| {
-                                    record_provider::verify(
-                                        original,
-                                        AdmissionCase::Granted,
-                                        deadline,
-                                        None,
-                                    )
-                                    .await
-                                },
-                                record_provider::identity,
-                                record_provider::projection,
-                                CounterCommand::Prefix,
-                                CounterCommand::Protected,
-                                counter_recovery,
-                                CounterCommand::Snapshot,
-                            )
-                            .await;
-                            service.close_admission();
-                            let drained = service.receive().await;
-                            assert!(drained.is_none());
-                            let stopped = application.lifecycle().shutdown();
-                            assert_eq!(stopped, Ok(()));
-                            (observations, target)
-                        },
-                    ),
-                )
-                .unwrap_or_else(|original| {
-                    drop(original);
-                    panic!("actual startup");
-                })
-                .into_parts();
-            drop(host);
-            let ApplicationParts {
-                disposition:
-                    WorkOutcome::Completed {
-                        output: (observations, target),
-                        cleanup: Ok(()),
+            let (observations, target, counter) = host.block_on(async {
+                let mut app = App::new().start().await.expect("actual startup");
+                let root = app
+                    .launch(Counter::default().stop_on_shutdown())
+                    .await
+                    .expect("the Counter starts");
+                let mut service = app.external::<Replies>().expect("typed service");
+                let target = root.established_recipient();
+                let observations = exercise(
+                    case,
+                    Scope::Counter,
+                    &mut service,
+                    &target,
+                    previous,
+                    || {
+                        app.external::<Replies>()
+                            .expect("new local service connection")
                     },
-                root_report: _root_report,
-                root:
-                    Ok(RootRetirement {
-                        origin,
-                        retirement: terminal,
-                    }),
-                notifications:
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                families: (),
-            } = received
-            else {
-                panic!("complete native and notification originals");
-            };
-            let ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::Completed { .. },
-            } = &terminal
-            else {
-                panic!("native Counter");
-            };
+                    record_provider::verify_replay,
+                    async |original, deadline| {
+                        record_provider::verify(original, AdmissionCase::Granted, deadline, None)
+                            .await
+                    },
+                    record_provider::identity,
+                    record_provider::projection,
+                    CounterCommand::Prefix,
+                    CounterCommand::Protected,
+                    counter_recovery,
+                    CounterCommand::Snapshot,
+                )
+                .await;
+                service.close_admission();
+                let drained = service.receive().await;
+                assert!(drained.is_none());
+                let counter = joined(app, &target, root.address(), CounterCommand::Audit).await;
+                (observations, target, counter)
+            });
+            drop(host);
             let expected = match case {
                 Case::Live => 2,
                 Case::Replacement => 0,
                 Case::Exhaustion => 1,
             };
             assert_eq!(
-                behavior.base().protected.len(),
+                counter.protected.len(),
                 expected,
                 "retained replay identities permit only unique native admissions"
             );
@@ -3051,10 +2972,8 @@ mod replay {
                 expected,
                 2 * expected as u64,
             );
-            assert_eq!(behavior.base().value, 2 * expected as u64);
-            for (position, (from, original, receipt)) in
-                behavior.base().protected.iter().enumerate()
-            {
+            assert_eq!(counter.value, 2 * expected as u64);
+            for (position, (from, original, receipt)) in counter.protected.iter().enumerate() {
                 assert_eq!(*from, observations.senders[0]);
                 assert_eq!(
                     (original.payload.as_ptr(), original.proof.as_ptr()),
@@ -3071,23 +2990,12 @@ mod replay {
                     }
                 );
             }
-            assert_prefix(&behavior.base().prefix, &observations.senders, case);
-            assert_completed(
-                RootRetirement {
-                    origin,
-                    retirement: terminal,
-                },
-                None,
-            );
+            assert_prefix(&counter.prefix, &observations.senders, case);
             drop(observations); // The volatile ledger is destroyed before the replacement Application exists.
             retired = Some(target);
         }
     }
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "actual old owner retirement, replacement and full Arithmetic originals precede replay assertions"
-    )]
     fn arithmetic_retains_live_binding_replay() {
         let mut retired = None;
         for case in [Case::Live, Case::Replacement, Case::Exhaustion] {
@@ -3096,9 +3004,10 @@ mod replay {
                 Case::Replacement => retired.as_ref(),
                 _ => None,
             };
-            let received = host
-                .block_on(
-                    Application::new(
+            let (observations, target, arithmetic) = host.block_on(async {
+                let mut app = App::new().start().await.expect("actual startup");
+                let root = app
+                    .launch(
                         Arithmetic {
                             prefix: Vec::new(),
                             protected: Vec::new(),
@@ -3106,92 +3015,48 @@ mod replay {
                         }
                         .stop_on_shutdown(),
                     )
-                    .run_with(|application| async move {
-                        let mut service = application
-                            .interface(())
-                            .external::<Replies>()
-                            .expect("typed service");
-                        let target = application.root().established_recipient();
-                        let observations = exercise(
-                            case,
-                            Scope::Arithmetic,
-                            &mut service,
-                            &target,
-                            previous,
-                            || {
-                                application
-                                    .interface(())
-                                    .external::<Replies>()
-                                    .expect("new local service connection")
-                            },
-                            scheduled_provider::verify_replay,
-                            async |original, deadline| {
-                                scheduled_provider::verify(
-                                    original,
-                                    AdmissionCase::Granted,
-                                    deadline,
-                                    None,
-                                )
-                                .await
-                            },
-                            scheduled_provider::identity,
-                            scheduled_provider::projection,
-                            ArithmeticCommand::Prefix,
-                            ArithmeticCommand::Protected,
-                            arithmetic_recovery,
-                            ArithmeticCommand::Snapshot,
-                        )
-                        .await;
-                        service.close_admission();
-                        let drained = service.receive().await;
-                        assert!(drained.is_none());
-                        let stopped = application.lifecycle().shutdown();
-                        assert_eq!(stopped, Ok(()));
-                        (observations, target)
-                    }),
-                )
-                .unwrap_or_else(|original| {
-                    drop(original);
-                    panic!("actual startup");
-                })
-                .into_parts();
-            drop(host);
-            let ApplicationParts {
-                disposition:
-                    WorkOutcome::Completed {
-                        output: (observations, target),
-                        cleanup: Ok(()),
+                    .await
+                    .expect("the Arithmetic starts");
+                let mut service = app.external::<Replies>().expect("typed service");
+                let target = root.established_recipient();
+                let observations = exercise(
+                    case,
+                    Scope::Arithmetic,
+                    &mut service,
+                    &target,
+                    previous,
+                    || {
+                        app.external::<Replies>()
+                            .expect("new local service connection")
                     },
-                root_report: _root_report,
-                root:
-                    Ok(RootRetirement {
-                        origin,
-                        retirement: terminal,
-                    }),
-                notifications:
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                families: (),
-            } = received
-            else {
-                panic!("complete native and notification originals");
-            };
-            let ActorRetirement::Retained {
-                custody: ActorCustody { behavior, .. },
-                outcome: RetirementOutcome::Completed { .. },
-            } = &terminal
-            else {
-                panic!("native Arithmetic");
-            };
+                    scheduled_provider::verify_replay,
+                    async |original, deadline| {
+                        scheduled_provider::verify(original, AdmissionCase::Granted, deadline, None)
+                            .await
+                    },
+                    scheduled_provider::identity,
+                    scheduled_provider::projection,
+                    ArithmeticCommand::Prefix,
+                    ArithmeticCommand::Protected,
+                    arithmetic_recovery,
+                    ArithmeticCommand::Snapshot,
+                )
+                .await;
+                service.close_admission();
+                let drained = service.receive().await;
+                assert!(drained.is_none());
+                let arithmetic =
+                    joined(app, &target, root.address(), ArithmeticCommand::Audit).await;
+                (observations, target, arithmetic)
+            });
+            drop(host);
             let expected = match case {
                 Case::Live => 2,
                 Case::Replacement => 0,
                 Case::Exhaustion => 1,
             };
             assert_eq!(
-                behavior.base().protected.len(),
+                arithmetic.protected.len(),
                 expected,
                 "retained replay identities permit only unique native admissions"
             );
@@ -3207,10 +3072,8 @@ mod replay {
                 expected,
                 value,
             );
-            assert_eq!(behavior.base().value, value);
-            for (position, (from, original, receipt)) in
-                behavior.base().protected.iter().enumerate()
-            {
+            assert_eq!(arithmetic.value, value);
+            for (position, (from, original, receipt)) in arithmetic.protected.iter().enumerate() {
                 assert_eq!(*from, observations.senders[0]);
                 assert_eq!(
                     (original.payload.as_ptr(), original.proof.as_ptr()),
@@ -3227,14 +3090,7 @@ mod replay {
                     }
                 );
             }
-            assert_prefix(&behavior.base().prefix, &observations.senders, case);
-            assert_completed(
-                RootRetirement {
-                    origin,
-                    retirement: terminal,
-                },
-                None,
-            );
+            assert_prefix(&arithmetic.prefix, &observations.senders, case);
             drop(observations);
             retired = Some(target);
         }

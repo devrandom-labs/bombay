@@ -6,13 +6,11 @@
 )]
 
 mod application_support;
-use application_support::current_thread_host;
-use bombay::RetirementOutcome;
-use bombay::behavior::{
-    BehaviorSettlements, EstablishedDelivery, MessageProtocol, NoSends, Step, User,
-};
+use application_support::{retired_clean, within};
+use bombay::SendError;
+use bombay::behavior::{EstablishedDelivery, MessageProtocol, User};
 use bombay::prelude::*;
-use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts, SendError, WorkOutcome};
+use core::mem;
 use core::ops::AsyncFn;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -339,7 +337,10 @@ enum CounterCommand {
         evidence: Result<(record_provider::Receipt, ScopeMatch), VerificationError>,
         reply_to: EstablishedRecipient<ProcessingReplies>,
     },
+    Audit(EstablishedRecipient<CounterAudits>),
 }
+/// The counter's complete state, surrendered as its last command.
+type CounterAudits = MessageProtocol<MailAddr, Counter>;
 fn begin_counter(
     request: VerificationRequest,
     service: EstablishedRecipient<VerificationRequests>,
@@ -375,6 +376,7 @@ struct Counter {
 #[bombay::actor(sends = pub(crate) {
     verification: Vec<EstablishedDelivery<VerificationRequests>>,
     processing: Vec<EstablishedDelivery<ProcessingReplies>>,
+    audits: Vec<EstablishedDelivery<CounterAudits>>,
 })]
 impl Counter {
     fn receive(&mut self, from: MailAddr, command: CounterCommand) -> BehaviorActed<Self> {
@@ -405,6 +407,10 @@ impl Counter {
                     EstablishedDelivery::new(reply_to, receipt),
                 ))
             }
+            CounterCommand::Audit(reply_to) => Ok(CounterActions::send_audits(
+                Actions::cont(),
+                EstablishedDelivery::new(reply_to, mem::take(self)),
+            )),
         }
     }
 }
@@ -423,7 +429,10 @@ enum ArithmeticCommand {
         evidence: Result<(scheduled_provider::Receipt, ScopeMatch), VerificationError>,
         reply_to: EstablishedRecipient<ProcessingReplies>,
     },
+    Audit(EstablishedRecipient<ArithmeticAudits>),
 }
+/// The arithmetic's complete state, surrendered as its last command.
+type ArithmeticAudits = MessageProtocol<MailAddr, Arithmetic>;
 fn begin_arithmetic(
     request: VerificationRequest,
     service: EstablishedRecipient<VerificationRequests>,
@@ -457,6 +466,7 @@ struct Arithmetic {
 #[bombay::actor(sends = pub(crate) {
     verification: Vec<EstablishedDelivery<VerificationRequests>>,
     processing: Vec<EstablishedDelivery<ProcessingReplies>>,
+    audits: Vec<EstablishedDelivery<ArithmeticAudits>>,
 })]
 impl Arithmetic {
     fn receive(&mut self, from: MailAddr, command: ArithmeticCommand) -> BehaviorActed<Self> {
@@ -485,6 +495,17 @@ impl Arithmetic {
                 Ok(ArithmeticActions::send_processing(
                     Actions::cont(),
                     EstablishedDelivery::new(reply_to, receipt),
+                ))
+            }
+            ArithmeticCommand::Audit(reply_to) => {
+                let surrendered = Self {
+                    product: self.product,
+                    requested: mem::take(&mut self.requested),
+                    originals: mem::take(&mut self.originals),
+                };
+                Ok(ArithmeticActions::send_audits(
+                    Actions::cont(),
+                    EstablishedDelivery::new(reply_to, surrendered),
                 ))
             }
         }
@@ -647,65 +668,31 @@ fn authorize_startup(
     }
 }
 
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn joined_native<B>(
-    origin: RootOrigin<B>,
-    retirement: ActorRetirement<B, Never, Vec<Never>>,
+/// Read the actor's complete state as its last command, then join the application.
+async fn joined<P, State>(
+    app: RunningApp,
+    emitter: &EstablishedRecipient<P>,
     address: MailAddr,
-) -> (B, Vec<B::Settlements>)
+    audit: fn(EstablishedRecipient<MessageProtocol<MailAddr, State>>) -> P::Msg,
+) -> State
 where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+    P: Protocol<Addr = MailAddr>,
+    P::Msg: Send + 'static,
+    State: Send + 'static,
 {
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                behavior,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                unread_owner_cancellation,
-                additional_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-                terminal_report,
-            },
-        outcome:
-            RetirementOutcome::Completed {
-                settlements,
-                completion,
-                interpretation,
-                source,
-            },
-    } = retirement
-    else {
-        panic!("the original complete native state remains acquired")
+    let mut auditor = app.external::<MessageProtocol<MailAddr, State>>().unwrap();
+    let admitted = auditor.send(emitter, audit(auditor.recipient())).await;
+    admitted.expect("the live actor accepts its audit");
+    let audit = within(auditor.receive())
+        .await
+        .expect("the actor surrenders its complete state");
+    assert_eq!(audit.from, address);
+    let report = retired_clean(app).await;
+    let [retired] = report.actors() else {
+        panic!("the audited actor is the application's only actor")
     };
-    assert_eq!(origin.address(), address);
-    assert_eq!(completion, Completion::Stopped);
-    assert!(control.is_empty());
-    assert!(user.is_empty());
-    assert_eq!(descendants.len(), 0);
-    assert_eq!(child_failures, []);
-    assert!(capability_failures.is_empty());
-    assert!(unread_owner_cancellation.is_none());
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert!(additional_failures.is_empty());
-    assert!(received_interpretation.is_none());
-    assert!(received_source.is_none());
-    assert!(source_index.is_none());
-    assert!(acquired_ingress.is_none());
-    assert!(retirement_failures.is_empty());
-    assert!(terminal_report.is_none());
-    (behavior, settlements)
+    assert_eq!(retired.address(), address);
+    audit.message
 }
 
 fn expected_observation(case: EvidenceCase) -> ProcessingObservation {
@@ -731,10 +718,6 @@ fn expected_observation(case: EvidenceCase) -> ProcessingObservation {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "actual startup, Actions, service trace and entire native custody remain one temporal witness"
-)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
@@ -748,70 +731,35 @@ async fn run_counter(
     if let Err(refusal) = authorize_startup(mode, profile) {
         return Err((refusal, counter));
     }
-    let application = Application::new(counter.stop_on_shutdown());
+    let application = App::new();
     startup.push(StartupObservation::ApplicationCreated);
     let records = configured_records();
     let expected = Scope::configured();
-    let configured = &records;
-    let scope = &expected;
-    let received = application
-        .run_with(|application| async move {
-            let interface = application.interface(());
-            let mut verifier = interface.external::<VerificationRequests>().unwrap();
-            let mut processor = interface.external::<ProcessingReplies>().unwrap();
-            let emitter = application.root().established_recipient();
-            startup.push(StartupObservation::ExportEstablished);
-            let address = application.root().address();
-            let observed = exchange(
-                &mut verifier,
-                &mut processor,
-                &emitter,
-                address,
-                scope,
-                async |protected, proof| record_provider::verify(configured, protected, proof),
-                record_provider::scope,
-                begin_counter,
-                complete_counter,
-            )
-            .await;
-            let shutdown = application.lifecycle().shutdown();
-            assert_eq!(shutdown, Ok(()));
-            (address, verifier.address(), processor.address(), observed)
-        })
+    let mut app = within(application.start())
         .await
-        .unwrap_or_else(|_| panic!("the explicit entered host owns the Application"))
-        .into_parts();
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (address, verifier, processor, observed),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement {
-            origin,
-            retirement: native,
-        }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = received
-    else {
-        panic!("original Work/native/both notifications are acquired independently")
-    };
-    let (returned, settlements) = joined_native(origin, native, address);
-    let [final_actions] = settlements.as_slice() else {
-        panic!("the final retained Stop product")
-    };
-    assert!(final_actions.creations.is_empty());
-    assert!(matches!(final_actions.sends.owned, NoSends));
-    assert_eq!(final_actions.sends.inner.verification.len(), 0);
-    assert_eq!(final_actions.sends.inner.processing.len(), 0);
-    assert!(matches!(final_actions.become_, Step::Stop(_)));
-    let returned = returned.into_inner();
+        .expect("the application starts");
+    let root = within(app.launch(counter.stop_on_shutdown()))
+        .await
+        .expect("the counter starts");
+    let mut verifier = app.external::<VerificationRequests>().unwrap();
+    let mut processor = app.external::<ProcessingReplies>().unwrap();
+    let emitter = root.established_recipient();
+    startup.push(StartupObservation::ExportEstablished);
+    let address = root.address();
+    let observed = exchange(
+        &mut verifier,
+        &mut processor,
+        &emitter,
+        address,
+        &expected,
+        async |protected, proof| record_provider::verify(&records, protected, proof),
+        record_provider::scope,
+        begin_counter,
+        complete_counter,
+    )
+    .await;
+    let (verifier, processor) = (verifier.address(), processor.address());
+    let returned = joined(app, &emitter, address, CounterCommand::Audit).await;
     assert_eq!(returned.requested.len(), CASES.len());
     assert!(returned.requested.iter().all(|&from| from == processor));
     assert_eq!(returned.originals.len(), CASES.len());
@@ -865,16 +813,16 @@ async fn run_counter(
     Ok(returned)
 }
 
-#[test]
-fn record_service_preserves_typed_verification_and_processing() {
-    let host = current_thread_host();
+#[tokio::test]
+async fn record_service_preserves_typed_verification_and_processing() {
     let mut startup = Vec::new();
-    let received = host.block_on(run_counter(
+    let received = run_counter(
         DeploymentMode::ExplicitTest,
         Some(ProviderProfile::Fixture),
         Counter::default(),
         &mut startup,
-    ));
+    )
+    .await;
     let Ok(original) = received else {
         panic!("the explicit test provider starts")
     };
@@ -888,10 +836,6 @@ fn record_service_preserves_typed_verification_and_processing() {
     drop(original);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "actual startup, Actions, service trace and entire native custody remain one temporal witness"
-)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
@@ -905,72 +849,35 @@ async fn run_arithmetic(
     if let Err(refusal) = authorize_startup(mode, profile) {
         return Err((refusal, arithmetic));
     }
-    let application = Application::new(arithmetic.stop_on_shutdown());
+    let application = App::new();
     startup.push(StartupObservation::ApplicationCreated);
     let records = configured_records();
     let expected = Scope::configured();
-    let configured = &records;
-    let scope = &expected;
-    let received = application
-        .run_with(|application| async move {
-            let interface = application.interface(());
-            let mut verifier = interface.external::<VerificationRequests>().unwrap();
-            let mut processor = interface.external::<ProcessingReplies>().unwrap();
-            let emitter = application.root().established_recipient();
-            startup.push(StartupObservation::ExportEstablished);
-            let address = application.root().address();
-            let observed = exchange(
-                &mut verifier,
-                &mut processor,
-                &emitter,
-                address,
-                scope,
-                async |protected, proof| {
-                    scheduled_provider::verify(configured, protected, proof).await
-                },
-                scheduled_provider::scope,
-                begin_arithmetic,
-                complete_arithmetic,
-            )
-            .await;
-            let shutdown = application.lifecycle().shutdown();
-            assert_eq!(shutdown, Ok(()));
-            (address, verifier.address(), processor.address(), observed)
-        })
+    let mut app = within(application.start())
         .await
-        .unwrap_or_else(|_| panic!("the explicit entered host owns the Application"))
-        .into_parts();
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (address, verifier, processor, observed),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement {
-            origin,
-            retirement: native,
-        }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = received
-    else {
-        panic!("original Work/native/both notifications are acquired independently")
-    };
-    let (returned, settlements) = joined_native(origin, native, address);
-    let [final_actions] = settlements.as_slice() else {
-        panic!("the final retained Stop product")
-    };
-    assert!(final_actions.creations.is_empty());
-    assert!(matches!(final_actions.sends.owned, NoSends));
-    assert_eq!(final_actions.sends.inner.verification.len(), 0);
-    assert_eq!(final_actions.sends.inner.processing.len(), 0);
-    assert!(matches!(final_actions.become_, Step::Stop(_)));
-    let returned = returned.into_inner();
+        .expect("the application starts");
+    let root = within(app.launch(arithmetic.stop_on_shutdown()))
+        .await
+        .expect("the arithmetic starts");
+    let mut verifier = app.external::<VerificationRequests>().unwrap();
+    let mut processor = app.external::<ProcessingReplies>().unwrap();
+    let emitter = root.established_recipient();
+    startup.push(StartupObservation::ExportEstablished);
+    let address = root.address();
+    let observed = exchange(
+        &mut verifier,
+        &mut processor,
+        &emitter,
+        address,
+        &expected,
+        async |protected, proof| scheduled_provider::verify(&records, protected, proof).await,
+        scheduled_provider::scope,
+        begin_arithmetic,
+        complete_arithmetic,
+    )
+    .await;
+    let (verifier, processor) = (verifier.address(), processor.address());
+    let returned = joined(app, &emitter, address, ArithmeticCommand::Audit).await;
     assert_eq!(returned.requested.len(), CASES.len());
     assert!(returned.requested.iter().all(|&from| from == processor));
     assert_eq!(returned.originals.len(), CASES.len());
@@ -1024,21 +931,21 @@ async fn run_arithmetic(
     Ok(returned)
 }
 
-#[test]
-fn scheduled_service_preserves_typed_verification_and_processing() {
-    let host = current_thread_host();
+#[tokio::test]
+async fn scheduled_service_preserves_typed_verification_and_processing() {
     let mut startup = Vec::new();
     let arithmetic = Arithmetic {
         product: 3,
         requested: Vec::new(),
         originals: Vec::new(),
     };
-    let received = host.block_on(run_arithmetic(
+    let received = run_arithmetic(
         DeploymentMode::ExplicitTest,
         Some(ProviderProfile::Fixture),
         arithmetic,
         &mut startup,
-    ));
+    )
+    .await;
     let Ok(original) = received else {
         panic!("the explicit test provider starts")
     };
@@ -1052,9 +959,8 @@ fn scheduled_service_preserves_typed_verification_and_processing() {
     drop(original);
 }
 
-#[test]
-fn production_refuses_fake_or_missing_provider_before_application_export() {
-    let host = current_thread_host();
+#[tokio::test]
+async fn production_refuses_fake_or_missing_provider_before_application_export() {
     for (mode, profile, expected) in [
         (
             DeploymentMode::ProductionRequired,
@@ -1079,7 +985,7 @@ fn production_refuses_fake_or_missing_provider_before_application_export() {
         };
         let original_allocation = cold.requested.as_ptr();
         let mut startup = Vec::new();
-        let received = host.block_on(run_counter(mode, profile, cold, &mut startup));
+        let received = run_counter(mode, profile, cold, &mut startup).await;
         assert!(
             startup.is_empty(),
             "startup refusal precedes actual Application creation and export"

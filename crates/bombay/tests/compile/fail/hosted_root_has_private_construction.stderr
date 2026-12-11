@@ -1,7 +1,0 @@
-error[E0423]: cannot find value `HostedRoot` in this scope
- --> tests/compile/fail/hosted_root_has_private_construction.rs:4:17
-  |
-4 |     let _root = HostedRoot;
-  |                 ^^^^^^^^^^ constructor is not visible here due to private fields
-  |
-  = note: a struct named `HostedRoot` exists in another namespace

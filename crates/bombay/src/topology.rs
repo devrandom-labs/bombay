@@ -1,30 +1,37 @@
-//! Static local-actor composition for one actor system.
+//! Local actor namespaces of one actor system.
 
-use crate::address::MailAddr;
-use crate::terminal::RetirementSchema;
-use behavior::{Behavior, BirthMode, Never};
+use crate::capabilities::interpreters::{NativeHost, Runtime};
+use crate::capabilities::{EstablishNativeChild, NativeChild, PendingChild};
+use behavior::{
+    Behavior, BehaviorSettlements, ChildCreationOutcome, CreationRejection, ItemSettlement, Never,
+    RoutedCreation,
+};
+use core::any::{Any, TypeId};
+use core::future::Future;
 use core::hash::Hash;
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use behavior::Protocol;
 
+use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
 
-#[path = "topology/hosted.rs"]
-pub(crate) mod hosted;
-
 /// Static proof that a local actor system hosts protocol `P`.
+///
+/// The returned namespace shares the host's registrations: resolving or
+/// claiming through any clone observes the same live endpoints.
 #[diagnostic::on_unimplemented(
     message = "the actor system does not host actor protocol `{P}` locally",
-    label = "missing local actor protocol",
-    note = "add an `ActorSpace<{P}>` and implement `Hosts<{P}>` for the actor-space product"
+    label = "missing local actor protocol"
 )]
 pub trait Hosts<P>
 where
     P: Protocol,
     P::Addr: Hash,
 {
-    fn space(&self) -> &ActorSpace<P>;
+    fn space(&self) -> ActorSpace<P>;
 }
 
 impl<P> Hosts<P> for ActorSpace<P>
@@ -32,8 +39,8 @@ where
     P: Protocol,
     P::Addr: Hash,
 {
-    fn space(&self) -> &ActorSpace<P> {
-        self
+    fn space(&self) -> ActorSpace<P> {
+        self.clone()
     }
 }
 
@@ -43,59 +50,93 @@ where
     P::Addr: Hash,
     N: Hosts<P>,
 {
-    fn space(&self) -> &ActorSpace<P> {
+    fn space(&self) -> ActorSpace<P> {
         self.as_ref().space()
     }
 }
 
-/// Borrow the original physical registration namespace for an application root.
-/// This capability does not provide logical delivery to the protocol.
-pub trait RootRegistration<P: Protocol<Addr = MailAddr>> {
-    fn root_space(&self) -> &ActorSpace<P>;
+/// Every local actor namespace of one application, allocated on first use.
+///
+/// One namespace exists per protocol type, so every actor of a protocol,
+/// registered or created as a child, resolves through the same registrations.
+#[derive(Default)]
+pub(crate) struct AppSpaces {
+    spaces: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
 }
 
-impl<P: Protocol<Addr = MailAddr>> RootRegistration<P> for ActorSpace<P> {
-    fn root_space(&self) -> &ActorSpace<P> {
-        self
+impl AppSpaces {
+    pub(crate) fn of<P>(&self) -> ActorSpace<P>
+    where
+        P: Protocol + 'static,
+        ActorSpace<P>: Send + Sync,
+    {
+        let protocol = TypeId::of::<P>();
+        if let Some(space) = self.spaces.read().get(&protocol) {
+            return typed_space(space.as_ref());
+        }
+        typed_space(
+            self.spaces
+                .write()
+                .entry(protocol)
+                .or_insert_with(|| Box::new(ActorSpace::<P>::new()))
+                .as_ref(),
+        )
     }
 }
 
-impl<P, N> RootRegistration<P> for Arc<N>
+fn typed_space<P>(space: &(dyn Any + Send + Sync)) -> ActorSpace<P>
 where
-    P: Protocol<Addr = MailAddr>,
-    N: RootRegistration<P>,
+    P: Protocol + 'static,
 {
-    fn root_space(&self) -> &ActorSpace<P> {
-        self.as_ref().root_space()
+    space
+        .downcast_ref::<ActorSpace<P>>()
+        .expect("a protocol key selects only its own namespace type")
+        .clone()
+}
+
+impl<P> Hosts<P> for AppSpaces
+where
+    P: Protocol + 'static,
+    P::Addr: Hash,
+    ActorSpace<P>: Send + Sync,
+{
+    fn space(&self) -> ActorSpace<P> {
+        self.of::<P>()
     }
 }
 
-/// Select complete custody for the exact original root and ordered cold members.
-#[diagnostic::on_unimplemented(
-    message = "the declared topology does not match root `{Root}` and cold members `{Members}`",
-    note = "match each owned .child role and actor with the selected topology declaration"
-)]
-pub trait ApplicationTopology<Root, Members>
-where
-    Root: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
-    type Descendants: RetirementSchema;
+impl NativeHost for AppSpaces {
+    type Runtime = Runtime;
+    fn runtime(&self) -> &Runtime {
+        const RUNTIME: Runtime = Runtime::new();
+        &RUNTIME
+    }
 }
 
-impl<Root, P> ApplicationTopology<Root, ()> for ActorSpace<P>
+impl<C, Position, Child> NativeChild<C, Position, Child> for AppSpaces
 where
-    Root: Behavior<Protocol = P, Birth: BirthMode<Child = Never>>,
-    P: Protocol<Addr = MailAddr>,
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Position: 'static,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr> + 'static, Ph = Never>,
+    ActorSpace<Child::Protocol>: Send + Sync,
+    Self: EstablishNativeChild<C, Child>,
 {
-    type Descendants = Never;
-}
+    fn registration(&self) -> ActorSpace<Child::Protocol> {
+        self.of::<Child::Protocol>()
+    }
 
-impl<Root, Members, N> ApplicationTopology<Root, Members> for Arc<N>
-where
-    Root: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    N: ApplicationTopology<Root, Members>,
-{
-    type Descendants = N::Descendants;
+    fn establish(
+        pending: PendingChild<'_, C, Self, Position, Child>,
+    ) -> impl Future<
+        Output = ItemSettlement<
+            RoutedCreation<MailAddr, Child>,
+            ChildCreationOutcome<Child, Position>,
+            CreationRejection,
+            Never,
+        >,
+    > + Send {
+        <Self as EstablishNativeChild<C, Child>>::establish_native_child::<Position>(pending)
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +144,8 @@ mod tests {
     use super::*;
     use behavior::User;
     use communication::{Config, mailbox_channel};
+    use std::sync::Barrier;
+    use std::thread;
 
     use crate::address::MailAddr;
     use crate::local::endpoint::ActorRef;
@@ -171,5 +214,48 @@ mod tests {
         assert_eq!(resolved.address(), address);
         assert!(hosted_space.space().resolve(&MailAddr(42)).is_none());
         drop((claim, control, publisher, admission, receiver));
+    }
+
+    struct OtherProtocol;
+
+    impl Protocol for OtherProtocol {
+        type Addr = MailAddr;
+        type Msg = u8;
+    }
+
+    #[test]
+    fn application_spaces_allocate_one_shared_namespace_per_protocol() {
+        let spaces = AppSpaces::default();
+        let first = spaces.of::<RootProtocol>().registration_scope_id();
+
+        assert_eq!(spaces.of::<RootProtocol>().registration_scope_id(), first);
+        assert_eq!(
+            Hosts::<RootProtocol>::space(&spaces).registration_scope_id(),
+            first
+        );
+        assert_ne!(spaces.of::<OtherProtocol>().registration_scope_id(), first);
+    }
+
+    #[test]
+    fn concurrent_first_use_allocates_exactly_one_namespace() {
+        const THREADS: usize = 8;
+        let spaces = Arc::new(AppSpaces::default());
+        let start = Arc::new(Barrier::new(THREADS));
+        let scopes = (0..THREADS)
+            .map(|_| {
+                let spaces = Arc::clone(&spaces);
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    spaces.of::<RootProtocol>().registration_scope_id()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|racer| racer.join().expect("the racing lookup returns its scope"))
+            .collect::<Vec<_>>();
+
+        let settled = spaces.of::<RootProtocol>().registration_scope_id();
+        assert_eq!(scopes, vec![settled; THREADS]);
     }
 }

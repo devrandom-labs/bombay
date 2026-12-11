@@ -1,7 +1,7 @@
 #![deny(unused_must_use)]
 
 use bombay::behavior::{ActiveTurn, Behavior, BehaviorActed, Never, NoBirths, Protocol, User};
-use bombay::prelude::{ActorRetirement, ActorExt, MailAddr};
+use bombay::prelude::{ActorExt, MailAddr, ShutdownReport};
 
 struct Root;
 
@@ -23,8 +23,8 @@ impl Behavior for Root {
     }
 }
 
-fn discard_terminal(terminal: ActorRetirement<Root, (), ()>) {
-    terminal;
+fn discard_terminal(terminal: fn() -> ShutdownReport) {
+    terminal();
 }
 
 fn main() {

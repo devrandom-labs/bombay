@@ -22,9 +22,9 @@ use core::convert::Infallible;
 use core::future::Future;
 use std::time::Instant;
 
-impl<C, N, P, Bindings, Origins, Target, RootEvent, Path, Services>
+impl<C, N, P, Bindings, Target, RootEvent, Path, Services>
     InterpretItem<Delivery<Target>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr>,
@@ -78,9 +78,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Target, RootEvent, Path, Services>
+impl<C, N, P, Bindings, Target, RootEvent, Path, Services>
     InterpretItem<EstablishedDelivery<Target>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr>,
@@ -122,9 +122,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Target, RootEvent, Path, Services>
+impl<C, N, Parent, Bindings, Target, RootEvent, Path, Services>
     InterpretItem<CustomerDelivery<Target>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr>,
@@ -259,9 +259,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Target, RootEvent, Path, Services>
+impl<C, N, Parent, Bindings, Target, RootEvent, Path, Services>
     InterpretItem<DiagnosticAction<Recipient<Target>, Target::Msg>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr>,
@@ -335,9 +335,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Target, RootEvent, Path, Services>
+impl<C, N, Parent, Bindings, Target, RootEvent, Path, Services>
     InterpretItem<DiagnosticAction<EstablishedRecipient<Target>, Target::Msg>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr>,
@@ -410,9 +410,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Diagnostic, RootEvent, Path, Services>
+impl<C, N, Parent, Bindings, Diagnostic, RootEvent, Path, Services>
     InterpretItem<DiagnosticAction<Infallible, Diagnostic>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Diagnostic: Send,
@@ -450,9 +450,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Target, Occurrence, RootEvent, Path, Services>
+impl<C, N, P, Bindings, Target, Occurrence, RootEvent, Path, Services>
     InterpretItem<ChildDelivery<Target, Occurrence>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>> + ResolveChildOccurrence<Occurrence>,
     Target: Protocol<Addr = MailAddr>,
@@ -519,9 +519,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Child, Source, Input, Occurrence, RootEvent, Path, Services>
+impl<C, N, P, Bindings, Child, Source, Input, Occurrence, RootEvent, Path, Services>
     InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>
         + ResolveChildOccurrence<Occurrence, Child = Child>,
@@ -594,8 +594,8 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Worker, Plan, Services> ProxyControlAdmission<Worker, Plan>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+impl<C, N, Parent, Bindings, Worker, Plan, Services> ProxyControlAdmission<Worker, Plan>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>
         + ResolveChildOccurrence<ChildHead, Child = StableProxy<Worker, Plan>>,
@@ -659,9 +659,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Worker, Plan, RootEvent, Path, Services>
+impl<C, N, Parent, Bindings, Worker, Plan, RootEvent, Path, Services>
     InterpretItem<ProxyOperation<Here, Worker, Plan>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Worker: Behavior<Protocol: Protocol<Addr = MailAddr>> + Send,
@@ -695,9 +695,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Target, Job, RootEvent, Path, Services>
+impl<C, N, Parent, Bindings, Target, Job, RootEvent, Path, Services>
     InterpretItem<AssignWorker<Target, Job>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr, Msg = Assignment<Job>>,
@@ -725,9 +725,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Worker, Plan, Path, Services>
+impl<C, N, Parent, Bindings, Worker, Plan, Path, Services>
     InterpretItem<InitializeWorker<Worker, Plan>, C::Event, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: InjectEvent<WorkerInitializationReport<Worker, Plan>, Path>,
@@ -804,7 +804,6 @@ where
 #[cfg(test)]
 mod child_input_custody {
     use crate::MailboxCapacity;
-    use behavior::Never;
     use core::convert::Infallible;
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -824,11 +823,9 @@ mod child_input_custody {
     use communication::{Config, mailbox_channel};
     use tokio::sync::oneshot;
 
-    use crate::ShutdownLedger;
     use crate::address::{ApplicationAddresses, MailAddr};
     use crate::capabilities::children::{
         ChildAuthority, ChildBindingAt, ChildBindingAtCursor, ChildBindings, ChildBindingsIn,
-        StructuralOrigins,
     };
     use crate::capabilities::{
         ApplicationCapabilities, ApplicationCapabilityInputs, NoParent, RetireCapabilities,
@@ -837,7 +834,10 @@ mod child_input_custody {
     use crate::local::observation::TerminationObservations;
     use crate::local::reports::LocalTerminalReports;
     use crate::local::timers::LocalTimers;
-    use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
+    use crate::topology::AppSpaces;
+    use crate::{
+        ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, ShutdownLedger,
+    };
 
     type LedgerProxy = StableProxy<ShutdownLedger, ImmediateStartup>;
     type LedgerSupervisor = DynamicSupervisor<
@@ -850,176 +850,8 @@ mod child_input_custody {
         Infallible,
         MixedReplies,
     >;
-    type LedgerBindings = ChildBindings<
-        LedgerSupervisor,
-        LedgerServiceRetirement,
-        StructuralOrigins<LedgerSupervisor>,
-    >;
+    type LedgerBindings = ChildBindings<LedgerSupervisor>;
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "retain the exact proxy and worker custody product in the native delivery witness"
-    )]
-    struct LedgerServiceRetirement {
-        origin: ChildOrigin<LedgerSupervisor, ChildHead>,
-        retirement: ActorRetirement<
-            LedgerProxy,
-            LedgerWorkerRetirement,
-            Vec<
-                crate::ChildFailure<
-                    ChildOrigin<LedgerProxy, ChildHead>,
-                    StopOnShutdown<ShutdownLedger>,
-                >,
-            >,
-        >,
-    }
-    #[expect(
-        dead_code,
-        reason = "the proxy owns complete worker custody when commands are admitted; this trace proves those commands were rejected intact"
-    )]
-    struct LedgerWorkerRetirement {
-        origin: ChildOrigin<LedgerProxy, ChildHead>,
-        retirement: ActorRetirement<StopOnShutdown<ShutdownLedger>, Never, Vec<Never>>,
-    }
-    impl crate::RetirementSchema for LedgerServiceRetirement {
-        type Failure = crate::ChildFailure<ChildOrigin<LedgerSupervisor, ChildHead>, LedgerProxy>;
-    }
-    impl crate::RetirementSchema for LedgerWorkerRetirement {
-        type Failure = crate::ChildFailure<
-            ChildOrigin<LedgerProxy, ChildHead>,
-            StopOnShutdown<ShutdownLedger>,
-        >;
-    }
-    impl ProjectTerminal<ChildOrigin<LedgerSupervisor, ChildHead>, LedgerProxy>
-        for LedgerServiceRetirement
-    {
-        type Descendants = LedgerWorkerRetirement;
-        fn project(
-            origin: ChildOrigin<LedgerSupervisor, ChildHead>,
-            retirement: ActorRetirement<
-                LedgerProxy,
-                LedgerWorkerRetirement,
-                Vec<<LedgerWorkerRetirement as crate::RetirementSchema>::Failure>,
-            >,
-        ) -> Self {
-            Self { origin, retirement }
-        }
-    }
-    impl ProjectTerminal<ChildOrigin<LedgerProxy, ChildHead>, StopOnShutdown<ShutdownLedger>>
-        for LedgerWorkerRetirement
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<LedgerProxy, ChildHead>,
-            retirement: ActorRetirement<StopOnShutdown<ShutdownLedger>, Never, Vec<Never>>,
-        ) -> Self {
-            Self { origin, retirement }
-        }
-    }
-    impl
-        crate::NativeChild<
-            LedgerSupervisor,
-            ChildHead,
-            LedgerProxy,
-            LedgerServiceRetirement,
-            LedgerWorkerRetirement,
-        > for ()
-    {
-        fn registration(&self) -> crate::ActorSpace<<LedgerProxy as behavior::Behavior>::Protocol> {
-            crate::ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: crate::PendingChild<
-                '_,
-                LedgerSupervisor,
-                Self,
-                ChildHead,
-                LedgerProxy,
-                LedgerServiceRetirement,
-                LedgerWorkerRetirement,
-                OriginFn,
-            >,
-        ) -> impl core::future::Future<
-            Output = behavior::ItemSettlement<
-                behavior::RoutedCreation<crate::MailAddr, LedgerProxy>,
-                behavior::ChildCreationOutcome<LedgerProxy, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            LedgerServiceRetirement: crate::ProjectTerminal<Origin, LedgerProxy, Descendants = LedgerWorkerRetirement>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(crate::MailAddr, u64, behavior::CreationId, behavior::CreationKind) -> Origin
-                + Send,
-        {
-            <Self as crate::EstablishNativeChild<
-                LedgerSupervisor,
-                LedgerProxy,
-                LedgerWorkerRetirement,
-            >>::establish_native_child::<ChildHead, LedgerServiceRetirement, Origin, OriginFn>(
-                pending,
-            )
-        }
-    }
-    impl
-        crate::NativeChild<
-            LedgerProxy,
-            ChildHead,
-            StopOnShutdown<ShutdownLedger>,
-            LedgerWorkerRetirement,
-            Never,
-        > for ()
-    {
-        fn registration(
-            &self,
-        ) -> crate::ActorSpace<<StopOnShutdown<ShutdownLedger> as behavior::Behavior>::Protocol>
-        {
-            crate::ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: crate::PendingChild<
-                '_,
-                LedgerProxy,
-                Self,
-                ChildHead,
-                StopOnShutdown<ShutdownLedger>,
-                LedgerWorkerRetirement,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl core::future::Future<
-            Output = behavior::ItemSettlement<
-                behavior::RoutedCreation<crate::MailAddr, StopOnShutdown<ShutdownLedger>>,
-                behavior::ChildCreationOutcome<StopOnShutdown<ShutdownLedger>, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            LedgerWorkerRetirement: crate::ProjectTerminal<Origin, StopOnShutdown<ShutdownLedger>, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(crate::MailAddr, u64, behavior::CreationId, behavior::CreationKind) -> Origin
-                + Send,
-        {
-            <Self as crate::EstablishNativeChild<
-                LedgerProxy,
-                StopOnShutdown<ShutdownLedger>,
-                Never,
-            >>::establish_native_child::<ChildHead, LedgerWorkerRetirement, Origin, OriginFn>(
-                pending,
-            )
-        }
-    }
-
-    #[expect(
-        private_interfaces,
-        reason = "the test-only original registry loan implements the crate read port while its complete terminal owner remains private"
-    )]
     impl ChildBindingAtCursor<ChildHead, ChildHead> for &mut LedgerBindings {
         type Child = LedgerProxy;
         fn creation_at(&self, id: CreationId) -> Option<ChildAuthority<'_, LedgerProxy>> {
@@ -1042,16 +874,16 @@ mod child_input_custody {
             behavior::User<MailAddr, BehaviorMessage<LedgerSupervisor>>,
         >(Config::new(1));
         let (terminal_sender, terminal_receiver) = oneshot::channel();
+        let spaces = Arc::new(AppSpaces::default());
         let mut creator = ApplicationCapabilities::<
             LedgerSupervisor,
-            (),
+            AppSpaces,
             NoParent,
             LedgerBindings,
-            StructuralOrigins<LedgerSupervisor>,
         >::new_with_bindings(
             ApplicationCapabilityInputs {
                 address: MailAddr::APPLICATION_ROOT,
-                actor_spaces: Arc::new(()),
+                actor_spaces: spaces.clone(),
                 allocations: ApplicationAddresses::new(),
                 mailbox_capacity: MailboxCapacity::default(),
                 control,
@@ -1059,7 +891,9 @@ mod child_input_custody {
                 observations: TerminationObservations::new(),
                 terminal_reports: LocalTerminalReports::new(terminal_sender),
             },
-            LedgerBindings::new_in(&()),
+            <LedgerBindings as ChildBindingsIn<LedgerSupervisor, AppSpaces>>::new_in(
+                spaces.as_ref(),
+            ),
         );
         let mut batch = Some(
             Creations::one(CreateChild::birth(pending, LedgerProxy::immediate()))
@@ -1118,7 +952,6 @@ mod child_input_custody {
             (),
             NoParent,
             &mut LedgerBindings,
-            StructuralOrigins<LedgerSupervisor>,
         >::new_with_bindings(
             ApplicationCapabilityInputs {
                 address: MailAddr::APPLICATION_ROOT,
@@ -1303,13 +1136,15 @@ mod child_input_custody {
         assert_eq!(worker.entries, [59, 61, 67]);
         drop(reader);
         let retirement = creator.retire().await;
-        let (children, failures) = retirement.descendants;
-        assert!(failures.is_empty());
-        assert_eq!(children.len(), 2);
-        for LedgerServiceRetirement { origin, retirement } in children {
-            assert!(origin.creation_id() == pending || origin.creation_id() == established);
-            assert!(retirement.behavior().is_some());
-        }
+        assert_eq!(
+            retirement.descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::FailuresFound
+            ),
+            "the established proxy joins cleanly; the never-acknowledged pending proxy joins as an abandoned binding"
+        );
+        assert!(retirement.retirement_failures.is_empty());
         drop((
             source_owner,
             source_mailbox,

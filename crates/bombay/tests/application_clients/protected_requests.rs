@@ -5,12 +5,14 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
-use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
-use bombay::RootRetirement;
+use super::application_support::{retired_clean, within};
+use super::{
+    Counter, CounterMessage, CounterValue, LedgerCommand, MailLedger, Receipts, assert_root_retired,
+};
+use bombay::App;
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, EstablishedRecipient};
+use bombay::behavior::EstablishedRecipient;
 use bombay::remote::verify;
-use bombay::{ActorNotificationReceipts, Application, ApplicationParts, CompletedWork, Completion};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
 
@@ -365,106 +367,29 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
         .as_ref()
         .unwrap_or_else(|_| panic!("registered Ledger request"));
     let run_counter = async |selected: Option<(HostingBinding, EstablishedRecipient<Counter>)>| {
-        Application::new(Counter::new().stop_on_shutdown())
-            .run_with(|application| async move {
-                let mut replies = application.client().expect("actual Counter reply owner");
-                let caller = application
-                    .external::<Receipts>()
-                    .expect("actual Counter origin");
-                let mut authority =
-                    request_authority("counter", "counter", profile, CounterOperation::Read, case);
-                let target = match selected {
-                    Some((binding, target)) => {
-                        authority.binding = binding;
-                        target
-                    }
-                    None => application.root().established_recipient(),
-                };
-                let checked = check_request_scope(counter_projection(counter_verified), &authority);
-                let admitted = match checked {
-                    Ok(()) => {
-                        Some(caller.try_send(&target, CounterMessage::Read(replies.recipient())))
-                    }
-                    Err(_) => None,
-                };
-                let read = match &admitted {
-                    Some(Ok(())) => replies.receive().await,
-                    _ => None,
-                };
-                replies.close_admission();
-                let exhausted = replies.receive().await;
-                let shutdown = application.shutdown();
-                (
-                    checked, admitted, read, exhausted, shutdown, caller, replies,
-                )
-            })
+        let mut app = within(App::new().start())
             .await
-    };
-    let (counter_result, spare) = match case {
-        RequestCase::Retargeted => {
-            let ApplicationParts {
-                disposition: work,
-                root_report: _root_report,
-                root: native,
-                notifications: notices,
-                families: (),
-            } = Box::pin(
-                Application::new(Counter::new().stop_on_shutdown()).run_with(
-                    |application| async move {
-                        let binding = request_authority(
-                            "spare-counter",
-                            "counter",
-                            profile,
-                            CounterOperation::Read,
-                            RequestCase::Accepted,
-                        )
-                        .binding;
-                        let hosted = (binding, application.root().established_recipient());
-                        let counter = run_counter(Some(hosted)).await;
-                        let shutdown = application.shutdown();
-                        (counter, shutdown)
-                    },
-                ),
-            )
+            .expect("entered Counter host");
+        let root = app
+            .launch(Counter::new().stop_on_shutdown())
             .await
-            .unwrap_or_else(|_| panic!("entered spare host"))
-            .into_parts();
-            let CompletedWork {
-                output: (counter, shutdown),
-                cleanup,
-            } = work
-                .try_into_completed()
-                .unwrap_or_else(|_| panic!("original spare work"));
-            (counter, Some((shutdown, cleanup, native, notices)))
-        }
-        _ => (run_counter(None).await, None),
-    };
-    let ledger_case = match case {
-        RequestCase::Retargeted => RequestCase::Accepted,
-        original => original,
-    };
-    let ledger = Application::new(
-        MailLedger {
-            entries: Vec::new(),
-        }
-        .stop_on_shutdown(),
-    )
-    .run_with(|application| async move {
-        let mut replies = application.client().expect("actual Ledger reply owner");
-        let caller = application
-            .external::<Receipts>()
-            .expect("actual Ledger origin");
-        let target = application.root().established_recipient();
-        let authority = request_authority(
-            "ledger",
-            "ledger",
-            profile,
-            LedgerOperation::Read,
-            ledger_case,
-        );
-        let checked = check_request_scope(ledger_projection(ledger_verified), &authority);
+            .expect("actual Counter");
+        let mut replies = app
+            .external::<CounterValue>()
+            .expect("actual Counter reply owner");
+        let caller = app.external::<Receipts>().expect("actual Counter origin");
+        let mut authority =
+            request_authority("counter", "counter", profile, CounterOperation::Read, case);
+        let target = match selected {
+            Some((binding, target)) => {
+                authority.binding = binding;
+                target
+            }
+            None => root.established_recipient(),
+        };
+        let checked = check_request_scope(counter_projection(counter_verified), &authority);
         let admitted = match checked {
-            Ok(()) => Some(caller.try_send(&target, LedgerCommand::Read(replies.recipient()))),
+            Ok(()) => Some(caller.try_send(&target, CounterMessage::Read(replies.recipient()))),
             Err(_) => None,
         };
         let read = match &admitted {
@@ -473,122 +398,95 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
         };
         replies.close_admission();
         let exhausted = replies.receive().await;
-        let shutdown = match &admitted {
-            Some(Ok(())) => None,
-            _ => Some(application.shutdown()),
-        };
-        (
-            checked, admitted, read, exhausted, shutdown, caller, replies,
+        let origins = (caller.address(), replies.address());
+        let report = retired_clean(app).await;
+        assert_root_retired(&report, root.address());
+        (checked, admitted, read, exhausted, origins, root.address())
+    };
+    let (
+        counter_checked,
+        counter_admitted,
+        counter_read,
+        counter_exhausted,
+        counter_origins,
+        counter_root,
+    ) = match case {
+        RequestCase::Retargeted => {
+            let mut spare = within(App::new().start())
+                .await
+                .expect("entered spare host");
+            let spare_root = spare
+                .launch(Counter::new().stop_on_shutdown())
+                .await
+                .expect("actual spare Counter");
+            let binding = request_authority(
+                "spare-counter",
+                "counter",
+                profile,
+                CounterOperation::Read,
+                RequestCase::Accepted,
+            )
+            .binding;
+            let counter = Box::pin(run_counter(Some((
+                binding,
+                spare_root.established_recipient(),
+            ))))
+            .await;
+            let report = retired_clean(spare).await;
+            assert_root_retired(&report, spare_root.address());
+            counter
+        }
+        _ => run_counter(None).await,
+    };
+    let ledger_case = match case {
+        RequestCase::Retargeted => RequestCase::Accepted,
+        original => original,
+    };
+    let mut ledger = within(App::new().start())
+        .await
+        .expect("entered Ledger host");
+    let ledger_root = ledger
+        .launch(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
         )
-    })
-    .await;
-    // Every actual Application receiving product is acquired before semantic oracles.
-    let ApplicationParts {
-        disposition: counter_work,
-        root_report: _root_report,
-        root: counter_native,
-        notifications: counter_notifications,
-        families: (),
-    } = counter_result
-        .unwrap_or_else(|_| panic!("entered Counter host"))
-        .into_parts();
-    let ApplicationParts {
-        disposition: ledger_work,
-        root_report: _root_report,
-        root: ledger_native,
-        notifications: ledger_notifications,
-        families: (),
-    } = ledger
-        .unwrap_or_else(|_| panic!("entered Ledger host"))
-        .into_parts();
-    let CompletedWork {
-        output:
-            (
-                counter_checked,
-                counter_admitted,
-                counter_read,
-                counter_exhausted,
-                counter_shutdown,
-                counter_caller,
-                counter_replies,
-            ),
-        cleanup: counter_cleanup,
-    } = counter_work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("original Counter work"));
-    let CompletedWork {
-        output:
-            (
-                ledger_checked,
-                ledger_admitted,
-                ledger_read,
-                ledger_exhausted,
-                ledger_shutdown,
-                ledger_caller,
-                ledger_replies,
-            ),
-        cleanup: ledger_cleanup,
-    } = ledger_work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("original Ledger work"));
-    assert!(matches!(counter_cleanup, Ok(())));
-    assert!(matches!(ledger_cleanup, Ok(())));
-    assert!(matches!(
-        counter_notifications,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(())
-        })
-    ));
-    assert!(matches!(
-        ledger_notifications,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(())
-        })
-    ));
-    let RootRetirement {
-        origin: counter_origin,
-        retirement: counter_retirement,
-    } = counter_native.expect("original Counter native");
-    let RootRetirement {
-        origin: ledger_origin,
-        retirement: ledger_retirement,
-    } = ledger_native.expect("original Ledger native");
+        .await
+        .expect("actual Ledger");
+    let mut ledger_replies = ledger
+        .external::<Receipts>()
+        .expect("actual Ledger reply owner");
+    let ledger_caller = ledger.external::<Receipts>().expect("actual Ledger origin");
+    let ledger_target = ledger_root.established_recipient();
+    let ledger_authority = request_authority(
+        "ledger",
+        "ledger",
+        profile,
+        LedgerOperation::Read,
+        ledger_case,
+    );
+    let ledger_checked = check_request_scope(ledger_projection(ledger_verified), &ledger_authority);
+    let ledger_admitted = match ledger_checked {
+        Ok(()) => Some(ledger_caller.try_send(
+            &ledger_target,
+            LedgerCommand::Read(ledger_replies.recipient()),
+        )),
+        Err(_) => None,
+    };
+    let ledger_read = match &ledger_admitted {
+        Some(Ok(())) => ledger_replies.receive().await,
+        _ => None,
+    };
+    ledger_replies.close_admission();
+    let ledger_exhausted = ledger_replies.receive().await;
+    let report = retired_clean(ledger).await;
+    assert_root_retired(&report, ledger_root.address());
     if let Some(read) = &counter_read {
-        assert_eq!(read.from, counter_origin.address());
+        assert_eq!(read.from, counter_root);
     }
     if let Some(read) = &ledger_read {
-        assert_eq!(read.from, ledger_origin.address());
-    }
-    assert_eq!(counter_retirement.completion(), Some(&Completion::Stopped));
-    assert_eq!(ledger_retirement.completion(), Some(&Completion::Stopped));
-    let counter_custody = counter_retirement
-        .custody()
-        .expect("complete Counter custody");
-    let ledger_custody = ledger_retirement
-        .custody()
-        .expect("complete Ledger custody");
-    assert_eq!(counter_custody.descendants, []);
-    assert_eq!(counter_custody.child_failures, []);
-    assert_eq!(ledger_custody.descendants, []);
-    assert_eq!(ledger_custody.child_failures, []);
-    assert_eq!(ledger_custody.behavior.base().entries.as_slice(), &[]);
-    if let Some((shutdown, cleanup, native, notices)) = spare {
-        assert_eq!(shutdown, Ok(()));
-        assert!(matches!(cleanup, Ok(())));
-        assert!(matches!(
-            notices,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(())
-            })
-        ));
-        let RootRetirement { retirement, .. } = native.expect("original spare native");
-        assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-        let custody = retirement.custody().expect("complete spare custody");
-        assert_eq!(custody.descendants, []);
-        assert_eq!(custody.child_failures, []);
+        assert_eq!(read.from, ledger_root.address());
     }
     let expected = match case {
         RequestCase::Accepted => Ok(()),
@@ -635,12 +533,7 @@ async fn counter_and_ledger_reads<CounterReceipt, LedgerReceipt>(
     );
     assert!(counter_exhausted.is_none());
     assert!(ledger_exhausted.is_none());
-    assert_eq!(counter_shutdown, Ok(()));
-    match ledger_case {
-        RequestCase::Accepted => assert!(ledger_shutdown.is_none()),
-        _ => assert_eq!(ledger_shutdown, Some(Ok(()))),
-    }
-    assert_ne!(counter_caller.address(), counter_replies.address());
+    assert_ne!(counter_origins.0, counter_origins.1);
     assert_ne!(ledger_caller.address(), ledger_replies.address());
     assert_eq!(
         counter_projection(counter_verified)

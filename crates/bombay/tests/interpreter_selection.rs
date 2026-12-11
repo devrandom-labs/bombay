@@ -1,13 +1,12 @@
 //! Native absence and a supplied unit interpreter are distinct capabilities.
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+mod application_support;
+use application_support::{retired_clean, within};
+use bombay::actors::ActorExt;
 use bombay::behavior::{
-    ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement, Never,
-    SettledItem, Step,
+    ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, Never,
 };
-use bombay::{Application, ApplicationParts, RetainedActor, SettlementFailure, WorkOutcome};
+use bombay::{ActorFailureAssessment, App, LaunchError, LaunchPhase, RetirementAssessment};
 use core::future::Future;
-use std::io::{self, Read};
 use std::path::PathBuf;
 
 #[path = "application_services/requests.rs"]
@@ -43,7 +42,6 @@ impl<Event, Path> InterpretItem<OpenFile, Event, Path> for () {
 
 struct Document {
     files: Vec<OpenFile>,
-    original: Box<[u8; 2]>,
 }
 
 #[bombay::actor(message = Never, sends = { files: InterpreterRequests<OpenFile> })]
@@ -61,151 +59,51 @@ impl Document {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native unit interpreter journey preserves every independent phase, receipt, original rejection and retirement lane"
-)]
-async fn explicit_unit_interpreter_performs_real_io_and_retains_complete_rejection() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let rejected = path.join("missing");
-    let rejected_pointer = rejected.as_os_str().as_encoded_bytes().as_ptr();
-    let expected_rejected = rejected.clone();
-    let original = Box::new([97, 101]);
-    let actor_pointer = original.as_ptr();
-    let ApplicationParts {
-        disposition: work,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = Application::new(Document {
-        files: vec![
-            OpenFile {
+/// Launch a document that opens `paths` on the supplied unit interpreter and
+/// stops; return the failures its joined retirement found.
+async fn opened_by_the_unit_interpreter(paths: Vec<PathBuf>) -> ActorFailureAssessment {
+    let mut app = App::new().start().await.expect("the application starts");
+    let document = Document {
+        files: paths
+            .into_iter()
+            .map(|path| OpenFile {
                 path,
                 access: FileAccess::Ready,
-            },
-            OpenFile {
-                path: rejected,
-                access: FileAccess::Ready,
-            },
-        ],
-        original,
-    })
-    .with_interpreter(|| ())
-    .run()
-    .await
-    .unwrap_or_else(|_| panic!("the native host is entered"))
-    .into_parts();
-    let WorkOutcome::NotInvoked {
-        work: None,
-        startup_error: Some(_),
-        cleanup,
-    } = work
-    else {
-        panic!("initialization stop cannot publish application readiness");
+            })
+            .collect(),
     };
-    cleanup.expect("the supplied unit interpreter retires with actual results");
-    let notifications = notifications.expect("independent actual notification results");
-    notifications
-        .termination
-        .expect("actual termination publication");
-    notifications
-        .retirement
-        .expect("actual retirement publication");
-    let RootRetirement { retirement, .. } =
-        native.expect("the original actor remains independently owned");
-    let Some(RetirementOutcome::EffectsFailed {
-        error: SettlementFailure::Rejected,
-        settlements,
-        ..
-    }) = retirement.outcome()
-    else {
-        panic!("the typed rejection remains available before custody extraction");
+    let launched = within(app.launch(document.stop_on_shutdown().with_interpreter(|| ()))).await;
+    let Err(LaunchError::Actor { phase, retirement }) = launched else {
+        panic!("a document that stops at initialization never publishes readiness");
     };
-    let borrowed_request = settlements
-        .iter()
-        .flat_map(|settlement| settlement.sends.files.iter())
-        .find_map(|file| match file {
-            SettledItem::Attempted(ItemSettlement::Rejected { item, .. }) => Some(item),
-            _ => None,
-        })
-        .expect("the original rejected request is available to borrow");
+    assert_eq!(phase, LaunchPhase::Unpublished);
+    assert_eq!(retirement.retirement(), RetirementAssessment::Established);
+    let report = retired_clean(app).await;
+    assert_eq!(report.actors().len(), 0);
+    retirement.failures()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn explicit_unit_interpreter_performs_real_io_and_reports_the_rejected_open() {
+    let existing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let missing = existing.join("missing");
     assert_eq!(
-        borrowed_request
-            .path
-            .as_os_str()
-            .as_encoded_bytes()
-            .as_ptr(),
-        rejected_pointer
+        opened_by_the_unit_interpreter(vec![existing.clone()]).await,
+        ActorFailureAssessment::NoFailuresFound,
+        "the supplied unit interpreter opens the actual file"
     );
-    let RetainedActor { custody, outcome } = retirement
-        .try_into_custody()
-        .unwrap_or_else(|_| panic!("failed effects retain the complete original custody"));
-    let RetirementOutcome::EffectsFailed {
-        initialization,
-        error,
-        settlements,
-        interpretation,
-        source,
-    } = outcome
-    else {
-        panic!("initialization rejection preserves both real outcomes and rejects readiness");
-    };
-    assert_eq!(error, SettlementFailure::Rejected);
-    assert!(initialization.is_none());
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert_eq!(custody.behavior.original.as_ptr(), actor_pointer);
-    assert_eq!(&*custody.behavior.original, &[97, 101]);
-    assert_eq!(custody.behavior.files.len(), 0);
-    assert_eq!(custody.control.len(), 0);
-    assert_eq!(custody.user.len(), 0);
-    assert_eq!(custody.descendants.len(), 0);
-    assert_eq!(custody.child_failures.len(), 0);
-    assert_eq!(custody.capability_failures.len(), 0);
-    assert_eq!(custody.additional_failures.len(), 0);
-    assert_eq!(custody.retirement_failures.len(), 0);
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    let mut settlements = settlements.into_iter();
-    let settled = settlements
-        .next()
-        .expect("the complete initialized file lane");
-    let later_settlement = settlements.next();
-    assert!(later_settlement.is_none());
-    assert_eq!(settled.creations.len(), 0);
-    assert!(matches!(settled.become_, Step::Stop(_)));
-    let mut files = settled.sends.files.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(mut file))) = files.next() else {
-        panic!("the supplied unit interpreter opens the actual original file");
-    };
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .expect("the acquired file remains usable after retirement");
-    assert_eq!(contents, include_str!("../Cargo.toml"));
-    let Some(SettledItem::Attempted(ItemSettlement::Rejected { item, reason })) = files.next()
-    else {
-        panic!(
-            "the complete original request and actual OS cause coexist with the accepted prefix"
-        );
-    };
-    let later_file = files.next();
-    assert!(later_file.is_none());
     assert_eq!(
-        item.path.as_os_str().as_encoded_bytes().as_ptr(),
-        rejected_pointer
+        opened_by_the_unit_interpreter(vec![existing, missing]).await,
+        ActorFailureAssessment::FailuresFound,
+        "the operating system's refusal of the second open is the only difference"
     );
-    assert_eq!(item.path, expected_rejected);
-    assert!(matches!(item.access, FileAccess::Ready));
-    assert_eq!(reason.kind(), io::ErrorKind::NotADirectory);
 }
 
 #[test]
+#[cfg_attr(
+    feature = "durable",
+    ignore = "these snapshots are recorded for the workspace features; durable adds crates that change the paths and impl lists rustc prints (#779)"
+)]
 fn native_interpreter_rejects_absence_and_wrong_owner() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/interpreter_missing.rs");

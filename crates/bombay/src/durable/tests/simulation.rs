@@ -13,13 +13,12 @@ use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
-use crate::Application;
-use crate::actors::ActorExt;
 use crate::durable::placement::{Holder, Ownership};
 use crate::durable::{
-    Answer, AssignedKeys, Decision, DurableCall, DurableEntity, DurableProtocol, DurableRequest,
-    Mnesis, Resolution, ResultOf, Retry,
+    Answer, AssignedKeys, Decision, DurableCall, DurableEntity, DurableRequest, Mnesis, Resolution,
+    ResultOf, Retry,
 };
+use crate::entity::{DirectoryConfig, EntityCapacity};
 use crate::ports::transport::Endpoint;
 use crate::testing::{
     ClusterSimulator, HostId, HostInput, HostStep, ScenarioEvent, ScenarioInput, SimHost,
@@ -28,20 +27,9 @@ use crate::testing::{
 use super::native::assignment::Authority;
 use super::native::inbox::{Cursor, Fault, Observed, Pending};
 use super::native::{CHANGE, FIRST, WalletModel, command, entity, namespace, offer};
-use super::{Gate, Root};
+use super::{Gate, Live};
 
-type Port = Mnesis<Observed, WalletModel, Authority>;
 type Response = Answer<DurableRequest, ResultOf<Observed, WalletModel, Authority>>;
-
-#[derive(Clone, Copy)]
-struct Wallets;
-
-crate::topology! {
-    topology {
-        root: Root {}
-        hosts { wallets: DurableProtocol<Port>; }
-    }
-}
 
 enum Command {
     Run(DurableRequest),
@@ -91,26 +79,24 @@ impl SimHost for Host {
             config.owner.clone(),
             AssignedKeys::Shared,
         );
-        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(port))
-            .with_test_host(identity);
+        let definition = DurableEntity::new(port);
         drop(runtime.spawn(async move {
-            let result = app
-                .run_with(move |live| async move {
-                    let wallet = live.entities(Wallets).entity("wallet".to_owned());
-                    while let Some(request) = requests.recv().await {
-                        let response = wallet
-                            .call(&live, |reply| DurableCall::new(request, reply))
-                            .await
-                            .expect("native simulator call");
-                        assert!(answers.try_send(response).is_ok(), "one answer per turn");
-                    }
-                })
-                .await;
-            assert!(
-                result.is_ok(),
-                "the selected host runs its native application"
-            );
+            let live = Live::start_family(
+                definition,
+                DirectoryConfig::default(),
+                EntityCapacity::standard(),
+                Some(identity),
+            )
+            .await;
+            let wallet = live.family().entity("wallet".to_owned());
+            while let Some(request) = requests.recv().await {
+                let response = wallet
+                    .call(&live, |reply| DurableCall::new(request, reply))
+                    .await
+                    .expect("native simulator call");
+                assert!(answers.try_send(response).is_ok(), "one answer per turn");
+            }
+            live.shut_down().await;
         }));
         Ok(Self {
             runtime,

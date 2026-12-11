@@ -1,23 +1,20 @@
-use super::Root;
-use super::echoes::{Echo, EchoCounts, EchoRole, Echoes, Reply};
-use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityShutdown};
-use bombay::http::{Router, routing::get};
+use super::application_support::{retired_clean, within};
+use super::echoes::{EchoCounts, Echoes, Reply};
+use super::{Root, free_loopback_address};
+use bombay::entity::{DirectoryConfig, EntityId, EntityShutdown};
+use bombay::http::{Router, bind_listener, routing::get, serve_until_shutdown};
 use bombay::prelude::*;
-use bombay::{ActorNotificationReceipts, ApplicationParts, Completion, WorkOutcome};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::num::NonZeroUsize;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
-use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::sync::{Mutex, oneshot};
 
-bombay::topology! {
-    echo_application {
-        root: Root {}
-        hosts { echoes: Echo; }
-    }
-}
+const ECHO_ID: u64 = 137;
 
 async fn read_echo(started: oneshot::Receiver<()>, address: SocketAddr) -> Vec<u8> {
     started
@@ -39,107 +36,124 @@ async fn read_echo(started: oneshot::Receiver<()>, address: SocketAddr) -> Vec<u
     .expect("the actual HTTP request succeeds")
 }
 
-#[tokio::test(flavor = "current_thread")]
+/// One route that reaches the live echo entity, then requests the stop.
+///
+/// The router only borrows the running application, so the route owns the
+/// reply mailbox it established while the router was built.
+fn echo_router<Actors, Families, Index>(app: &RunningApp<Actors, Families>) -> Router
+where
+    Actors: Registrations,
+    Families: HasFamily<Echoes, Index>,
+{
+    let echoes = app.entities::<Echoes, _>();
+    let caller = Arc::new(Mutex::new(
+        app.external::<Reply>()
+            .expect("the route's reply mailbox opens"),
+    ));
+    let stop = app.stop_handle();
+    Router::new().route(
+        "/echo",
+        get(move || async move {
+            let mut caller = caller.lock().await;
+            caller
+                .send(&echoes.entity(ECHO_ID), caller.recipient())
+                .await
+                .expect("the echo accepts the actual message");
+            let reply = caller.receive().await.expect("the entity replies");
+            assert_eq!(reply.message, ECHO_ID);
+            stop.stop();
+            format!("echo={}", reply.message)
+        }),
+    )
+}
+
+fn assert_echo_family_joined(report: &ShutdownReport) {
+    let [root] = report.actors() else {
+        panic!("the application retires exactly its registered root");
+    };
+    assert_eq!(root.actor(), core::any::type_name::<StopOnShutdown<Root>>());
+    let [family] = report.families() else {
+        panic!("the application retires exactly its one declared family");
+    };
+    assert_eq!(family.family(), core::any::type_name::<Echoes>());
+    let evidence = family
+        .evidence::<Echoes>()
+        .expect("the family evidence is typed by its definition");
+    let EntityShutdown::Settled {
+        represented,
+        entities,
+    } = evidence.shutdown()
+    else {
+        panic!("cooperative shutdown joins the actual entity");
+    };
+    assert_eq!(*represented, 1);
+    assert_eq!(entities, &[EntityId::new(ECHO_ID)]);
+    assert_eq!(evidence.metrics().activations, 1);
+    assert_eq!(evidence.metrics().residents, 0);
+    assert!(evidence.disposal_failure().is_none());
+}
+
+#[tokio::test]
 async fn axum_serves_a_live_entity_and_joins_its_family() {
-    // Run the same public journey through the paired and combined entry points.
-    for entry in [Entry::Paired, Entry::Combined] {
-        let reserved = TcpListener::bind("127.0.0.1:0").expect("loopback port");
-        let address = reserved.local_addr().expect("bound address");
+    // Run the same public journey through the composed and combined entry points.
+    for entry in [Entry::Composed, Entry::Combined] {
+        let address = free_loopback_address();
         let counts = Arc::new(EchoCounts::default());
-        let application =
-            Application::with_topology(Root.stop_on_shutdown(), echo_application::Topology::new())
-                .entity_family(
-                    EchoRole,
-                    Echoes::new(&counts),
-                    DirectoryConfig::default(),
-                    EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
-                        .expect("valid entity capacity"),
-                );
+        let initialized = Arc::new(AtomicUsize::new(0));
+        let application = App::new()
+            .actor(Root::counting(&initialized).stop_on_shutdown())
+            .entity_family(
+                Echoes::new(&counts),
+                DirectoryConfig::default(),
+                EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
+                    .expect("valid entity capacity"),
+            );
         let (started, observed) = oneshot::channel();
-        let router = move |application: ApplicationHandle<_, _, _>| {
+        let router = move |app: &RunningApp<_, _>| {
             started.send(()).expect("the router is invoked once");
-            Router::new().route(
-                "/echo",
-                get(move || async move {
-                    let echo = application.entities(EchoRole).entity(137);
-                    let mut caller = application
-                        .client_to::<_, Reply>(echo)
-                        .unwrap_or_else(|_| panic!("the live handle opens an entity client"));
-                    caller
-                        .send(caller.recipient())
-                        .await
-                        .expect("the echo accepts the actual message");
-                    let reply = caller.receive().await.expect("the entity replies");
-                    assert_eq!(reply.message, 137);
-                    application.shutdown().expect("root shutdown admitted");
-                    format!("echo={}", reply.message)
-                }),
-            )
+            echo_router(app)
         };
-        drop(reserved);
         let serving = async move {
             match entry {
-                Entry::Paired => {
-                    let (execution, receiving) = application.execute_axum(address, router)?;
-                    execution.await;
-                    Ok(receiving.await)
+                Entry::Composed => {
+                    let listener = bind_listener(address)
+                        .await
+                        .expect("the free address binds");
+                    let app = application.start().await.expect("the application starts");
+                    let router = router(&app);
+                    serve_until_shutdown(listener, router, app.stopped())
+                        .await
+                        .expect("serving drains after the stop request");
+                    Some(retired_clean(app).await)
                 }
-                Entry::Combined => application.run_axum(address, router).await,
+                Entry::Combined => {
+                    application
+                        .serve(address, router)
+                        .await
+                        .expect("serving ends and the application retires clean");
+                    None
+                }
             }
         };
-        let (outcome, response) = timeout(Duration::from_secs(10), async {
-            tokio::join!(serving, read_echo(observed, address))
-        })
-        .await
-        .expect("request, graceful serving and retirement finish");
-        let outcome = outcome.expect("the HTTP caller has an entered host");
+        let (report, response) =
+            within(async { tokio::join!(serving, read_echo(observed, address)) }).await;
         let response = String::from_utf8(response).expect("the HTTP response is text");
         assert!(response.starts_with("HTTP/1.1 200"));
         assert!(response.ends_with("echo=137"));
 
-        let report = outcome
-            .family(EchoRole)
-            .expect("the selected family retires");
-        let EntityShutdown::Settled {
-            represented,
-            entities,
-        } = report.shutdown()
-        else {
-            panic!("cooperative shutdown joins the actual entity");
-        };
-        assert_eq!(*represented, 1);
-        assert_eq!(entities, &[EntityId::new(137)]);
-        assert_eq!(report.metrics().activations, 1);
-        assert_eq!(report.metrics().residents, 0);
-        assert!(report.disposal_failure().is_none());
-        assert_eq!(counts.retired.load(Ordering::Relaxed), 1);
-        assert_eq!(counts.dropped.load(Ordering::Relaxed), 1);
-        let ApplicationParts {
-            disposition,
-            root,
-            notifications,
-            ..
-        } = outcome.into_parts();
-        assert!(matches!(
-            disposition,
-            WorkOutcome::Completed {
-                output: Ok(()),
-                cleanup: Ok(())
-            }
-        ));
-        let RootRetirement { retirement, .. } = root.expect("the original root retires");
-        assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-        assert!(matches!(
-            notifications,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(())
-            })
-        ));
+        // `App::serve` returns no report; the composed journey keeps the
+        // family's joined evidence.
+        if let Some(report) = report {
+            assert_echo_family_joined(&report);
+        }
+        assert_eq!(initialized.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.retired.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.dropped.load(Ordering::SeqCst), 1);
     }
 }
 
+#[derive(Clone, Copy)]
 enum Entry {
-    Paired,
+    Composed,
     Combined,
 }

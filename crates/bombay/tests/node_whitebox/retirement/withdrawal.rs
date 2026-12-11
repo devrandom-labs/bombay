@@ -6,20 +6,21 @@ use super::super::protocol::{
     VerificationError, configuration, limits, metadata, recorded,
 };
 use super::Command;
-use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
+use super::actors::{ActorExports, Creator, Exports as CreatorExports};
+use crate::App;
+use crate::RunningApp;
 use crate::actors::ActorExt;
-use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
+use behavior_actors::StopOnShutdown;
+
+use crate::application::node::whitebox;
 use crate::behavior::{EstablishedRecipient, Never, User};
 use crate::remote::ReplyOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
     ProducerPanics, RefusalRetention, reply,
 };
-use crate::{
-    ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
-    RetirementOutcome,
-};
-use bombay::RootRetirement;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -172,13 +173,8 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
                 &encode,
             ),
         );
-        let scope = ApplicationScope::new();
-        let mut exports = scope.external::<CreatorExports>().unwrap();
-        let mut values = scope.external::<CounterValue>().unwrap();
-        let application = scope.with_topology(
-            Creator::default().stop_on_shutdown(), topology::Topology::new(),
-        );
-        let node = application
+        let node = App::new()
+            .actor(Creator::default().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await.unwrap_or_else(|_| panic!("the public Node opens its shared connection"));
         let runtime = node.runtime_id();
@@ -190,7 +186,8 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         let (configured, configuration_received) = oneshot::channel();
         let connection = &session;
         let registered = &records;
-        let mut node = node.exports((first, second), async move |application| {
+        let mut node = node.exports::<StopOnShutdown<Creator>, _, _, _, _>((first, second), async move |application| {
+            let mut exports = application.external::<CreatorExports>().unwrap();
             let creation_admission = exports.send(
                 &application.root().established_recipient(), exports.recipient(),
             ).await;
@@ -222,12 +219,13 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
                 application.actor_address(&ledger.recipient()).unwrap(),
             ];
             let targets = (counter.clone(), sibling.clone());
-            let publication = configured.send((creation_admission, original, requests, addresses));
+            let publication = configured.send((creation_admission, original, requests, addresses, application.cleanup()));
             publication.unwrap_or_else(|_| panic!("Work awaits configured real actor proofs"));
             Ok::<_, Never>(targets)
         });
-        let outcome = node.run_with(async move |application| {
-            let (creation_admission, actors, requests, addresses) = configuration_received.await
+        let outcome = node.run_with(async move |running: &RunningApp<_, _>| { let application = whitebox::handle::<StopOnShutdown<Creator>, _, _, _>(running);
+            let mut values = application.external::<CounterValue>().unwrap();
+            let (creation_admission, actors, requests, addresses, cleanup) = configuration_received.await
                 .expect("actual startup declares both exports before Work");
             let first_querier = connection.declare_querier("bombay/withdrawal/first")
                 .allowed_destination(Locality::SessionLocal).await
@@ -289,7 +287,7 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
             ).await;
             let sibling_value = values.receive().await;
             let session_open = !connection.is_closed();
-            let cleanup_pending = application.cleanup()
+            let cleanup_pending = cleanup
                 .expect("Work shares actual cleanup observation").now_or_never();
             let shutdown = application.shutdown();
             (
@@ -304,31 +302,25 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
             binding: binding_result,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node.into_parts()
             .unwrap_or_else(|_| panic!("the Node retains its actual joined finalization"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: observations,
-            cleanup,
-        } = work.try_into_completed()
-            .unwrap_or_else(|_| panic!("real Work completes before joined cleanup extraction"));
+        let NodeRun { work, shutdown: shutdown_report } = outcome;
+        let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notifications = native.notifications();
+        let NodeWork::Completed(observations) = work else { panic!("real Work completes before joined cleanup extraction") };
         let (
             observation, creation_admission, actors, requests, addresses, withdrawal_result, first_replies, first_ending,
             submitted, sibling_replies, sibling_ending, first_admission, first_value,
             sibling_admission, sibling_value, session_open, cleanup_pending, shutdown,
             first_matching, sibling_matching, first_inspection, sibling_inspection,
         ) = observations;
-        let RootRetirement { origin, retirement: native } = native.expect("the complete original Creator and child retirements remain");
-        let notifications = notifications.expect("both original notification results remain");
+        whitebox::assert_clean(native);
         let (_, _, first_started, first_withdrawal, first_diagnostics, first_requests) = first.into_parts();
         let (_, _, sibling_started, sibling_withdrawal, sibling_diagnostics, sibling_requests) = second.into_parts();
         let first_value = first_value.expect("the independent first Counter read answers");
@@ -342,10 +334,10 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         );
         assert!(submitted.is_ok() && sibling_ending.is_some());
         assert_eq!(sibling_replies.len(), 1, "the still-live sibling export must return its real native reply");
-        assert!(cleanup.is_ok() && closed.is_ok() && session.is_closed());
+        assert!(closed.is_ok() && session.is_closed());
         assert!(creation_admission.is_ok() && shutdown.is_ok());
         assert!(matches!(binding_result, Some(Ok(_))));
-        assert!(polling.is_none() && disposal.is_none());
+        assert!(polling.is_none() && disposal.is_empty());
         assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
         assert_ne!(actors.message.counter.recipient(), actors.message.sibling.recipient());
         assert!(first_admission.is_ok() && sibling_admission.is_ok());
@@ -376,37 +368,11 @@ async fn export_withdrawal(observation: WithdrawalObservation) {
         assert!(matches!(&first_started, Some(Ok(()))) && matches!(&first_withdrawal, Some(Ok(()))));
         assert!(matches!(&sibling_started, Some(Ok(()))) && matches!(&sibling_withdrawal, Some(Ok(()))));
         assert!(first_diagnostics.is_empty() && sibling_diagnostics.is_empty());
-        assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-        assert_eq!(native.completion(), Some(&Completion::Stopped));
-        let report = report.expect("actual joined Creator assessment remains");
+        whitebox::assert_clean(native);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-        let custody = native.custody().expect("original Creator custody remains");
-        assert_eq!(custody.descendants.len(), 3);
-        let mut counter_origins = Vec::new();
-        let mut ledger_origins = Vec::new();
-        for child in &custody.descendants {
-            match child {
-                topology::RootRetirements::Counter { origin, retirement } => {
-                    counter_origins.push(origin.address());
-                    assert!(matches!(retirement.as_ref(), ActorRetirement::Retained {
-                        outcome: RetirementOutcome::OwnerCancelled { .. }, ..
-                    }));
-                }
-                topology::RootRetirements::MailLedger { origin, retirement } => {
-                    ledger_origins.push(origin.address());
-                    assert!(matches!(retirement.as_ref(), ActorRetirement::Retained {
-                        outcome: RetirementOutcome::OwnerCancelled { .. }, ..
-                    }));
-                }
-            }
-        }
-        counter_origins.sort_unstable();
-        let mut expected_counters = [addresses[0], addresses[1]];
-        expected_counters.sort_unstable();
-        assert_eq!(counter_origins, expected_counters);
-        assert_eq!(ledger_origins, [addresses[2]]);
+
         assert_eq!(first_requests.len(), 1);
         assert_eq!(sibling_requests.len(), 1);
         let first = first_requests.into_iter().next().unwrap().try_into_parts()

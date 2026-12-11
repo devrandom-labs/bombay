@@ -1,8 +1,13 @@
+mod application_support;
+#[path = "application_support/templates.rs"]
+mod templates;
+
+use application_support::{retired, retired_clean, within};
 use behavior_actors::TimerGeneration;
-use bombay::RootRetirement;
-use bombay::behavior::BehaviorBase as _;
+use bombay::behavior::{Recipient, User, delegate_transition};
 use bombay::prelude::{
-    ActorExt as _, Application, Crash, EstablishedRecipient, ExternalActor, MailAddr, TimerId,
+    ActorEndpoint, ActorExt as _, App, Crash, EstablishedRecipient, ExternalActor, MailAddr,
+    Protocol, RunningApp, TimerId,
 };
 use bombay::routing::{
     AcknowledgementError, AcknowledgementMessage, AcknowledgementOutcome, Acknowledgements,
@@ -15,24 +20,55 @@ use bombay::routing::{
     RateLimiterOutcome, RoundRobin, Router, RouterMessage, Sequence, Sequencer, SequencerMessage,
     SequencerOutcome, TokenCount,
 };
-use bombay::{ActorRetirement, RetirementOutcome};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
 use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
+use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
 
-mod application_support;
-#[path = "application_support/templates.rs"]
-mod templates;
+async fn started() -> RunningApp {
+    App::new()
+        .start()
+        .await
+        .expect("an application without registrations starts")
+}
 
-use application_support::assert_completed;
-use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, joined, reply};
+/// Retire the application and require its single launched template to retire clean.
+async fn retired_template<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
+    let report = retired_clean(app).await;
+    let [template] = report.actors() else {
+        panic!("the launched template is the application's only actor");
+    };
+    assert_eq!(template.address(), root.address());
+}
+
+/// Require the single launched template to have failed its own transition and
+/// retire the application with that failure reported.
+async fn retired_failed<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
+    assert_eq!(within(root.termination()).await, Err(Crash::Failed));
+    let report = retired(app).await;
+    let [template] = report.actors() else {
+        panic!("the launched template is the application's only actor");
+    };
+    assert_eq!(template.address(), root.address());
+    assert_eq!(
+        template.retirement().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        template.retirement().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn acknowledgements_count_each_required_participant_once() {
     type Outcome = AcknowledgementOutcome<u8, &'static str>;
     let root = Acknowledgements::<MailAddr, _, _, Route<Outcome>>::new().stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app
             .external::<Inbox<Outcome>>()
             .expect("acknowledgement client");
         let route = caller.recipient();
@@ -77,13 +113,10 @@ async fn acknowledgements_count_each_required_participant_once() {
         );
         let last = exchange(&mut caller, &target, acknowledge("network")).await;
         assert_eq!(last, AcknowledgementOutcome::Completed { key: 7 });
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        caller
-    });
-    let (mut caller, terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -91,14 +124,12 @@ async fn buffer_returns_overflow_and_releases_the_original_fifo_prefix() {
     type Outcome = BufferOutcome<&'static str>;
     let capacity = BufferConfiguration::new(2, OverflowPolicy::Reject).expect("nonzero capacity");
     let root = Buffer::<MailAddr, _, Route<&str>, Route<Outcome>>::new(capacity).stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Outcome>>()
-            .expect("buffer client");
-        let mut destination = application
-            .external::<Inbox<&str>>()
-            .expect("buffer destination");
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Outcome>>().expect("buffer client");
+        let mut destination = app.external::<Inbox<&str>>().expect("buffer destination");
         let route = caller.recipient();
         let offer = |value| BufferMessage::Offer {
             value,
@@ -142,14 +173,11 @@ async fn buffer_returns_overflow_and_releases_the_original_fifo_prefix() {
         )
         .await;
         assert_eq!(empty, BufferOutcome::Empty);
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (caller, destination)
-    });
-    let ((mut caller, mut destination), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-    assert_drained(&mut destination).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+        assert_drained(&mut destination).await;
+    })
+    .await;
 }
 
 type Breaker = CircuitBreaker<MailAddr, Route<BreakerOutcome>>;
@@ -191,9 +219,11 @@ async fn circuit_breaker_rejects_admission_before_its_reset_is_due() {
     let root = Breaker::new(NonZeroU32::MIN, Duration::from_secs(60), TimerId(3))
         .expect("positive reset delay")
         .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app
             .external::<Inbox<BreakerOutcome>>()
             .expect("breaker client");
         open_breaker(&mut caller, &target).await;
@@ -207,13 +237,10 @@ async fn circuit_breaker_rejects_admission_before_its_reset_is_due() {
                 generation: TimerGeneration(0)
             })
         );
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        caller
-    });
-    let (mut caller, terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -221,9 +248,11 @@ async fn circuit_breaker_admits_one_half_open_probe_and_rejects_a_second() {
     let root = Breaker::new(NonZeroU32::MIN, Duration::from_millis(1), TimerId(3))
         .expect("positive reset delay")
         .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app
             .external::<Inbox<BreakerOutcome>>()
             .expect("breaker client");
         let route = caller.recipient();
@@ -285,87 +314,10 @@ async fn circuit_breaker_admits_one_half_open_probe_and_rejects_a_second() {
                 attempt: BreakerAttempt(2)
             }
         );
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        caller
-    });
-    let (mut caller, terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn correlator_does_not_resolve_a_pending_customer_with_an_unmatched_reply() {
-    type ResultNotice = CorrelationResult<u8, &'static str>;
-    let root = Correlator::<MailAddr, _, _, Route<ResultNotice>>::new().stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<ResultNotice>>()
-            .expect("correlation client");
-        let route = caller.recipient();
-        for key in [7, 8] {
-            admit(
-                &caller,
-                &target,
-                CorrelatorMessage::Begin {
-                    key,
-                    reply_to: route.clone(),
-                },
-            )
-            .await;
-        }
-        let matched = exchange(
-            &mut caller,
-            &target,
-            CorrelatorMessage::Resolve {
-                key: 7,
-                value: "matched",
-            },
-        )
-        .await;
-        assert_eq!(
-            matched,
-            CorrelationResult::Resolved {
-                key: 7,
-                value: "matched"
-            }
-        );
-        admit(
-            &caller,
-            &target,
-            CorrelatorMessage::Resolve {
-                key: 9,
-                value: "unmatched",
-            },
-        )
-        .await;
-        let termination = application.termination().await;
-        assert_eq!(termination, Err(Crash::Failed));
-        caller
-    });
-    let (mut caller, RootRetirement { retirement, .. }) = joined(run).await;
-
-    let caller_route = caller.recipient();
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::BehaviorFailed { error, .. },
-    } = retirement
-    else {
-        panic!("the unmatched value must be returned in the native actor failure");
-    };
-    assert_eq!(
-        error,
-        CorrelatorError::UnknownReply {
-            key: 9,
-            value: "unmatched"
-        }
-    );
-    assert!(matches!(custody.behavior.base().states(), [
-        CorrelationState::Completed { key: 7 },
-        CorrelationState::Pending { key: 8, reply_to },
-    ] if *reply_to == caller_route));
-    assert_drained(&mut caller).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -374,12 +326,14 @@ async fn deduplicator_returns_duplicate_payloads_and_reuses_a_key_only_after_evi
     let root = Deduplicator::<MailAddr, _, _, Route<&str>, Route<Outcome>>::new(1)
         .expect("nonzero retention")
         .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app
             .external::<Inbox<Outcome>>()
             .expect("deduplication client");
-        let mut destination = application
+        let mut destination = app
             .external::<Inbox<&str>>()
             .expect("deduplication destination");
         let route = caller.recipient();
@@ -421,26 +375,23 @@ async fn deduplicator_returns_duplicate_payloads_and_reuses_a_key_only_after_evi
             let received = reply(&mut destination).await;
             assert_eq!(received, value);
         }
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (caller, destination)
-    });
-    let ((mut caller, mut destination), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-    assert_drained(&mut destination).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+        assert_drained(&mut destination).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn order_gate_releases_in_key_order_and_refuses_to_move_its_watermark_backwards() {
     type Outcome = OrderGateOutcome<u8, &'static str>;
     let root = OrderGate::<MailAddr, _, _, Route<&str>, Route<Outcome>>::new().stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Outcome>>()
-            .expect("order gate client");
-        let mut destination = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Outcome>>().expect("order gate client");
+        let mut destination = app
             .external::<Inbox<&str>>()
             .expect("order gate destination");
         let route = caller.recipient();
@@ -496,14 +447,11 @@ async fn order_gate_releases_in_key_order_and_refuses_to_move_its_watermark_back
         );
         let received = reply(&mut destination).await;
         assert_eq!(received, "third");
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (caller, destination)
-    });
-    let ((mut caller, mut destination), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-    assert_drained(&mut destination).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+        assert_drained(&mut destination).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -512,14 +460,12 @@ async fn priority_queue_refuses_overflow_and_preserves_fifo_for_equal_priorities
     let root = PriorityQueue::<MailAddr, _, _, Route<&str>, Route<Outcome>>::new(3)
         .expect("nonzero capacity")
         .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Outcome>>()
-            .expect("priority client");
-        let mut destination = application
-            .external::<Inbox<&str>>()
-            .expect("priority destination");
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Outcome>>().expect("priority client");
+        let mut destination = app.external::<Inbox<&str>>().expect("priority destination");
         let route = caller.recipient();
         let offer = |value, priority| PriorityQueueMessage::Offer {
             value,
@@ -554,14 +500,11 @@ async fn priority_queue_refuses_overflow_and_preserves_fifo_for_equal_priorities
             let received = reply(&mut destination).await;
             assert_eq!(received, value);
         }
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (caller, destination)
-    });
-    let ((mut caller, mut destination), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-    assert_drained(&mut destination).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+        assert_drained(&mut destination).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -572,12 +515,12 @@ async fn rate_limiter_refuses_an_empty_bucket_and_admits_again_after_refill() {
         RateLimiter::<MailAddr, _, Route<&str>, Route<Outcome>>::new(capacity, capacity.get())
             .expect("initial tokens fit")
             .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Outcome>>()
-            .expect("rate limit client");
-        let mut destination = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Outcome>>().expect("rate limit client");
+        let mut destination = app
             .external::<Inbox<&str>>()
             .expect("rate limit destination");
         let route = caller.recipient();
@@ -614,24 +557,23 @@ async fn rate_limiter_refuses_an_empty_bucket_and_admits_again_after_refill() {
         assert_eq!(replenished, RateLimiterOutcome::Admitted { remaining: 0 });
         let received = reply(&mut destination).await;
         assert_eq!(received, "next");
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (caller, destination)
-    });
-    let ((mut caller, mut destination), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-    assert_drained(&mut destination).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+        assert_drained(&mut destination).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn round_robin_router_skips_a_removed_destination() {
     let root = Router::<MailAddr, Route<&str>, _>::new(Vec::new(), RoundRobin::default())
         .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut first = application.external::<Inbox<&str>>().expect("first route");
-        let mut second = application.external::<Inbox<&str>>().expect("second route");
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut first = app.external::<Inbox<&str>>().expect("first route");
+        let mut second = app.external::<Inbox<&str>>().expect("second route");
         for route in [first.recipient(), second.recipient()] {
             admit(&first, &target, RouterMessage::Add(route)).await;
         }
@@ -650,14 +592,11 @@ async fn round_robin_router_skips_a_removed_destination() {
             message = reply(&mut second) => panic!("removed destination received {message}"),
         };
         assert_eq!(four, "four");
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (first, second)
-    });
-    let ((mut first, mut second), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut first).await;
-    assert_drained(&mut second).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut first).await;
+        assert_drained(&mut second).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -665,12 +604,12 @@ async fn sequencer_holds_a_gap_preserves_the_first_offer_and_releases_in_order()
     type Outcome = SequencerOutcome<&'static str>;
     let root =
         Sequencer::<MailAddr, _, Route<&str>, Route<Outcome>>::new(Sequence(10)).stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Outcome>>()
-            .expect("sequencer client");
-        let mut destination = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Outcome>>().expect("sequencer client");
+        let mut destination = app
             .external::<Inbox<&str>>()
             .expect("sequencer destination");
         let route = caller.recipient();
@@ -718,12 +657,117 @@ async fn sequencer_holds_a_gap_preserves_the_first_offer_and_releases_in_order()
                 expected: Sequence(12)
             }
         );
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (caller, destination)
-    });
-    let ((mut caller, mut destination), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
-    assert_drained(&mut destination).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+        assert_drained(&mut destination).await;
+    })
+    .await;
+}
+
+#[test]
+fn correlator_returns_an_unmatched_reply_and_keeps_the_pending_customer() {
+    type ResultNotice = CorrelationResult<u8, &'static str>;
+    let mut correlator = Correlator::<MailAddr, _, _, Recipient<Inbox<ResultNotice>>>::new();
+    let route = Recipient::global(MailAddr(43));
+    for key in [7, 8] {
+        let begun = delegate_transition(
+            &mut correlator,
+            User::new(
+                MailAddr(41),
+                CorrelatorMessage::Begin {
+                    key,
+                    reply_to: route,
+                },
+            ),
+        );
+        assert!(begun.is_ok());
+    }
+    let matched = delegate_transition(
+        &mut correlator,
+        User::new(
+            MailAddr(41),
+            CorrelatorMessage::Resolve {
+                key: 7,
+                value: "matched",
+            },
+        ),
+    );
+    assert!(matched.is_ok());
+    let Err(error) = delegate_transition(
+        &mut correlator,
+        User::new(
+            MailAddr(41),
+            CorrelatorMessage::Resolve {
+                key: 9,
+                value: "unmatched",
+            },
+        ),
+    ) else {
+        panic!("the unmatched value must be returned in the correlator failure");
+    };
+    assert_eq!(
+        error,
+        CorrelatorError::UnknownReply {
+            key: 9,
+            value: "unmatched"
+        }
+    );
+    assert!(matches!(correlator.states(), [
+        CorrelationState::Completed { key: 7 },
+        CorrelationState::Pending { key: 8, reply_to },
+    ] if *reply_to == route));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn correlator_does_not_resolve_a_pending_customer_with_an_unmatched_reply() {
+    type ResultNotice = CorrelationResult<u8, &'static str>;
+    let root = Correlator::<MailAddr, _, _, Route<ResultNotice>>::new().stop_on_shutdown();
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app
+            .external::<Inbox<ResultNotice>>()
+            .expect("correlation client");
+        let route = caller.recipient();
+        for key in [7, 8] {
+            admit(
+                &caller,
+                &target,
+                CorrelatorMessage::Begin {
+                    key,
+                    reply_to: route.clone(),
+                },
+            )
+            .await;
+        }
+        let matched = exchange(
+            &mut caller,
+            &target,
+            CorrelatorMessage::Resolve {
+                key: 7,
+                value: "matched",
+            },
+        )
+        .await;
+        assert_eq!(
+            matched,
+            CorrelationResult::Resolved {
+                key: 7,
+                value: "matched"
+            }
+        );
+        admit(
+            &caller,
+            &target,
+            CorrelatorMessage::Resolve {
+                key: 9,
+                value: "unmatched",
+            },
+        )
+        .await;
+        retired_failed(app, &root).await;
+        assert_drained(&mut caller).await;
+    })
+    .await;
 }

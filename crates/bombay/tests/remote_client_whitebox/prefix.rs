@@ -4,7 +4,8 @@ use super::super::super::export::Exports;
 use super::super::super::{Attempt, CallbackClientInputs, json};
 use super::super::{Client, ClientError, ClientLimits, ClientRoute};
 use crate::MailAddr;
-use crate::application::{ApplicationScope, MailboxCapacity};
+use crate::application::MailboxCapacity;
+use crate::application::node::whitebox;
 use crate::local::endpoint::ExtractLocalEndpoint;
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use futures_util::FutureExt;
@@ -73,7 +74,7 @@ async fn acquired_acknowledgment_is_selected_before_joined_cancels_its_operation
 
         // Communication rounds the requested capacity1 to its actual minimum2.
         // Both real originals fill that physical ring before the observer polls.
-        let scope = ApplicationScope::new().client_capacity(
+        let scope = whitebox::Externals::new(
             MailboxCapacity::new(1).expect("the effective Source ring has two slots"));
         let source = scope.external::<MessageProtocol<MailAddr, Box<[u8]>>>()
             .expect("the real Source endpoint allocates");

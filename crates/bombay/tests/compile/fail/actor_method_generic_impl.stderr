@@ -1,0 +1,5 @@
+error: a method-call actor cannot be generic; write `receive` for a generic actor
+ --> tests/compile/fail/actor_method_generic_impl.rs:6:5
+  |
+6 | impl<Step: Copy + Send + 'static> Counter<Step> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

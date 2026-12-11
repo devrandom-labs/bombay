@@ -3,15 +3,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bombay::ActorRetirementReport;
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, Never};
+use bombay::behavior::Never;
 use bombay::entity::{
     ActivationId, AdmissionFailure, DrainFailure, EntityActivationError, EntityDefinition,
-    EntityId, EntityRetirement,
+    EntityId,
 };
 use bombay::prelude::StopOnShutdown;
+use tokio::task::JoinError;
 
-use super::account::{Account, AccountCommand};
-use super::account_application;
+use super::account::{Account, AccountCommand, FinalBalances};
 
 // The definition retains every original callback payload for application reporting.
 // These records contain data; Application remains the lifecycle authority.
@@ -19,7 +19,7 @@ pub(super) enum AccountReport {
     Startup {
         id: EntityId<u64>,
         attempt: ActivationId,
-        failure: EntityActivationError<Never, StopOnShutdown<Account>, Never>,
+        failure: EntityActivationError<Never, StopOnShutdown<Account>>,
     },
     Admission {
         id: EntityId<u64>,
@@ -33,35 +33,38 @@ pub(super) enum AccountReport {
     Retirement {
         id: EntityId<u64>,
         attempt: ActivationId,
-        result: EntityRetirement<Accounts>,
+        joined: Result<(), JoinError>,
         report: ActorRetirementReport,
     },
 }
 
 pub(super) struct Accounts {
     pub(super) reports: Arc<Mutex<Vec<AccountReport>>>,
+    pub(super) destroyed: FinalBalances,
 }
 
 impl EntityDefinition for Accounts {
     type Id = u64;
     type Behavior = StopOnShutdown<Account>;
-    type Hosts = account_application::Topology;
     type HydrationError = Never;
-    type Terminal = Never;
 
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "hydration work begins when the native port polls its future"
     )]
     async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
-        Ok(Account { balance: 0 }.stop_on_shutdown())
+        Ok(Account {
+            balance: 0,
+            destroyed: Arc::clone(&self.destroyed),
+        }
+        .stop_on_shutdown())
     }
 
     fn activation_failed(
         &self,
         id: EntityId<u64>,
         attempt: ActivationId,
-        failure: EntityActivationError<Never, Self::Behavior, Never>,
+        failure: EntityActivationError<Never, Self::Behavior>,
     ) {
         self.reports
             .lock()
@@ -95,7 +98,7 @@ impl EntityDefinition for Accounts {
         &self,
         id: &EntityId<u64>,
         attempt: ActivationId,
-        result: EntityRetirement<Accounts>,
+        joined: Result<(), JoinError>,
         report: ActorRetirementReport,
     ) {
         self.reports
@@ -104,7 +107,7 @@ impl EntityDefinition for Accounts {
             .push(AccountReport::Retirement {
                 id: *id,
                 attempt,
-                result,
+                joined,
                 report,
             });
     }
@@ -116,18 +119,15 @@ impl fmt::Display for AccountReport {
             Self::Retirement {
                 id,
                 attempt,
-                result,
+                joined,
                 report,
-            } => match result {
-                Ok(retirement) => {
-                    let balance = retirement.behavior().map(|account| account.base().balance);
-                    write!(
-                        formatter,
-                        "account {} attempt {}: balance {balance:?}; {report:?}",
-                        id.get(),
-                        attempt.get()
-                    )
-                }
+            } => match joined {
+                Ok(()) => write!(
+                    formatter,
+                    "account {} attempt {}: joined; {report:?}",
+                    id.get(),
+                    attempt.get()
+                ),
                 Err(error) => write!(
                     formatter,
                     "account {} attempt {}: join failed: {error}; {report:?}",

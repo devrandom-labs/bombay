@@ -5,17 +5,15 @@
 )]
 
 use super::super::super::counter::Counter;
-use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
-use bombay::RootRetirement;
 use bombay::actors::ActorExt;
-use bombay::prelude::{Application, MailAddr};
+use bombay::prelude::{App, MailAddr, StopOnShutdown};
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
-    NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
+    NodeParts, NodeRun, NodeWork, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
+use bombay::{ActorFailureAssessment, RetirementAssessment, RunningApp};
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, configuration, limits, listener_address,
     recorded,
@@ -113,7 +111,8 @@ fn available_keyed_custody_admits_both_distinct_valid_requests() {
 )]
 async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     let address = "tls/localhost:0".to_owned();
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("actual quota Node opens"));
@@ -208,48 +207,51 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
         ),
     );
     let (published, configured) = oneshot::channel();
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let address = application
-            .actor_address(&target)
-            .expect("actual certified root address");
-        let request = wire::register(
-            wire::claims(
-                ProviderProfile::Recorded,
-                "counter",
-                &caller_id,
-                &receiver_id,
-                address,
-                331,
-            ),
-            CounterInput::Read,
-            &requests,
-        );
-        let second = match quantity {
-            QuotaRequests::Repeat => ProtectedMessage {
-                protected: request.protected.clone(),
-                proof: request.proof.clone(),
-            },
-            QuotaRequests::DistinctFull | QuotaRequests::DistinctRoom => wire::register(
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let address = application
+                .actor_address(&target)
+                .expect("actual certified root address");
+            let request = wire::register(
                 wire::claims(
                     ProviderProfile::Recorded,
                     "counter",
                     &caller_id,
                     &receiver_id,
                     address,
-                    332,
+                    331,
                 ),
                 CounterInput::Read,
                 &requests,
-            ),
-        };
-        let publication = published.send(([request, second], application.lifecycle(), address));
-        publication.unwrap_or_else(|_| panic!("private peer awaits actual quota binding"));
-        Ok::<_, Infallible>(target)
-    });
+            );
+            let second = match quantity {
+                QuotaRequests::Repeat => ProtectedMessage {
+                    protected: request.protected.clone(),
+                    proof: request.proof.clone(),
+                },
+                QuotaRequests::DistinctFull | QuotaRequests::DistinctRoom => wire::register(
+                    wire::claims(
+                        ProviderProfile::Recorded,
+                        "counter",
+                        &caller_id,
+                        &receiver_id,
+                        address,
+                        332,
+                    ),
+                    CounterInput::Read,
+                    &requests,
+                ),
+            };
+            let publication = published.send(([request, second], application.lifecycle(), address));
+            publication.unwrap_or_else(|_| panic!("private peer awaits actual quota binding"));
+            Ok::<_, Infallible>(target)
+        });
     let (closed, retired) = oneshot::channel();
     let execution = async {
-        let outcome = node.run().await;
+        let outcome = node
+            .run_with(async |application: &RunningApp<_, _>| application.stopped().await)
+            .await;
         let publication = closed.send(());
         (outcome, publication)
     };
@@ -267,30 +269,19 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposals,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual quota cleanup and network close complete"));
-    let ApplicationParts {
-        disposition: work,
-        root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let root_report = root_report.expect("the joined root retains its runtime report");
-    let CompletedWork {
-        output: absence,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the quota execution retains genuine Work absence"));
-    let RootRetirement {
-        retirement: native, ..
-    } = native.expect("actual quota root retirement");
-    let notifications = notifications.expect("actual quota notification originals");
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed(()) = work else {
+        panic!("the serving quota Node ends with its application");
+    };
     let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
     let rows = rows
         .into_iter()
@@ -313,16 +304,20 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
     withdrawal
         .expect("actual quota declaration withdrawn")
         .expect("actual native withdrawal");
-    cleanup.expect("actual quota application cleanup joins");
-    match absence {
-        None => {}
-        Some(never) => match never {},
-    }
+    let report = cleanup.expect("actual quota application cleanup joins");
+    let [root] = report.actors() else {
+        panic!("exactly the registered quota root retires with the application");
+    };
+    assert_eq!(root.address(), target);
+    let root_report = root.retirement();
+    let notifications = root.notifications();
     notifications
         .termination
+        .as_ref()
         .expect("actual quota termination publication");
     notifications
         .retirement
+        .as_ref()
         .expect("actual quota joined retirement publication");
     let registered = requests.borrow();
     let expected_rows = match quantity {
@@ -425,10 +420,10 @@ async fn complete(policy: VerificationPolicy, quantity: QuotaRequests) {
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposals.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(shutdown.is_ok());
-    assert_retirement(&native);
+    protocol::assert_retired(&report);
     match quantity {
         QuotaRequests::Repeat | QuotaRequests::DistinctFull => assert!(matches!(
             ingress.as_slice(),

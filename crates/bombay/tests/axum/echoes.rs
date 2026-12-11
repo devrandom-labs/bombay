@@ -1,29 +1,34 @@
-use bombay::behavior::{Behavior, BehaviorBase, MessageProtocol};
-use bombay::entity::{
-    ActivationId, AdmissionFailure, DrainFailure, EntityActivationError, EntityDefinition,
-    EntityId, EntityRetirement,
-};
+use bombay::behavior::MessageProtocol;
+use bombay::entity::{ActivationId, AdmissionFailure, DrainFailure, EntityId};
 use bombay::prelude::*;
-use bombay::{ActorFailureAssessment, ActorRetirementReport, Hosts, RetirementAssessment};
-use std::future::{Future, ready};
-use std::marker::PhantomData;
+use bombay::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 use std::sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicUsize, Ordering},
 };
+use tokio::task::JoinError;
 
 pub(super) type Reply = MessageProtocol<MailAddr, u64>;
-pub(super) type EchoProtocol = <Echo as Behavior>::Protocol;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct EchoRole;
-
-pub(super) struct Echo(u64);
+pub(super) struct Echo {
+    id: u64,
+    counts: Arc<EchoCounts>,
+}
 
 #[bombay::actor(sends = pub(super) { replies: Vec<EstablishedDelivery<Reply>> })]
 impl Echo {
     fn receive(&mut self, to: EstablishedRecipient<Reply>) -> BehaviorActed<Self> {
-        Ok(Actions::cont().with_send(EstablishedDelivery::new(to, self.0)))
+        Ok(Actions::cont().with_send(EstablishedDelivery::new(to, self.id)))
+    }
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.counts
+            .destroyed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.id);
     }
 }
 
@@ -31,50 +36,50 @@ impl Echo {
 pub(super) struct EchoCounts {
     pub(super) retired: AtomicUsize,
     pub(super) dropped: AtomicUsize,
+    /// The identity each echo held when the runtime destroyed it.
+    pub(super) destroyed: Mutex<Vec<u64>>,
 }
 
-pub(super) struct Echoes<Spaces> {
-    pub(super) counts: Arc<EchoCounts>,
-    spaces: PhantomData<fn() -> Spaces>,
+pub(super) struct Echoes {
+    counts: Arc<EchoCounts>,
 }
 
-impl<Spaces> Echoes<Spaces> {
+impl Echoes {
     pub(super) fn new(counts: &Arc<EchoCounts>) -> Self {
         Self {
             counts: Arc::clone(counts),
-            spaces: PhantomData,
         }
     }
 }
 
-impl<Spaces> Drop for Echoes<Spaces> {
+impl Drop for Echoes {
     fn drop(&mut self) {
-        self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+        self.counts.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-impl<Spaces> EntityDefinition for Echoes<Spaces>
-where
-    Spaces: Hosts<EchoProtocol> + Send + Sync + 'static,
-{
+impl EntityDefinition for Echoes {
     type Id = u64;
     type Behavior = StopOnShutdown<Echo>;
-    type Hosts = Spaces;
     type HydrationError = Never;
-    type Terminal = Never;
 
-    fn hydrate(
-        &self,
-        id: EntityId<u64>,
-    ) -> impl Future<Output = Result<Self::Behavior, Never>> + Send {
-        ready(Ok(Echo(*id.get()).stop_on_shutdown()))
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "hydration work begins when the native port polls its future"
+    )]
+    async fn hydrate(&self, id: EntityId<u64>) -> Result<Self::Behavior, Never> {
+        Ok(Echo {
+            id: *id.get(),
+            counts: Arc::clone(&self.counts),
+        }
+        .stop_on_shutdown())
     }
 
     fn activation_failed(
         &self,
         _: EntityId<u64>,
         _: ActivationId,
-        _: EntityActivationError<Never, Self::Behavior, Never>,
+        _: EntityActivationError<Never, Self::Behavior>,
     ) {
         panic!("the test echo starts");
     }
@@ -95,16 +100,20 @@ where
         &self,
         id: &EntityId<u64>,
         _: ActivationId,
-        retirement: EntityRetirement<Self>,
+        joined: Result<(), JoinError>,
         report: ActorRetirementReport,
     ) {
-        let retirement = retirement.expect("the echo task joins");
+        joined.expect("the echo task joins");
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        let actor = retirement
-            .behavior()
-            .expect("the original echo is returned");
-        assert_eq!(actor.base().0, *id.get());
-        self.counts.retired.fetch_add(1, Ordering::Relaxed);
+        // The runtime destroys the echo before it reports the retirement.
+        let destroyed = self
+            .counts
+            .destroyed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(destroyed, [*id.get()]);
+        self.counts.retired.fetch_add(1, Ordering::SeqCst);
     }
 }

@@ -67,6 +67,10 @@ fn client_limits_require_response_capacity() {
 }
 
 #[test]
+#[cfg_attr(
+    feature = "durable",
+    ignore = "these snapshots are recorded for the workspace features; durable adds crates that change the paths and impl lists rustc prints (#779)"
+)]
 fn remote_operations_require_verification_and_typed_completion() {
     let cases = trybuild::TestCases::new();
     cases.pass("tests/compile/pass/remote_client_policies.rs");

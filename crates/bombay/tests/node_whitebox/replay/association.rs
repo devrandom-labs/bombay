@@ -1,13 +1,15 @@
 //! Exact request reply-endpoint isolation and post-retirement retention.
 use super::super::counter::CounterValue;
-use super::super::custody::completed_actor;
 use super::super::protocol::{
     Binding, CounterOperation, EndpointRole, ProtectedMessage, ProviderProfile, Purpose,
     ReadRequest, ReadRequestRef, VerificationError, configuration, current_scope, limits, metadata,
     recorded,
 };
 use super::super::{Counter, CounterMessage};
-use bombay::RootRetirement;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
 use bombay::actors::ActorExt;
 use bombay::behavior::{EstablishedRecipient, Never, User};
 use bombay::remote::ReplyOriginal;
@@ -15,10 +17,7 @@ use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Metadata,
     NodeParts, ProducerPanics, RefusalRetention, reply,
 };
-use bombay::{
-    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
+use bombay::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -150,56 +149,59 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
                 },
             ),
         );
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("the actual Counter Node opens"));
         let runtime = node.runtime_id();
         let session = node.session.raw_session().clone();
         let (configured, request) = oneshot::channel();
-        let mut node = node.exports(export, async |application| {
-            let target = application.root().established_recipient();
-            let mut first = metadata(
-                ProviderProfile::Recorded,
-                "counter",
-                runtime.clone(),
-                runtime.clone(),
-            );
-            first.actor_generation = application.actor_address(&target).unwrap().0;
-            let mut second = metadata(
-                ProviderProfile::Recorded,
-                "counter",
-                runtime.clone(),
-                runtime,
-            );
-            second.actor_generation = first.actor_generation;
-            second.request_sequence = first.request_sequence.checked_add(1).unwrap();
-            let mut requests = Vec::new();
-            for current in [first, second] {
-                let original = ProtectedMessage {
-                    protected: serde_json::to_vec(&ReadRequestRef {
-                        bombay: &current,
-                        kind: Purpose::Request,
-                        operation: CounterOperation::Read,
-                    })
-                    .unwrap()
-                    .into_boxed_slice(),
-                    proof: Box::from([7_u8, 11]),
-                };
-                records.borrow_mut().push(ProtectedMessage {
-                    protected: original.protected.clone(),
-                    proof: original.proof.clone(),
-                });
-                claims.borrow_mut().push(current);
-                requests.push(original);
-            }
-            configured
-                .send(requests)
-                .unwrap_or_else(|_| panic!("Work retains the two real requests"));
-            Ok::<_, Never>(target)
-        });
+        let mut node =
+            node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                let target = application.root().established_recipient();
+                let mut first = metadata(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    runtime.clone(),
+                    runtime.clone(),
+                );
+                first.actor_generation = application.actor_address(&target).unwrap().0;
+                let mut second = metadata(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    runtime.clone(),
+                    runtime,
+                );
+                second.actor_generation = first.actor_generation;
+                second.request_sequence = first.request_sequence.checked_add(1).unwrap();
+                let mut requests = Vec::new();
+                for current in [first, second] {
+                    let original = ProtectedMessage {
+                        protected: serde_json::to_vec(&ReadRequestRef {
+                            bombay: &current,
+                            kind: Purpose::Request,
+                            operation: CounterOperation::Read,
+                        })
+                        .unwrap()
+                        .into_boxed_slice(),
+                        proof: Box::from([7_u8, 11]),
+                    };
+                    records.borrow_mut().push(ProtectedMessage {
+                        protected: original.protected.clone(),
+                        proof: original.proof.clone(),
+                    });
+                    claims.borrow_mut().push(current);
+                    requests.push(original);
+                }
+                configured
+                    .send(requests)
+                    .unwrap_or_else(|_| panic!("Work retains the two real requests"));
+                Ok::<_, Never>(target)
+            });
         let outcome = node
-            .run_with(|application| {
+            .run_with(|running: &RunningApp<_, _>| {
+                let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
                 let session = &session;
                 let recipients = &recipients;
                 async move {
@@ -300,44 +302,43 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
             binding: bound,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node
             .into_parts()
             .unwrap_or_else(|_| panic!("the original Node finalization is acquired"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output:
-                (
-                    requests,
-                    primed,
-                    first_query,
-                    first_replies,
-                    first_end,
-                    first_recipient,
-                    late,
-                    fenced,
-                    first_fence,
-                    incremented,
-                    second_query,
-                    second_replies,
-                    second_end,
-                    fenced_again,
-                    second_fence,
-                    stopped,
-                    mut fence,
-                ),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("original Work completes"));
+        let NodeRun {
+            work,
+            shutdown: shutdown_report,
+        } = outcome;
+        let shutdown_report =
+            shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notifications = native.notifications();
+        let NodeWork::Completed((
+            requests,
+            primed,
+            first_query,
+            first_replies,
+            first_end,
+            first_recipient,
+            late,
+            fenced,
+            first_fence,
+            incremented,
+            second_query,
+            second_replies,
+            second_end,
+            fenced_again,
+            second_fence,
+            stopped,
+            mut fence,
+        )) = work
+        else {
+            panic!("original Work completes")
+        };
         fence.close_admission();
         let mut fence_tail = Vec::new();
         loop {
@@ -348,13 +349,8 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
                 break;
             }
         }
-        let RootRetirement {
-            origin,
-            retirement: native,
-        } = native.expect("the complete native root is acquired");
-        let _counter = completed_actor(origin, native);
-        let report = report.expect("the independent root report is acquired");
-        let notifications = notifications.expect("both notification receipts are acquired");
+        let origin = native;
+        whitebox::assert_clean(origin);
         let (_, _, startup, withdrawal, diagnostics, retained) = export.into_parts();
         let rows = retained
             .into_iter()
@@ -377,8 +373,8 @@ async fn cold_counter_request_keeps_its_own_reply_and_late_tail() {
         let before = before.into_inner();
         let recipients = recipients.borrow();
         let claims = claims.borrow();
-        assert!(cleanup.is_ok() && closed.is_ok() && session.is_closed());
-        assert!(polling.is_none() && disposal.is_none());
+        assert!(closed.is_ok() && session.is_closed());
+        assert!(polling.is_none() && disposal.is_empty());
         assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);

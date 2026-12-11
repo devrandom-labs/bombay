@@ -1,0 +1,5 @@
+error: `ActorRef` implements `Clone`, which would shadow an actor method named `clone`; rename this method
+ --> tests/compile/fail/actor_method_clone.rs:5:8
+  |
+5 |     fn clone(&self) -> u64 {
+  |        ^^^^^

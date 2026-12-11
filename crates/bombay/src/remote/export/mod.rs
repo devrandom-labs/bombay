@@ -26,8 +26,7 @@ pub use declaration::{
 };
 #[cfg(feature = "durable")]
 pub use durable::{
-    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, DurableRoute,
-    durable_reply,
+    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, durable_reply,
 };
 pub use identity::{ExportProtocol, IdentityExport, IdentityExportConfig, IdentityExportInputs};
 pub use inputs::CallbackExportInputs;
@@ -70,6 +69,9 @@ pub enum ExportError {
     /// The installed durable Entity refused its configured route.
     #[cfg(feature = "durable")]
     DurableTarget { cause: Box<dyn Error + Send + Sync> },
+    /// The started application did not declare the Entity family a durable export binds.
+    #[cfg(feature = "durable")]
+    UndeclaredDurableFamily,
     /// This target has no supplied exact shutdown capability.
     StopAuthority,
     /// Protected request framing or bounded JSON was refused.
@@ -196,6 +198,9 @@ impl fmt::Display for ExportError {
             Self::DurableTarget { .. } => {
                 formatter.write_str("the installed durable target refused its configured route")
             }
+            #[cfg(feature = "durable")]
+            Self::UndeclaredDurableFamily => formatter
+                .write_str("the application did not declare this export's durable Entity family"),
             Self::StopAuthority => formatter.write_str("exact actor shutdown authority is absent"),
             Self::Json { .. } => formatter.write_str("protected request shape was refused"),
             Self::IngressCapacity { .. } => formatter.write_str("query custody is full"),
@@ -225,6 +230,8 @@ impl Error for ExportError {
             | Self::StopAuthority
             | Self::IngressFull
             | Self::IngressClosed => None,
+            #[cfg(feature = "durable")]
+            Self::UndeclaredDurableFamily => None,
             Self::Json { cause } => Some(cause),
             Self::IngressCapacity { cause } => Some(cause),
             Self::Endpoint { cause } => Some(cause),

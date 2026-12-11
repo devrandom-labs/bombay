@@ -1,47 +1,31 @@
-use bombay::Application;
 use bombay::actors::ActorExt;
-use bombay::remote::Network;
+use bombay::remote::{Network, NodeRun, NodeWork};
+use bombay::{App, RunningApp};
 use std::cell::Cell;
 use std::rc::Rc;
 
-#[path = "../../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../../examples/remote-counter/src/counter.rs"]
 mod counter;
 
 use counter::Counter;
 
 async fn joined_work(network: Network, borrowed: &Cell<usize>, original: Rc<Vec<u8>>) {
-    let mut node = Application::new(Counter::new().stop_on_shutdown())
+    let mut node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
         .unwrap_or_else(|_| panic!("the node opens"));
-    let outcome = node
-        .run_with::<_, _>(|application| async move {
-            let shutdown = application.shutdown();
-            (borrowed, original, shutdown)
-        })
+    let run = node
+        .run_with(async move |_: &RunningApp<_, _>| (borrowed, original))
         .await
         .unwrap_or_else(|_| panic!("actor work is admitted"));
-    let _retained = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("original caller-local values and retirement return"));
-    let _closed = node.close().await;
-}
-
-async fn paired_work(network: Network, borrowed: &Cell<usize>, original: Rc<Vec<u8>>) {
-    let mut node = Application::new(Counter::new().stop_on_shutdown())
-        .open_node(network)
-        .await
-        .unwrap_or_else(|_| panic!("the node opens"));
-    let (execution, receiving) = node
-        .execute_with::<_, _>(|application| async move {
-            let shutdown = application.shutdown();
-            (borrowed, original, shutdown)
-        })
-        .unwrap_or_else(|_| panic!("actor work is issued"));
-    let ((), outcome) = tokio::join!(execution, receiving);
-    let _retained = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("original caller-local values and retirement return"));
+    let NodeRun {
+        work: NodeWork::Completed(_retained),
+        shutdown: _shutdown,
+    } = run
+    else {
+        panic!("original caller-local values and the joined shutdown return");
+    };
     let _closed = node.close().await;
 }
 

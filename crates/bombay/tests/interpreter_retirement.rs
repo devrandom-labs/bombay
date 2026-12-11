@@ -1,19 +1,19 @@
 //! Independent interpreter owners must not unwind through one another.
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+mod application_support;
+use application_support::{retired_clean, within};
+use bombay::actors::ActorExt;
 use bombay::behavior::{
-    ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement, Never,
-    SettledItem, Step,
+    ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, Never,
 };
-use bombay::{ActorRetirement, Application, ApplicationParts, InterpreterFactory};
+use bombay::{
+    ActorFailureAssessment, App, InterpreterFactory, LaunchError, LaunchPhase, RetirementAssessment,
+};
 use core::future::Future;
-use core::ptr;
 use std::env;
-use std::io::Read;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, mpsc};
 
 #[path = "application_services/requests.rs"]
 mod requests;
@@ -23,9 +23,17 @@ impl bombay::ExternalRequest for OpenFile {
     type Interpreter = Files;
 }
 
+/// Which independent interpreter owner ran its destructor.
+#[derive(Debug, PartialEq, Eq)]
+enum Owner {
+    Service,
+    Constructor,
+}
+
 struct Config {
     cause: Option<Box<[u8; 2]>>,
     service_cause: Mutex<Option<Box<[u8; 2]>>>,
+    dropped: mpsc::SyncSender<Owner>,
 }
 
 impl InterpreterFactory for Config {
@@ -39,12 +47,14 @@ impl InterpreterFactory for Config {
         Files {
             cause,
             service: Services,
+            dropped: self.dropped.clone(),
         }
     }
 }
 
 impl Drop for Config {
     fn drop(&mut self) {
+        drop(self.dropped.try_send(Owner::Constructor));
         if let Some(cause) = self.cause.take() {
             resume_unwind(cause);
         }
@@ -54,6 +64,7 @@ impl Drop for Config {
 struct Files {
     cause: Option<Box<[u8; 2]>>,
     service: Services,
+    dropped: mpsc::SyncSender<Owner>,
 }
 
 impl<Event, Path> InterpretItem<OpenFile, Event, Path> for Files {
@@ -75,6 +86,7 @@ impl<Event, Path> InterpretItem<OpenFile, Event, Path> for Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
+        drop(self.dropped.try_send(Owner::Service));
         if let Some(cause) = self.cause.take() {
             resume_unwind(cause);
         }
@@ -83,7 +95,6 @@ impl Drop for Files {
 
 struct Document {
     file: Option<OpenFile>,
-    original: Box<[u8; 2]>,
 }
 
 #[bombay::actor(message = Never, sends = { files: InterpreterRequests<OpenFile> })]
@@ -133,106 +144,93 @@ fn independent_service_and_constructor_destructors_preserve_both_causes() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "invoked by the parent so a double-panic defect cannot abort the test harness"]
-async fn service_and_constructor_retirement_child() {
-    let constructor_cause = Box::new([67, 71]);
-    let service_cause = Box::new([73, 79]);
-    let constructor_pointer = ptr::from_ref(constructor_cause.as_ref()).cast::<()>();
-    let service_pointer = ptr::from_ref(service_cause.as_ref()).cast::<()>();
-    let original = Box::new([83, 89]);
-    let actor_pointer = original.as_ptr();
-    let ApplicationParts {
-        disposition: work,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = Application::new(Document {
+/// What one launch observed after both independent owners were retired.
+#[derive(Debug, PartialEq, Eq)]
+struct Retired {
+    dropped: Vec<Owner>,
+    failures: ActorFailureAssessment,
+}
+
+/// Whether an owner's destructor unwinds with its own cause.
+#[derive(Clone, Copy)]
+enum Destructor {
+    Quiet,
+    Unwinding,
+}
+
+impl Destructor {
+    fn cause(self, cause: [u8; 2]) -> Option<Box<[u8; 2]>> {
+        match self {
+            Self::Quiet => None,
+            Self::Unwinding => Some(Box::new(cause)),
+        }
+    }
+}
+
+async fn retired_owners(service: Destructor, constructor: Destructor) -> Retired {
+    let (dropped, drops) = mpsc::sync_channel(2);
+    let mut app = App::new().start().await.expect("the application starts");
+    let document = Document {
         file: Some(OpenFile {
             path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             access: FileAccess::Ready,
         }),
-        original,
-    })
-    .with_interpreter(Config {
-        cause: Some(constructor_cause),
-        service_cause: Mutex::new(Some(service_cause)),
-    })
-    .run()
-    .await
-    .unwrap_or_else(|_| panic!("the native host is entered"))
-    .into_parts();
-    let bombay::WorkOutcome::NotInvoked {
-        work: None,
-        startup_error: Some(_),
-        cleanup,
-    } = work
-    else {
-        panic!("an actor stopped during initialization cannot publish application readiness");
     };
-    cleanup.expect("both native drop causes coexist with joined cleanup");
-    let notifications = notifications.expect("independent actual notification results");
-    notifications
-        .termination
-        .expect("actual termination publication");
-    notifications
-        .retirement
-        .expect("actual retirement publication");
-    let RootRetirement { retirement, .. } =
-        native.expect("the original actor is independently received");
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                completion,
-                settlements,
-                interpretation,
-                source,
-            },
-    } = retirement
-    else {
-        panic!("disposal failures do not rewrite the actual completed actor transition");
+    let launched = within(
+        app.launch(document.stop_on_shutdown().with_interpreter(Config {
+            cause: constructor.cause([67, 71]),
+            service_cause: Mutex::new(service.cause([73, 79])),
+            dropped,
+        })),
+    )
+    .await;
+    let Err(LaunchError::Actor { phase, retirement }) = launched else {
+        panic!("an actor stopped during initialization cannot publish readiness");
     };
-    assert_eq!(completion, bombay::Completion::Stopped);
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert_eq!(custody.behavior.original.as_ptr(), actor_pointer);
-    assert_eq!(&*custody.behavior.original, &[83, 89]);
-    assert!(custody.behavior.file.is_none());
-    assert_eq!(custody.control.len(), 0);
-    assert_eq!(custody.user.len(), 0);
-    assert_eq!(custody.descendants.len(), 0);
-    assert_eq!(custody.child_failures.len(), 0);
-    assert_eq!(custody.capability_failures.len(), 0);
-    assert_eq!(custody.additional_failures.len(), 0);
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    assert_eq!(custody.retirement_failures.len(), 2);
-    let pointers = custody
-        .retirement_failures
-        .iter()
-        .map(|cause| ptr::from_ref(cause.as_ref()).cast::<()>())
-        .collect::<Vec<_>>();
-    assert_eq!(pointers, [service_pointer, constructor_pointer]);
-    let mut settlements = settlements.into_iter();
-    let settled = settlements
-        .next()
-        .expect("the actual initialized file receipt");
-    assert!(settlements.next().is_none());
-    assert_eq!(settled.creations.len(), 0);
-    assert!(matches!(settled.become_, Step::Stop(_)));
-    let mut files = settled.sends.files.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(mut file))) = files.next() else {
-        panic!("the acquired original file survives both native disposal panics");
-    };
-    assert!(files.next().is_none());
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .expect("the retained actual file is still usable");
-    assert_eq!(contents, include_str!("../Cargo.toml"));
+    assert_eq!(phase, LaunchPhase::Unpublished);
+    assert_eq!(retirement.retirement(), RetirementAssessment::Established);
+    let report = retired_clean(app).await;
+    assert_eq!(report.actors().len(), 0);
+    Retired {
+        dropped: drops.try_iter().collect(),
+        failures: retirement.failures(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "invoked by the parent so a double-panic defect cannot abort the test harness"]
+async fn service_and_constructor_retirement_child() {
+    let both_owners = || vec![Owner::Service, Owner::Constructor];
+    assert_eq!(
+        retired_owners(Destructor::Quiet, Destructor::Quiet).await,
+        Retired {
+            dropped: both_owners(),
+            failures: ActorFailureAssessment::NoFailuresFound,
+        },
+        "quiet destructors leave the successful file open as the only evidence"
+    );
+    assert_eq!(
+        retired_owners(Destructor::Unwinding, Destructor::Quiet).await,
+        Retired {
+            dropped: both_owners(),
+            failures: ActorFailureAssessment::FailuresFound,
+        },
+        "the service destructor's unwind alone is reported"
+    );
+    assert_eq!(
+        retired_owners(Destructor::Quiet, Destructor::Unwinding).await,
+        Retired {
+            dropped: both_owners(),
+            failures: ActorFailureAssessment::FailuresFound,
+        },
+        "the constructor destructor's unwind alone is reported"
+    );
+    assert_eq!(
+        retired_owners(Destructor::Unwinding, Destructor::Unwinding).await,
+        Retired {
+            dropped: both_owners(),
+            failures: ActorFailureAssessment::FailuresFound,
+        },
+        "the service unwind does not skip the constructor's destructor"
+    );
 }

@@ -9,13 +9,15 @@ use super::{
     provision,
 };
 use bombay::actors::ActorExt;
+use bombay::behavior::User;
 use bombay::prelude::*;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
-    ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply, stop,
+    NodeRun, NodeWork, ProducerPanics, ReceivedPair, RefusalRetention, RequestParts, json, reply,
+    stop,
 };
 use bombay::remote::{ReplyOriginal, StopOriginal};
-use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
+use bombay::{ActorFailureAssessment, RetirementAssessment, SendError};
 use counter::{Counter, CounterMessage, CounterValue};
 use deployment::{Binding, Deployment, Operation, Purpose, Receipt, Role};
 use futures_util::future::Either;
@@ -62,6 +64,35 @@ fn limits() -> json::Limits {
     }
 }
 
+/// Read the registered Counter through one fresh local reply mailbox. The reply is
+/// awaited only after the Counter admitted the Read.
+async fn read<Actors, Families, Index>(
+    application: &RunningApp<Actors, Families>,
+) -> (
+    Result<(), SendError<CounterMessage>>,
+    Option<User<MailAddr, u64>>,
+)
+where
+    Actors: HasActor<StopOnShutdown<Counter>, Index>,
+    Families: FamilyDeclarations,
+{
+    let target = application
+        .actor::<StopOnShutdown<Counter>, _>()
+        .recipient()
+        .expect("a single Counter has its exact recipient");
+    let mut reader = application
+        .external::<CounterValue>()
+        .expect("a real local Read endpoint");
+    let admitted = reader
+        .send(&target, CounterMessage::Read(reader.recipient()))
+        .await;
+    let value = match &admitted {
+        Ok(()) => reader.receive().await,
+        Err(_) => None,
+    };
+    (admitted, value)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "executed only by the exact-named parent process test"]
 #[expect(
@@ -80,7 +111,8 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     let identity = RefCell::new(None::<Deployment>);
     let (processed, acknowledged) = oneshot::channel();
     let processed = RefCell::new(Some(processed));
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(network::configuration(address, &certificates, Role::Serve))
         .await
         .unwrap_or_else(|_| panic!("the native receiving Node opens"));
@@ -160,35 +192,31 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
             ),
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let address = application
-            .actor_address(&target)
-            .expect("the actual local target is owned");
-        let actual = Binding {
-            role: Role::Serve,
-            runtime,
-            actor: address.0,
-        };
-        let stream = UnixStream::connect(&socket)
-            .await
-            .expect("the parent accepts this actual binding");
-        let (input, output) = stream.into_split();
-        let configured =
-            deployment::configure(&actual, BufReader::new(input), output, &limits()).await?;
-        *identity.borrow_mut() = Some(configured);
-        Ok::<_, deployment::Refusal>(target)
-    });
-    let outcome = node
-        .run_with(move |application| async move {
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let address = application
+                .actor_address(&target)
+                .expect("the actual local target is owned");
+            let actual = Binding {
+                role: Role::Serve,
+                runtime,
+                actor: address.0,
+            };
+            let stream = UnixStream::connect(&socket)
+                .await
+                .expect("the parent accepts this actual binding");
+            let (input, output) = stream.into_split();
+            let configured =
+                deployment::configure(&actual, BufReader::new(input), output, &limits()).await?;
+            *identity.borrow_mut() = Some(configured);
+            Ok::<_, deployment::Refusal>(target)
+        });
+    let run = node
+        .run_with(async move |application: &RunningApp<_, _>| {
             let acknowledged = acknowledged.await;
-            let mut reader = application
-                .client::<CounterValue>()
-                .expect("a real local Read endpoint");
-            let admitted = reader.send(CounterMessage::Read(reader.recipient())).await;
-            let value = reader.receive().await;
-            let shutdown = application.shutdown();
-            (acknowledged, admitted, value, shutdown)
+            let (admitted, value) = read(application).await;
+            (acknowledged, admitted, value)
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Node execution starts"));
@@ -197,25 +225,23 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
         binding,
         close: closed,
         execution_poll_panic: poll,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined execution returns its owning Export"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications: notes,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (acknowledged, admitted, value, shutdown),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the independent local processing fence completed"));
+    let NodeRun {
+        work: NodeWork::Completed((acknowledged, admitted, value)),
+        shutdown,
+    } = run
+    else {
+        panic!("the independent local processing fence completed");
+    };
+    let shutdown = shutdown.expect("the Node joins the actual Counter shutdown");
+    let [root] = shutdown.actors() else {
+        panic!("the Counter is the application's only actor");
+    };
     let (_, _, declared, withdrawn, diagnostics, rows) = export.into_parts();
     let row_count = rows.len();
     let mut rows = rows.into_iter();
@@ -265,21 +291,22 @@ async fn held_increment_reply_is_withdrawn_after_independent_processing() {
     let expected_reply_proof = configured
         .protect(Purpose::Reply, &encoding)
         .expect("the configured reply proof");
-    let report = report.expect("the actual Counter retirement report");
-    let notes = notes.expect("the actual retirement notification receipts remain owned");
+    let report = root.retirement();
+    let notes = root.notifications();
     let origin = MailAddr(grant.actor_generation);
     // All provider/native/Work/Node cleanup and original extraction precedes
     // the semantic observations. No transport wait is used as processing proof.
-    assert!(cleanup.is_ok() && closed.is_ok() && native.is_ok());
+    assert!(closed.is_ok());
+    assert_eq!(root.address(), origin);
     assert!(notes.termination.is_ok() && notes.retirement.is_ok());
     assert!(matches!(binding, Some(Ok(_))));
-    assert!(poll.is_none() && disposal.is_none());
+    assert!(poll.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(declared, Some(Ok(()))) && matches!(withdrawn, Some(Ok(()))));
     assert!(diagnostics.is_empty());
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(admitted.is_ok() && shutdown.is_ok());
+    assert!(admitted.is_ok());
     assert_eq!((value.from, value.message), (origin, 1));
     assert_eq!(row_count, 1);
     assert!(extra.is_none());
@@ -534,7 +561,8 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
     let identity = RefCell::new(None::<Deployment>);
     let (input_sender, input_receiver) = oneshot::channel();
     let input_sender = RefCell::new(Some(input_sender));
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(network::configuration(address, &certificates, Role::Serve))
         .await
         .unwrap_or_else(|_| panic!("the receiving Node opens"));
@@ -605,54 +633,44 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
             ),
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let address = application
-            .actor_address(&target)
-            .expect("actual local Counter");
-        let actual = Binding {
-            role: Role::Serve,
-            runtime,
-            actor: address.0,
-        };
-        let stream = UnixStream::connect(&socket)
-            .await
-            .expect("actual assignment connection");
-        let (input, output) = stream.into_split();
-        let mut input = BufReader::new(input);
-        let configured = deployment::configure(&actual, &mut input, output, &limits()).await?;
-        *identity.borrow_mut() = Some(configured);
-        let sent = input_sender
-            .borrow_mut()
-            .take()
-            .expect("one binding")
-            .send(input);
-        sent.unwrap_or_else(|_| panic!("Work retains the actual assignment reader"));
-        Ok::<_, deployment::Refusal>(target)
-    });
-    let outcome = node
-        .run_with(move |application| async move {
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let address = application
+                .actor_address(&target)
+                .expect("actual local Counter");
+            let actual = Binding {
+                role: Role::Serve,
+                runtime,
+                actor: address.0,
+            };
+            let stream = UnixStream::connect(&socket)
+                .await
+                .expect("actual assignment connection");
+            let (input, output) = stream.into_split();
+            let mut input = BufReader::new(input);
+            let configured = deployment::configure(&actual, &mut input, output, &limits()).await?;
+            *identity.borrow_mut() = Some(configured);
+            let sent = input_sender
+                .borrow_mut()
+                .take()
+                .expect("one binding")
+                .send(input);
+            sent.unwrap_or_else(|_| panic!("Work retains the actual assignment reader"));
+            Ok::<_, deployment::Refusal>(target)
+        });
+    let run = node
+        .run_with(async move |application: &RunningApp<_, _>| {
             let mut input = input_receiver
                 .await
                 .expect("binding retained the control reader");
             let mut release = [0_u8; 1];
             let released = input.read_exact(&mut release).await;
-            let read = match expectation {
-                StopProof::Different => {
-                    let mut reader = application
-                        .client::<CounterValue>()
-                        .expect("actual local Read endpoint");
-                    let admitted = reader.send(CounterMessage::Read(reader.recipient())).await;
-                    let value = match &admitted {
-                        Ok(()) => Attempt::Returned(reader.receive().await),
-                        Err(_) => Attempt::Unattempted,
-                    };
-                    let shutdown = application.shutdown();
-                    Some((admitted, value, shutdown))
-                }
+            let audit = match expectation {
+                StopProof::Different => Some(read(application).await),
                 StopProof::Matching => None,
             };
-            (released, release, read)
+            (released, release, audit)
         })
         .await
         .unwrap_or_else(|_| panic!("the public Node executes"));
@@ -661,24 +679,24 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
         binding,
         close: closed,
         execution_poll_panic: poll,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("joined Node returns its owning Export"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications: notes,
-        families: (),
-    } = outcome.into_parts();
     // Root retirement and caller Work completion are independent. Both actual
     // callers earn release; only a denied Stop requires the independent Read.
-    let audit = work.try_into_completed();
-    let report = report.expect("actual Counter retirement report");
-    let notes = notes.expect("actual retirement notification receipts");
+    let NodeRun {
+        work: audit,
+        shutdown,
+    } = run;
+    let shutdown = shutdown.expect("the Node joins the actual Counter shutdown");
+    let [root] = shutdown.actors() else {
+        panic!("the Counter is the application's only actor");
+    };
+    let report = root.retirement();
+    let notes = root.notifications();
     let (_, _, declared, withdrawn, diagnostics, rows) = export.into_parts();
     let count = rows.len();
     let configured = identity.borrow();
@@ -696,10 +714,11 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
                 .unwrap_or_else(|_| panic!("all original rows return after cleanup"))
         })
         .collect::<Vec<_>>();
-    assert!(closed.is_ok() && native.is_ok());
+    assert!(closed.is_ok());
+    assert_eq!(root.address(), origin);
     assert!(notes.termination.is_ok() && notes.retirement.is_ok());
     assert!(matches!(binding, Some(Ok(_))));
-    assert!(poll.is_none() && disposal.is_none());
+    assert!(poll.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(declared, Some(Ok(()))) && matches!(withdrawn, Some(Ok(()))));
     assert!(diagnostics.is_empty());
@@ -846,23 +865,20 @@ async fn stop_proof_preserves_the_counter_and_original_request() {
             }
         }
     }
-    let CompletedWork {
-        output: (released, release, read),
-        cleanup,
-    } = audit.unwrap_or_else(|_| panic!("caller release completes the actual audit Work"));
-    assert!(released.is_ok() && cleanup.is_ok());
+    let NodeWork::Completed((released, release, audit)) = audit else {
+        panic!("caller release completes the actual audit Work");
+    };
+    assert!(released.is_ok());
     assert_eq!(release, [b'R']);
     match expectation {
         StopProof::Different => {
-            let (admitted, value, shutdown) =
-                read.expect("denied Stop leaves the actor alive for the audit Read");
-            let Attempt::Returned(Some(value)) = value else {
-                panic!("actual local Read reply");
-            };
-            assert!(admitted.is_ok() && shutdown.is_ok());
+            let (admitted, value) =
+                audit.expect("denied Stop leaves the actor alive for the audit Read");
+            let value = value.expect("actual local Read reply");
+            assert!(admitted.is_ok());
             assert_eq!((value.from, value.message), (origin, 1));
         }
-        StopProof::Matching => assert!(read.is_none()),
+        StopProof::Matching => assert!(audit.is_none()),
     }
 }
 

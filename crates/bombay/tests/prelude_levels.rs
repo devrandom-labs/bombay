@@ -10,5 +10,4 @@ fn ordinary_prelude_keeps_foundational_mechanisms_deliberate() {
     cases.compile_fail("tests/compile/fail/prelude_hides_behavior_trait.rs");
     cases.compile_fail("tests/compile/fail/prelude_hides_actor_space.rs");
     cases.compile_fail("tests/compile/fail/prelude_hides_hosts.rs");
-    cases.compile_fail("tests/compile/fail/prelude_hides_app.rs");
 }

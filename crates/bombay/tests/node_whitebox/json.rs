@@ -2,19 +2,19 @@
 use super::protocol::network_support::certificates::Holder;
 use super::protocol::network_support::network::listening;
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger, Receipts};
-use bombay::RootRetirement;
+use crate::App;
+use crate::RunningApp;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use behavior_actors::StopOnShutdown;
 use bombay::actors::ActorExt;
-use bombay::behavior::BehaviorBase;
 use bombay::prelude::Exit;
 use bombay::remote::{
     Metadata,
     json::{self, Limits},
     try_retain, verify,
 };
-use bombay::{
-    ActorFailureAssessment, ActorNotificationReceipts, Application, ApplicationParts,
-    CompletedWork, Completion, RetirementAssessment,
-};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
 use serde::Deserialize;
 use std::future::ready;
 use std::num::NonZeroUsize;
@@ -72,26 +72,17 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
         .build()
         .unwrap();
     host.block_on(async {
-        let mut node = Application::new(Counter::new().stop_on_shutdown())
+        let mut node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|_| panic!("Node opens"));
         let connection = node.session.raw_session().clone();
         let session = &connection;
-        let (
-            observations,
-            publications,
-            read,
-            value,
-            root,
-            stopped,
-            report,
-            cleanup,
-            native,
-            notifications,
-        ) = {
-            let (execution, receiving) = node
-                .execute_with(|application| async move {
+        let (observations, publications, read, value, root, stopped, report, shutdown_report) = {
+            let outcome = node
+                .run_with(async move |running: &RunningApp<_, _>| {
+                    let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
                     let limits = Limits {
                         input_bytes: NonZeroUsize::new(2048).unwrap(),
                         proof_bytes: NonZeroUsize::new(2).unwrap(),
@@ -207,21 +198,28 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
                         undeclared,
                     )
                 })
+                .await
                 .unwrap_or_else(|_| panic!("exact Node execution"));
-            execution.await;
-            let ApplicationParts {
-                disposition: outcome,
-                root_report: _root_report,
-                root: native,
-                notifications,
-                families: (),
-            } = receiving.await.into_parts();
-            let CompletedWork {
-                output: (observations, publications, read, value, root, stopped, report, undeclared),
-                cleanup,
-            } = outcome
-                .try_into_completed()
-                .unwrap_or_else(|_| panic!("original Work outcome"));
+            let NodeRun {
+                work: outcome,
+                shutdown: shutdown_report,
+            } = outcome;
+            let shutdown_report =
+                shutdown_report.expect("the application joins every registered actor");
+
+            let NodeWork::Completed((
+                observations,
+                publications,
+                read,
+                value,
+                root,
+                stopped,
+                report,
+                undeclared,
+            )) = outcome
+            else {
+                panic!("original Work outcome")
+            };
             (
                 observations,
                 (publications, undeclared),
@@ -230,27 +228,18 @@ fn node_counter_checks_original_json_before_its_exact_root_effect() {
                 root,
                 stopped,
                 report,
-                cleanup,
-                native,
-                notifications,
+                shutdown_report,
             )
         };
+        let native = whitebox::root(&shutdown_report);
+        let notifications = native.notifications();
         let closed = node.close().await;
         assert!(connection.is_closed());
-        let RootRetirement { retirement, .. } = native.expect("actual root joined");
-        let custody = retirement.custody().unwrap();
+
         let transfer_results = publications.0.lock().unwrap();
-        assert!(closed.is_ok() && cleanup.is_ok() && publications.1.is_ok());
-        assert!(matches!(
-            &notifications,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(())
-            })
-        ));
-        assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-        assert_eq!(custody.descendants, []);
-        assert_eq!(custody.child_failures, []);
+        assert!(closed.is_ok() && publications.1.is_ok());
+        assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
+        whitebox::assert_clean(native);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
         assert!(read.is_ok() && stopped.is_ok());
@@ -324,16 +313,16 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
     host.block_on(async {
         let first = Box::<[u8]>::from([13, 17]);
         let second = Box::<[u8]>::from([19, 23]);
-        let allocations = (first.as_ptr(), second.as_ptr());
-        let mut node = Application::new(
-            MailLedger {
-                entries: Vec::new(),
-            }
-            .stop_on_shutdown(),
-        )
-        .open_node(listening(&Holder::Recipient))
-        .await
-        .unwrap_or_else(|_| panic!("Node opens"));
+        let mut node = App::new()
+            .actor(
+                MailLedger {
+                    entries: Vec::new(),
+                }
+                .stop_on_shutdown(),
+            )
+            .open_node(listening(&Holder::Recipient))
+            .await
+            .unwrap_or_else(|_| panic!("Node opens"));
         let connection = node.session.raw_session().clone();
         let session = &connection;
         let (
@@ -347,12 +336,12 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
             report,
             rejection,
             original_rejection_allocation,
-            cleanup,
-            native,
-            notifications,
+            shutdown_report,
         ) = {
-            let (execution, receiving) = node
-                .execute_with(|application| async move {
+            let outcome = node
+                .run_with(async move |running: &RunningApp<_, _>| {
+                    let application =
+                        whitebox::handle::<StopOnShutdown<MailLedger>, _, _, _>(running);
                     let limits = Limits {
                         input_bytes: NonZeroUsize::new(2048).unwrap(),
                         proof_bytes: NonZeroUsize::new(2).unwrap(),
@@ -483,34 +472,31 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
                         undeclared,
                     )
                 })
+                .await
                 .unwrap_or_else(|_| panic!("exact Node execution"));
-            execution.await;
-            let ApplicationParts {
-                disposition: outcome,
-                root_report: _root_report,
-                root: native,
-                notifications,
-                families: (),
-            } = receiving.await.into_parts();
-            let CompletedWork {
-                output:
-                    (
-                        observations,
-                        publications,
-                        origins,
-                        appends,
-                        receipt,
-                        root,
-                        termination,
-                        report,
-                        rejection,
-                        original_rejection_allocation,
-                        undeclared,
-                    ),
-                cleanup,
-            } = outcome
-                .try_into_completed()
-                .unwrap_or_else(|_| panic!("original Work outcome"));
+            let NodeRun {
+                work: outcome,
+                shutdown: shutdown_report,
+            } = outcome;
+            let shutdown_report =
+                shutdown_report.expect("the application joins every registered actor");
+
+            let NodeWork::Completed((
+                observations,
+                publications,
+                origins,
+                appends,
+                receipt,
+                root,
+                termination,
+                report,
+                rejection,
+                original_rejection_allocation,
+                undeclared,
+            )) = outcome
+            else {
+                panic!("original Work outcome")
+            };
             (
                 observations,
                 (publications, undeclared),
@@ -522,32 +508,22 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
                 report,
                 rejection,
                 original_rejection_allocation,
-                cleanup,
-                native,
-                notifications,
+                shutdown_report,
             )
         };
+        let native = whitebox::root(&shutdown_report);
+        let notifications = native.notifications();
         let closed = node.close().await;
         assert!(connection.is_closed());
-        let RootRetirement { retirement, .. } = native.expect("actual ledger joined");
-        let custody = retirement.custody().unwrap();
-        let ledger = custody.behavior.base();
+
         let rejection = rejection.expect_err("closed exact root returns the original command");
         let LedgerCommand::Append(rejected) = rejection.into_message() else {
             panic!("original closed Append remains typed");
         };
         let transfer_results = publications.0.lock().unwrap();
-        assert!(closed.is_ok() && cleanup.is_ok() && publications.1.is_ok());
-        assert!(matches!(
-            &notifications,
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(())
-            })
-        ));
-        assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-        assert_eq!(custody.descendants, []);
-        assert_eq!(custody.child_failures, []);
+        assert!(closed.is_ok() && publications.1.is_ok());
+        assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
+        whitebox::assert_clean(native);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
         let [(refused, after_refused), (accepted, after_accepted)] = observations.as_slice() else {
@@ -566,16 +542,7 @@ fn node_ledger_checks_metadata_object_before_its_terminating_read() {
         assert_eq!(receipt.message.as_slice(), expected_origins.as_slice());
         assert_eq!(rejected.as_ptr(), original_rejection_allocation);
         assert_eq!(&*rejected, &[29, 31]);
-        assert_eq!(ledger.entries.len(), 2);
-        assert_eq!((ledger.entries[0].0, ledger.entries[1].0), origins);
-        assert_eq!(
-            (ledger.entries[0].1.as_ptr(), ledger.entries[1].1.as_ptr()),
-            allocations
-        );
-        assert_eq!(
-            (&*ledger.entries[0].1, &*ledger.entries[1].1),
-            (&[13, 17][..], &[19, 23][..])
-        );
+
         assert_eq!(transfer_results.len(), 2);
         assert!(transfer_results.iter().all(Result::is_ok));
         assert!(matches!(&refused.0, Err(json::Error::MetadataObject)));

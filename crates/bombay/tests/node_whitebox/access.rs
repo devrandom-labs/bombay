@@ -1,6 +1,5 @@
 //! Finite native Query ACL crossed with the existing application authority loan.
 use super::counter::{CounterIncremented, CounterValue};
-use super::custody::completed_actor;
 use super::permissions::{LocalAuthorityRefusal, local_current};
 use super::protocol::{
     Binding, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadRequest, ReadRequestRef,
@@ -8,17 +7,17 @@ use super::protocol::{
 };
 use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
+use crate::application::node::whitebox;
 use crate::behavior::{Never, User};
 use crate::remote::ReplyOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NetworkLayout,
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use crate::{
-    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
-use bombay::RootRetirement;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -164,7 +163,8 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 panic!("the actual recipient identity is supplied");
             };
             receiving.layout = NetworkLayout::RouterClient { connect };
-            let node = Application::new(Counter::new().stop_on_shutdown())
+            let node = App::new()
+                .actor(Counter::new().stop_on_shutdown())
                 .open_node(receiving)
                 .await
                 .unwrap_or_else(|_| {
@@ -285,38 +285,40 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 ),
             );
             let (configured, request) = oneshot::channel();
-            let mut node = node.exports(export, async |application| {
-                let target = application.root().established_recipient();
-                let mut claims = metadata(
-                    ProviderProfile::Recorded,
-                    "counter",
-                    caller_id.clone(),
-                    runtime.clone(),
-                );
-                claims.actor_generation = application.actor_address(&target).unwrap().0;
-                claims.request_sequence = 53;
-                let original = ProtectedMessage {
-                    protected: serde_json::to_vec(&ReadRequestRef {
-                        bombay: &claims,
-                        kind: Purpose::Request,
-                        operation: Operation::Increment,
-                    })
-                    .unwrap()
-                    .into_boxed_slice(),
-                    proof: Box::from([7, 11]),
-                };
-                records.borrow_mut().push(ProtectedMessage {
-                    protected: original.protected.clone(),
-                    proof: original.proof.clone(),
+            let mut node =
+                node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                    let target = application.root().established_recipient();
+                    let mut claims = metadata(
+                        ProviderProfile::Recorded,
+                        "counter",
+                        caller_id.clone(),
+                        runtime.clone(),
+                    );
+                    claims.actor_generation = application.actor_address(&target).unwrap().0;
+                    claims.request_sequence = 53;
+                    let original = ProtectedMessage {
+                        protected: serde_json::to_vec(&ReadRequestRef {
+                            bombay: &claims,
+                            kind: Purpose::Request,
+                            operation: Operation::Increment,
+                        })
+                        .unwrap()
+                        .into_boxed_slice(),
+                        proof: Box::from([7, 11]),
+                    };
+                    records.borrow_mut().push(ProtectedMessage {
+                        protected: original.protected.clone(),
+                        proof: original.proof.clone(),
+                    });
+                    *current_claims.borrow_mut() = Some(claims);
+                    configured
+                        .send(original)
+                        .unwrap_or_else(|_| panic!("actual Work receives the protected pair"));
+                    Ok::<_, Never>(target)
                 });
-                *current_claims.borrow_mut() = Some(claims);
-                configured
-                    .send(original)
-                    .unwrap_or_else(|_| panic!("actual Work receives the protected pair"));
-                Ok::<_, Never>(target)
-            });
             let outcome = node
-                .run_with(|application| {
+                .run_with(|running: &RunningApp<_, _>| {
+                    let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
                     let caller = &caller;
                     async move {
                         let original = request
@@ -440,25 +442,24 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 })
                 .await
                 .unwrap_or_else(|_| panic!("the actual Counter Node runs its ordinary Work"));
-            let ApplicationParts {
-                disposition: work,
-                root_report: report,
-                root: native,
-                notifications: notes,
-                families: (),
-            } = outcome.into_parts();
-            let CompletedWork {
-                output: observations,
-                cleanup,
-            } = work
-                .try_into_completed()
-                .unwrap_or_else(|_| panic!("actual Work and cleanup results are acquired"));
+            let NodeRun {
+                work,
+                shutdown: shutdown_report,
+            } = outcome;
+            let shutdown_report =
+                shutdown_report.expect("the application joins every registered actor");
+            let native = whitebox::root(&shutdown_report);
+            let report = native.retirement();
+            let notes = native.notifications();
+            let NodeWork::Completed(observations) = work else {
+                panic!("actual Work and cleanup results are acquired")
+            };
             let NodeParts {
                 exports: export,
                 binding: bound,
                 close: closed,
                 execution_poll_panic: polling,
-                execution_disposal_panic: disposal,
+                execution_disposal_panics: disposal,
                 withdrawal_poll_panic: withdrawal_polling,
                 withdrawal_disposal_panic: withdrawal_disposal,
             } = node
@@ -466,12 +467,7 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 .unwrap_or_else(|_| panic!("actual Node finalization is acquired"));
             let caller_closed = caller.close().await;
             let router_closed = router.close().await;
-            let RootRetirement {
-                origin,
-                retirement: native,
-            } = native.expect("the independent native root is acquired");
-            let report = report.expect("the independent report is acquired");
-            let notes = notes.expect("both independent notifications are acquired");
+            let origin = native;
             let (_, _, startup, withdrawal, ingress, rows) = export.into_parts();
             let (
                 original,
@@ -492,7 +488,6 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
                 health_withdrawal,
                 shutdown,
             ) = observations;
-            cleanup.expect("actual Application cleanup joins");
             closed.expect("actual receiving Node closes");
             caller_closed.expect("actual caller connection closes");
             router_closed.expect("actual Router closes");
@@ -507,11 +502,11 @@ async fn crossing(permission: Permission, grant: Option<Binding>) {
             withdrawal
                 .expect("actual withdrawal attempted")
                 .expect("actual withdrawal succeeded");
-            let _counter = completed_actor(origin, native);
+            whitebox::assert_clean(origin);
             assert_eq!(report.retirement(), RetirementAssessment::Established);
             assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
             assert!(notes.termination.is_ok() && notes.retirement.is_ok());
-            assert!(polling.is_none() && disposal.is_none() && matches!(bound, Some(Ok(_))));
+            assert!(polling.is_none() && disposal.is_empty() && matches!(bound, Some(Ok(_))));
             assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
             assert!(ingress.is_empty() && admitted.is_ok() && shutdown.is_ok() && tail.is_none());
             assert!(matched.matching() && health_matched.matching() && disconnected);
@@ -694,7 +689,8 @@ async fn node_addresses_preserve_listener_ownership_and_cardinality() {
         panic!("the receiving Node has a listener direction");
     };
     endpoints.addresses.push("127.0.0.1:0".to_owned());
-    let mut receiver = Application::new(Counter::new().stop_on_shutdown())
+    let mut receiver = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
         .unwrap_or_else(|NodeOpenError { cause, .. }| {
@@ -716,7 +712,8 @@ async fn node_addresses_preserve_listener_ownership_and_cardinality() {
         .iter()
         .find(|address| address.starts_with("localhost:"))
         .expect("the configured localhost is preserved");
-    let mut caller = Application::new(Counter::new().stop_on_shutdown())
+    let mut caller = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(
             &format!("tls/{address}"),
             &EndpointRole::Caller,

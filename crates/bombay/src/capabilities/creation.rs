@@ -3,29 +3,32 @@ use crate::ActorExecutionOutcome;
 use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{
-    ChildBindingsIn, ChildCreationAt, ChildOriginAt, CreationBinding, NestedBindings,
-    RetireChildTasks, StartupRetirementCustody, StructuralOrigins, record_child_creation,
+    ChildBindings, ChildBindingsIn, ChildCreationAt, CreationBinding, CreationNamespace,
+    RetireChildTasks, RuntimeChildBindings, StartupRetirement, record_child_creation,
 };
 use crate::capabilities::reports::LocalParentReports;
 use crate::capabilities::{
-    ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs, BindingTerminal,
+    ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs,
 };
 use crate::launch::{
-    ActorSpace, OwnedActor, OwnedTask, ProjectedTask, SpawnError, spawn_owned_execution,
+    ActorSpace, OwnedActor, OwnedTask, ReportedTask, SpawnError, StartingActor, keep_unread,
+    spawn_owned_execution,
 };
 use crate::local::endpoint::InstalledActor;
-use crate::local::environment::{LocalActivationRejection, LocalResidual, RetirementResources};
+use crate::local::environment::{
+    LocalActivationRejection, LocalResidual, PrivateCommitment, RetirementResources,
+};
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::CommitActions;
 use crate::observe;
-use crate::terminal::{ActorRetirementReport, ProjectTerminal, RetirementSchema};
+use crate::terminal::ActorRetirementReport;
 use crate::worker_preparation::{WorkerPreparationSource, settle_worker_preparation};
 use behavior::{
     ActionItem, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
-    ChildCreationOutcome, ChildNamespaceExhausted, ClassifySettlement, CommittedChild, CreateChild,
-    CreationId, CreationKind, CreationRejection, Creations, EstablishChild, EstablishedActor,
-    EventIngress, InjectEvent, InterpretItem, InterpretationProgress, ItemSettlement, Never,
-    Protocol, RoutedCreation, SourceAdmission,
+    ChildCreationOutcome, ChildNamespaceExhausted, ChildOccurrenceProduct, ClassifySettlement,
+    CommittedChild, CreateChild, CreationId, CreationKind, CreationRejection, Creations,
+    EstablishChild, EstablishedActor, EventIngress, InjectEvent, InterpretItem,
+    InterpretationProgress, ItemSettlement, Never, Protocol, RoutedCreation, SourceAdmission,
 };
 use behavior_actors::worker::{
     PrepareWorkers, StartWorker, StartupPlan, WorkerPreparation, WorkerSource, WorkerStartup,
@@ -38,9 +41,9 @@ use core::marker::PhantomData;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-impl<C, N, P, Bindings, Origins, New, RootEvent, Path, Services>
+impl<C, N, P, Bindings, New, RootEvent, Path, Services>
     InterpretItem<Creations<CreateChild<MailAddr, New>>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     New: Send,
@@ -92,8 +95,8 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Source, Input, Services> SourceAdmission<C::Event, Source, Input>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+impl<C, N, P, Bindings, Source, Input, Services> SourceAdmission<C::Event, Source, Input>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: EventIngress<Source, Input>,
@@ -128,26 +131,17 @@ where
 }
 
 /// Scope-owned native realization of one declared child occurrence.
-///
-/// `Terminal` selects the parent's complete descendant report family; the
-/// namespace loan already owns that exact family. `Descendants` selects the
-/// child's own custody. Neither selection changes during establishment.
-/// Custom terminal presentations require their corresponding native operation.
 #[allow(private_bounds)]
-pub trait NativeChild<C, Position, Child, Terminal, Descendants>:
-    Sized + Send + Sync + 'static
+pub trait NativeChild<C, Position, Child>: Sized + Send + Sync + 'static
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Descendants: RetirementSchema,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     /// Select the physical registration family for this declared child class.
-    /// Hosted classes share their explicit logical family; exact-only classes
-    /// retain an independent occurrence family.
     fn registration(&self) -> ActorSpace<Child::Protocol>;
 
-    fn establish<Origin, OriginFn>(
-        pending: PendingChild<'_, C, Self, Position, Child, Terminal, Descendants, OriginFn>,
+    fn establish(
+        pending: PendingChild<'_, C, Self, Position, Child>,
     ) -> impl Future<
         Output = ItemSettlement<
             RoutedCreation<MailAddr, Child>,
@@ -155,27 +149,21 @@ where
             CreationRejection,
             Never,
         >,
-    > + Send
-    where
-        Terminal: ProjectTerminal<Origin, Child, Descendants = Descendants> + Send + 'static,
-        Origin: Send + 'static,
-        OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send;
+    > + Send;
 }
 
-impl<C, N, Position, Child, Terminal, Descendants>
-    NativeChild<C, Position, Child, Terminal, Descendants> for Arc<N>
+impl<C, N, Position, Child> NativeChild<C, Position, Child> for Arc<N>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Descendants: RetirementSchema,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-    N: NativeChild<C, Position, Child, Terminal, Descendants>,
+    N: NativeChild<C, Position, Child>,
 {
     fn registration(&self) -> ActorSpace<Child::Protocol> {
-        <N as NativeChild<C, Position, Child, Terminal, Descendants>>::registration(self.as_ref())
+        <N as NativeChild<C, Position, Child>>::registration(self.as_ref())
     }
 
-    fn establish<Origin, OriginFn>(
-        pending: PendingChild<'_, C, Self, Position, Child, Terminal, Descendants, OriginFn>,
+    fn establish(
+        pending: PendingChild<'_, C, Self, Position, Child>,
     ) -> impl Future<
         Output = ItemSettlement<
             RoutedCreation<MailAddr, Child>,
@@ -183,12 +171,7 @@ where
             CreationRejection,
             Never,
         >,
-    > + Send
-    where
-        Terminal: ProjectTerminal<Origin, Child, Descendants = Descendants> + Send + 'static,
-        Origin: Send + 'static,
-        OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
-    {
+    > + Send {
         let PendingChild {
             creations,
             creation_order,
@@ -198,10 +181,9 @@ where
             allocations,
             control,
             creation,
-            origin,
             position,
         } = pending;
-        N::establish::<Origin, OriginFn>(PendingChild {
+        N::establish(PendingChild {
             creations,
             creation_order,
             mailbox_capacity,
@@ -210,7 +192,6 @@ where
             allocations,
             control,
             creation,
-            origin,
             position,
         })
     }
@@ -218,25 +199,12 @@ where
 
 /// Affine loan of the selected creator-local namespace and original request.
 #[allow(private_bounds)]
-pub struct PendingChild<'a, C, N, Position, Child, Terminal, Descendants, OriginFn>
+pub struct PendingChild<'a, C, N, Position, Child>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Descendants: RetirementSchema,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
-    #[expect(
-        clippy::type_complexity,
-        reason = "the consuming operation borrows the original typed registry without another storage owner"
-    )]
-    creations: &'a mut HashMap<
-        CreationId,
-        CreationBinding<
-            Child,
-            Terminal,
-            Descendants,
-            Vec<<Descendants as RetirementSchema>::Failure>,
-        >,
-    >,
+    creations: &'a mut HashMap<CreationId, CreationBinding<Child>>,
     creation_order: &'a mut Vec<CreationId>,
     actors: ActorSpace<Child::Protocol>,
     actor_spaces: Arc<N>,
@@ -244,18 +212,16 @@ where
     mailbox_capacity: MailboxCapacity,
     control: ControlSender<C::Event>,
     creation: RoutedCreation<MailAddr, Child>,
-    origin: OriginFn,
     position: PhantomData<fn() -> Position>,
 }
 
-trait NativeChildStartup<C, Child, Descendants>: Sized + Send + Sync + 'static
+trait NativeChildStartup<C, Child>: Sized + Send + Sync + 'static
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Descendants: RetirementSchema,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
-    fn establish_native_child<Position, Terminal, Origin, OriginFn>(
-        pending: PendingChild<'_, C, Self, Position, Child, Terminal, Descendants, OriginFn>,
+    fn establish_native_child<Position>(
+        pending: PendingChild<'_, C, Self, Position, Child>,
     ) -> impl Future<
         Output = ItemSettlement<
             RoutedCreation<MailAddr, Child>,
@@ -265,10 +231,7 @@ where
         >,
     > + Send
     where
-        Position: 'static,
-        Terminal: ProjectTerminal<Origin, Child, Descendants = Descendants> + Send + 'static,
-        Origin: Send + 'static,
-        OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send;
+        Position: 'static;
 }
 
 /// Consuming native realization of a selected pending child request.
@@ -284,15 +247,13 @@ where
 /// # Panics
 /// Panics if internal startup-row custody is inconsistent.
 #[allow(private_bounds)]
-pub trait EstablishNativeChild<C, Child, Descendants>:
-    NativeChildStartup<C, Child, Descendants>
+pub trait EstablishNativeChild<C, Child>: NativeChildStartup<C, Child>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Descendants: RetirementSchema,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
-    fn establish_native_child<Position, Terminal, Origin, OriginFn>(
-        pending: PendingChild<'_, C, Self, Position, Child, Terminal, Descendants, OriginFn>,
+    fn establish_native_child<Position>(
+        pending: PendingChild<'_, C, Self, Position, Child>,
     ) -> impl Future<
         Output = ItemSettlement<
             RoutedCreation<MailAddr, Child>,
@@ -303,44 +264,29 @@ where
     > + Send
     where
         Position: 'static,
-        Terminal: ProjectTerminal<Origin, Child, Descendants = Descendants> + Send + 'static,
-        Origin: Send + 'static,
-        OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
     {
-        <Self as NativeChildStartup<C, Child, Descendants>>::establish_native_child::<
-            Position,
-            Terminal,
-            Origin,
-            OriginFn,
-        >(pending)
+        <Self as NativeChildStartup<C, Child>>::establish_native_child::<Position>(pending)
     }
 }
 
 #[allow(private_bounds)]
-impl<C, N, Child, Descendants> EstablishNativeChild<C, Child, Descendants> for N
+impl<C, N, Child> EstablishNativeChild<C, Child> for N
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Descendants: RetirementSchema,
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-    N: NativeChildStartup<C, Child, Descendants>,
+    N: NativeChildStartup<C, Child>,
 {
 }
 
 #[allow(private_bounds)]
-impl<C, N, Child, Descendants> NativeChildStartup<C, Child, Descendants> for N
+impl<C, N, Child> NativeChildStartup<C, Child> for N
 where
     C: BehaviorBase + Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: Send + 'static,
     BehaviorMessage<C>: Send,
     N: NativeHost + Send + Sync + 'static,
     N::Runtime: NativeConstruction,
-    <Child::Birth as BirthMode>::Child: behavior::ChildOccurrenceProduct<
-            crate::capabilities::children::RuntimeChildBindings<
-                Descendants,
-                StructuralOrigins<Child::Base>,
-            >,
-        >,
-    Descendants::Failure: Send + 'static,
+    <Child::Birth as BirthMode>::Child: ChildOccurrenceProduct<RuntimeChildBindings>,
     Child: BehaviorBase
         + BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>
         + Send
@@ -353,34 +299,19 @@ where
     Child::InterpretationCustody: Send + 'static,
     Child::SourceCustody: Send + 'static,
     <Child::Birth as BirthMode>::Child: Send + 'static,
-    NestedBindings<Child, Descendants>: ChildBindingsIn<Child, N>
-        + RetireChildTasks<
-            Root = Descendants,
-            Failures = Vec<<Descendants as RetirementSchema>::Failure>,
-        > + Send
-        + 'static,
+    ChildBindings<Child>: ChildBindingsIn<Child, N> + RetireChildTasks + Send + 'static,
     ActionInterpreter<
         NativeCapabilities<
             Child,
             N,
             LocalParentReports<C::Event, Child, C::Birth>,
-            NestedBindings<Child, Descendants>,
-            StructuralOrigins<Child::Base>,
+            ChildBindings<Child>,
         >,
-    >: CommitActions<
-            Child,
-            Retired = (
-                Vec<Descendants>,
-                <NestedBindings<Child, Descendants> as RetireChildTasks>::Failures,
-            ),
-        > + Send
-        + 'static,
-    Descendants: RetirementSchema + Send + 'static,
-    <NestedBindings<Child, Descendants> as RetireChildTasks>::Failures: Send + 'static,
+    >: CommitActions<Child, Retired = ()> + Send + 'static,
 {
     #[allow(clippy::too_many_lines)]
-    async fn establish_native_child<Position, Terminal, Origin, OriginFn>(
-        pending: PendingChild<'_, C, Self, Position, Child, Terminal, Descendants, OriginFn>,
+    async fn establish_native_child<Position>(
+        pending: PendingChild<'_, C, Self, Position, Child>,
     ) -> ItemSettlement<
         RoutedCreation<MailAddr, Child>,
         ChildCreationOutcome<Child, Position>,
@@ -389,9 +320,6 @@ where
     >
     where
         Position: 'static,
-        Terminal: ProjectTerminal<Origin, Child, Descendants = Descendants> + Send + 'static,
-        Origin: Send + 'static,
-        OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
     {
         let creation = pending.creation;
         let id = creation.id();
@@ -425,7 +353,11 @@ where
         let actor_spaces = pending.actor_spaces.clone();
         let allocations = pending.allocations.clone();
         let parent = pending.control.clone();
-        let (startup, control, task) = spawn_owned_execution(
+        let StartingActor {
+            startup,
+            control,
+            task,
+        } = spawn_owned_execution(
             actors,
             communication::Config::new(mailbox_capacity.get()),
             address,
@@ -433,13 +365,12 @@ where
             #[cfg(feature = "remote")]
             Some(allocations.downgrade()),
             move |control, terminal_reports, timers, observations| {
-                let bindings = NestedBindings::<Child, Descendants>::new_in(actor_spaces.as_ref());
+                let bindings = ChildBindings::<Child>::new_in(actor_spaces.as_ref());
                 ActionInterpreter::new(
                     <N::Runtime as NativeConstruction>::capabilities::<
                         Child,
                         N,
-                        NestedBindings<Child, Descendants>,
-                        StructuralOrigins<Child::Base>,
+                        ChildBindings<Child>,
                     >(
                         ApplicationCapabilityInputs {
                             address,
@@ -464,9 +395,6 @@ where
             pending.creation_order,
             id,
             CreationBinding::Starting {
-                kind,
-                address,
-                route,
                 startup,
                 control,
                 task: Some(task),
@@ -482,7 +410,7 @@ where
             };
             startup.await
         };
-        let installed = if let Ok((actor, binding)) = started {
+        let installed = if let Ok(PrivateCommitment { actor, acknowledge }) = started {
             let row = pending
                 .creations
                 .remove(&id)
@@ -499,7 +427,7 @@ where
                 actor,
                 control,
                 task,
-                binding: Some(binding),
+                binding: Some(acknowledge),
             })
         } else {
             let row = pending
@@ -514,10 +442,7 @@ where
                 pending.creation_order,
                 id,
                 CreationBinding::RetiringStartup {
-                    kind,
-                    address,
-                    route,
-                    custody: StartupRetirementCustody::Raw {
+                    custody: StartupRetirement {
                         task,
                         received: None,
                         termination_notification: None,
@@ -530,12 +455,11 @@ where
                 .expect("raw startup retirement remains outside its waiter");
             let CreationBinding::RetiringStartup {
                 custody:
-                    StartupRetirementCustody::Raw {
+                    StartupRetirement {
                         task,
                         received,
                         termination_notification,
                     },
-                ..
             } = row
             else {
                 unreachable!("the creator receives original raw startup retirement");
@@ -558,12 +482,11 @@ where
                 .expect("the creator owns this exact startup row");
             let CreationBinding::RetiringStartup {
                 custody:
-                    StartupRetirementCustody::Raw {
+                    StartupRetirement {
                         received: Some(Ok(outcome)),
                         termination_notification: Some(termination_notification),
                         ..
                     },
-                ..
             } = row
             else {
                 unreachable!("complete raw startup rejection is outside its producer");
@@ -583,18 +506,13 @@ where
                     .take()
                     .expect("fresh child installation awaits one binding acknowledgement");
                 let (retirement_publisher, retirement) = observe::pair();
-                let task = ProjectedTask::project(
-                    installed.task,
-                    (pending.origin)(address, route, id, kind),
-                    retirement_publisher,
-                );
+                let task = ReportedTask::report(installed.task, retirement_publisher, keep_unread);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
                     id,
                     CreationBinding::Established {
                         kind,
-                        route,
                         endpoint: endpoint.clone(),
                         control: installed.control,
                         task: Some(task),
@@ -632,7 +550,7 @@ where
                 error,
                 control,
                 user,
-                descendants: (descendants, child_failures),
+                descendants: (),
                 capability_failures,
                 additional_failures,
                 terminal_report,
@@ -650,19 +568,12 @@ where
                     unread_owner_cancellation,
                     &control,
                     &user,
-                    &descendants,
                 );
-                // This standard child has not crossed its binding ACK, so its freshly
-                // constructed nested bindings have interpreted no initialization effects.
-                drop(child_failures);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
                     id,
                     CreationBinding::StartupRejected {
-                        kind,
-                        address,
-                        route,
                         primary_failure: None,
                         additional_failures,
                         terminal_report,
@@ -681,7 +592,7 @@ where
                 payload,
                 control,
                 user,
-                descendants: (descendants, child_failures),
+                descendants: (),
                 capability_failures,
                 additional_failures,
                 terminal_report,
@@ -699,19 +610,12 @@ where
                     unread_owner_cancellation,
                     &control,
                     &user,
-                    &descendants,
                 );
-                // This standard child has not crossed its binding ACK, so its freshly
-                // constructed nested bindings have interpreted no initialization effects.
-                drop(child_failures);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
                     id,
                     CreationBinding::StartupRejected {
-                        kind,
-                        address,
-                        route,
                         primary_failure: Some(DriverError::InitializationPanicked(payload)),
                         additional_failures,
                         terminal_report,
@@ -730,7 +634,7 @@ where
                 error,
                 control,
                 user,
-                descendants: (descendants, child_failures),
+                descendants: (),
                 capability_failures,
                 additional_failures,
                 terminal_report,
@@ -748,11 +652,7 @@ where
                     unread_owner_cancellation,
                     &control,
                     &user,
-                    &descendants,
                 );
-                // This standard child has not crossed its binding ACK, so its freshly
-                // constructed nested bindings have interpreted no initialization effects.
-                drop(child_failures);
                 let reason = match &error {
                     ClaimError::AddressInUse(_) => CreationRejection::Allocation(
                         behavior::AllocationRejection::AddressAlreadyClaimed,
@@ -764,9 +664,6 @@ where
                     pending.creation_order,
                     id,
                     CreationBinding::StartupRejected {
-                        kind,
-                        address,
-                        route,
                         primary_failure: Some(DriverError::Activation(
                             LocalActivationRejection::Address(error),
                         )),
@@ -788,7 +685,7 @@ where
                 initialization: InterpretationProgress::Original(initialization),
                 control,
                 user,
-                descendants: (descendants, child_failures),
+                descendants: (),
                 capability_failures,
                 additional_failures,
                 terminal_report,
@@ -806,19 +703,12 @@ where
                     unread_owner_cancellation,
                     &control,
                     &user,
-                    &descendants,
                 );
-                // This standard child has not crossed its binding ACK, so its freshly
-                // constructed nested bindings have interpreted no initialization effects.
-                drop(child_failures);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
                     id,
                     CreationBinding::StartupRejected {
-                        kind,
-                        address,
-                        route,
                         primary_failure: Some(DriverError::Activation(
                             LocalActivationRejection::BindingAbandoned,
                         )),
@@ -848,7 +738,7 @@ where
                                     RetirementResources {
                                         ingress,
                                         activation_tasks,
-                                        descendants: (descendants, child_failures),
+                                        descendants: (),
                                         capability_failures,
                                         terminal_report,
                                         retirement_failures,
@@ -869,20 +759,13 @@ where
                     unread_owner_cancellation,
                     &ingress.control,
                     &ingress.user,
-                    &descendants,
                 );
                 drop(activation_tasks);
-                // The exact freshly defaulted nested product has no creation
-                // occurrence; its failure lanes have no admitted child rows.
-                drop(child_failures);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
                     id,
                     CreationBinding::StartupRejected {
-                        kind,
-                        address,
-                        route,
                         primary_failure: Some(DriverError::ActivationPanicked(payload)),
                         additional_failures,
                         terminal_report,
@@ -913,40 +796,26 @@ where
 
 // Before the binding acknowledgement, no initialization effect or command
 // could have reached the child's freshly installed runtime.
-fn require_unbound_child<Control, Message, Descendant>(
+fn require_unbound_child<Control, Message>(
     capability_failures: &[tokio::task::JoinError],
     unread_owner_cancellation: Option<()>,
     control: &[Control],
     user: &[Message],
-    descendants: &[Descendant],
 ) {
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
     assert!(control.is_empty());
     assert!(user.is_empty());
-    assert!(descendants.is_empty());
 }
 
-impl<C, N, P, Bindings, Origins, Position, Child, Descendants, Services>
-    EstablishChild<Position, Child>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+impl<C, N, P, Bindings, Position, Child, Services> EstablishChild<Position, Child>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>> + BehaviorBase,
     Child:
         BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase + Send,
-    Descendants: RetirementSchema,
-    Bindings: ChildCreationAt<
-            Position,
-            Child = Child,
-            Root = BindingTerminal<Bindings>,
-            Origins = Origins,
-            Descendants = Descendants,
-        > + RetireChildTasks
-        + Send,
-    Origins: ChildOriginAt<Position, Child>,
-    BindingTerminal<Bindings>:
-        ProjectTerminal<Origins::Origin, Child, Descendants = Descendants> + Send + 'static,
-    N: NativeChild<C, Position, Child, BindingTerminal<Bindings>, Descendants>,
+    Bindings: ChildCreationAt<Position, Child = Child> + RetireChildTasks + Send,
+    N: NativeChild<C, Position, Child>,
     Self: Send,
 {
     async fn establish_child(
@@ -958,7 +827,11 @@ where
         CreationRejection,
         Never,
     > {
-        let (creations, creation_order, actors) = self
+        let CreationNamespace {
+            creations,
+            creation_order,
+            actors,
+        } = self
             .child_bindings
             .as_mut()
             .expect("live child bindings remain installed")
@@ -972,16 +845,15 @@ where
             allocations: self.allocations.clone(),
             control: self.control.clone(),
             creation,
-            origin: Origins::origin,
             position: PhantomData,
         })
         .await
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Worker, Plan, Path, Services>
+impl<C, N, Parent, Bindings, Worker, Plan, Path, Services>
     InterpretItem<StartWorker<Worker, Plan>, C::Event, Path>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: InjectEvent<WorkerStartup<Worker, Plan>, Path> + Send + 'static,
@@ -1029,9 +901,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Source, Role, Worker, Plan, RootEvent, Path, Services>
+impl<C, N, P, Bindings, Source, Role, Worker, Plan, RootEvent, Path, Services>
     InterpretItem<PrepareWorkers<Source, Role, Worker, Plan>, RootEvent, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: InjectEvent<WorkerPreparation<Source, Role, Worker, Plan>, Path> + Send + 'static,
@@ -1092,62 +964,50 @@ fn routed_creation<Child>(
 }
 
 #[cfg(test)]
-mod child_projection_panic {
-    use crate::ActorCustody;
-    use crate::MailboxCapacity;
-    use crate::RetirementOutcome;
-
+mod child_startup_custody {
     use std::any::Any;
     use std::future::Future;
     use std::panic::resume_unwind;
     use std::pin::pin;
-    use std::ptr;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::task::{Context, Poll, Wake, Waker};
 
     use behavior::{
-        ActionSettlement, Actions, BehaviorActed, BehaviorBase, Births, ChildCreationOutcome,
-        ChildDelivery, ChildDeliveryReason, ChildHead, CreateChild, CreationId,
-        CreationInterpretationCustody, CreationKind, CreationSequence, CreationSettlement,
-        Creations, EventLayer, Here, InterpretCreations, InterpretItem, InterpretationProgress,
-        ItemSettlement, Never, NoSends, RoutedCreation, SendLayer, SettledItem, Step, Stopped,
-        User,
+        Actions, BehaviorActed, BehaviorBase, Births, ChildCreationOutcome, ChildDelivery,
+        ChildDeliveryReason, ChildHead, CreateChild, CreationId, CreationInterpretationCustody,
+        CreationKind, CreationSequence, CreationSettlement, Creations, EventLayer, Here,
+        InterpretCreations, InterpretItem, InterpretationProgress, ItemSettlement, Never, NoSends,
+        RoutedCreation, SendLayer, SettledItem, Step, Stopped, User,
     };
     use behavior_actors::{ShutdownRequested, StopOnShutdown};
     use bombay_engine::Completion;
     use communication::{Config, mailbox_channel};
     use tokio::runtime::Builder;
     use tokio::sync::oneshot;
-    use tokio::task::{Id, id};
 
     use crate::actor;
     use crate::actors::ActorExt;
     use crate::address::{ApplicationAddresses, MailAddr};
     use crate::capabilities::ActionInterpreter;
-    use crate::capabilities::children::StructuralOrigins;
     use crate::capabilities::children::{
-        ChildBinding, ChildBindings, ChildBindingsIn, ChildCreationAt, CreationBinding,
-        StartupRetirementCustody,
+        ChildAuthority, ChildBindingAt, ChildBindings, ChildBindingsIn, ChildCreationAt,
+        CreationBinding, CreationNamespace, StartupRetirement,
     };
     use crate::capabilities::{
         ApplicationCapabilities, ApplicationCapabilityInputs, NoParent, RetireCapabilities,
     };
-    use crate::launch::{OwnedTask, spawn_root_with};
+    use crate::launch::spawn_root_with;
     use crate::local::endpoint::ExtractLocalEndpoint;
+    use crate::local::environment::{LocalResidual, PrivateCommitment, RetirementResources};
     use crate::local::observation::TerminationObservations;
     use crate::local::reports::LocalTerminalReports;
     use crate::local::timers::LocalTimers;
-    use crate::terminal::{
-        ActorRetirement, ChildFailure, ChildOrigin, ProjectTerminal, RetirementNotificationError,
-        RetirementSchema,
-    };
+    use crate::terminal::RetirementNotificationError;
+    use crate::topology::AppSpaces;
     use crate::{
-        ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport, ActorSpace,
-        ActorSpaces, LedgerProtocol, NativeHost, RetirementAssessment, Runtime, ShutdownLedger,
+        ActorExecutionOutcome, ActorFailureAssessment, ActorRetirementReport, ActorSpace,
+        LedgerProtocol, MailboxCapacity, RetirementAssessment, ShutdownLedger,
     };
-
-    type ProjectionCustody = (oneshot::Sender<(Id, ChildTerminal)>, Box<dyn Any + Send>);
-    static PROJECTION_CUSTODY: Mutex<Option<ProjectionCustody>> = Mutex::new(None);
 
     struct StartupTerminationWake {
         panic: Mutex<Option<Box<dyn Any + Send>>>,
@@ -1166,7 +1026,6 @@ mod child_projection_panic {
     }
 
     enum ChildDisposition {
-        Stop,
         Continue,
         RejectInitialization(Option<Vec<u64>>),
     }
@@ -1187,7 +1046,6 @@ mod child_projection_panic {
                 ChildDisposition::RejectInitialization(error) => {
                     Err(error.take().expect("one original initialization rejection"))
                 }
-                ChildDisposition::Stop => Ok(Actions::stop()),
                 ChildDisposition::Continue => Ok(Actions::cont()),
             }
         }
@@ -1238,184 +1096,6 @@ mod child_projection_panic {
         }
     }
 
-    #[derive(ActorSpaces)]
-    struct ProjectionSpaces {
-        parents: ActorSpace<ProjectionParent>,
-    }
-
-    impl NativeHost for ProjectionSpaces {
-        type Runtime = Runtime;
-        fn runtime(&self) -> &Self::Runtime {
-            const RUNTIME: Runtime = Runtime::new();
-            &RUNTIME
-        }
-    }
-
-    impl RetirementSchema for ChildTerminal {
-        type Failure =
-            ChildFailure<ChildOrigin<ProjectionParent, ChildHead>, StopOnShutdown<ProjectionChild>>;
-    }
-    impl
-        super::NativeChild<
-            StopOnShutdown<ProjectionParent>,
-            ChildHead,
-            StopOnShutdown<ProjectionChild>,
-            ChildTerminal,
-            Never,
-        > for ProjectionSpaces
-    {
-        fn registration(
-            &self,
-        ) -> ActorSpace<<StopOnShutdown<ProjectionChild> as behavior::Behavior>::Protocol> {
-            ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: super::PendingChild<
-                '_,
-                StopOnShutdown<ProjectionParent>,
-                Self,
-                ChildHead,
-                StopOnShutdown<ProjectionChild>,
-                ChildTerminal,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl Future<
-            Output = ItemSettlement<
-                RoutedCreation<MailAddr, StopOnShutdown<ProjectionChild>>,
-                ChildCreationOutcome<StopOnShutdown<ProjectionChild>, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            ChildTerminal: ProjectTerminal<Origin, StopOnShutdown<ProjectionChild>, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
-        {
-            <Self as super::EstablishNativeChild<
-                StopOnShutdown<ProjectionParent>,
-                StopOnShutdown<ProjectionChild>,
-                Never,
-            >>::establish_native_child::<ChildHead, ChildTerminal, Origin, OriginFn>(
-                pending
-            )
-        }
-    }
-
-    struct ChildTerminal {
-        origin: ChildOrigin<ProjectionParent, ChildHead>,
-        retirement: ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-    }
-
-    impl ProjectTerminal<ChildOrigin<ProjectionParent, ChildHead>, StopOnShutdown<ProjectionChild>>
-        for ChildTerminal
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<ProjectionParent, ChildHead>,
-            retirement: ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-        ) -> Self {
-            match retirement {
-                retirement @ ActorRetirement::Retained {
-                    outcome: RetirementOutcome::Completed { .. },
-                    ..
-                } => {
-                    let (publication, payload) = PROJECTION_CUSTODY
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .take()
-                        .expect("the actual eager projector owns its publication and native cause");
-                    let transferred = publication.send((id(), Self { origin, retirement }));
-                    match transferred {
-                        Ok(()) => {}
-                        Err(original) => {
-                            drop(original);
-                            panic!("the complete original child report receiver remains live");
-                        }
-                    }
-                    // Runtime projection is outside every Behavior fold. The
-                    // original opaque Box becomes this actual task's native cause.
-                    resume_unwind(payload)
-                }
-                retirement => Self { origin, retirement },
-            }
-        }
-    }
-
-    impl RetirementSchema for StartupChildRetirement {
-        type Failure =
-            ChildFailure<ChildOrigin<ProjectionParent, ChildHead>, StopOnShutdown<ProjectionChild>>;
-    }
-    impl
-        super::NativeChild<
-            StopOnShutdown<ProjectionParent>,
-            ChildHead,
-            StopOnShutdown<ProjectionChild>,
-            StartupChildRetirement,
-            Never,
-        > for ProjectionSpaces
-    {
-        fn registration(
-            &self,
-        ) -> ActorSpace<<StopOnShutdown<ProjectionChild> as behavior::Behavior>::Protocol> {
-            ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: super::PendingChild<
-                '_,
-                StopOnShutdown<ProjectionParent>,
-                Self,
-                ChildHead,
-                StopOnShutdown<ProjectionChild>,
-                StartupChildRetirement,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl Future<
-            Output = ItemSettlement<
-                RoutedCreation<MailAddr, StopOnShutdown<ProjectionChild>>,
-                ChildCreationOutcome<StopOnShutdown<ProjectionChild>, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            StartupChildRetirement: ProjectTerminal<Origin, StopOnShutdown<ProjectionChild>, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
-        {
-            <Self as super::EstablishNativeChild<
-                StopOnShutdown<ProjectionParent>,
-                StopOnShutdown<ProjectionChild>,
-                Never,
-            >>::establish_native_child::<ChildHead, StartupChildRetirement, Origin, OriginFn>(
-                pending,
-            )
-        }
-    }
-
-    struct StartupChildRetirement {
-        origin: ChildOrigin<ProjectionParent, ChildHead>,
-        retirement: ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-    }
-
-    impl ProjectTerminal<ChildOrigin<ProjectionParent, ChildHead>, StopOnShutdown<ProjectionChild>>
-        for StartupChildRetirement
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<ProjectionParent, ChildHead>,
-            retirement: ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-        ) -> Self {
-            Self { origin, retirement }
-        }
-    }
-
     struct LedgerCreator {
         pending: CreationId,
         committed: CreationId,
@@ -1445,99 +1125,7 @@ mod child_projection_panic {
         }
     }
 
-    #[derive(ActorSpaces)]
-    #[expect(
-        dead_code,
-        reason = "the derived source namespace names the creator protocol; this child kernel test does not publish a root actor"
-    )]
-    struct LedgerSpaces {
-        creators: ActorSpace<LedgerCreator>,
-    }
-
-    impl NativeHost for LedgerSpaces {
-        type Runtime = Runtime;
-        fn runtime(&self) -> &Self::Runtime {
-            const RUNTIME: Runtime = Runtime::new();
-            &RUNTIME
-        }
-    }
-
-    impl RetirementSchema for LedgerChildRetirement {
-        type Failure =
-            ChildFailure<ChildOrigin<LedgerCreator, ChildHead>, StopOnShutdown<ShutdownLedger>>;
-    }
-    impl
-        super::NativeChild<
-            LedgerCreator,
-            ChildHead,
-            StopOnShutdown<ShutdownLedger>,
-            LedgerChildRetirement,
-            Never,
-        > for LedgerSpaces
-    {
-        fn registration(
-            &self,
-        ) -> ActorSpace<<StopOnShutdown<ShutdownLedger> as behavior::Behavior>::Protocol> {
-            ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: super::PendingChild<
-                '_,
-                LedgerCreator,
-                Self,
-                ChildHead,
-                StopOnShutdown<ShutdownLedger>,
-                LedgerChildRetirement,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl Future<
-            Output = ItemSettlement<
-                RoutedCreation<MailAddr, StopOnShutdown<ShutdownLedger>>,
-                ChildCreationOutcome<StopOnShutdown<ShutdownLedger>, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            LedgerChildRetirement: ProjectTerminal<Origin, StopOnShutdown<ShutdownLedger>, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
-        {
-            <Self as super::EstablishNativeChild<
-                LedgerCreator,
-                StopOnShutdown<ShutdownLedger>,
-                Never,
-            >>::establish_native_child::<ChildHead, LedgerChildRetirement, Origin, OriginFn>(
-                pending,
-            )
-        }
-    }
-
-    struct LedgerChildRetirement {
-        origin: ChildOrigin<LedgerCreator, ChildHead>,
-        retirement: ActorRetirement<StopOnShutdown<ShutdownLedger>, Never, Vec<Never>>,
-    }
-
-    impl ProjectTerminal<ChildOrigin<LedgerCreator, ChildHead>, StopOnShutdown<ShutdownLedger>>
-        for LedgerChildRetirement
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<LedgerCreator, ChildHead>,
-            retirement: ActorRetirement<StopOnShutdown<ShutdownLedger>, Never, Vec<Never>>,
-        ) -> Self {
-            Self { origin, retirement }
-        }
-    }
-
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keep creation authority and every original accepted/rejected message in one end-to-end trace"
-    )]
     fn dependent_ledger_delivery_preserves_original_messages_across_creation_authority() {
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -1557,14 +1145,14 @@ mod child_projection_panic {
             let mut batch = Some(actions.creates);
             let (control, source_owner, source_mailbox, source_receiver) = mailbox_channel::<<LedgerCreator as behavior::Behavior>::Event, User<MailAddr, Never>>(Config::new(1));
             let (terminal_sender, terminal_receiver) = oneshot::channel();
-            let spaces = Arc::new(LedgerSpaces { creators: ActorSpace::new() });
-            let mut capabilities = ApplicationCapabilities::<LedgerCreator, LedgerSpaces, NoParent, ChildBindings<LedgerCreator, LedgerChildRetirement, StructuralOrigins<LedgerCreator>>, StructuralOrigins<LedgerCreator>>::new_with_bindings(ApplicationCapabilityInputs {
+            let spaces = Arc::new(AppSpaces::default());
+            let mut capabilities = ApplicationCapabilities::<LedgerCreator, AppSpaces, NoParent, ChildBindings<LedgerCreator>>::new_with_bindings(ApplicationCapabilityInputs {
                 address: MailAddr::APPLICATION_ROOT,
                 actor_spaces: spaces.clone(),
                 allocations: ApplicationAddresses::new(), control,
 mailbox_capacity: MailboxCapacity::default(),
                 timers: LocalTimers::new(), observations: TerminationObservations::new(), terminal_reports: LocalTerminalReports::new(terminal_sender),
-            }, ChildBinding::new_in(spaces.as_ref()));
+            }, ChildBindingsIn::<LedgerCreator, AppSpaces>::new_in(spaces.as_ref()));
             let mut routed = None;
             <_ as InterpretItem<Creations<CreateChild<MailAddr, StopOnShutdown<ShutdownLedger>>>, (), Here>>::interpret_item(&mut capabilities, &mut batch, &mut routed).await;
             let Some(ItemSettlement::Accepted(routed)) = routed else { panic!("exact ledger requests were routed"); };
@@ -1572,8 +1160,6 @@ mailbox_capacity: MailboxCapacity::default(),
             let pending_request = requests.next().expect("pending request");
             let committed_request = requests.next().expect("committed request");
             assert!(requests.next().is_none());
-            let pending_route = pending_request.route();
-            let committed_route = committed_request.route();
             let startup_poll = {
                 let mut establishing = pin!(<_ as behavior::EstablishChild<ChildHead, StopOnShutdown<ShutdownLedger>>>::establish_child(&mut capabilities, pending_request));
                 establishing.as_mut().poll(&mut Context::from_waker(Waker::noop()))
@@ -1603,16 +1189,14 @@ mailbox_capacity: MailboxCapacity::default(),
             let ItemSettlement::Accepted(ChildCreationOutcome::Established(receipt)) = reply else { panic!("actual fresh ledger commits"); };
             assert_eq!(receipt.id(), committed);
             let endpoint = receipt.actor().recipient().interpret(&mut ExtractLocalEndpoint);
-            let committed_address = endpoint.address();
             let delivered_message = vec![31, 37, 41];
-            let delivered_allocation = delivered_message.as_ptr();
             let mut delivery = Some(ChildDelivery::<LedgerProtocol, ChildHead>::after(committed, delivered_message));
             let mut delivery_reply = None;
             <_ as InterpretItem<ChildDelivery<LedgerProtocol, ChildHead>, (), Here>>::interpret_item(&mut capabilities, &mut delivery, &mut delivery_reply).await;
             assert!(matches!(delivery_reply, Some(ItemSettlement::Accepted(()))));
             for _ in 0..8 { tokio::task::yield_now().await; }
-            let authority = <_ as crate::capabilities::children::ChildBindingAt<ChildHead>>::creation(capabilities.child_bindings.as_ref().expect("same creator row"), committed);
-            let Some(crate::capabilities::children::ChildAuthority::Established { control, .. }) = authority else { panic!("only genuine commit grants shutdown capability"); };
+            let authority = <_ as ChildBindingAt<ChildHead>>::creation(capabilities.child_bindings.as_ref().expect("same creator row"), committed);
+            let Some(ChildAuthority::Established { control, .. }) = authority else { panic!("only genuine commit grants shutdown capability"); };
             control.send(EventLayer::Owned(ShutdownRequested)).unwrap_or_else(|_| panic!("live ledger admits its explicit shutdown"));
             let termination = endpoint.termination().await;
             assert!(termination.is_ok());
@@ -1626,19 +1210,15 @@ mailbox_capacity: MailboxCapacity::default(),
             assert_eq!(item.message.as_ptr(), closed_allocation);
             assert_eq!(item.message, [43, 47, 53]);
             let retirement = capabilities.retire().await;
-            let (children, failures) = retirement.descendants;
-            assert!(failures.is_empty());
-            let [pending_child, committed_child] = children.as_slice() else { panic!("both original child definitions remain owned"); };
-            assert_eq!(pending_child.origin.nonce(), pending_route);
-            assert_eq!(pending_child.retirement.behavior().expect("pending actor returned").base().entries, [2, 3]);
-            assert_eq!(committed_child.origin.nonce(), committed_route);
-            assert_eq!(committed_child.origin.address(), committed_address);
-            let ledger = committed_child.retirement.behavior().expect("committed ledger returned").base();
-            assert_eq!(ledger.entries, [5, 7]);
-            let [received] = ledger.received.as_slice() else { panic!("one original message was processed once"); };
-            assert_eq!(received.from, MailAddr::APPLICATION_ROOT);
-            assert_eq!(received.message.as_ptr(), delivered_allocation);
-            assert_eq!(received.message, [31, 37, 41]);
+            assert_eq!(
+                retirement.descendant_report,
+                ActorRetirementReport::new(
+                    RetirementAssessment::Established,
+                    ActorFailureAssessment::FailuresFound
+                ),
+                "the committed ledger joins cleanly; the never-acknowledged pending startup joins as an abandoned binding"
+            );
+            assert!(retirement.retirement_failures.is_empty());
             drop((source_owner, source_mailbox, source_receiver, terminal_receiver));
         });
     }
@@ -1652,18 +1232,16 @@ mailbox_capacity: MailboxCapacity::default(),
         clippy::cognitive_complexity,
         reason = "keep the complete test scenario and its assertions together"
     )]
-    fn pending_creation_cancellation_retains_child_custody() {
+    fn pending_creation_cancellation_joins_the_raw_startup_into_the_descendant_report() {
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("one actual local actor executor");
         let entries = Arc::new(vec![71, 73, 79]);
-        let original_allocation = entries.as_ptr();
         let original_owner = Arc::downgrade(&entries);
         let notification_cause = Arc::new(vec![109_u64, 113]);
         let notification_owner = Arc::downgrade(&notification_cause);
         let notification_payload: Box<dyn Any + Send> = Box::new(notification_cause);
-        let notification_identity = ptr::from_ref(notification_payload.as_ref()).cast::<()>();
         let notification_waker = Waker::from(Arc::new(StartupTerminationWake {
             panic: Mutex::new(Some(notification_payload)),
         }));
@@ -1683,10 +1261,8 @@ mailbox_capacity: MailboxCapacity::default(),
             }
             .stop_on_shutdown(),
         )));
-        let (pending, retirement, progress, route, allocated_address, registered, report_before_projection, terminated) = runtime.block_on(async {
-            let spaces = Arc::new(ProjectionSpaces {
-                parents: ActorSpace::new(),
-            });
+        let (pending, retirement, progress, registered, terminated) = runtime.block_on(async {
+            let spaces = Arc::new(AppSpaces::default());
             let (control, source_owner, source_mailbox, source_receiver) =
                 mailbox_channel::<
                     <StopOnShutdown<ProjectionParent> as behavior::Behavior>::Event,
@@ -1695,26 +1271,23 @@ mailbox_capacity: MailboxCapacity::default(),
             let (terminal_sender, terminal_receiver) = oneshot::channel();
             let mut capabilities = ApplicationCapabilities::<
                 StopOnShutdown<ProjectionParent>,
-                ProjectionSpaces,
+                AppSpaces,
                 NoParent,
-                ChildBindings<
-                    StopOnShutdown<ProjectionParent>,
-                    StartupChildRetirement,
-                    StructuralOrigins<ProjectionParent>,
-                >,
-                StructuralOrigins<ProjectionParent>,
+                ChildBindings<StopOnShutdown<ProjectionParent>>,
             >::new_with_bindings(
                 ApplicationCapabilityInputs {
                     address: MailAddr::APPLICATION_ROOT,
                     actor_spaces: spaces.clone(),
                     allocations: ApplicationAddresses::new(),
-mailbox_capacity: MailboxCapacity::default(),
+                    mailbox_capacity: MailboxCapacity::default(),
                     control,
                     timers: LocalTimers::new(),
                     observations: TerminationObservations::new(),
                     terminal_reports: LocalTerminalReports::new(terminal_sender),
                 },
-                ChildBinding::new_in(spaces.as_ref()),
+                ChildBindingsIn::<StopOnShutdown<ProjectionParent>, AppSpaces>::new_in(
+                    spaces.as_ref(),
+                ),
             );
             let mut routed = None;
             <_ as InterpretItem<
@@ -1746,46 +1319,46 @@ mailbox_capacity: MailboxCapacity::default(),
                     .as_mut()
                     .poll(&mut Context::from_waker(Waker::noop()))
             };
-            let authority = <_ as crate::capabilities::children::ChildBindingAt<ChildHead>>::creation(
-                capabilities.child_bindings.as_ref().expect("original binding owner remains installed"), creation_id);
-            assert!(matches!(authority, Some(crate::capabilities::children::ChildAuthority::Unavailable(id)) if id == creation_id));
-            let binding = <_ as crate::capabilities::children::ChildCreationAt<ChildHead>>::creation_namespace(capabilities.child_bindings.as_mut().expect("actual pending binding owner remains")).0.get_mut(&creation_id)
+            let authority = <_ as ChildBindingAt<ChildHead>>::creation(
+                capabilities
+                    .child_bindings
+                    .as_ref()
+                    .expect("original binding owner remains installed"),
+                creation_id,
+            );
+            assert!(
+                matches!(authority, Some(ChildAuthority::Unavailable(id)) if id == creation_id)
+            );
+            let CreationNamespace { creations, .. } =
+                <_ as ChildCreationAt<ChildHead>>::creation_namespace(
+                    capabilities
+                        .child_bindings
+                        .as_mut()
+                        .expect("actual pending binding owner remains"),
+                );
+            let binding = creations
+                .get_mut(&creation_id)
                 .expect("the actual pending child has its reserved row");
-            let crate::capabilities::children::CreationBinding::Starting { address, startup, .. } = binding else {
+            let CreationBinding::Starting { startup, .. } = binding else {
                 panic!("the pending child retains its actual raw startup allocation");
             };
-            let allocated_address = *address;
-            let (endpoint, acknowledgement) = startup.await.expect("actual private startup receipt");
+            let PrivateCommitment {
+                actor: endpoint,
+                acknowledge,
+            } = startup.await.expect("actual private startup receipt");
             let mut termination = pin!(endpoint.termination());
-            let registered = termination.as_mut().poll(&mut Context::from_waker(&notification_waker));
+            let registered = termination
+                .as_mut()
+                .poll(&mut Context::from_waker(&notification_waker));
             // Refuse this original private ACK after registering the observer;
             // the endpoint remains unavailable as an established child.
-            drop(acknowledgement);
-            assert_ne!(creation_id.get(), route, "creator identity and actual reserved route are distinct facts");
-            let mut capabilities = Some(capabilities);
-            let mut retirement = None;
-            let mut report_before_projection = None;
-            loop {
-                let polled = {
-                    let mut receiving = pin!(<_ as RetireCapabilities>::receive_retirement(
-                        &mut capabilities, &mut retirement));
-                    receiving.as_mut().poll(&mut Context::from_waker(Waker::noop()))
-                };
-                if let Some(owner) = capabilities.as_mut() {
-                    let namespace = <_ as ChildCreationAt<ChildHead>>::creation_namespace(
-                        owner.child_bindings.as_mut().expect("same original child owner"));
-                    if let Some(CreationBinding::RetiringStartup {
-                        custody: StartupRetirementCustody::Projection {
-                            retirement_report, ..
-                        }, ..
-                    }) = namespace.0.get(&creation_id) {
-                        report_before_projection.get_or_insert(*retirement_report);
-                    }
-                }
-                if matches!(polled, Poll::Ready(())) { break; }
-                tokio::task::yield_now().await;
-            }
-            let retirement = retirement.expect("actual native startup and parent capability cleanup");
+            drop(acknowledge);
+            assert_ne!(
+                creation_id.get(),
+                route,
+                "creator identity and actual reserved route are distinct facts"
+            );
+            let retirement = capabilities.retire().await;
             let terminated = termination.await;
             drop(endpoint);
             drop((
@@ -1794,37 +1367,20 @@ mailbox_capacity: MailboxCapacity::default(),
                 source_receiver,
                 terminal_receiver,
             ));
-            (pending, retirement, progress, route, allocated_address, registered, report_before_projection, terminated)
+            (pending, retirement, progress, registered, terminated)
         });
         drop(runtime);
         assert!(matches!(registered, Poll::Pending));
         assert!(terminated.is_err());
-        let report_before_projection =
-            report_before_projection.expect("joined report precedes raw startup projection");
         assert_eq!(
-            report_before_projection.retirement(),
-            RetirementAssessment::Established
-        );
-        assert_eq!(
-            report_before_projection.failures(),
-            ActorFailureAssessment::FailuresFound,
+            retirement.descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::FailuresFound
+            ),
             "raw startup report lost its known joined failure assessment"
         );
-        let [ChildFailure::StartupTerminationNotificationFailed { origin, error }] =
-            retirement.descendants.1.as_slice()
-        else {
-            panic!("raw startup projection lost its original termination notification cause");
-        };
-        assert_eq!(origin.creation_id(), creation_id);
-        assert_eq!(origin.address(), allocated_address);
-        let RetirementNotificationError::Panicked { payload } = error else {
-            panic!("actual notification panic must not become a disappeared-producer cause");
-        };
-        assert!(ptr::eq(
-            ptr::from_ref(payload.as_ref()).cast::<()>(),
-            notification_identity
-        ));
-        assert_eq!(notification_owner.strong_count(), 1);
+        assert!(retirement.retirement_failures.is_empty());
         assert!(matches!(pending, Poll::Pending));
         let Some(InterpretationProgress::Interpreting(CreationInterpretationCustody::Children(
             mut rows,
@@ -1834,624 +1390,13 @@ mailbox_capacity: MailboxCapacity::default(),
         };
         assert_eq!(rows.len(), 1);
         let (request, received) = rows.pop().expect("one original routed row");
-        eprintln!(
-            "original pending creation: request={}, reply={}, joined={}, child failures={}, surviving definitions={}",
-            request.is_some(),
-            received.is_some(),
-            retirement.descendants.0.len(),
-            retirement.descendants.1.len(),
-            original_owner.strong_count()
-        );
-        let returned = match (request, received) {
-            (Some(request), None) => Some(request),
-            (
-                None,
-                Some(ItemSettlement::Rejected { item, .. } | ItemSettlement::Corrupt { item, .. }),
-            ) => Some(item),
-            (
-                None,
-                Some(ItemSettlement::Accepted(
-                    ChildCreationOutcome::InitializationRejected { creation, .. }
-                    | ChildCreationOutcome::InitializationPanicked { creation }
-                    | ChildCreationOutcome::HostRejected { creation, .. },
-                )),
-            ) => Some(creation),
-            (None, Some(ItemSettlement::Accepted(ChildCreationOutcome::Established(child)))) => {
-                assert_eq!(child.id(), creation_id);
-                assert_eq!(child.kind(), CreationKind::replacement(previous));
-                None
-            }
-            (None, Some(ItemSettlement::Accepted(ChildCreationOutcome::Unavailable { .. }))) => {
-                panic!("ordinary pending cancellation must retain its original child definition");
-            }
-            (None, Some(ItemSettlement::Blocked { prerequisite, .. })) => match prerequisite {},
-            (None, None) => None,
-            (Some(_), Some(_)) => panic!("one creation cannot own both request and reply"),
-        };
-        let returned_entries = returned.map(|request| {
-            assert_eq!(request.id(), creation_id);
-            assert_eq!(request.kind(), CreationKind::replacement(previous));
-            assert_eq!(request.route(), route);
-            let (request, _) = request.into_parts();
-            let (_, child, _) = request.into_parts();
-            child.into_inner().entries
-        });
         assert!(
-            returned_entries.is_none(),
-            "parent-owned pending startup completes into joined original child custody"
+            request.is_none() && received.is_none(),
+            "parent-owned pending startup completes into the joined raw child retirement"
         );
-        let entries = match (&returned_entries, retirement.descendants.0.as_slice()) {
-            (Some(entries), []) => entries,
-            (None, [terminal]) => {
-                assert_eq!(terminal.origin.nonce(), route);
-                assert_eq!(terminal.origin.address(), allocated_address);
-                assert_eq!(terminal.origin.creation_id(), creation_id);
-                assert_eq!(
-                    terminal.origin.creation_kind(),
-                    CreationKind::replacement(previous)
-                );
-                let declared = terminal
-                    .origin
-                    .into_declared_child::<ProjectionParentChildrenChild>();
-                assert_eq!(declared.address(), allocated_address);
-                assert_eq!(declared.nonce(), route);
-                assert_eq!(declared.creation_id(), creation_id);
-                assert_eq!(
-                    declared.creation_kind(),
-                    CreationKind::replacement(previous)
-                );
-                let child = terminal
-                    .retirement
-                    .behavior()
-                    .expect("joined child retirement retains its original definition");
-                &child.base().entries
-            }
-            (None, []) => panic!(
-                "disposing a pending original creation must retain its original definition in progress, exact reply, or joined child retirement"
-            ),
-            _ => panic!("one original child definition has exactly one retained owner"),
-        };
-        assert_eq!(entries.as_ptr(), original_allocation);
-        assert_eq!(entries.as_slice(), [71, 73, 79]);
-        let [terminal] = retirement.descendants.0.as_slice() else {
-            panic!("one complete original raw child survives");
-        };
-        let ActorRetirement::Retained {
-            custody,
-            outcome: RetirementOutcome::BindingAbandoned { initialization },
-        } = &terminal.retirement
-        else {
-            panic!("the real unacknowledged private startup retains its full native disposition");
-        };
-        assert_eq!(
-            custody.behavior.base().entries.as_ptr(),
-            original_allocation
-        );
-        let InterpretationProgress::Original(actions) = initialization else {
-            panic!("uncommitted startup retains the original complete initialization Actions");
-        };
-        assert_eq!(actions.sends, SendLayer::new(NoSends, NoSends));
-        assert!(actions.creates.is_empty());
-        assert_eq!(actions.become_, Step::Continue);
         drop(retirement);
         assert_eq!(original_owner.strong_count(), 0);
         assert_eq!(notification_owner.strong_count(), 0);
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one finite native projector controller joins owners before complete custody oracles"
-    )]
-    #[allow(
-        clippy::cognitive_complexity,
-        reason = "keep the complete test scenario and its assertions together"
-    )]
-    fn actual_projection_panic_keeps_origin_native_cause_and_later_sibling() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("one actual local actor executor");
-        let first_entries = Arc::new(vec![31, 37, 41]);
-        let later_entries = Arc::new(vec![43, 47, 53]);
-        let original_cause = Arc::new(vec![59_u64, 61, 67]);
-        let first_allocation = first_entries.as_ptr();
-        let later_allocation = later_entries.as_ptr();
-        let first_owner = Arc::downgrade(&first_entries);
-        let later_owner = Arc::downgrade(&later_entries);
-        let cause_owner = Arc::downgrade(&original_cause);
-        let mut creations = CreationSequence::new();
-        let first = creations
-            .issue()
-            .expect("one actual first creation identity");
-        let later = creations
-            .issue()
-            .expect("one actual later creation identity");
-        let (publication, projected) = oneshot::channel();
-        let original_payload: Box<dyn Any + Send> = Box::new(original_cause);
-        let payload_allocation = ptr::from_ref(original_payload.as_ref()).cast::<()>();
-        let prior_custody = PROJECTION_CUSTODY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace((publication, original_payload));
-        drop(prior_custody);
-        let spaces = ProjectionSpaces {
-            parents: ActorSpace::new(),
-        };
-        let roots = spaces.parents.clone();
-        let parent = ProjectionParent {
-            first,
-            first_disposition: Some(ChildDisposition::Stop),
-            later,
-            first_entries: Some(first_entries),
-            later_entries: Some(later_entries),
-        }
-        .stop_on_shutdown();
-        let (reported, parent_poll, shutdown, received, remaining_owner, termination_notification) =
-            runtime.block_on(async move {
-                let actor_spaces = Arc::new(spaces);
-                let root = spawn_root_with(
-                    roots.clone(),
-                    Config::new(2),
-                    MailAddr::APPLICATION_ROOT,
-                    parent,
-                    move |control, terminal_reports, timers, observations| {
-                        ActionInterpreter::new(ApplicationCapabilities::<
-                            StopOnShutdown<ProjectionParent>,
-                            ProjectionSpaces,
-                            NoParent,
-                            ChildBindings<
-                                StopOnShutdown<ProjectionParent>,
-                                ChildTerminal,
-                                StructuralOrigins<ProjectionParent>,
-                            >,
-                            StructuralOrigins<ProjectionParent>,
-                        >::new_with_bindings(
-                            ApplicationCapabilityInputs {
-                                address: MailAddr::APPLICATION_ROOT,
-                                actor_spaces: actor_spaces.clone(),
-                                allocations: ApplicationAddresses::new(),
-                                mailbox_capacity: MailboxCapacity::default(),
-                                control,
-                                timers,
-                                observations,
-                                terminal_reports,
-                            },
-                            ChildBinding::new_in(actor_spaces.as_ref()),
-                        ))
-                    },
-                )
-                .await
-                .unwrap_or_else(|_| panic!("the actual parent publishes both committed births"));
-                let mut owned = Some(root.task);
-                let mut received = None;
-                let mut termination_notification = None;
-                let reported = projected.await;
-                // The eager synchronous callback transfers then unwinds in the same
-                // task poll. No await separates publication from its native panic.
-                let parent_poll = {
-                    let mut waiting = pin!(OwnedTask::receive_finish(
-                        &mut owned,
-                        &mut received,
-                        &mut termination_notification
-                    ));
-                    waiting
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                };
-                let shutdown = match root.shutdown_control.upgrade() {
-                    Some(control) => control.send(EventLayer::Owned(ShutdownRequested)),
-                    None => panic!("the parent remains live until its explicit shutdown"),
-                };
-                OwnedTask::receive_finish(&mut owned, &mut received, &mut termination_notification)
-                    .await;
-                drop(root.actor);
-                (
-                    reported,
-                    parent_poll,
-                    shutdown,
-                    received,
-                    owned,
-                    termination_notification,
-                )
-            });
-        drop(runtime);
-        let stale_custody = PROJECTION_CUSTODY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        drop(stale_custody);
-        // Native root join and executor cleanup precede every custody oracle.
-        assert!(remaining_owner.is_none());
-        assert!(matches!(termination_notification, Some(Ok(()))));
-        assert!(matches!(parent_poll, Poll::Pending));
-        assert!(shutdown.is_ok());
-        let (projection_task, first_terminal) =
-            reported.expect("the actual first child transferred its complete retirement");
-        let parent_report = ActorRetirementReport::from_joined(
-            received.as_ref().expect("actual parent join"),
-            termination_notification
-                .as_ref()
-                .expect("actual first notification"),
-        );
-        assert_eq!(
-            parent_report.retirement(),
-            RetirementAssessment::Established
-        );
-        assert_eq!(
-            parent_report.failures(),
-            ActorFailureAssessment::FailuresFound
-        );
-        let outcome = received
-            .expect("the actual root join was acquired")
-            .expect("the projector panic must not substitute for the parent task result");
-        let retirement = ActorRetirement::from_local(outcome);
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures: mut failures,
-                    capability_failures,
-                    additional_failures,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
-                    unread_owner_cancellation,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation,
-                    source,
-                    settlements,
-                    completion,
-                },
-        } = retirement
-        else {
-            panic!("explicit shutdown completes the original live parent");
-        };
-        assert!(interpretation.is_none());
-        assert!(source.is_none());
-        assert_eq!(control.len(), 0);
-        assert_eq!(user.len(), 0);
-        assert!(capability_failures.is_empty());
-        assert!(additional_failures.is_empty());
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
-        assert!(retirement_failures.is_empty());
-        assert!(terminal_report.is_none());
-        assert!(unread_owner_cancellation.is_none());
-        assert_eq!(completion, Completion::Stopped);
-        let parent = behavior.into_inner();
-        assert_eq!(parent.first, first);
-        assert_eq!(parent.later, later);
-        assert!(parent.first_entries.is_none());
-        assert!(parent.later_entries.is_none());
-        let [stopped, settlement] = settlements.try_into().unwrap_or_else(|_| {
-            panic!("the parent retains its ordered shutdown Stop and initialization Continue settlements");
-        });
-        assert_eq!(stopped.sends.owned, NoSends);
-        assert_eq!(stopped.sends.inner, NoSends);
-        assert_eq!(stopped.become_, Step::Stop(Stopped));
-        let CreationSettlement::Settled(stopped_creations) = stopped.creations.into_settlement()
-        else {
-            panic!("the actual shutdown Stop retains its complete empty creation lane");
-        };
-        assert!(stopped_creations.is_empty());
-        assert_eq!(settlement.sends.owned, NoSends);
-        assert_eq!(settlement.sends.inner, NoSends);
-        assert_eq!(settlement.become_, Step::Continue);
-        let CreationSettlement::Settled(reports) = settlement.creations.into_settlement() else {
-            panic!("both original births retain their complete routed settlement lane");
-        };
-        let reports: Vec<_> = reports.into_iter().collect();
-        let [first_report, later_report] = reports.try_into().unwrap_or_else(|_| {
-            panic!("the actual initialized product owns both committed creations");
-        });
-        let mut committed_addresses = Vec::new();
-        for (report, expected) in [(first_report, first), (later_report, later)] {
-            let SettledItem::Attempted(ItemSettlement::Accepted(
-                ChildCreationOutcome::Established(report),
-            )) = report
-            else {
-                panic!("both children committed before parent shutdown");
-            };
-            assert_eq!(report.id(), expected);
-            assert_eq!(report.kind(), CreationKind::Birth);
-            let endpoint = report
-                .actor()
-                .into_recipient()
-                .interpret(&mut ExtractLocalEndpoint);
-            committed_addresses.push(endpoint.address());
-        }
-        assert_eq!(failures.len(), 1);
-        let failure = failures.remove(0);
-        let ChildFailure::ProjectionTaskFailed {
-            notifications:
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-            origin,
-            actor,
-            error,
-        } = failure
-        else {
-            panic!("the actual native cause belongs to the projection task");
-        };
-        assert_eq!(origin.creation_id(), first);
-        assert_eq!(origin.creation_kind(), CreationKind::Birth);
-        assert_eq!(origin, first_terminal.origin);
-        assert_eq!(origin.address(), committed_addresses[0]);
-        let endpoint = actor.into_recipient().interpret(&mut ExtractLocalEndpoint);
-        assert_eq!(endpoint.address(), origin.address());
-        assert_eq!(error.id(), projection_task);
-        assert!(error.is_panic());
-        assert!(!error.is_cancelled());
-        let payload = error.into_panic();
-        assert_eq!(
-            ptr::from_ref(payload.as_ref()).cast::<()>(),
-            payload_allocation
-        );
-        let [later_terminal] = descendants.as_slice() else {
-            panic!("the later sibling is joined despite the earlier native projector failure");
-        };
-        assert_eq!(later_terminal.origin.address(), committed_addresses[1]);
-        assert_eq!(later_terminal.origin.creation_id(), later);
-        assert_eq!(later_terminal.origin.creation_kind(), CreationKind::Birth);
-        assert_ne!(
-            first_terminal.origin.address(),
-            later_terminal.origin.address()
-        );
-        assert_ne!(first_terminal.origin.nonce(), later_terminal.origin.nonce());
-        let mut terminals = vec![first_terminal];
-        terminals.extend(descendants);
-        let stopped_child_settlements = vec![ActionSettlement {
-            creations: Creations::empty(),
-            sends: SendLayer::new(NoSends, NoSends),
-            become_: Step::Stop(Stopped),
-        }];
-        for (terminal, allocation, entries) in [
-            (&terminals[0], first_allocation, &[31, 37, 41][..]),
-            (&terminals[1], later_allocation, &[43, 47, 53][..]),
-        ] {
-            let (
-                behavior,
-                interpretation,
-                source,
-                control,
-                user,
-                descendants,
-                capability_failures,
-                additional_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-                terminal_report,
-                unread_owner_cancellation,
-            ) = match &terminal.retirement {
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            additional_failures,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            retirement_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        },
-                    outcome:
-                        RetirementOutcome::Completed {
-                            interpretation,
-                            source,
-                            settlements,
-                            completion,
-                        },
-                } => {
-                    assert_eq!(child_failures.as_slice(), []);
-                    assert_eq!(*completion, Completion::Stopped);
-                    assert_eq!(settlements, &stopped_child_settlements);
-                    assert_eq!(terminal.origin, origin);
-                    (
-                        behavior,
-                        interpretation,
-                        source,
-                        control,
-                        user,
-                        descendants,
-                        capability_failures,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                        unread_owner_cancellation,
-                    )
-                }
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            additional_failures,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            retirement_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        },
-                    outcome:
-                        RetirementOutcome::OwnerCancelled {
-                            interpretation,
-                            source,
-                            settlements,
-                        },
-                } => {
-                    assert_eq!(child_failures.as_slice(), []);
-                    assert_eq!(settlements.len(), 0);
-                    assert_ne!(terminal.origin, origin);
-                    (
-                        behavior,
-                        interpretation,
-                        source,
-                        control,
-                        user,
-                        descendants,
-                        capability_failures,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                        unread_owner_cancellation,
-                    )
-                }
-                _ => panic!("the first child stopped and the later sibling was owner-cancelled"),
-            };
-            match &behavior.base().disposition {
-                ChildDisposition::Stop => assert_eq!(terminal.origin, origin),
-                ChildDisposition::Continue => assert_ne!(terminal.origin, origin),
-                ChildDisposition::RejectInitialization(_) => {
-                    panic!("this control initializes both child actors successfully");
-                }
-            }
-            assert_eq!(behavior.base().entries.as_ptr(), allocation);
-            assert_eq!(behavior.base().entries.as_slice(), entries);
-            assert!(interpretation.is_none());
-            assert!(source.is_none());
-            assert_eq!(control.len(), 0);
-            assert_eq!(user.len(), 0);
-            assert_eq!(descendants.as_slice(), []);
-            assert!(capability_failures.is_empty());
-            assert!(additional_failures.is_empty());
-            assert!(received_interpretation.is_none());
-            assert!(received_source.is_none());
-            assert!(source_index.is_none());
-            assert!(acquired_ingress.is_none());
-            assert!(retirement_failures.is_empty());
-            assert!(terminal_report.is_none());
-            assert!(unread_owner_cancellation.is_none());
-        }
-        assert_eq!(first_owner.strong_count(), 1);
-        assert_eq!(later_owner.strong_count(), 1);
-        assert_eq!(cause_owner.strong_count(), 1);
-        drop((terminals, payload));
-        assert_eq!(first_owner.strong_count(), 0);
-        assert_eq!(later_owner.strong_count(), 0);
-        assert_eq!(cause_owner.strong_count(), 0);
-    }
-    type StartupProjectionCustody = (
-        oneshot::Sender<(Id, StartupProjectionRetirement)>,
-        Box<dyn Any + Send>,
-    );
-    static STARTUP_PROJECTION_CUSTODY: Mutex<Option<StartupProjectionCustody>> = Mutex::new(None);
-
-    impl RetirementSchema for StartupProjectionRetirement {
-        type Failure =
-            ChildFailure<ChildOrigin<ProjectionParent, ChildHead>, StopOnShutdown<ProjectionChild>>;
-    }
-    impl
-        super::NativeChild<
-            StopOnShutdown<ProjectionParent>,
-            ChildHead,
-            StopOnShutdown<ProjectionChild>,
-            StartupProjectionRetirement,
-            Never,
-        > for ProjectionSpaces
-    {
-        fn registration(
-            &self,
-        ) -> ActorSpace<<StopOnShutdown<ProjectionChild> as behavior::Behavior>::Protocol> {
-            ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: super::PendingChild<
-                '_,
-                StopOnShutdown<ProjectionParent>,
-                Self,
-                ChildHead,
-                StopOnShutdown<ProjectionChild>,
-                StartupProjectionRetirement,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl Future<
-            Output = ItemSettlement<
-                RoutedCreation<MailAddr, StopOnShutdown<ProjectionChild>>,
-                ChildCreationOutcome<StopOnShutdown<ProjectionChild>, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            StartupProjectionRetirement: ProjectTerminal<Origin, StopOnShutdown<ProjectionChild>, Descendants = Never>
-                + Send
-                + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(MailAddr, u64, CreationId, CreationKind) -> Origin + Send,
-        {
-            <Self as super::EstablishNativeChild<
-                StopOnShutdown<ProjectionParent>,
-                StopOnShutdown<ProjectionChild>,
-                Never,
-            >>::establish_native_child::<ChildHead, StartupProjectionRetirement, Origin, OriginFn>(
-                pending,
-            )
-        }
-    }
-
-    struct StartupProjectionRetirement {
-        origin: ChildOrigin<ProjectionParent, ChildHead>,
-        retirement: ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-    }
-    impl ProjectTerminal<ChildOrigin<ProjectionParent, ChildHead>, StopOnShutdown<ProjectionChild>>
-        for StartupProjectionRetirement
-    {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<ProjectionParent, ChildHead>,
-            retirement: ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-        ) -> Self {
-            match retirement.behavior().map(|child| &child.base().disposition) {
-                Some(ChildDisposition::Continue) => {
-                    let (publication, payload) = STARTUP_PROJECTION_CUSTODY.lock().unwrap_or_else(PoisonError::into_inner).take().expect("one actual startup projection owns its complete report and native cause");
-                    let transferred = publication.send((id(), Self { origin, retirement }));
-                    transferred.unwrap_or_else(|original| {
-                        drop(original);
-                        panic!("original startup report receiver remains live");
-                    });
-                    resume_unwind(payload)
-                }
-                _ => Self { origin, retirement },
-            }
-        }
     }
 
     #[test]
@@ -2471,7 +1416,6 @@ mailbox_capacity: MailboxCapacity::default(),
         let first_entries = Arc::new(vec![71, 73]);
         let later_entries = Arc::new(vec![79, 83]);
         let first_allocation = first_entries.as_ptr();
-        let later_allocation = later_entries.as_ptr();
         let first_owner = Arc::downgrade(&first_entries);
         let later_owner = Arc::downgrade(&later_entries);
         let original_error = vec![89, 97];
@@ -2479,10 +1423,6 @@ mailbox_capacity: MailboxCapacity::default(),
         let mut creations = CreationSequence::new();
         let first = creations.issue().expect("first issued creation");
         let later = creations.issue().expect("later issued creation");
-        let spaces = ProjectionSpaces {
-            parents: ActorSpace::new(),
-        };
-        let roots = spaces.parents.clone();
         let parent = ProjectionParent {
             first,
             first_disposition: Some(ChildDisposition::RejectInitialization(Some(original_error))),
@@ -2492,24 +1432,22 @@ mailbox_capacity: MailboxCapacity::default(),
         }
         .stop_on_shutdown();
         let (joined, notification) = runtime.block_on(async move {
-            let actor_spaces = Arc::new(spaces);
+            let actor_spaces = Arc::new(AppSpaces::default());
             let root = spawn_root_with(
-                roots,
+                ActorSpace::new(),
                 Config::new(2),
                 MailAddr::APPLICATION_ROOT,
                 parent,
                 move |control, terminal_reports, timers, observations| {
-                    let bindings = ChildBinding::new_in(actor_spaces.as_ref());
+                    let bindings: ChildBindings<StopOnShutdown<ProjectionParent>> =
+                        ChildBindingsIn::<StopOnShutdown<ProjectionParent>, AppSpaces>::new_in(
+                            actor_spaces.as_ref(),
+                        );
                     ActionInterpreter::new(ApplicationCapabilities::<
                         StopOnShutdown<ProjectionParent>,
-                        ProjectionSpaces,
+                        AppSpaces,
                         NoParent,
-                        ChildBindings<
-                            StopOnShutdown<ProjectionParent>,
-                            ChildTerminal,
-                            StructuralOrigins<ProjectionParent>,
-                        >,
-                        StructuralOrigins<ProjectionParent>,
+                        ChildBindings<StopOnShutdown<ProjectionParent>>,
                     >::new_with_bindings(
                         ApplicationCapabilityInputs {
                             address: MailAddr::APPLICATION_ROOT,
@@ -2542,30 +1480,35 @@ mailbox_capacity: MailboxCapacity::default(),
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
         assert!(notification.is_ok());
-        let native = ActorRetirement::from_local(joined.expect("actual original actor join"));
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    descendants,
-                    child_failures: failures,
-                    capability_failures,
-                    additional_failures,
-                    retirement_failures,
-                    ..
-                },
-            outcome:
-                RetirementOutcome::Completed {
+        let ActorExecutionOutcome::Completed {
+            behavior,
+            residual:
+                LocalResidual::Retired {
                     settlements,
-                    completion,
+                    resources:
+                        RetirementResources {
+                            capability_failures,
+                            retirement_failures,
+                            descendant_report,
+                            ..
+                        },
                     ..
                 },
-        } = native
+            additional_failures,
+            completion,
+        } = joined.expect("actual original actor join")
         else {
             panic!("the original parent completes its explicit stop");
         };
-        assert_eq!(completion, Completion::Stopped);
-        assert!(failures.is_empty());
+        assert!(matches!(completion, Completion::Stopped));
+        assert_eq!(
+            descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::FailuresFound
+            ),
+            "the quiet rejected startup keeps its failure assessment beside the joined sibling"
+        );
         assert!(capability_failures.is_empty());
         assert!(additional_failures.is_empty());
         assert!(retirement_failures.is_empty());
@@ -2619,407 +1562,12 @@ mailbox_capacity: MailboxCapacity::default(),
         };
         assert_eq!(established.id(), later);
         assert_eq!(established.kind(), CreationKind::Birth);
-        let endpoint = established
-            .actor()
-            .into_recipient()
-            .interpret(&mut ExtractLocalEndpoint);
-        let [later_terminal] = descendants.as_slice() else {
-            panic!("one actual joined later sibling");
-        };
-        assert_eq!(later_terminal.origin.address(), endpoint.address());
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    child_failures,
-                    descendants,
-                    capability_failures,
-                    additional_failures,
-                    retirement_failures,
-                    ..
-                },
-            outcome: RetirementOutcome::OwnerCancelled { settlements, .. },
-        } = &later_terminal.retirement
-        else {
-            panic!("parent retirement joins the independent sibling");
-        };
-        assert_eq!(behavior.base().entries.as_ptr(), later_allocation);
-        assert_eq!(behavior.base().entries.as_slice(), &[79, 83]);
-        assert!(matches!(
-            behavior.base().disposition,
-            ChildDisposition::Continue
-        ));
-        assert_eq!(child_failures.as_slice(), []);
-        assert_eq!(settlements.len(), 0);
-        assert_eq!(descendants.as_slice(), []);
-        assert!(capability_failures.is_empty());
-        assert!(additional_failures.is_empty());
-        assert!(retirement_failures.is_empty());
         assert_eq!(first_owner.strong_count(), 1);
-        assert_eq!(later_owner.strong_count(), 1);
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one native trace proves both interrupted receiving loans and later-child retirement preserve the original affine values"
-    )]
-    #[allow(
-        clippy::cognitive_complexity,
-        reason = "keep the complete test scenario and its assertions together"
-    )]
-    fn pending_startup_projection_failure_preserves_raw_retry_projection_retry_and_later_child() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("one actual local actor executor");
-        let first_entries = Arc::new(vec![83, 89]);
-        let later_entries = Arc::new(vec![97, 101]);
-        let first_allocation = first_entries.as_ptr();
-        let later_allocation = later_entries.as_ptr();
-        let payload = Box::new(String::from("original pending startup projector cause"));
-        let payload_allocation = ptr::from_ref(payload.as_ref()).addr();
-        let notification_cause = Arc::new(vec![127_u64, 131]);
-        let notification_owner = Arc::downgrade(&notification_cause);
-        let notification_payload: Box<dyn Any + Send> = Box::new(notification_cause);
-        let notification_identity = ptr::from_ref(notification_payload.as_ref()).cast::<()>();
-        let notification_waker = Waker::from(Arc::new(StartupTerminationWake {
-            panic: Mutex::new(Some(notification_payload)),
-        }));
-        let (publication, projected) = oneshot::channel();
-        let previous_custody = STARTUP_PROJECTION_CUSTODY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace((publication, payload));
-        drop(previous_custody);
-        let mut sequence = CreationSequence::new();
-        let first = sequence.issue().expect("two actual creations fit");
-        let later = sequence.issue().expect("two actual creations fit");
-        let previous = sequence.issue().expect("explicit predecessor fits");
-        let (
-            retirement,
-            reported,
-            first_route,
-            later_route,
-            registered,
-            report_before_projection,
-            terminated,
-        ) = runtime.block_on(async move {
-            let spaces = Arc::new(ProjectionSpaces {
-                parents: ActorSpace::new(),
-            });
-            let (control, source_owner, source_mailbox, source_receiver) =
-                mailbox_channel::<
-                    <StopOnShutdown<ProjectionParent> as behavior::Behavior>::Event,
-                    User<MailAddr, Never>,
-                >(Config::new(1));
-            let (terminal_sender, terminal_receiver) = oneshot::channel();
-            let mut capabilities = ApplicationCapabilities::<
-                StopOnShutdown<ProjectionParent>,
-                ProjectionSpaces,
-                NoParent,
-                ChildBindings<
-                    StopOnShutdown<ProjectionParent>,
-                    StartupProjectionRetirement,
-                    StructuralOrigins<ProjectionParent>,
-                >,
-                StructuralOrigins<ProjectionParent>,
-            >::new_with_bindings(
-                ApplicationCapabilityInputs {
-                    address: MailAddr::APPLICATION_ROOT,
-                    actor_spaces: spaces.clone(),
-                    allocations: ApplicationAddresses::new(),
-                    mailbox_capacity: MailboxCapacity::default(),
-                    control,
-                    timers: LocalTimers::new(),
-                    observations: TerminationObservations::new(),
-                    terminal_reports: LocalTerminalReports::new(terminal_sender),
-                },
-                ChildBinding::new_in(spaces.as_ref()),
-            );
-            let mut batch = Some(Creations::from_iter([
-                CreateChild::replacement(
-                    first,
-                    previous,
-                    ProjectionChild {
-                        disposition: ChildDisposition::Continue,
-                        entries: first_entries,
-                    }
-                    .stop_on_shutdown(),
-                ),
-                CreateChild::birth(
-                    later,
-                    ProjectionChild {
-                        disposition: ChildDisposition::Stop,
-                        entries: later_entries,
-                    }
-                    .stop_on_shutdown(),
-                ),
-            ]));
-            let mut routed = None;
-            <_ as InterpretItem<
-                Creations<CreateChild<MailAddr, StopOnShutdown<ProjectionChild>>>,
-                (),
-                Here,
-            >>::interpret_item(&mut capabilities, &mut batch, &mut routed)
-            .await;
-            let Some(ItemSettlement::Accepted(routed)) = routed else {
-                panic!("the real reservation returns both original requests");
-            };
-            let mut routed = routed.into_iter();
-            let first_request = routed.next().expect("first original routed request");
-            let later_request = routed.next().expect("later original routed request");
-            assert!(routed.next().is_none());
-            let first_route = first_request.route();
-            let later_route = later_request.route();
-            let mut first_progress = Some(InterpretationProgress::Interpreting(
-                CreationInterpretationCustody::Children(vec![(Some(first_request), None)]),
-            ));
-            let startup_poll = {
-                let mut startup = pin!(
-                    <Births<StopOnShutdown<ProjectionChild>> as InterpretCreations<
-                        MailAddr,
-                        _,
-                        (),
-                        Here,
-                    >>::interpret_creations(
-                        &mut first_progress, &mut capabilities
-                    )
-                );
-                startup
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-            };
-            assert!(matches!(startup_poll, Poll::Pending));
-            let (first_endpoint, acknowledgement) = {
-                let namespace = <_ as ChildCreationAt<ChildHead>>::creation_namespace(
-                    capabilities
-                        .child_bindings
-                        .as_mut()
-                        .expect("same pending child namespace"),
-                );
-                let Some(CreationBinding::Starting { startup, .. }) = namespace.0.get_mut(&first)
-                else {
-                    panic!("the real unpublished child retains its original private receiver");
-                };
-                startup
-                    .await
-                    .expect("the actual first private startup receipt")
-            };
-            let mut termination = pin!(first_endpoint.termination());
-            let registered = termination
-                .as_mut()
-                .poll(&mut Context::from_waker(&notification_waker));
-            drop(acknowledgement);
-            let later_reply = <_ as behavior::EstablishChild<
-                ChildHead,
-                StopOnShutdown<ProjectionChild>,
-            >>::establish_child(&mut capabilities, later_request)
-            .await;
-            let ItemSettlement::Accepted(ChildCreationOutcome::Established(later_receipt)) =
-                later_reply
-            else {
-                panic!("later child was actually committed independently");
-            };
-            assert_eq!(later_receipt.id(), later);
-            let expected_endpoint = later_receipt
-                .actor()
-                .recipient()
-                .interpret(&mut ExtractLocalEndpoint);
-            let authority = <_ as crate::capabilities::children::ChildBindingAt<ChildHead>>::creation(
-                capabilities
-                    .child_bindings
-                    .as_ref()
-                    .expect("same registry retains later committed authority"),
-                later,
-            );
-            let Some(crate::capabilities::children::ChildAuthority::Established {
-                endpoint, kind, ..
-            }) = authority
-            else {
-                panic!("only actual established row grants endpoint and control authority");
-            };
-            assert_eq!(endpoint.address(), expected_endpoint.address());
-            assert_eq!(kind, later_receipt.kind());
-            let mut capabilities = Some(capabilities);
-            let mut retirement = None;
-            let raw_poll = {
-                let mut receiving = pin!(<_ as RetireCapabilities>::receive_retirement(
-                    &mut capabilities,
-                    &mut retirement
-                ));
-                receiving
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-            };
-            assert!(matches!(raw_poll, Poll::Pending));
-            let mut projection_polls = 0;
-            let report_before_projection;
-            let mut polled = raw_poll;
-            loop {
-                let owner = capabilities
-                    .as_mut()
-                    .expect("the original parent survives receiving disposal");
-                let row =
-                    <_ as crate::capabilities::children::ChildCreationAt<ChildHead>>::creation_namespace(
-                        owner
-                            .child_bindings
-                            .as_mut()
-                            .expect("exact bindings remain outside receiving"),
-                    )
-                    .0
-                    .get_mut(&first)
-                    .expect("original pending row remains owned");
-                match row {
-                    crate::capabilities::children::CreationBinding::RetiringStartup {
-                        custody:
-                            crate::capabilities::children::StartupRetirementCustody::Projection {
-                                task: Some(_),
-                                received: None,
-                                retirement_report,
-                                ..
-                            },
-                        ..
-                    } => {
-                        assert!(matches!(polled, Poll::Pending));
-                        report_before_projection = *retirement_report;
-                        break;
-                    }
-                    crate::capabilities::children::CreationBinding::RetiringStartup {
-                        custody: crate::capabilities::children::StartupRetirementCustody::Raw { .. },
-                        ..
-                    } => {
-                        assert!(matches!(polled, Poll::Pending));
-                        projection_polls += 1;
-                        assert!(projection_polls < 16);
-                    }
-                    _ => panic!(
-                        "startup retirement retains exactly its current original receiving value"
-                    ),
-                }
-                tokio::task::yield_now().await;
-                polled = {
-                    let mut receiving = pin!(<_ as RetireCapabilities>::receive_retirement(
-                        &mut capabilities,
-                        &mut retirement
-                    ));
-                    receiving
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                };
-            }
-            <_ as RetireCapabilities>::receive_retirement(&mut capabilities, &mut retirement).await;
-            assert!(capabilities.is_none());
-            let reported = projected
-                .await
-                .expect("one original projected startup retirement");
-            let terminated = termination.await;
-            drop(first_endpoint);
-            drop((
-                source_owner,
-                source_mailbox,
-                source_receiver,
-                terminal_receiver,
-            ));
-            (
-                retirement.expect("all original child custody retired"),
-                reported,
-                first_route,
-                later_route,
-                registered,
-                report_before_projection,
-                terminated,
-            )
-        });
-        drop(runtime);
-        assert!(matches!(registered, Poll::Pending));
-        assert!(terminated.is_err());
         assert_eq!(
-            report_before_projection.retirement(),
-            RetirementAssessment::Established
+            later_owner.strong_count(),
+            0,
+            "parent retirement joins and disposes the independent sibling"
         );
-        assert_eq!(
-            report_before_projection.failures(),
-            ActorFailureAssessment::FailuresFound,
-            "raw startup report must exist before the actual projector can panic"
-        );
-        let (projection_task, first_terminal) = reported;
-        assert_eq!(first_terminal.origin.nonce(), first_route);
-        assert_eq!(first_terminal.origin.creation_id(), first);
-        assert_eq!(
-            first_terminal.origin.creation_kind(),
-            CreationKind::replacement(previous)
-        );
-        let first_child = first_terminal
-            .retirement
-            .behavior()
-            .expect("original uncommitted child survives total projection");
-        assert_eq!(first_child.base().entries.as_ptr(), first_allocation);
-        let ActorRetirement::Retained {
-            custody,
-            outcome: RetirementOutcome::BindingAbandoned { initialization },
-        } = &first_terminal.retirement
-        else {
-            panic!("projector panic must retain the complete original raw child disposition");
-        };
-        assert_eq!(custody.behavior.base().entries.as_slice(), [83, 89]);
-        let InterpretationProgress::Original(actions) = initialization else {
-            panic!("projector panic must retain original uncommitted initialization Actions");
-        };
-        assert_eq!(actions.sends, SendLayer::new(NoSends, NoSends));
-        assert!(actions.creates.is_empty());
-        assert_eq!(actions.become_, Step::Continue);
-        let mut descendants = retirement.descendants.0;
-        let later_terminal = descendants
-            .pop()
-            .expect("later child retires beside the native projection error");
-        assert!(descendants.is_empty());
-        assert_eq!(later_terminal.origin.nonce(), later_route);
-        assert_eq!(later_terminal.origin.creation_id(), later);
-        assert_eq!(later_terminal.origin.creation_kind(), CreationKind::Birth);
-        assert_eq!(
-            later_terminal
-                .retirement
-                .behavior()
-                .expect("later original actor survives")
-                .base()
-                .entries
-                .as_ptr(),
-            later_allocation
-        );
-        let mut failures = retirement.descendants.1;
-        let failure = failures
-            .pop()
-            .expect("exact startup projector cause survives");
-        assert!(failures.is_empty());
-        let ChildFailure::StartupProjectionTaskFailed {
-            origin,
-            error,
-            termination_notification,
-        } = failure
-        else {
-            panic!("startup failure grants no invented endpoint authority");
-        };
-        assert_eq!(origin.creation_id(), first);
-        assert_eq!(origin.creation_kind(), CreationKind::replacement(previous));
-        assert_eq!(origin.nonce(), first_route);
-        assert_eq!(error.id(), projection_task);
-        let Err(RetirementNotificationError::Panicked { payload }) = &termination_notification
-        else {
-            panic!("raw projector panic erased the original termination notification cause");
-        };
-        assert!(ptr::eq(
-            ptr::from_ref(payload.as_ref()).cast::<()>(),
-            notification_identity
-        ));
-        assert_eq!(notification_owner.strong_count(), 1);
-        let payload = error.into_panic();
-        assert_eq!(
-            ptr::from_ref(payload.as_ref()).cast::<()>().addr(),
-            payload_allocation
-        );
-        drop(termination_notification);
-        assert_eq!(notification_owner.strong_count(), 0);
     }
 
     #[test]
@@ -3040,9 +1588,7 @@ mailbox_capacity: MailboxCapacity::default(),
         let original_owner = Arc::downgrade(&entries);
         let mut sequence = CreationSequence::new();
         let id = sequence.issue().expect("one actual child");
-        let spaces = Arc::new(ProjectionSpaces {
-            parents: ActorSpace::new(),
-        });
+        let spaces = Arc::new(AppSpaces::default());
         let (control, source_owner, source_mailbox, source_receiver) = mailbox_channel::<
             <StopOnShutdown<ProjectionParent> as behavior::Behavior>::Event,
             User<MailAddr, Never>,
@@ -3050,14 +1596,9 @@ mailbox_capacity: MailboxCapacity::default(),
         let (terminal_sender, terminal_receiver) = oneshot::channel();
         let mut capabilities = ApplicationCapabilities::<
             StopOnShutdown<ProjectionParent>,
-            ProjectionSpaces,
+            AppSpaces,
             NoParent,
-            ChildBindings<
-                StopOnShutdown<ProjectionParent>,
-                StartupChildRetirement,
-                StructuralOrigins<ProjectionParent>,
-            >,
-            StructuralOrigins<ProjectionParent>,
+            ChildBindings<StopOnShutdown<ProjectionParent>>,
         >::new_with_bindings(
             ApplicationCapabilityInputs {
                 address: MailAddr::APPLICATION_ROOT,
@@ -3069,7 +1610,7 @@ mailbox_capacity: MailboxCapacity::default(),
                 observations: TerminationObservations::new(),
                 terminal_reports: LocalTerminalReports::new(terminal_sender),
             },
-            ChildBinding::new_in(spaces.as_ref()),
+            ChildBindingsIn::<StopOnShutdown<ProjectionParent>, AppSpaces>::new_in(spaces.as_ref()),
         );
         let request = RoutedCreation::new(
             CreateChild::birth(
@@ -3106,28 +1647,25 @@ mailbox_capacity: MailboxCapacity::default(),
             }))
         };
         assert_eq!(original_owner.strong_count(), 0);
-        let row =
-            <_ as crate::capabilities::children::ChildCreationAt<ChildHead>>::creation_namespace(
+        let CreationNamespace { creations, .. } =
+            <_ as ChildCreationAt<ChildHead>>::creation_namespace(
                 capabilities
                     .child_bindings
                     .as_mut()
                     .expect("original parent binding scope remains owned"),
-            )
-            .0
-            .get_mut(&id);
-        let Some(crate::capabilities::children::CreationBinding::RetiringStartup {
-            address,
+            );
+        let Some(CreationBinding::RetiringStartup {
             custody:
-                crate::capabilities::children::StartupRetirementCustody::Raw {
+                StartupRetirement {
                     task: None,
                     received: Some(Err(error)),
-                    termination_notification: Some(_),
+                    termination_notification:
+                        Some(Err(RetirementNotificationError::ReceiptClosed { .. })),
                 },
-            ..
-        }) = row
+        }) = creations.get_mut(&id)
         else {
             panic!(
-                "native startup failure must preserve its original acquired JoinError in the outside-owned raw row"
+                "native startup failure must preserve its original acquired JoinError and closed termination receipt in the outside-owned raw row"
             );
         };
         assert!(error.is_cancelled());
@@ -3143,8 +1681,6 @@ mailbox_capacity: MailboxCapacity::default(),
         };
         assert_eq!(received_id, id);
         assert_eq!(kind, CreationKind::Birth);
-        let native_task = error.id();
-        let allocated_address = *address;
         let mut capabilities = Some(capabilities);
         let mut retirement = None;
         let retired = {
@@ -3159,81 +1695,20 @@ mailbox_capacity: MailboxCapacity::default(),
         assert!(matches!(retired, Poll::Ready(())));
         assert!(capabilities.is_none());
         let retirement = retirement.expect("parent acquires complete native startup failure");
-        assert!(retirement.descendants.0.is_empty());
-        let mut failures = retirement.descendants.1;
-        let ChildFailure::StartupActorTaskFailed {
-            origin,
-            error,
-            termination_notification,
-        } = failures.pop().expect("exact native child task error")
-        else {
-            panic!("native startup failure claims no established actor");
-        };
-        assert!(failures.is_empty());
-        assert_eq!(origin.creation_id(), id);
-        assert_eq!(origin.creation_kind(), CreationKind::Birth);
-        assert_eq!(origin.nonce(), 113);
-        assert_eq!(origin.address(), allocated_address);
-        assert_eq!(error.id(), native_task);
-        assert!(error.is_cancelled());
+        assert_eq!(
+            retirement.descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::NotEstablished,
+                ActorFailureAssessment::FailuresFound
+            ),
+            "the native startup task failure enters the creator's joined report"
+        );
+        assert!(retirement.retirement_failures.is_empty());
         drop((
             source_owner,
             source_mailbox,
             source_receiver,
             terminal_receiver,
         ));
-        assert!(
-            matches!(
-                termination_notification,
-                Err(RetirementNotificationError::ReceiptClosed { .. })
-            ),
-            "native raw JoinError erased its independent original termination receipt"
-        );
-    }
-
-    #[test]
-    fn child_origin_layout() {
-        eprintln!(
-            "LAYOUT origin {} {} root {} {} failure {} {} report {} {} binding {} {} retirement {} {}",
-            core::mem::size_of::<ChildOrigin<ProjectionParent, ChildHead>>(),
-            core::mem::align_of::<ChildOrigin<ProjectionParent, ChildHead>>(),
-            core::mem::size_of::<crate::terminal::RootOrigin<ProjectionParent>>(),
-            core::mem::align_of::<crate::terminal::RootOrigin<ProjectionParent>>(),
-            core::mem::size_of::<
-                ChildFailure<
-                    ChildOrigin<ProjectionParent, ChildHead>,
-                    StopOnShutdown<ProjectionChild>,
-                >,
-            >(),
-            core::mem::align_of::<
-                ChildFailure<
-                    ChildOrigin<ProjectionParent, ChildHead>,
-                    StopOnShutdown<ProjectionChild>,
-                >,
-            >(),
-            core::mem::size_of::<StartupChildRetirement>(),
-            core::mem::align_of::<StartupChildRetirement>(),
-            core::mem::size_of::<
-                crate::capabilities::children::CreationBinding<
-                    StopOnShutdown<ProjectionChild>,
-                    StartupChildRetirement,
-                    Never,
-                    Vec<Never>,
-                >,
-            >(),
-            core::mem::align_of::<
-                crate::capabilities::children::CreationBinding<
-                    StopOnShutdown<ProjectionChild>,
-                    StartupChildRetirement,
-                    Never,
-                    Vec<Never>,
-                >,
-            >(),
-            core::mem::size_of::<ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>>(
-            ),
-            core::mem::align_of::<
-                ActorRetirement<StopOnShutdown<ProjectionChild>, Never, Vec<Never>>,
-            >()
-        );
     }
 }

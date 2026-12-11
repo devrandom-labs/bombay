@@ -5,18 +5,18 @@
 )]
 
 use super::super::super::counter::{Counter, CounterIncremented, CounterMessage, CounterValue};
-use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
-use bombay::RootRetirement;
+use bombay::RunningApp;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
-use bombay::prelude::{Application, MailAddr};
+use bombay::prelude::{App, MailAddr, StopOnShutdown};
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, json, reply,
 };
-use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
+use bombay::remote::{NodeRun, NodeWork};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, VerificationError, configuration, limits,
     listener_address, recorded,
@@ -105,7 +105,8 @@ async fn valid_increment_recovers_after_request_scope_refusal() {
 )]
 async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidRequest) {
     let address = "tls/localhost:0".to_owned();
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|NodeOpenError { cause, .. }| {
@@ -216,58 +217,66 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
         ),
     );
     let (configured, inputs) = oneshot::channel();
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let actor = application
-            .actor_address(&target)
-            .expect("actual certified Counter");
-        let mut claims = wire::claims(
-            ProviderProfile::Recorded,
-            "counter",
-            &caller_id,
-            &receiver_id,
-            actor,
-            430,
-        );
-        if let InvalidRequest::Scope = invalid_request {
-            claims.actor_generation = actor
-                .0
-                .checked_add(1)
-                .expect("the finite test has a distinct wrong actor generation");
-        }
-        let mut first = wire::register(claims, CounterInput::Increment(430), &requests);
-        match invalid_request {
-            // Preserve the registered pair; transmit a genuinely unregistered proof.
-            InvalidRequest::Proof => first.proof = Box::from([181_u8, 193]),
-            // A complete JSON array violates the existing protected-object frame
-            // before verifier invocation, without an oversized-input shortcut.
-            InvalidRequest::Framing => first.protected = Box::from(*b"[]"),
-            // The registered complete pair verifies, but actual target scope differs.
-            InvalidRequest::Scope => {}
-        }
-        let valid = wire::register(
-            wire::claims(
+    let root_handle = RefCell::new(None);
+    let work_handle = &root_handle;
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            *root_handle.borrow_mut() = Some(application.clone());
+            let target = application.root().established_recipient();
+            let actor = application
+                .actor_address(&target)
+                .expect("actual certified Counter");
+            let mut claims = wire::claims(
                 ProviderProfile::Recorded,
                 "counter",
                 &caller_id,
                 &receiver_id,
                 actor,
-                431,
-            ),
-            CounterInput::Increment(431),
-            &requests,
-        );
-        configured
-            .send([first, valid])
-            .unwrap_or_else(|_| panic!("peer retains both actual inputs"));
-        Ok::<_, Infallible>(target)
-    });
+                430,
+            );
+            if let InvalidRequest::Scope = invalid_request {
+                claims.actor_generation = actor
+                    .0
+                    .checked_add(1)
+                    .expect("the finite test has a distinct wrong actor generation");
+            }
+            let mut first = wire::register(claims, CounterInput::Increment(430), &requests);
+            match invalid_request {
+                // Preserve the registered pair; transmit a genuinely unregistered proof.
+                InvalidRequest::Proof => first.proof = Box::from([181_u8, 193]),
+                // A complete JSON array violates the existing protected-object frame
+                // before verifier invocation, without an oversized-input shortcut.
+                InvalidRequest::Framing => first.protected = Box::from(*b"[]"),
+                // The registered complete pair verifies, but actual target scope differs.
+                InvalidRequest::Scope => {}
+            }
+            let valid = wire::register(
+                wire::claims(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    &caller_id,
+                    &receiver_id,
+                    actor,
+                    431,
+                ),
+                CounterInput::Increment(431),
+                &requests,
+            );
+            configured
+                .send([first, valid])
+                .unwrap_or_else(|_| panic!("peer retains both actual inputs"));
+            Ok::<_, Infallible>(target)
+        });
     let (queried, queries_done) = oneshot::channel();
     let (shutdown_published, shutdown_received) = oneshot::channel();
     let (closed, retired) = oneshot::channel();
     let execution = async {
         let outcome = node
-            .run_with(|application| async move {
+            .run_with(async move |_: &RunningApp<_, _>| {
+                let application = work_handle
+                    .borrow_mut()
+                    .take()
+                    .expect("the actual binding retains the root handle before Work");
                 queries_done
                     .await
                     .expect("both native query streams finished while the export stayed live");
@@ -315,36 +324,29 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual Node close and binding remain"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: observed,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("actual Work observations remain"));
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed(observed) = work else {
+        panic!("actual Work observations remain");
+    };
     let (target, admitted, value, tail, shutdown_publication, _local) = observed;
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("actual root has joined");
-    let report = report.expect("actual independent root report remains");
-    let notifications = notifications.expect("both actual notifications remain");
     let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
     let retained = rows.len();
     // Acquire and settle every real owner before any expected-result assertion.
-    cleanup.expect("actual application cleanup joins");
+    let shutdown_report = cleanup.expect("actual application cleanup joins");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered root retires with the application");
+    };
+    let report = root_actor.retirement();
+    let notifications = root_actor.notifications();
     publication.expect("actual peer awaits Node close");
     closed.expect("actual Node connection closes");
     peer.closed
@@ -363,16 +365,18 @@ async fn recovery(retained_requests: NonZeroUsize, invalid_request: InvalidReque
     shutdown_publication.expect("the same actual shutdown result reached the peer");
     notifications
         .termination
+        .as_ref()
         .expect("actual termination publication");
     notifications
         .retirement
+        .as_ref()
         .expect("actual joined-retirement publication");
-    assert_retirement(&native);
+    protocol::assert_retired(&shutdown_report);
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
-    assert_eq!(origin.address(), target);
+    assert_eq!(root_actor.address(), target);
     assert!(admitted.is_ok() && tail.is_empty());
     let refused = peer
         .refused
@@ -598,7 +602,8 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
         let maximum = NonZeroUsize::new(4).unwrap();
         let mut network = configuration(&address, &EndpointRole::Receiver);
         network.max_retained_queries = maximum;
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await
             .unwrap_or_else(|_| panic!("the same actual Counter Node opens"));
@@ -691,58 +696,66 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
             ),
         );
         let (configured, inputs) = oneshot::channel();
-        let mut node = node.exports(export, async |application| {
-            let target = application.root().established_recipient();
-            let actor = application
-                .actor_address(&target)
-                .expect("actual certified Counter");
-            let mut first = wire::register(
-                wire::claims(
-                    ProviderProfile::Recorded,
-                    "counter",
-                    &caller_id,
-                    &receiver_id,
-                    actor,
-                    430,
-                ),
-                CounterInput::Increment(430),
-                &requests,
-            );
-            first.proof = Box::from([181_u8, 193]);
-            let canonical = wire::register(
-                wire::claims(
-                    ProviderProfile::Recorded,
-                    "counter",
-                    &caller_id,
-                    &receiver_id,
-                    actor,
-                    431,
-                ),
-                CounterInput::Increment(431),
-                &requests,
-            );
-            let neighbor = wire::register(
-                wire::claims(
-                    ProviderProfile::Recorded,
-                    "counter",
-                    &caller_id,
-                    &receiver_id,
-                    actor,
-                    432,
-                ),
-                CounterInput::Increment(432),
-                &requests,
-            );
-            let publication = configured.send([first, canonical, neighbor]);
-            publication.expect("the peer retains the three actual protected requests");
-            Ok::<_, Infallible>(target)
-        });
+        let root_handle = RefCell::new(None);
+        let work_handle = &root_handle;
+        let mut node =
+            node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                *root_handle.borrow_mut() = Some(application.clone());
+                let target = application.root().established_recipient();
+                let actor = application
+                    .actor_address(&target)
+                    .expect("actual certified Counter");
+                let mut first = wire::register(
+                    wire::claims(
+                        ProviderProfile::Recorded,
+                        "counter",
+                        &caller_id,
+                        &receiver_id,
+                        actor,
+                        430,
+                    ),
+                    CounterInput::Increment(430),
+                    &requests,
+                );
+                first.proof = Box::from([181_u8, 193]);
+                let canonical = wire::register(
+                    wire::claims(
+                        ProviderProfile::Recorded,
+                        "counter",
+                        &caller_id,
+                        &receiver_id,
+                        actor,
+                        431,
+                    ),
+                    CounterInput::Increment(431),
+                    &requests,
+                );
+                let neighbor = wire::register(
+                    wire::claims(
+                        ProviderProfile::Recorded,
+                        "counter",
+                        &caller_id,
+                        &receiver_id,
+                        actor,
+                        432,
+                    ),
+                    CounterInput::Increment(432),
+                    &requests,
+                );
+                let publication = configured.send([first, canonical, neighbor]);
+                publication.expect("the peer retains the three actual protected requests");
+                Ok::<_, Infallible>(target)
+            });
         let (queried, queries_done) = oneshot::channel();
         let (shutdown_published, shutdown_received) = oneshot::channel();
         let (closed, retired) = oneshot::channel();
         let execution = async {
             let outcome = node
-                .run_with(|application| async move {
+                .run_with(async move |_: &RunningApp<_, _>| {
+                    let application = work_handle
+                        .borrow_mut()
+                        .take()
+                        .expect("the actual binding retains the root handle before Work");
                     queries_done
                         .await
                         .expect("the four actual native streams finished");
@@ -848,32 +861,20 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
             binding: bound,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node
             .into_parts()
             .unwrap_or_else(|_| panic!("actual binding and Node close remain"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: observed,
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("actual Work completes after all four streams"));
+        let NodeRun {
+            work,
+            shutdown: cleanup,
+        } = outcome;
+        let NodeWork::Completed(observed) = work else {
+            panic!("actual Work completes after all four streams");
+        };
         let (target, admitted, value, tail, shutdown_publication, _local) = observed;
-        let RootRetirement {
-            origin,
-            retirement: native,
-        } = native.expect("the actual root joined");
-        let report = report.expect("the independent root report remains");
-        let notifications = notifications.expect("both actual notifications remain");
         let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
         let originals = rows
             .into_iter()
@@ -882,7 +883,12 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
                     .unwrap_or_else(|_| panic!("joined cleanup ended every actual producer loan"))
             })
             .collect::<Vec<_>>();
-        cleanup.expect("actual application cleanup joined");
+        let shutdown_report = cleanup.expect("actual application cleanup joined");
+        let [root_actor] = shutdown_report.actors() else {
+            panic!("exactly the registered root retires with the application");
+        };
+        let report = root_actor.retirement();
+        let notifications = root_actor.notifications();
         publication.expect("the peer awaited actual Node close");
         closed.expect("the actual Node Session closes");
         peer.closed
@@ -903,16 +909,18 @@ async fn issued_request_keys_survive_reused_refusal_capacity() {
         shutdown_publication.expect("its original shutdown result reached the peer");
         notifications
             .termination
+            .as_ref()
             .expect("actual termination publication");
         notifications
             .retirement
+            .as_ref()
             .expect("actual joined-retirement publication");
-        assert_retirement(&native);
+        protocol::assert_retired(&shutdown_report);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        assert!(polling.is_none() && disposal.is_none());
+        assert!(polling.is_none() && disposal.is_empty());
         assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
-        let origin_address = origin.address();
+        let origin_address = root_actor.address();
         assert_eq!(origin_address, target);
         assert!(admitted.is_ok() && tail.is_empty());
         assert!(eof.iter().all(Option::is_none));

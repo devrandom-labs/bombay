@@ -2,7 +2,7 @@ use super::{NativeConstruction, Runtime};
 use crate::actors::ActorExt;
 use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::children::{NoChildBindings, StructuralOrigins};
+use crate::capabilities::children::NoChildBindings;
 use crate::capabilities::{
     ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs,
 };
@@ -16,12 +16,6 @@ use crate::local::reports::LocalTerminalReports;
 use crate::local::timers::LocalTimers;
 use crate::testing::{CapabilityHost, capability_host};
 use crate::{ActorExecutionOutcome, MailboxCapacity};
-#[cfg(not(bombay_layer_check))]
-use crate::{
-    ActorRetirement, Application, ApplicationParts, CompletedWork, RetirementOutcome,
-    RootRetirement,
-};
-#[cfg(not(bombay_layer_check))]
 use behavior::SettledItem;
 use behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedDelivery,
@@ -29,9 +23,7 @@ use behavior::{
     InterpretationProgress, InterpreterRequests, ItemSettlement, MessageProtocol, Never, NoBirths,
     OwnedItem, SendLayer, User,
 };
-#[cfg(not(bombay_layer_check))]
-use behavior_actors::Exit;
-use behavior_actors::{Crash, StopOnShutdown};
+use behavior_actors::{Crash, Exit, StopOnShutdown};
 use bombay_engine::Completion;
 use communication::{Config, mailbox_channel};
 use core::{future::Future, time::Duration};
@@ -269,7 +261,7 @@ impl Behavior for Recorder {
 
 type RecorderActor = StopOnShutdown<Recorder>;
 type RecorderEvent = <RecorderActor as Behavior>::Event;
-type RecorderRoot = RootActor<RecorderActor, (Vec<Never>, Vec<Never>)>;
+type RecorderRoot = RootActor<RecorderActor, ()>;
 
 fn mailbox() -> MailboxCapacity {
     MailboxCapacity::new(2).expect("two tracked jobs")
@@ -310,12 +302,10 @@ where
                 observations,
                 terminal_reports,
             };
-            ActionInterpreter::new(Runtime::<_>::capabilities::<
-                RecorderActor,
-                _,
-                _,
-                StructuralOrigins<RecorderActor>,
-            >(inputs, NoChildBindings::<Never>::default()))
+            ActionInterpreter::new(Runtime::<_>::capabilities::<RecorderActor, _, _>(
+                inputs,
+                NoChildBindings,
+            ))
         },
     )
     .await
@@ -554,18 +544,12 @@ async fn startup_and_completed_unreaped_work_both_occupy_admission_slots() {
             observations: TerminationObservations::new(),
             terminal_reports: LocalTerminalReports::new(oneshot::channel().0),
         };
-        let mut capabilities = ApplicationCapabilities::<
-            RecorderActor,
-            _,
-            _,
-            _,
-            StructuralOrigins<RecorderActor>,
-            _,
-        >::new_with_services(
-            inputs,
-            NoChildBindings::<Never>::default(),
-            Some(provider.clone()),
-        );
+        let mut capabilities =
+            ApplicationCapabilities::<RecorderActor, _, _, _, _>::new_with_services(
+                inputs,
+                NoChildBindings,
+                Some(provider.clone()),
+            );
         let tasks = capabilities
             .activation_tasks
             .as_mut()
@@ -905,7 +889,6 @@ fn expect_retired_rejection(events: &[RecorderEvent], allocation: usize) {
     assert_eq!(operation.bytes.as_ptr() as usize, allocation);
 }
 
-#[cfg(not(bombay_layer_check))]
 #[tokio::test(flavor = "current_thread")]
 #[expect(
     clippy::too_many_lines,
@@ -928,111 +911,92 @@ async fn external_admission_retains_full_requests_and_reuses_reaped_slots() {
             fourth.allocation,
             fifth.allocation,
         ];
-        let run =
-            Application::new(Recorder::new(Some(original), replies.recipient()).stop_on_shutdown())
-                .with_interpreter(move || provider.clone())
-                .mailbox_capacity(mailbox())
-                .run_with(move |app| async move {
-                    let sender = app.sender().expect("the configured root published");
-                    first
-                        .started
-                        .await
-                        .expect("initialization admitted the first operation");
-                    sender
-                        .try_send(Command::Submit(next))
-                        .expect("the next turn fits");
-                    let observed = notice(&mut replies).await;
-                    assert_eq!(observed, Notice::Submitted(2));
-                    second
-                        .started
-                        .await
-                        .expect("the second slot is also occupied");
+        let space = ActorSpace::<Commands>::new();
+        let root = launch(
+            &space,
+            MailAddr(113),
+            Recorder::new(Some(original), replies.recipient()),
+            &provider,
+        )
+        .await;
+        first
+            .started
+            .await
+            .expect("initialization admitted the first operation");
+        root.actor
+            .send_from(replies.address(), Command::Submit(next))
+            .await
+            .expect("the next turn fits");
+        let observed = notice(&mut replies).await;
+        assert_eq!(observed, Notice::Submitted(2));
+        second
+            .started
+            .await
+            .expect("the second slot is also occupied");
 
-                    for (operation, ticket, correlation) in
-                        [(refused, &mut third, 3), (also_refused, &mut fourth, 4)]
-                    {
-                        sender
-                            .try_send(Command::Submit(operation))
-                            .expect("the next turn fits");
-                        let observed = notice(&mut replies).await;
-                        assert_eq!(observed, Notice::Submitted(correlation));
-                        // The independent turn proves the entire previous action was interpreted.
-                        sender
-                            .try_send(Command::Mark(correlation))
-                            .expect("the marker fits");
-                        let observed = notice(&mut replies).await;
-                        assert_eq!(observed, Notice::Marked(correlation));
-                        let start = ticket.started.try_recv();
-                        assert_eq!(start, Err(oneshot::error::TryRecvError::Empty));
-                        assert_eq!(observed_preparations.load(Ordering::Relaxed), 2);
-                    }
-
-                    first
-                        .release
-                        .send(Resolution::Complete)
-                        .expect("release the oldest job");
-                    let observed = notice(&mut replies).await;
-                    assert_eq!(observed, Notice::Completed(1, 11));
-                    sender
-                        .try_send(Command::Submit(after_reap))
-                        .expect("the next turn fits");
-                    let observed = notice(&mut replies).await;
-                    assert_eq!(observed, Notice::Submitted(5));
-                    fifth.started.await.expect("the reaped job freed one slot");
-                    assert_eq!(observed_preparations.load(Ordering::Relaxed), 3);
-                    second
-                        .release
-                        .send(Resolution::Reject)
-                        .expect("reject with provider evidence");
-                    let observed = notice(&mut replies).await;
-                    assert_eq!(observed, Notice::Rejected(2));
-                    fifth
-                        .release
-                        .send(Resolution::Disconnect)
-                        .expect("return uncertainty");
-                    let observed = notice(&mut replies).await;
-                    assert_eq!(observed, Notice::Uncertain(5));
-                    app.shutdown()
-                        .expect("shut down after the last observable turn");
-                    let stopped = app.termination().await;
-                    assert_eq!(stopped, Ok(Exit::Normal));
-                })
+        for (operation, ticket, correlation) in
+            [(refused, &mut third, 3), (also_refused, &mut fourth, 4)]
+        {
+            root.actor
+                .send_from(replies.address(), Command::Submit(operation))
                 .await
-                .unwrap_or_else(|_| panic!("the pinned Tokio runtime is entered"));
-        let ApplicationParts {
-            disposition: work,
-            root,
-            notifications,
-            families: (),
-            ..
-        } = run.into_parts();
-        let CompletedWork {
-            output: (),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the caller completed its gated schedule"));
-        cleanup.expect("ordinary application cleanup completed");
-        let notifications = notifications.expect("both notification receipts returned");
-        notifications
-            .termination
-            .expect("root termination published");
-        notifications.retirement.expect("root retirement published");
-        let RootRetirement { retirement, .. } = root.expect("root retirement arrived");
-        let ActorRetirement::Retained {
-            custody,
-            outcome:
-                RetirementOutcome::Completed {
-                    completion: Completion::Stopped,
+                .expect("the next turn fits");
+            let observed = notice(&mut replies).await;
+            assert_eq!(observed, Notice::Submitted(correlation));
+            // The independent turn proves the entire previous action was interpreted.
+            mark(&root, &mut replies, correlation).await;
+            let start = ticket.started.try_recv();
+            assert_eq!(start, Err(oneshot::error::TryRecvError::Empty));
+            assert_eq!(observed_preparations.load(Ordering::Relaxed), 2);
+        }
+
+        first
+            .release
+            .send(Resolution::Complete)
+            .expect("release the oldest job");
+        let observed = notice(&mut replies).await;
+        assert_eq!(observed, Notice::Completed(1, 11));
+        root.actor
+            .send_from(replies.address(), Command::Submit(after_reap))
+            .await
+            .expect("the next turn fits");
+        let observed = notice(&mut replies).await;
+        assert_eq!(observed, Notice::Submitted(5));
+        fifth.started.await.expect("the reaped job freed one slot");
+        assert_eq!(observed_preparations.load(Ordering::Relaxed), 3);
+        second
+            .release
+            .send(Resolution::Reject)
+            .expect("reject with provider evidence");
+        let observed = notice(&mut replies).await;
+        assert_eq!(observed, Notice::Rejected(2));
+        fifth
+            .release
+            .send(Resolution::Disconnect)
+            .expect("return uncertainty");
+        let observed = notice(&mut replies).await;
+        assert_eq!(observed, Notice::Uncertain(5));
+        shutdown(&root);
+        let stopped = root.actor.termination().await;
+        assert_eq!(stopped, Ok(Exit::Normal));
+        let (outcome, notification) = root.task.finish().await;
+        notification.expect("root termination published");
+        let Ok(ActorExecutionOutcome::Completed {
+            behavior,
+            residual:
+                LocalResidual::Retired {
                     settlements,
+                    resources,
                     ..
                 },
-        } = retirement
+            completion: Completion::Stopped,
+            ..
+        }) = outcome
         else {
             panic!("ordinary shutdown returns the original actor and action settlements");
         };
         assert_eq!(
-            custody.behavior.base().trace,
+            behavior.base().trace,
             [
                 Notice::Submitted(2),
                 Notice::Submitted(3),
@@ -1055,7 +1019,7 @@ async fn external_admission_retains_full_requests_and_reuses_reaped_slots() {
                 operation: uncertain,
                 reason: Uncertainty::Disconnected,
             },
-        ] = custody.behavior.base().outcomes.as_slice()
+        ] = behavior.base().outcomes.as_slice()
         else {
             panic!("each registered operation returned its exact typed outcome once");
         };
@@ -1068,9 +1032,9 @@ async fn external_admission_retains_full_requests_and_reuses_reaped_slots() {
         assert_eq!(uncertain.correlation, 5);
         assert_eq!(uncertain.bytes.as_ref(), [41, 43]);
         assert_eq!(uncertain.bytes.as_ptr() as usize, allocations[4]);
-        assert!(custody.control.is_empty());
-        assert!(custody.user.is_empty());
-        assert!(custody.capability_failures.is_empty());
+        assert!(resources.ingress.control.is_empty());
+        assert!(resources.ingress.user.is_empty());
+        assert!(resources.capability_failures.is_empty());
 
         let mut refusals = settlements
             .into_iter()

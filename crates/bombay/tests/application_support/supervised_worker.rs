@@ -6,11 +6,7 @@
 )]
 
 use crate::templates::{Inbox, Route};
-use bombay::RetirementOutcome;
-use bombay::behavior::{
-    Actions, BehaviorActed, BehaviorSettlements, EstablishedDelivery, Never, Protocol,
-};
-use bombay::prelude::{ActorRetirement, Completion, MailAddr};
+use bombay::behavior::{Actions, BehaviorActed, EstablishedDelivery};
 use bombay::worker::StartupPlan;
 use tokio::sync::oneshot;
 
@@ -124,33 +120,5 @@ pub(crate) fn held() -> Held {
         }),
         reached,
         decision,
-    }
-}
-
-/// How one retained actor ended. Owner cancellation is not an accepted ending.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Ending {
-    Stopped,
-    Failed,
-}
-
-pub(crate) fn ending<Behaving, Descendant, Failures>(
-    retirement: &ActorRetirement<Behaving, Descendant, Failures>,
-) -> Ending
-where
-    Behaving: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-{
-    let ActorRetirement::Retained { custody, outcome } = retirement else {
-        panic!("every actor returns its custody");
-    };
-    assert!(custody.capability_failures.is_empty());
-    assert!(custody.unread_owner_cancellation.is_none());
-    match outcome {
-        RetirementOutcome::Completed {
-            completion: Completion::Stopped,
-            ..
-        } => Ending::Stopped,
-        RetirementOutcome::BehaviorFailed { .. } => Ending::Failed,
-        _ => panic!("every actor stops or fails by its own transition"),
     }
 }

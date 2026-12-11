@@ -1,239 +1,208 @@
-use super::{Archive, ArchiveReply, DocumentCommand, Library, LibraryCommand, Receipt};
-use bombay::behavior::{BehaviorBase, Never};
+use super::{
+    ArchiveReply, DocumentCommand, Library, LibraryCommand, Listing, Receipt, capacity,
+    held_addresses, running_with,
+};
+use crate::application_support::within;
 use bombay::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
-    EntityCapacity, EntityDefinition, EntityId, EntityRetirement,
+    EntityCapacity, EntityDefinition, EntityId,
 };
 use bombay::prelude::*;
-use bombay::{ActorRetirementReport, ApplicationScope, CompletedApplicationWork, MailboxCapacity};
+use bombay::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 use communication::TrySendError;
 use core::num::NonZeroUsize;
 use std::ptr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use tokio::task::JoinError;
 
-struct Entrance;
-
-#[bombay::actor(message = Never)]
-impl Entrance {}
-
-#[derive(Clone, Copy)]
-struct Libraries;
-
-type LibraryStartup =
-    EntityActivationError<Never, StopOnShutdown<Library>, catalogue::LibraryRetirements>;
+/// One joined library incarnation as the family reported it.
+struct RetiredLibrary {
+    id: EntityId<u64>,
+    joined: Result<(), JoinError>,
+    report: ActorRetirementReport,
+}
 
 #[derive(Default)]
 struct Reports {
-    startups: Vec<(EntityId<u64>, ActivationId, LibraryStartup)>,
-    admissions: Vec<(EntityId<u64>, AdmissionFailure<LibraryCommand>)>,
-    drains: Vec<(EntityId<u64>, ActivationId, DrainFailure)>,
-    retirements: Vec<(
-        EntityId<u64>,
-        ActivationId,
-        EntityRetirement<Catalogue>,
-        ActorRetirementReport,
-    )>,
+    startups: Vec<EntityId<u64>>,
+    admissions: Vec<EntityId<u64>>,
+    drains: Vec<EntityId<u64>>,
+    retirements: Vec<RetiredLibrary>,
 }
 
 struct Catalogue {
-    reply: EstablishedRecipient<ArchiveReply>,
+    /// The birth reply endpoint, established once the application runs.
+    reply: Arc<OnceLock<EstablishedRecipient<ArchiveReply>>>,
     reports: Arc<Mutex<Reports>>,
 }
 
 impl EntityDefinition for Catalogue {
     type Id = u64;
     type Behavior = StopOnShutdown<Library>;
-    type Hosts = catalogue::Topology;
     type HydrationError = Never;
-    type Terminal = catalogue::LibraryRetirements;
 
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "hydrate only when the native family polls its owned work"
     )]
     async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
-        Ok(Library {
-            visitors: Vec::new(),
-            archive: Some(
-                Archive {
-                    documents: Vec::new(),
-                }
-                .stop_on_shutdown(),
-            ),
-            reply: self.reply.clone(),
-            settlements: Vec::new(),
-        }
-        .stop_on_shutdown())
+        let reply = self
+            .reply
+            .get()
+            .expect("the test establishes the birth reply endpoint before any visit")
+            .clone();
+        Ok(Library::replying_to(reply))
     }
 
-    fn activation_failed(&self, id: EntityId<u64>, attempt: ActivationId, failure: LibraryStartup) {
+    fn activation_failed(
+        &self,
+        id: EntityId<u64>,
+        _: ActivationId,
+        _: EntityActivationError<Never, Self::Behavior>,
+    ) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .startups
-            .push((id, attempt, failure));
+            .push(id);
     }
 
-    fn admission_refused(&self, id: EntityId<u64>, failure: AdmissionFailure<LibraryCommand>) {
+    fn admission_refused(&self, id: EntityId<u64>, _: AdmissionFailure<LibraryCommand>) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .admissions
-            .push((id, failure));
+            .push(id);
     }
 
-    fn forced_retirement(&self, id: &EntityId<u64>, attempt: ActivationId, failure: DrainFailure) {
+    fn forced_retirement(&self, id: &EntityId<u64>, _: ActivationId, _: DrainFailure) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drains
-            .push((*id, attempt, failure));
+            .push(*id);
     }
 
     fn retired(
         &self,
         id: &EntityId<u64>,
-        attempt: ActivationId,
-        retirement: EntityRetirement<Catalogue>,
+        _: ActivationId,
+        joined: Result<(), JoinError>,
         report: ActorRetirementReport,
     ) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retirements
-            .push((*id, attempt, retirement, report));
-    }
-}
-
-bombay::topology! {
-    catalogue {
-        root: Entrance {}
-        hosts { libraries: Library; archives: Archive; receipts: Receipt; registry: ArchiveReply; }
-        families { library: Catalogue; }
-        library { Archive => archive; }
-        archive {}
+            .push(RetiredLibrary {
+                id: *id,
+                joined,
+                report,
+            });
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one real family activation and child saturation trace preserves every original input and all callback and retirement custody"
-)]
 async fn installed_entity_family_carries_actor_limit_into_fresh_descendants_and_retirement() {
-    let scope =
-        ApplicationScope::new().mailbox_capacity(MailboxCapacity::new(2).expect("two actor slots"));
-    let mut archives = scope
+    let reply = Arc::new(OnceLock::new());
+    let reports = Arc::new(Mutex::new(Reports::default()));
+    let application = running_with(App::new().mailbox_capacity(capacity(2)).entity_family(
+        Catalogue {
+            reply: Arc::clone(&reply),
+            reports: Arc::clone(&reports),
+        },
+        DirectoryConfig::default(),
+        EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN).expect("valid entity capacity"),
+    ))
+    .await;
+    let mut archives = application
         .external::<ArchiveReply>()
         .expect("the child reply endpoint starts");
-    let reports = Arc::new(Mutex::new(Reports::default()));
-    let application = scope
-        .with_topology(Entrance.stop_on_shutdown(), catalogue::Topology::new())
-        .entity_family(
-            Libraries,
-            Catalogue {
-                reply: archives.recipient(),
-                reports: Arc::clone(&reports),
-            },
-            DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
-                .expect("valid entity capacity"),
-        );
-    let outcome = application
-        .run_with(|application| async move {
-            let libraries = application.entities(Libraries);
-            let library = libraries.entity(7);
-            let mut caller = application
-                .external::<Receipt>()
-                .expect("the actual document caller starts");
-            let visitor = vec![7].into_boxed_slice();
-            let visitor_identity = visitor.as_ptr();
-            caller
-                .send(&library, LibraryCommand::Visit(visitor, caller.recipient()))
-                .await
-                .unwrap_or_else(|_| panic!("the actual visit activates its library"));
-            let visit = caller
-                .receive()
-                .await
-                .expect("the actual library processed its original visitor");
-            assert_eq!(visit.message, 1);
-            let archive = archives
-                .receive()
-                .await
-                .expect("a family activation commits its fresh child")
-                .message;
-            let mut identities = Vec::new();
-            for value in 0..2 {
-                let document = vec![value].into_boxed_slice();
-                identities.push(document.as_ptr());
-                let admission = caller.try_send(&archive, DocumentCommand::Store(document));
-                assert!(admission.is_ok());
-            }
-            let document = vec![2].into_boxed_slice();
-            let identity = document.as_ptr();
-            let admission = caller.try_send(&archive, DocumentCommand::Store(document));
-            let Err(TrySendError::Full(DocumentCommand::Store(document))) = admission else {
-                panic!("Entity family startup must carry the selected limit into ordinary births");
-            };
-            assert!(ptr::eq(identity, document.as_ptr()));
-            caller
-                .send(&archive, DocumentCommand::Count(caller.recipient()))
-                .await
-                .unwrap_or_else(|_| panic!("the accepted prefix precedes its count"));
-            let receipt = caller
-                .receive()
-                .await
-                .expect("the Entity child processes the accepted prefix");
-            assert_eq!(receipt.message, 2);
-            let retired = application.retire_entity(Libraries, &7).await;
-            assert!(retired.is_ok());
-            let shutdown = application.shutdown();
-            assert_eq!(shutdown, Ok(()));
-            (identities, document, visitor_identity)
-        })
+    reply
+        .set(archives.recipient())
+        .unwrap_or_else(|_| panic!("the birth reply endpoint is established once"));
+    let libraries = application.entities::<Catalogue, _>();
+    let library = libraries.entity(7);
+    let mut caller = application
+        .external::<Receipt>()
+        .expect("the actual document caller starts");
+    let visitor = vec![7].into_boxed_slice();
+    let visitor_identity = visitor.as_ptr().addr();
+    caller
+        .send(&library, LibraryCommand::Visit(visitor, caller.recipient()))
         .await
-        .unwrap_or_else(|_| panic!("the actual Entity application starts"));
-    let CompletedApplicationWork {
-        output: (identities, document, visitor_identity),
-        retirement,
-    } = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original work and complete family cleanup survive"));
+        .unwrap_or_else(|_| panic!("the actual visit activates its library"));
+    let visit = within(caller.receive())
+        .await
+        .expect("the actual library processed its original visitor");
+    assert_eq!(visit.message, 1);
+    let archive = within(archives.receive())
+        .await
+        .expect("a family activation commits its fresh child")
+        .message;
+    let mut identities = Vec::new();
+    for value in 0..2 {
+        let document = vec![value].into_boxed_slice();
+        identities.push(document.as_ptr().addr());
+        let admission = caller.try_send(&archive, DocumentCommand::Store(document));
+        assert!(admission.is_ok());
+    }
+    let document = vec![2].into_boxed_slice();
+    let identity = document.as_ptr();
+    let admission = caller.try_send(&archive, DocumentCommand::Store(document));
+    let Err(TrySendError::Full(DocumentCommand::Store(document))) = admission else {
+        panic!("Entity family startup must carry the selected limit into ordinary births");
+    };
+    assert!(ptr::eq(identity, document.as_ptr()));
     assert_eq!(&*document, &[2]);
-    assert!(retirement.cleanup().is_ok());
+    caller
+        .send(&archive, DocumentCommand::Count(caller.recipient()))
+        .await
+        .unwrap_or_else(|_| panic!("the accepted prefix precedes its count"));
+    let receipt = within(caller.receive())
+        .await
+        .expect("the Entity child processes the accepted prefix");
+    assert_eq!(receipt.message, 2);
+    assert_eq!(held_addresses(&application, &archive).await, identities);
+    let mut visitors = application
+        .external::<Listing>()
+        .expect("a visitor listing endpoint starts");
+    visitors
+        .send(&library, LibraryCommand::Visitors(visitors.recipient()))
+        .await
+        .unwrap_or_else(|_| panic!("the live library admits its listing request"));
+    let listed = within(visitors.receive())
+        .await
+        .expect("the library lists its visitors");
+    assert_eq!(listed.message, [visitor_identity]);
+
+    let retired = within(libraries.retire_entity(&7)).await;
+    assert!(retired.is_ok());
+    let report = crate::application_support::retired(application).await;
+    assert_eq!(report.actors().len(), 0);
+    assert_eq!(report.families().len(), 1);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
     let reports = reports.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(reports.startups.is_empty());
-    assert!(reports.admissions.is_empty());
+    assert_eq!(reports.startups.len(), 0);
+    assert_eq!(reports.admissions.len(), 0);
     assert_eq!(reports.drains.len(), 0);
     assert_eq!(reports.retirements.len(), 1);
-    let (id, _, library, report) = &reports.retirements[0];
-    assert_eq!(*id.get(), 7);
+    let retired = &reports.retirements[0];
+    assert_eq!(*retired.id.get(), 7);
+    assert!(retired.joined.is_ok());
     assert_eq!(
-        report.retirement(),
-        bombay::RetirementAssessment::Established
+        retired.report.retirement(),
+        RetirementAssessment::Established
     );
-    let custody = library
-        .as_ref()
-        .unwrap_or_else(|_| panic!("the exact family actor is retained"))
-        .custody()
-        .expect("the original creator custody survives");
-    assert_eq!(custody.descendants.len(), 1);
-    assert_eq!(custody.behavior.base().visitors.len(), 1);
-    assert!(ptr::eq(
-        custody.behavior.base().visitors[0].as_ptr(),
-        visitor_identity
-    ));
-    let catalogue::LibraryRetirements {
-        retirement: archive,
-        ..
-    } = &custody.descendants[0];
-    let documents = &archive
-        .behavior()
-        .expect("the actual Entity child survives retirement")
-        .base()
-        .documents;
-    assert_eq!(documents.len(), identities.len());
-    for (document, identity) in documents.iter().zip(identities) {
-        assert!(ptr::eq(document.as_ptr(), identity));
-    }
+    assert_eq!(
+        retired.report.failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
 }

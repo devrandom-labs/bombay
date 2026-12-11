@@ -1,6 +1,7 @@
 //! Foreign client authentication with matched controls; no full R20 claim.
-use super::{counter, custody, protocol};
+use super::{counter, protocol};
 use crate::actors::ActorExt;
+use crate::application::node::whitebox;
 use crate::behavior::{Never, User};
 use crate::remote::ReplyOriginal;
 use crate::remote::{
@@ -8,11 +9,10 @@ use crate::remote::{
     ExportRefusals, Network, NetworkLayout, NodeParts, ProducerPanics, RefusalRetention,
     RequestParts, reply,
 };
-use crate::{
-    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
-use bombay::RootRetirement;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
 use futures_util::future::Either;
 use std::cell::RefCell;
 use std::fs;
@@ -23,7 +23,6 @@ use tokio::time::timeout;
 use zenoh::query::ConsolidationMode;
 
 use counter::{Counter, CounterMessage, CounterValue};
-use custody::completed_actor;
 use protocol::{
     Binding, CounterOperation, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadReply,
     ReadReplyRef, ReadRequest, ReadRequestRef, VerificationError, configuration, limits,
@@ -43,7 +42,8 @@ use protocol::{
 async fn foreign_client_is_refused_while_the_listener_remains_usable() {
     timeout(Duration::from_secs(10), async {
         let address = "tls/localhost:0".to_owned();
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(configuration(&address, &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("the public listening Node opens"));
@@ -207,10 +207,12 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
                 },
             ),
         );
-        let mut node = node.exports(export, async |application| {
-            Ok::<_, Never>(application.root().established_recipient())
-        });
-        let execution = Box::pin(node.run_with(|application| {
+        let mut node = node
+            .exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                Ok::<_, Never>(application.root().established_recipient())
+            });
+        let execution = Box::pin(node.run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             let requests = &requests;
             let runtime = &runtime;
             let connect = &connect;
@@ -339,31 +341,25 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         }))
         .await
         .unwrap_or_else(|_| panic!("the actual public Node runs supplied Work"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications: notes,
-            families: (),
-        } = execution.into_parts();
-        let CompletedWork {
-            output: observations,
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the actual Work output is retained"));
-        let RootRetirement {
-            origin,
-            retirement: native,
-        } = native.expect("the actual native root joined");
-        let notes = notes.expect("both actual notifications are acquired");
-        let report = report.expect("the independent runtime report is retained");
+        let NodeRun {
+            work,
+            shutdown: shutdown_report,
+        } = execution;
+        let shutdown_report =
+            shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notes = native.notifications();
+        let NodeWork::Completed(observations) = work else {
+            panic!("the actual Work output is retained")
+        };
+        let origin = native;
         let NodeParts {
             exports: export,
             binding: bound,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node
@@ -422,7 +418,6 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         };
         let retained_roots = fs::read(actual_roots)
             .expect("the original independent deployment CA remains available");
-        cleanup.expect("actual application cleanup joins");
         closed.expect("actual listening Node connection closes");
         startup
             .expect("native declaration attempted")
@@ -450,7 +445,7 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
         assert!(notes.termination.is_ok() && notes.retirement.is_ok());
-        assert!(polling.is_none() && disposal.is_none());
+        assert!(polling.is_none() && disposal.is_empty());
         assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
         assert_eq!(bound, target);
         assert!(ingress.is_empty());
@@ -595,7 +590,7 @@ async fn foreign_client_is_refused_while_the_listener_remains_usable() {
             assert_eq!(decoded_reply.operation, CounterOperation::Read);
             assert_eq!(decoded_reply.value, expected_value);
         }
-        let _counter = completed_actor(origin, native);
+        whitebox::assert_clean(origin);
         // Both actual matched controls, all independent outcomes and complete
         // cleanup have succeeded before this sole foreign-authentication oracle.
         assert!(

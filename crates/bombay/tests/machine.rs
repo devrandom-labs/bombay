@@ -1,4 +1,4 @@
-//! Machine contracts through Bombay's ordinary Application and exact native custody.
+//! Machine contracts at the pure transition layer and through a running application.
 
 #![allow(
     clippy::unwrap_used,
@@ -6,24 +6,16 @@
 )]
 
 mod application_support;
-use application_support::current_thread_host;
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+
+use application_support::{retired, within};
+use bombay::actors::ActorExt as _;
 use bombay::behavior::{
-    Actions, ExactDeliveryReason, ItemSettlement, MessageProtocol, Never, NoBirths, Recipient,
-    SettledItem, Step, Stopped, User, delegate_transition, initialize,
+    Actions, MessageProtocol, Never, NoBirths, Recipient, Step, User, delegate_transition,
+    initialize,
 };
 use bombay::composition::InputLimit;
 use bombay::prelude::{Crash, Exit, Machine, Move};
-use bombay::{
-    ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement,
-    ApplicationParts, ApplicationScope, Completion, MailAddr, MailboxCapacity,
-    RetirementAssessment, WorkOutcome,
-};
-use futures_util::FutureExt;
-use std::collections::BTreeMap;
-use std::panic::AssertUnwindSafe;
-use std::time::Duration;
+use bombay::{ActorFailureAssessment, App, MailAddr, MailboxCapacity, RetirementAssessment};
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -90,123 +82,50 @@ fn continuing(actions: &Actions<MailAddr, Never, Vec<Never>, NoBirths>) {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one joined failure journey preserves every original input and independent native custody lane"
-)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn native_refusal_preserves_progress_and_each_original_input() {
-    let host = current_thread_host();
-    let capacity = MailboxCapacity::new(8).unwrap();
-    let root = Machine::<MailAddr, _, _, _, _>::new(Account::default(), Phase::Closed, receive);
+fn refusal_preserves_progress_and_each_original_input() {
+    let origins = [MailAddr(41), MailAddr(43)];
+    let mut account =
+        Machine::<MailAddr, _, _, _, _>::new(Account::default(), Phase::Closed, receive);
+    let initialized = initialize(&mut account).unwrap();
+    continuing(&initialized);
     let prefix: Box<[u64]> = Box::from([11_u64]);
     let prefix_pointer = prefix.as_ptr();
     let refused: Box<[u64]> = Box::from([17_u64]);
     let refused_pointer = refused.as_ptr();
     let suffix: Box<[u64]> = Box::from([19_u64]);
     let suffix_pointer = suffix.as_ptr();
-    let (
-        execution,
-        ApplicationParts {
-            disposition: work,
-            root_report: published,
-            root: native,
-            notifications,
-            families: (),
-        },
-    ) = host.block_on(async {
-        let prepared = ApplicationScope::new()
-            .mailbox_capacity(capacity)
-            .with_root(root)
-            .execute_with(|application| async move {
-                let first = application.sender().unwrap();
-                let second = application.sender().unwrap();
-                let origins = [first.address(), second.address()];
-                let mut admissions = Vec::new();
-                for (sender, command) in [
-                    (&first, Command::Hold(prefix)),
-                    (&first, Command::Deposit(Box::from([13_u64]))),
-                    (&second, Command::Refuse(refused)),
-                    (&first, Command::Deposit(suffix)),
-                    (&first, Command::Open),
-                ] {
-                    admissions.push(sender.send(command).await);
-                }
-                // A source omission that accepts the refusal must still stop.
-                // A failed root may instead return this complete Stop on send.
-                let stop = first.send(Command::Stop).await;
-                let termination = application.termination().await;
-                let retirement = application.retirement().await;
-                (origins, admissions, stop, termination, retirement)
-            })
-            .unwrap_or_else(|_| panic!("the test enters its ordinary Application host"));
-        let (execution, receiving) = prepared;
-        let execution = AssertUnwindSafe(execution).catch_unwind().await;
-        let received = receiving.await.into_parts();
-        (execution, received)
-    });
-    drop(host);
-
-    let WorkOutcome::Completed {
-        output: (origins, admissions, stop, termination, report),
-        cleanup,
-    } = work
-    else {
-        panic!("the completed Work and its original observations survive");
+    for (origin, command) in [
+        (origins[0], Command::Hold(prefix)),
+        (origins[0], Command::Deposit(Box::from([13_u64]))),
+        (origins[1], Command::Refuse(refused)),
+        (origins[0], Command::Deposit(suffix)),
+    ] {
+        let deferred = delegate_transition(&mut account, User::new(origin, command)).unwrap();
+        continuing(&deferred);
+    }
+    let Err(error) = delegate_transition(&mut account, User::new(origins[0], Command::Open)) else {
+        panic!("replaying the refused command fails the transition");
     };
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the joined native root is received");
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                mut behavior,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                additional_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-                terminal_report,
-                unread_owner_cancellation,
-            },
-        outcome:
-            RetirementOutcome::BehaviorFailed {
-                interpretation,
-                source,
-                settlements,
-                error,
-            },
-    } = native
-    else {
-        panic!("the domain refusal retains its original BehaviorFailed result");
-    };
-    let held = behavior.take();
-    let repeated = behavior.take();
 
     // Primary inversion oracle: the accepted Open from A cannot replace B's refusal.
     assert_eq!(error.event.from, origins[1]);
-    assert_ne!(origins[0], origins[1]);
     assert_eq!(error.cause, AccountError);
     let Command::Refuse(payload) = error.event.message else {
         panic!("the error owns the refused command, not its replay trigger");
     };
     assert_eq!(payload.as_ptr(), refused_pointer);
     assert_eq!(payload.as_ref(), &[17]);
-    assert_eq!(behavior.state().deposits, [13, 17]);
-    let Phase::Open(revision) = behavior.phase() else {
+    assert_eq!(account.state().deposits, [13, 17]);
+    let Phase::Open(revision) = account.phase() else {
         panic!("the accepted phase change survives the later refusal");
     };
     assert_eq!(revision, 1);
+    let held = account.take();
+    let repeated = account.take();
     assert_eq!(held.len(), 2);
     let mut held = held.into_iter();
     let prefix = held.next().unwrap();
@@ -220,60 +139,59 @@ fn native_refusal_preserves_progress_and_each_original_input() {
     assert_eq!(payload.as_ref(), &[11]);
     assert_eq!(suffix.from, origins[0]);
     let Command::Deposit(payload) = suffix.message else {
-        panic!("the unread deposit remains in native Machine custody");
+        panic!("the unread deposit remains in Machine custody");
     };
     assert_eq!(payload.as_ptr(), suffix_pointer);
     assert_eq!(payload.as_ref(), &[19]);
     assert!(tail.is_none());
     assert!(repeated.is_empty());
-    assert_eq!(behavior.held(), 0);
-    assert_eq!(admissions.len(), 5);
-    assert!(admissions.iter().all(Result::is_ok));
-    match stop {
-        Ok(()) => {
-            assert_eq!(user.len(), 1);
-            assert_eq!(user[0].from, origins[0]);
-            assert!(matches!(&user[0].message, Command::Stop));
-        }
-        Err(original) => {
-            let message = original.into_message();
-            assert!(matches!(&message, Command::Stop));
-            assert!(user.is_empty());
-        }
+    assert_eq!(account.held(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_refusal_crashes_the_machine_and_reports_its_failure() {
+    let capacity = MailboxCapacity::new(8).unwrap();
+    let mut app = App::new().mailbox_capacity(capacity).start().await.unwrap();
+    let root = app
+        .launch(
+            Machine::<MailAddr, _, _, _, _>::new(Account::default(), Phase::Closed, receive)
+                .stop_on_shutdown(),
+        )
+        .await
+        .unwrap();
+    let target = root.established_recipient();
+    let first = app.external::<MessageProtocol<MailAddr, Never>>().unwrap();
+    let second = app.external::<MessageProtocol<MailAddr, Never>>().unwrap();
+    assert_ne!(first.address(), second.address());
+    for (sender, command) in [
+        (&first, Command::Hold(Box::from([11_u64]))),
+        (&first, Command::Deposit(Box::from([13_u64]))),
+        (&second, Command::Refuse(Box::from([17_u64]))),
+        (&first, Command::Deposit(Box::from([19_u64]))),
+        (&first, Command::Open),
+    ] {
+        within(sender.send(&target, command)).await.unwrap();
     }
-    assert!(execution.is_ok());
-    assert!(cleanup.is_ok());
+    // A source omission that accepts the refusal must still stop.
+    // A failed root may instead return this complete Stop on send.
+    if let Err(original) = within(first.send(&target, Command::Stop)).await {
+        assert!(matches!(original.into_message(), Command::Stop));
+    }
+    let termination = within(root.termination()).await;
     assert_eq!(termination, Err(Crash::Failed));
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
-    assert_eq!(published, Some(report));
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert!(matches!(
-        &notifications,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        })
-    ));
-    assert!(control.is_empty());
-    assert_eq!(descendants.as_slice(), []);
-    assert_eq!(child_failures.as_slice(), []);
-    assert!(capability_failures.is_empty());
-    assert!(additional_failures.is_empty());
-    assert!(received_interpretation.is_none());
-    assert!(received_source.is_none());
-    assert!(source_index.is_none());
-    assert!(acquired_ingress.is_none());
-    assert!(retirement_failures.is_empty());
-    assert!(terminal_report.is_none());
-    assert!(unread_owner_cancellation.is_none());
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    for settlement in settlements {
-        assert_eq!(settlement.sends.as_slice(), []);
-        assert!(settlement.creations.is_empty());
-        assert_eq!(settlement.become_, Step::Continue);
-    }
+    let report = retired(app).await;
+    let [machine] = report.actors() else {
+        panic!("the launched machine is the application's only actor");
+    };
+    assert_eq!(machine.address(), root.address());
+    assert_eq!(
+        machine.retirement().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        machine.retirement().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -288,35 +206,36 @@ async fn bounded_machine_delivers_complete_refusals_to_the_open_customer() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn bounded_machine_keeps_closed_customer_refusals_in_native_settlements() {
+async fn bounded_machine_reports_closed_customer_refusals_as_retirement_failures() {
     deposits(Customer::Closed).await;
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one joined journey accounts for original deposits across held inputs, delivered refusals and native rejected settlements"
-)]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
 async fn deposits(customer: Customer) {
     let capacity = MailboxCapacity::new(8).unwrap();
-    let scope = ApplicationScope::new().mailbox_capacity(capacity);
-    let refused = scope
+    let mut app = App::new().mailbox_capacity(capacity).start().await.unwrap();
+    let mut refused = app
         .external::<MessageProtocol<MailAddr, User<MailAddr, Command>>>()
         .unwrap();
     if let Customer::Closed = customer {
         refused.close_admission();
     }
-    let destination = refused.recipient();
-    let expected_destination = destination.clone();
-    let root = Machine::bounded(
-        Account::default(),
-        Phase::Closed,
-        receive,
-        InputLimit::new(1, destination),
-    );
+    let root = app
+        .launch(
+            Machine::bounded(
+                Account::default(),
+                Phase::Closed,
+                receive,
+                InputLimit::new(1, refused.recipient()),
+            )
+            .stop_on_shutdown(),
+        )
+        .await
+        .unwrap();
+    let target = root.established_recipient();
     let originals: [Box<[u64]>; 4] = [
         Box::from([23_u64]),
         Box::from([29_u64]),
@@ -326,184 +245,66 @@ async fn deposits(customer: Customer) {
     let expected = originals
         .each_ref()
         .map(|amounts| (amounts[0], amounts.as_ptr()));
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(5),
-        scope.with_root(root).run_with(|application| async move {
-            let first = application.sender().unwrap();
-            let second = application.sender().unwrap();
-            let origins = [first.address(), second.address()];
-            let mut admissions = Vec::new();
-            for (sender, amounts) in [&first, &second, &first, &second]
-                .into_iter()
-                .zip(originals)
-            {
-                admissions.push(sender.send(Command::Deposit(amounts)).await);
-            }
-            let stop = first.send(Command::Stop).await;
-            let termination = application.termination().await;
-            let retirement = application.retirement().await;
-            // Eight sink slots hold all three refusals without receiving here.
-            (origins, admissions, stop, termination, retirement, refused)
-        }),
-    )
-    .await
-    .expect("the actual Stop and joined retirement complete")
-    .unwrap_or_else(|_| panic!("the finite Machine starts"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: published,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let WorkOutcome::Completed {
-        output: (origins, admissions, stop, termination, report, mut receiver),
-        cleanup,
-    } = work
-    else {
-        panic!("completed Work returns the real external receiver");
+    let first = app.external::<MessageProtocol<MailAddr, Never>>().unwrap();
+    let second = app.external::<MessageProtocol<MailAddr, Never>>().unwrap();
+    let origins = [first.address(), second.address()];
+    assert_ne!(origins[0], origins[1]);
+    for (sender, amounts) in [&first, &second, &first, &second]
+        .into_iter()
+        .zip(originals)
+    {
+        within(sender.send(&target, Command::Deposit(amounts)))
+            .await
+            .unwrap();
+    }
+    within(first.send(&target, Command::Stop)).await.unwrap();
+    let termination = within(root.termination()).await;
+    assert_eq!(termination, Ok(Exit::Normal));
+    let report = retired(app).await;
+    let [machine] = report.actors() else {
+        panic!("the launched machine is the application's only actor");
     };
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the exact joined Machine survives");
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                mut behavior,
-                control,
-                user,
-                descendants,
-                child_failures,
-                capability_failures,
-                additional_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                retirement_failures,
-                terminal_report,
-                unread_owner_cancellation,
-            },
-        outcome:
-            RetirementOutcome::Completed {
-                interpretation,
-                source,
-                settlements,
-                completion,
-            },
-    } = native
-    else {
-        panic!("finite holding continues to the ordinary Stop");
-    };
-    receiver.close_admission();
+    assert_eq!(machine.address(), root.address());
+    assert_eq!(
+        machine.retirement().retirement(),
+        RetirementAssessment::Established
+    );
+    // Eight sink slots hold all three refusals without receiving earlier.
+    refused.close_admission();
     let mut delivered = Vec::new();
-    while let Some(input) = receiver.receive().await {
+    while let Some(input) = refused.receive().await {
         delivered.push(input);
     }
-    let held = behavior.take();
-    let repeated = behavior.take();
-
-    // Both destinations reach cleanup under < -> <=; neither waits for three replies.
-    assert_eq!(held.len(), 1);
-    assert_eq!(behavior.state().attempts, 4);
-    assert_eq!(behavior.state().deposits.as_slice(), [] as [u64; 0]);
-    assert!(repeated.is_empty());
-    assert_eq!(behavior.held(), 0);
-    assert_eq!(admissions.len(), 4);
-    assert!(admissions.iter().all(Result::is_ok));
-    assert!(stop.is_ok());
-    assert_ne!(origins[0], origins[1]);
-    assert!(cleanup.is_ok());
-    assert_eq!(termination, Ok(Exit::Normal));
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    let expected_failures = match customer {
-        Customer::Open => ActorFailureAssessment::NoFailuresFound,
-        Customer::Closed => ActorFailureAssessment::FailuresFound,
-    };
-    assert_eq!(report.failures(), expected_failures);
-    assert_eq!(published, Some(report));
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(completion, Completion::Stopped);
-    assert!(matches!(
-        &notifications,
-        Ok(ActorNotificationReceipts {
-            termination: Ok(()),
-            retirement: Ok(()),
-        })
-    ));
-    assert!(control.is_empty());
-    assert!(user.is_empty());
-    assert_eq!(descendants.as_slice(), []);
-    assert_eq!(child_failures.as_slice(), []);
-    assert!(capability_failures.is_empty());
-    assert!(additional_failures.is_empty());
-    assert!(received_interpretation.is_none());
-    assert!(received_source.is_none());
-    assert!(source_index.is_none());
-    assert!(acquired_ingress.is_none());
-    assert!(retirement_failures.is_empty());
-    assert!(terminal_report.is_none());
-    assert!(unread_owner_cancellation.is_none());
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    let mut rejected = Vec::new();
-    let mut stops = 0;
-    for settlement in settlements {
-        assert!(settlement.creations.is_empty());
-        match settlement.become_ {
-            Step::Continue => {}
-            Step::Stop(Stopped) => stops += 1,
-            Step::Goto(never) => match never {},
-        }
-        for delivery in settlement.sends {
-            let SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) = delivery else {
-                panic!("successful exact delivery retains no refused source item");
-            };
-            assert_eq!(reason, ExactDeliveryReason::ClosedRecipient);
-            assert_eq!(item.to, expected_destination);
-            rejected.push(item.message);
-        }
-    }
-    assert_eq!(stops, 1);
     match customer {
-        Customer::Open => {
-            assert_eq!(delivered.len(), 3);
-            assert!(rejected.is_empty());
-        }
         Customer::Closed => {
+            assert_eq!(
+                machine.retirement().failures(),
+                ActorFailureAssessment::FailuresFound
+            );
             assert!(delivered.is_empty());
-            assert_eq!(rejected.len(), 3);
+        }
+        Customer::Open => {
+            assert_eq!(
+                machine.retirement().failures(),
+                ActorFailureAssessment::NoFailuresFound
+            );
+            // The first original deposit stays held; every later one is refused whole.
+            assert_eq!(delivered.len(), 3);
+            for ((input, (number, pointer)), sender) in delivered
+                .into_iter()
+                .zip(expected.into_iter().skip(1))
+                .zip([origins[1], origins[0], origins[1]])
+            {
+                assert_eq!(input.from, root.address());
+                assert_eq!(input.message.from, sender);
+                let Command::Deposit(amounts) = input.message.message else {
+                    panic!("each refusal contains an original deposit");
+                };
+                assert_eq!(amounts.as_ref(), &[number]);
+                assert_eq!(amounts.as_ptr(), pointer);
+            }
         }
     }
-    let held_number = match &held.front().unwrap().message {
-        Command::Deposit(amounts) => amounts[0],
-        _ => panic!("the first original deposit remains held"),
-    };
-    assert_eq!(held_number, 23);
-    let delivered = delivered.into_iter().map(|input| {
-        assert_eq!(input.from, MailAddr::APPLICATION_ROOT);
-        input.message
-    });
-    let mut recovered = BTreeMap::new();
-    for input in held.into_iter().chain(rejected).chain(delivered) {
-        let Command::Deposit(amounts) = input.message else {
-            panic!("each custody lane contains an original deposit");
-        };
-        let duplicate = recovered.insert(amounts[0], (input.from, amounts));
-        assert!(duplicate.is_none());
-    }
-    assert_eq!(recovered.len(), 4);
-    for ((number, pointer), sender) in expected
-        .into_iter()
-        .zip([origins[0], origins[1], origins[0], origins[1]])
-    {
-        let (original_sender, amounts) = recovered.remove(&number).unwrap();
-        assert_eq!(original_sender, sender);
-        assert_eq!(amounts.as_ref(), &[number]);
-        assert_eq!(amounts.as_ptr(), pointer);
-    }
-    assert!(recovered.is_empty());
 }
 
 #[test]

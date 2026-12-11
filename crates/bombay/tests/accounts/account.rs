@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
 use bombay::prelude::*;
 
 #[derive(Debug)]
@@ -5,8 +7,21 @@ pub(super) enum AccountCommand {
     Deposit(u64),
 }
 
+/// The last balance of every destroyed incarnation, in destruction order.
+pub(super) type FinalBalances = Arc<Mutex<Vec<u64>>>;
+
 pub(super) struct Account {
     pub(super) balance: u64,
+    pub(super) destroyed: FinalBalances,
+}
+
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.destroyed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.balance);
+    }
 }
 
 #[bombay::actor]

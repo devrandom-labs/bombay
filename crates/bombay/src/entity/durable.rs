@@ -3,7 +3,6 @@
 use core::fmt;
 use core::future::{Future, ready};
 use core::hash::Hash;
-use core::marker::PhantomData;
 use core::mem;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, resume_unwind};
@@ -20,22 +19,17 @@ use bombay_engine::ActionsOf;
 use futures_util::FutureExt;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
-use crate::ApplicationHandle;
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 use crate::interface::{ExternalTarget, target_sealed};
-use crate::local::reply::{ApplicationCallResult, Reply, ReplyToCaller};
-use crate::topology::Hosts;
+use crate::local::reply::{Reply, ReplyToCaller};
 
-#[cfg(all(test, not(bombay_layer_check)))]
-use super::EntityRetirement;
 use super::bombay::{HostIdentity, HydrationHost, Scans};
 use super::{
     ActivationId, AdmissionFailure, EntityDefinition, EntityId, EntityRef, HydrationTiming,
-    NativeEntityHost,
 };
 #[cfg(all(test, not(bombay_layer_check)))]
-use crate::{ActorRetirement, ActorRetirementReport};
+use crate::ActorRetirementReport;
 
 pub(crate) mod sealed {
     pub trait Sealed {}
@@ -59,22 +53,18 @@ pub trait DurablePort: sealed::Sealed + Send + Sync + 'static {
 }
 
 /// Bind a durable port to the application's native Entity host.
-pub struct DurableEntity<Port: DurablePort, Spaces> {
+pub struct DurableEntity<Port: DurablePort> {
     port: Arc<Port>,
-    spaces: PhantomData<fn() -> Spaces>,
     #[cfg(all(test, not(bombay_layer_check)))]
     interrupt_fence: Option<()>,
     #[cfg(all(test, not(bombay_layer_check)))]
-    retired: Option<tokio::sync::mpsc::Sender<DurableRetirement<Port>>>,
+    retired: Option<tokio::sync::mpsc::Sender<DurableRetirement>>,
 }
 
 #[cfg(all(test, not(bombay_layer_check)))]
-type DurableRetirement<Port> = Result<
-    ActorRetirement<StopOnShutdown<DurableActor<Port>>, Never, Vec<Never>>,
-    tokio::task::JoinError,
->;
+type DurableRetirement = Result<(), tokio::task::JoinError>;
 
-impl<Port: DurablePort, Spaces> DurableEntity<Port, Spaces> {
+impl<Port: DurablePort> DurableEntity<Port> {
     pub(crate) fn port(&self) -> &Port {
         &self.port
     }
@@ -84,7 +74,6 @@ impl<Port: DurablePort, Spaces> DurableEntity<Port, Spaces> {
     pub fn new(port: Port) -> Self {
         Self {
             port: Arc::new(port),
-            spaces: PhantomData,
             #[cfg(all(test, not(bombay_layer_check)))]
             interrupt_fence: None,
             #[cfg(all(test, not(bombay_layer_check)))]
@@ -100,14 +89,10 @@ impl<Port: DurablePort, Spaces> DurableEntity<Port, Spaces> {
 }
 
 #[cfg(all(test, not(bombay_layer_check)))]
-impl<Port, Spaces> DurableEntity<Port, Spaces>
-where
-    Port: DurablePort,
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
-{
+impl<Port: DurablePort> DurableEntity<Port> {
     pub(crate) fn observe_retirement(
         mut self,
-        retired: tokio::sync::mpsc::Sender<DurableRetirement<Port>>,
+        retired: tokio::sync::mpsc::Sender<DurableRetirement>,
     ) -> Self {
         self.retired = Some(retired);
         self
@@ -117,16 +102,10 @@ where
 /// The protocol to include in the application topology.
 pub type DurableProtocol<Port> = MessageProtocol<MailAddr, DurableCall<Port>>;
 
-impl<Port, Spaces> EntityDefinition for DurableEntity<Port, Spaces>
-where
-    Port: DurablePort,
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
-{
+impl<Port: DurablePort> EntityDefinition for DurableEntity<Port> {
     type Id = Port::Id;
     type Behavior = StopOnShutdown<DurableActor<Port>>;
-    type Hosts = Spaces;
     type HydrationError = Never;
-    type Terminal = Never;
 
     fn hydrate(
         &self,
@@ -154,11 +133,11 @@ where
         &self,
         _id: &EntityId<Self::Id>,
         _activation: ActivationId,
-        retirement: EntityRetirement<Self>,
+        joined: DurableRetirement,
         _report: ActorRetirementReport,
     ) {
         if let Some(observer) = &self.retired {
-            drop(observer.try_send(retirement));
+            drop(observer.try_send(joined));
         }
     }
 }
@@ -217,19 +196,9 @@ impl<Definition: EntityDefinition> DurableTarget<Definition> {
     }
 }
 
-impl<Port: DurablePort, Spaces> target_sealed::Sealed for DurableTarget<DurableEntity<Port, Spaces>> where
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static
-{
-}
+impl<Port: DurablePort> target_sealed::Sealed for DurableTarget<DurableEntity<Port>> {}
 
-impl<Port: DurablePort, Spaces> ExternalTarget for DurableTarget<DurableEntity<Port, Spaces>>
-where
-    Spaces: Hosts<DurableProtocol<Port>>
-        + NativeEntityHost<StopOnShutdown<DurableActor<Port>>, Never>
-        + Send
-        + Sync
-        + 'static,
-{
+impl<Port: DurablePort> ExternalTarget for DurableTarget<DurableEntity<Port>> {
     type Message = DurableCall<Port>;
     type Error = AdmissionFailure<Self::Message>;
 
@@ -241,45 +210,15 @@ where
 }
 
 #[cfg(feature = "remote")]
-impl<Port: DurablePort, Spaces> DurableTarget<DurableEntity<Port, Spaces>>
-where
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
-{
+impl<Port: DurablePort> DurableTarget<DurableEntity<Port>> {
     pub(crate) fn dispatch(
         &self,
         origin: MailAddr,
         message: DurableCall<Port>,
-    ) -> Result<
-        super::EntityDispatch<DurableEntity<Port, Spaces>>,
-        AdmissionFailure<DurableCall<Port>>,
-    >
-    where
-        Spaces: NativeEntityHost<StopOnShutdown<DurableActor<Port>>, Never>,
+    ) -> Result<super::EntityDispatch<DurableEntity<Port>>, AdmissionFailure<DurableCall<Port>>>
     {
         self.entity
             .dispatch_from(origin, message.with_target(self.scope.clone()))
-    }
-}
-
-impl<Port: DurablePort, Spaces> DurableTarget<DurableEntity<Port, Spaces>>
-where
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
-    Self: ExternalTarget<Message = DurableCall<Port>, Error = AdmissionFailure<DurableCall<Port>>>,
-{
-    /// Call the installed target using its immutable route and Entity ID.
-    pub fn call<'call, Root: Protocol, Event, Families, Value, Build>(
-        &'call self,
-        application: &'call ApplicationHandle<Root, Event, Families>,
-        build: Build,
-    ) -> impl Future<
-        Output = ApplicationCallResult<Value, Build, AdmissionFailure<DurableCall<Port>>>,
-    > + Send
-    + use<'call, Port, Spaces, Root, Event, Families, Value, Build>
-    where
-        Value: Send,
-        Build: FnOnce(Reply<Value>) -> DurableCall<Port> + Send,
-    {
-        application.call_to(self, build)
     }
 }
 
@@ -598,9 +537,9 @@ struct DurableJob<Port: DurablePort> {
     _admission: Admission,
 }
 
-impl<Actor, Spaces, Parent, Bindings, Origins, Services, Port, Path>
+impl<Actor, Spaces, Parent, Bindings, Services, Port, Path>
     InterpretItem<DurableEffect<Port>, Actor::Event, Path>
-    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>
 where
     Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Port: DurablePort,

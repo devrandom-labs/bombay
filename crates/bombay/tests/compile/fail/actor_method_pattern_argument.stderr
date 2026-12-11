@@ -1,0 +1,5 @@
+error: name each actor method argument with a plain identifier
+ --> tests/compile/fail/actor_method_pattern_argument.rs:7:29
+  |
+7 |     fn increment(&mut self, (by, times): (u64, u64)) -> u64 {
+  |                             ^^^^^^^^^^^

@@ -5,10 +5,11 @@ use bombay::remote::{CallbackExportInputs,
     Attempt, Export, ExportLimits, ExportProtocol, IdentityExportConfig, Network, NodeParts,
     SubmissionPermission, json, reply, stop, submission,
 };
-use bombay::{Application, MailAddr, TrySendError};
+use bombay::prelude::StopOnShutdown;
+use bombay::{App, MailAddr, RunningApp, TrySendError};
 use std::error::Error;
 
-#[path = "../../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../../examples/remote-counter/src/counter.rs"]
 #[expect(
     dead_code,
     reason = "the fixture reuses actual nominal Counter operations"
@@ -35,7 +36,8 @@ async fn configured(
     counts: ExportLimits,
     framing: json::Limits,
 ) {
-    let node = Application::new(counter::Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(counter::Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
         .unwrap_or_else(|original| {
@@ -88,17 +90,15 @@ async fn configured(
     let withdraw = export
         .take_withdrawal()
         .expect("a fresh export retains its unique withdrawal authority");
-    let mut node = node.exports(export, async |application| {
+    let mut node = node.exports::<StopOnShutdown<counter::Counter>, _, _, _, _>(export, async |application| {
         Ok::<_, Never>(application.root().established_recipient())
     });
     let outcome = node
-        .run_with(async move |application| {
-            let withdrawn = withdraw().await.map(|withdrawal| {
+        .run_with(async move |_: &RunningApp<_, _>| {
+            withdraw().await.map(|withdrawal| {
                 withdrawal?;
                 Ok::<(), Box<dyn Error + Send + Sync>>(())
-            });
-            let shutdown = application.shutdown();
-            (withdrawn, shutdown)
+            })
         })
         .await
         .unwrap_or_else(|original| {
@@ -111,7 +111,7 @@ async fn configured(
         binding: _,
         close: _,
         execution_poll_panic: _,
-        execution_disposal_panic: _,
+        execution_disposal_panics: _,
         withdrawal_poll_panic: _,
         withdrawal_disposal_panic: _,
     } = node.into_parts().expect("legacy Export handoff");

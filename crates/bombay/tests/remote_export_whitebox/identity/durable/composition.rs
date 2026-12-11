@@ -1,34 +1,27 @@
 use core::convert::Infallible;
+use core::future::Future;
+use core::pin::Pin;
 
 use super::super::super::super::super::{
     Attempt, Export, ExportError, IdentityExportConfig, SubmissionPermission, submission,
 };
-use crate::application::WorkOutcome;
-use crate::{ApplicationHandle, TrySendError};
+use crate::application::StartupError;
+use crate::application::node::whitebox;
+use crate::remote::{NodeExecutionRefusal, NodeRun, NodeWork};
+use crate::{App, FamilyDeclarations, RunningApp, TrySendError};
+use behavior_actors::StopOnShutdown;
 
 use super::super::{Counter, CounterMessage, SUBMITTED};
+use super::CHANGE;
 use super::{
-    Action, ActorExt, ActorName, Application, BTreeSet, Cell, Codec, Counters, DEADLINE,
-    DeploymentMode, DurableEntity, DurableExport, DurableProtocol, DurableRequest, DurableRoute,
-    ENTITY, EndpointRole, Envelope, GrantRoute, Identity, IdentityDeployment, KEY, MailAddr, Mutex,
-    Never, NonZeroUsize, Ordering, Policy, Port, ProtocolName, Provider, Record, RefCell,
-    RuntimeSessionId, Seed, TenantId, VerifiedEvidence, Visit, alternate_controller,
-    assert_original, command, configuration, deliver_in, durable_reply, encode, export_config,
-    policy, request, timeout,
+    Action, ActorExt, ActorName, BTreeSet, Cell, Codec, DEADLINE, DeploymentMode, DurableEntity,
+    DurableExport, DurableRequest, ENTITY, EndpointRole, Envelope, GrantRoute, Identity,
+    IdentityDeployment, Mutex, Never, NonZeroUsize, Policy, ProtocolName, Provider, Record,
+    RefCell, RuntimeSessionId, Seed, TenantId, VerifiedEvidence, alternate_controller, command,
+    configuration, durable_reply, encode, export_config, policy, request, timeout,
 };
-use super::{CHANGE, Locality};
 
 const SECOND: &str = "bombay/identity/composed/second";
-
-#[derive(Clone, Copy)]
-struct Replicas;
-
-crate::topology! {
-    topology {
-        root: Counter {}
-        hosts { counters: DurableProtocol<Port>; }
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Difference {
@@ -42,19 +35,11 @@ enum Difference {
 #[derive(Clone, Copy)]
 enum Pair {
     DuplicateDurable,
-    DisjointDurable,
     DurableThenActor(Option<Difference>),
     ActorThenDurable,
 }
 
 impl Pair {
-    fn second_visit(self) -> Visit {
-        match self {
-            Self::DisjointDurable => Visit::Fresh,
-            _ => Visit::BeforeRestart,
-        }
-    }
-
     fn configure(self, second: &mut IdentityExportConfig) -> SubmissionPermission {
         SECOND.clone_into(&mut second.key);
         match self {
@@ -83,24 +68,16 @@ impl Pair {
         }
     }
 
-    fn assert_startup<Inputs, Work, Staging, Prepared, Cold>(
+    fn assert_startup<Work>(
         self,
-        work: &WorkOutcome<Inputs, Work, (), (), Staging, Prepared, Cold>,
+        run: &NodeRun<Work, ()>,
         invocations: u32,
         receipts: &[Option<Result<(), ExportError>>; 2],
     ) {
-        if matches!(
-            self,
-            Pair::DuplicateDurable | Pair::DurableThenActor(None) | Pair::ActorThenDurable
-        ) {
+        assert!(run.shutdown.is_ok());
+        if matches!(self, Pair::DurableThenActor(None) | Pair::ActorThenDurable) {
             assert!(
-                matches!(
-                    work,
-                    WorkOutcome::NotInvoked {
-                        cleanup: Ok(()),
-                        ..
-                    }
-                ),
+                matches!(run.work, NodeWork::NotInvoked(_)),
                 "Node startup must reject the duplicate signed selector before Work"
             );
             assert_eq!(invocations, 0);
@@ -113,23 +90,15 @@ impl Pair {
                 matches!(receipts, [Some(Ok(())), Some(Ok(()))]),
                 "{receipts:?}"
             );
-            assert_eq!(work.work_output(), Some(&()));
+            assert!(matches!(run.work, NodeWork::Completed(())));
             assert_eq!(invocations, 1);
         }
     }
 
-    fn assert_traffic(self, decodes: usize, left: &Seed, right: &Seed) {
-        if matches!(self, Pair::DisjointDurable) {
-            assert_eq!(decodes, 2);
-            left.assert_recovery_counts(1);
-            assert_eq!(right.owner.reservations(), 1);
-            assert_eq!(right.counts.scans.load(Ordering::Relaxed), 1);
-            assert_eq!(right.counts.submits.load(Ordering::Relaxed), 1);
-        } else {
-            assert_eq!(decodes, 0);
-            left.assert_no_dispatch();
-            right.assert_no_dispatch();
-        }
+    fn assert_traffic(decodes: usize, left: &Seed, right: &Seed) {
+        assert_eq!(decodes, 0);
+        left.assert_no_dispatch();
+        right.assert_no_dispatch();
     }
 }
 
@@ -146,7 +115,6 @@ async fn mixed_duplicate_selectors_refuse_node_startup_in_both_orders() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disjoint_signed_selectors_can_share_the_root() {
-    check(Pair::DisjointDurable).await;
     for difference in [
         Difference::Actor,
         Difference::Controller,
@@ -159,7 +127,19 @@ async fn disjoint_signed_selectors_can_share_the_root() {
 }
 
 async fn check(pair: Pair) {
-    timeout(DEADLINE, Box::pin(compose(pair)))
+    let left = Seed::new().await;
+    let right = Seed::new().await;
+    let app = App::new()
+        .actor(Counter::new().stop_on_shutdown())
+        .entities(DurableEntity::new(left.port.clone()));
+    let composed: Pin<Box<dyn Future<Output = ()>>> = if matches!(pair, Pair::DuplicateDurable) {
+        // A second family of one definition type is what the application refuses at startup.
+        let duplicate = app.entities(DurableEntity::new(right.port.clone()));
+        Box::pin(compose(pair, duplicate, left, right))
+    } else {
+        Box::pin(compose(pair, app, left, right))
+    };
+    timeout(DEADLINE, composed)
         .await
         .expect("the composed Node joins");
 }
@@ -169,14 +149,16 @@ async fn check(pair: Pair) {
     reason = "keep both export bindings and their joined startup in one fixture"
 )]
 #[allow(
-    clippy::disallowed_methods,
-    reason = "the authorized positive case uses the native TLS test peer"
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
 )]
-async fn compose(pair: Pair) {
-    let left = Seed::new().await;
-    let visit = pair.second_visit();
-    let right = Seed::configured(visit).await;
-    let action = visit.operation();
+async fn compose<Families: FamilyDeclarations>(
+    pair: Pair,
+    app: App<(StopOnShutdown<Counter>, ()), Families>,
+    left: Seed,
+    right: Seed,
+) {
+    let action = Action::Read;
     let [first_target, second_target] = [&left, &right].map(|seed| {
         seed.port
             .describe_target(ENTITY.to_owned())
@@ -187,28 +169,25 @@ async fn compose(pair: Pair) {
     let permission = pair.configure(&mut second);
     let template = request(
         &RuntimeSessionId::try_from(Box::<str>::from("composition")).expect("template runtime"),
-        MailAddr::APPLICATION_ROOT,
+        whitebox::FIRST_ACTOR,
     );
-    let node =
-        Application::with_topology(Counter::new().stop_on_shutdown(), topology::Topology::new())
-            .entities(Counters, DurableEntity::new(left.port.clone()))
-            .entities(Replicas, DurableEntity::new(right.port.clone()))
-            .open_identity_node(
-                configuration("tls/localhost:0", &EndpointRole::Receiver),
-                IdentityDeployment {
-                    mode: DeploymentMode::ExplicitTest,
-                    deployment: template.deployment.clone(),
-                    host: template.target.node,
-                    replay_sessions: NonZeroUsize::MIN,
-                },
-            )
-            .await
-            .expect("native identity Node opens");
+    let node = app
+        .open_identity_node(
+            configuration("tls/localhost:0", &EndpointRole::Receiver),
+            IdentityDeployment {
+                mode: DeploymentMode::ExplicitTest,
+                deployment: template.deployment.clone(),
+                host: template.target.node,
+                replay_sessions: NonZeroUsize::MIN,
+            },
+        )
+        .await
+        .expect("native identity Node opens");
     let runtime =
         RuntimeSessionId::try_from(node.runtime_id().into_boxed_str()).expect("actual runtime");
     let actions = [Action::Read, action];
     let templates = [(&first, actions[0]), (&second, actions[1])].map(|(config, action)| {
-        let mut binding = request(&runtime, MailAddr::APPLICATION_ROOT);
+        let mut binding = request(&runtime, whitebox::FIRST_ACTOR);
         binding.scope.actor = config.actor.clone();
         binding.scope.tenant = config.tenant.clone();
         binding.scope.protocol = config.protocol.clone();
@@ -270,66 +249,50 @@ async fn compose(pair: Pair) {
     };
     let durable = DurableExport::with_durable_target(
         first,
-        DurableRoute::new(Counters, first_target),
+        first_target,
         declare(actions[0]),
         codec(0),
         identity(0),
     )
     .expect("first durable route");
-    let connection = if matches!(pair, Pair::DisjointDurable) {
-        let [address] =
-            <[String; 1]>::try_from(node.listen_addresses().await).expect("one TLS listener");
-        Some(configuration(
-            &format!("tls/{address}"),
-            &EndpointRole::Caller,
-        ))
-    } else {
-        None
-    };
     let invoked = Cell::new(0);
     let ran = &invoked;
-    let [first_record, second_record] = &records;
-    let (original, saved) = (left.original, right.original);
-    let work = |live: ApplicationHandle<Counter, _, _>| async move {
+    let work = async move |running: &RunningApp<_, _>| {
         ran.set(1);
-        if let Some(connection) = connection {
-            let peer = zenoh::open(
-                connection
-                    .to_configuration()
-                    .expect("TLS peer configuration"),
-            )
-            .await
-            .expect("authorized test peer connects");
-            let replies = deliver_in(&peer, KEY, &first_record[0], Locality::Remote).await;
-            assert_original(replies, original, b"original");
-            let replies = deliver_in(&peer, SECOND, &second_record[0], Locality::Remote).await;
-            assert_original(replies, saved, CHANGE);
-            peer.close().await.expect("test peer closes");
-        }
-        live.shutdown().expect("Node Work stops the root");
+        whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running)
+            .shutdown()
+            .expect("Node Work stops the root");
     };
 
     let (outcome, receipts) = match pair {
-        Pair::DuplicateDurable | Pair::DisjointDurable => {
+        Pair::DuplicateDurable => {
             let sibling = DurableExport::with_durable_target(
                 second,
-                DurableRoute::new(Replicas, second_target),
+                second_target,
                 declare(action),
                 codec(1),
                 identity(1),
             )
             .expect("second durable route");
-            let mut node = node.exports((durable, sibling), async |_| Ok::<_, Never>(((), ())));
-            let outcome = node.run_with(work).await.expect("joined Node run");
-            let parts = node.into_parts().expect("joined Node");
-            parts.close.expect("native session closes");
-            (
-                outcome,
-                [
-                    startup(parts.exports.0.into_export()),
-                    startup(parts.exports.1.into_export()),
-                ],
-            )
+            let mut node = node
+                .exports::<StopOnShutdown<Counter>, _, _, _, _>((durable, sibling), async |_| {
+                    Ok::<_, Never>(((), ()))
+                });
+            let refused = node.run_with(work).await;
+            assert!(matches!(
+                refused,
+                Err(NodeExecutionRefusal::Startup {
+                    cause: StartupError::DuplicateFamily { .. },
+                    ..
+                })
+            ));
+            assert_eq!(invoked.get(), 0);
+            node.close().await.expect("native session closes");
+            let (first, second) = whitebox::into_exports(node);
+            assert!(startup(first.into_export()).is_none());
+            assert!(startup(second.into_export()).is_none());
+            Pair::assert_traffic(decoded.get(), &left, &right);
+            return;
         }
         Pair::DurableThenActor(_) | Pair::ActorThenDurable => {
             let projection = |marker| {
@@ -355,9 +318,10 @@ async fn compose(pair: Pair) {
                 identity(1),
             );
             if matches!(pair, Pair::ActorThenDurable) {
-                let mut node = node.exports((actor, durable), async |live| {
-                    Ok::<_, Never>((live.root().established_recipient(), ()))
-                });
+                let mut node = node.exports::<StopOnShutdown<Counter>, _, _, _, _>(
+                    (actor, durable),
+                    async |live| Ok::<_, Never>((live.root().established_recipient(), ())),
+                );
                 let outcome = node.run_with(work).await.expect("joined Node run");
                 let parts = node.into_parts().expect("joined Node");
                 parts.close.expect("native session closes");
@@ -369,9 +333,10 @@ async fn compose(pair: Pair) {
                     ],
                 )
             } else {
-                let mut node = node.exports((durable, actor), async |live| {
-                    Ok::<_, Never>(((), live.root().established_recipient()))
-                });
+                let mut node = node.exports::<StopOnShutdown<Counter>, _, _, _, _>(
+                    (durable, actor),
+                    async |live| Ok::<_, Never>(((), live.root().established_recipient())),
+                );
                 let outcome = node.run_with(work).await.expect("joined Node run");
                 let parts = node.into_parts().expect("joined Node");
                 parts.close.expect("native session closes");
@@ -385,8 +350,8 @@ async fn compose(pair: Pair) {
             }
         }
     };
-    pair.assert_startup(outcome.work(), invoked.get(), &receipts);
-    pair.assert_traffic(decoded.get(), &left, &right);
+    pair.assert_startup(&outcome, invoked.get(), &receipts);
+    Pair::assert_traffic(decoded.get(), &left, &right);
 }
 
 fn startup<Inputs, Declarations, Entry>(

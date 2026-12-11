@@ -4,7 +4,8 @@ use super::super::super::export::Exports;
 use super::super::super::{Attempt, CallbackClientInputs, json};
 use super::super::{Client, ClientLimits, ClientRoute};
 use crate::MailAddr;
-use crate::application::{ApplicationScope, MailboxCapacity};
+use crate::application::MailboxCapacity;
+use crate::application::node::whitebox;
 use crate::local::endpoint::ExtractLocalEndpoint;
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use futures_util::FutureExt;
@@ -46,8 +47,9 @@ async fn unmatched() {
         .expect("actual isolated Session");
     // Deliberately no Queryable: no asynchronous remote startup race is needed.
     let runtime = session.zid().to_string();
-    let scope = ApplicationScope::new()
-        .client_capacity(MailboxCapacity::new(1).expect("one accepted source original fits"));
+    let scope = whitebox::Externals::new(
+        MailboxCapacity::new(1).expect("one accepted source original fits"),
+    );
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
         .expect("actual request Source");
@@ -304,7 +306,7 @@ async fn no_get() {
         .await
         .expect("actual isolated Session");
     let runtime = session.zid().to_string();
-    let scope = ApplicationScope::new().client_capacity(MailboxCapacity::new(2).unwrap());
+    let scope = whitebox::Externals::new(MailboxCapacity::new(2).unwrap());
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
         .unwrap();
@@ -574,7 +576,7 @@ async fn later_queryable() {
         .expect("actual isolated Session");
     let runtime = session.zid().to_string();
     let key = "bombay/outbound/later-queryable";
-    let scope = ApplicationScope::new().client_capacity(MailboxCapacity::new(1).unwrap());
+    let scope = whitebox::Externals::new(MailboxCapacity::new(1).unwrap());
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
         .unwrap();
@@ -907,8 +909,9 @@ async fn closed_session() {
         .expect("actual isolated Session");
     // Deliberately no Queryable: no asynchronous remote startup race is needed.
     let runtime = session.zid().to_string();
-    let scope = ApplicationScope::new()
-        .client_capacity(MailboxCapacity::new(1).expect("one accepted source original fits"));
+    let scope = whitebox::Externals::new(
+        MailboxCapacity::new(1).expect("one accepted source original fits"),
+    );
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
         .expect("actual request Source");

@@ -1,7 +1,8 @@
+use bombay::RunningApp;
+use bombay::actors::ActorExt;
 use bombay::behavior::{
     ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, Never,
 };
-use bombay::Application;
 use core::future::Future;
 use std::path::PathBuf;
 
@@ -38,7 +39,6 @@ impl<Event, Path> InterpretItem<OpenFile, Event, Path> for () {
 
 struct Document {
     files: Vec<OpenFile>,
-    original: Box<[u8; 2]>,
 }
 
 #[bombay::actor(message = Never, sends = { files: InterpreterRequests<OpenFile> })]
@@ -56,19 +56,20 @@ impl Document {
     }
 }
 
-
-fn main() {
-    let host = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the caller owns its host");
-    let application = Application::new(Document {
+fn document() -> Document {
+    Document {
         files: vec![OpenFile {
             path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
             access: FileAccess::Ready,
         }],
-        original: Box::new([103, 107]),
-    }).with_interpreter(|| Services);
-    let outcome = host.block_on(application.run());
-    drop(outcome);
+    }
 }
+
+async fn launch(app: &mut RunningApp) {
+    drop(
+        app.launch(document().stop_on_shutdown().with_interpreter(|| Services))
+            .await,
+    );
+}
+
+fn main() {}

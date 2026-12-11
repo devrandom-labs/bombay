@@ -5,23 +5,22 @@ use super::protocol::{
     self, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadReplyRef, ReadRequest,
     ReadRequestRef, configuration, limits, listener_address, recorded,
 };
-use crate::RetirementOutcome;
 use crate::actors::ActorExt;
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::{ApplicationScope, ExternalActorError, MailboxCapacity};
+use crate::application::node::whitebox;
+use crate::interface::ExternalActorError;
 use crate::remote::SubmissionOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
 };
+use crate::remote::{NodeRun, NodeWork};
 use crate::remote_adapter::key;
-use crate::{
-    ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
-    Completion, RetirementAssessment, TrySendError, WorkOutcome,
-};
-use behavior::{AllocationRejection, BehaviorBase, ClassifySettlement, SettlementStatus};
+use crate::{ActorFailureAssessment, RetirementAssessment, TrySendError};
+use crate::{App, RunningApp};
+use behavior::AllocationRejection;
+use behavior_actors::StopOnShutdown;
 use bombay::ClientTargetError;
-use bombay::RootRetirement;
 use futures_util::future::Either;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -70,17 +69,18 @@ async fn exhausted_endpoint_keeps_the_unused_original_append_constructor() {
 )]
 async fn constructor_refusal() {
     let address = "tls/localhost:0".to_owned();
-    let scope = ApplicationScope {
-        allocations: ApplicationAddresses::from_next(u64::MAX - 2),
-        client_capacity: MailboxCapacity::default(),
-        mailbox_capacity: MailboxCapacity::default(),
-    };
+    // Three addresses remain: the Read endpoint, the Ledger root and the first Append sender.
+    let mut scope = App::new();
+    scope.allocations = ApplicationAddresses::from_next(u64::MAX - 3);
     // This existing endpoint can read and retire the Ledger without any later allocation.
     let mut receipts = scope.external::<Receipts>().unwrap();
     let node = scope
-        .with_root(MailLedger {
-            entries: Vec::new(),
-        })
+        .actor(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("actual constructor-refusal Node opens"));
@@ -196,48 +196,42 @@ async fn constructor_refusal() {
         ),
     );
     let (configured, configured_requests) = oneshot::channel();
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let actor = application
-            .actor_address(&target)
-            .expect("actual owned root address");
-        let mut originals = Vec::new();
-        for (sequence, payload) in [(317, [107, 109]), (331, [113, 127])] {
-            let mut claims: Metadata = protocol::metadata(
-                ProviderProfile::Recorded,
-                "ledger",
-                caller.clone(),
-                receiver.clone(),
-            );
-            claims.deployment = binding.deployment.into();
-            claims.actor_generation = actor.0;
-            claims.request_sequence = sequence;
-            let protected = serde_json::to_vec(&ReadRequestRef {
-                bombay: &claims,
-                kind: Purpose::Request,
-                operation: Append(payload.into()),
-            })
-            .unwrap()
-            .into_boxed_slice();
-            let proof: Box<[u8]> = [131, 137].into();
-            requests.borrow_mut().push(ProtectedMessage {
-                protected: protected.clone(),
-                proof: proof.clone(),
-            });
-            originals.push(ProtectedMessage { protected, proof });
-        }
-        let publication = configured.send((originals, target.clone()));
-        publication.unwrap_or_else(|_| panic!("private peer awaits actual root binding"));
-        Ok::<_, Refusal>(target)
-    });
-    let (server_closed, server_retired) = oneshot::channel();
-    let execution = async {
-        let outcome = node.run().await;
-        let publication = server_closed.send(());
-        publication.expect("private peer awaits actual Node completion");
-        outcome
-    };
-    let exchange = async {
+    let mut node =
+        node.exports::<StopOnShutdown<MailLedger>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let actor = application
+                .actor_address(&target)
+                .expect("actual owned root address");
+            let mut originals = Vec::new();
+            for (sequence, payload) in [(317, [107, 109]), (331, [113, 127])] {
+                let mut claims: Metadata = protocol::metadata(
+                    ProviderProfile::Recorded,
+                    "ledger",
+                    caller.clone(),
+                    receiver.clone(),
+                );
+                claims.deployment = binding.deployment.into();
+                claims.actor_generation = actor.0;
+                claims.request_sequence = sequence;
+                let protected = serde_json::to_vec(&ReadRequestRef {
+                    bombay: &claims,
+                    kind: Purpose::Request,
+                    operation: Append(payload.into()),
+                })
+                .unwrap()
+                .into_boxed_slice();
+                let proof: Box<[u8]> = [131, 137].into();
+                requests.borrow_mut().push(ProtectedMessage {
+                    protected: protected.clone(),
+                    proof: proof.clone(),
+                });
+                originals.push(ProtectedMessage { protected, proof });
+            }
+            let publication = configured.send((originals, target.clone()));
+            publication.unwrap_or_else(|_| panic!("private peer awaits actual root binding"));
+            Ok::<_, Refusal>(target)
+        });
+    let outcome = node.run_with(async |_: &RunningApp<_, _>| {
         let (originals, target) = configured_requests.await.unwrap();
         let querier = peer
             .declare_querier("bombay/constructor-refusal")
@@ -275,72 +269,44 @@ async fn constructor_refusal() {
             .send(&target, LedgerCommand::Read(receipts.recipient()))
             .await;
         let original = receipts.receive().await;
-        server_retired
-            .await
-            .expect("Node actually acquired cleanup and close");
-        let closed = peer.close().await;
-        (
-            withdrawal,
-            retirement,
-            publications,
-            admission,
-            original,
-            closed,
-        )
-    };
-    let (outcome, (withdrawal, retirement, publications, admission, original, peer_closed)) =
-        tokio::join!(execution, exchange);
-    let outcome = outcome.unwrap_or_else(|_| panic!("actual absent-Work execution issued"));
+        (withdrawal, retirement, publications, admission, original)
+    });
+    let outcome = outcome
+        .await
+        .unwrap_or_else(|_| panic!("actual Node execution issued"));
+    let peer_closed = peer.close().await;
     let NodeParts {
         exports: export,
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("issued cleanup acquired"));
-    let ApplicationParts {
-        disposition: work,
-        root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: absence,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("actual work absence"));
-    match absence {
-        None => {}
-        Some(never) => match never {},
-    }
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("original terminal Ledger");
-    let notifications = notifications.expect("both independent notification results");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let origin = whitebox::root(&shutdown_report);
+    let NodeWork::Completed((withdrawal, retirement, publications, admission, original)) = work
+    else {
+        panic!("the private peer exchange completes as Work")
+    };
     let (_inputs, _declarations, declared, withdrawn, diagnostics, retained_requests) =
         export.into_parts();
     let target = bound
         .expect("actual binding acquired")
         .expect("actual root binding succeeded");
-    cleanup.expect("actual application cleanup");
     closed.expect("actual Node close");
     peer_closed.expect("independent peer close");
     withdrawal.expect("native listener withdrawn");
     retirement.expect("native querier retired");
-    let root_report = root_report.expect("the joined root retains its actual report");
-    assert_eq!(root_report.retirement(), RetirementAssessment::Established);
-    assert_eq!(
-        root_report.failures(),
-        ActorFailureAssessment::NoFailuresFound
-    );
-    assert!(polling.is_none() && disposal.is_none());
+    whitebox::assert_clean(origin);
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     declared
         .expect("actual declaration issued")
@@ -348,12 +314,6 @@ async fn constructor_refusal() {
     withdrawn
         .expect("actual withdrawal issued")
         .expect("actual withdrawal succeeded");
-    notifications
-        .termination
-        .expect("actual termination publication");
-    notifications
-        .retirement
-        .expect("actual retirement publication");
     assert!(diagnostics.is_empty() && admission.is_ok());
     assert_eq!(publications.len(), 2);
     assert_eq!(publications[0].0.len(), 1);
@@ -362,27 +322,9 @@ async fn constructor_refusal() {
     assert_eq!(allocations.len(), 2);
     let original = original.expect("actual independent Ledger Read reply");
     assert_eq!(original.from, origin.address());
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(native.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::Completed { settlements, .. },
-    } = &native
-    else {
-        panic!("complete original Ledger custody and successful terminal outcome");
-    };
-    assert_eq!(custody.child_failures, []);
-    assert!(custody.capability_failures.is_empty());
-    assert!(custody.additional_failures.is_empty());
-    assert!(custody.retirement_failures.is_empty());
-    assert_eq!(custody.descendants, []);
-    assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-    let [(sender, accepted)] = custody.behavior.entries.as_slice() else {
+    let [sender] = original.message.as_slice() else {
         panic!("one real append");
     };
-    assert_eq!(accepted.as_ptr(), allocations[0]);
-    assert_eq!(accepted.as_ref(), [107, 109]);
-    assert_eq!(original.message, [*sender]);
     assert_eq!(retained_requests.len(), 2);
     let actual_publication = publications[0].0[0].result();
     let actual_publication = actual_publication
@@ -636,7 +578,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
         };
         let mut observations = Vec::new();
         for (key, export_limits) in configurations {
-            let node = Application::new(
+            let node = App::new().actor(
                 MailLedger {
                     entries: Vec::new(),
                 }
@@ -647,7 +589,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
             .unwrap_or_else(|_| panic!("the actual native refusal Node opens"));
             let connection = node.session.raw_session().clone();
             let initially_closed = connection.is_closed();
-            let mut node = node.exports(declaration(key, export_limits), async |application| {
+            let mut node = node.exports::<StopOnShutdown<MailLedger>, _, _, _, _>(declaration(key, export_limits), async |application| {
                 let target = application.root().established_recipient();
                 let checked = application.actor_address(&target);
                 expected_targets
@@ -657,7 +599,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
             });
             // Unexpected successful declaration still shuts down through actual Work.
             let outcome = node
-                .run_with(|application| {
+                .run_with(|running: &RunningApp<_, _>| { let application = whitebox::handle::<StopOnShutdown<MailLedger>, _, _, _>(running);
                     invoked.set(invoked.get() + 1);
                     async move {
                         let shutdown = application.shutdown();
@@ -672,7 +614,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 binding: bound,
                 close: closed,
                 execution_poll_panic: polling,
-                execution_disposal_panic: disposal,
+                execution_disposal_panics: disposal,
                 withdrawal_poll_panic: withdrawal_polling,
                 withdrawal_disposal_panic: withdrawal_disposal,
             } = node
@@ -680,13 +622,9 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 .unwrap_or_else(|_| panic!("startup always acquires withdrawal and native close"));
             let (inputs, declarations, startup, withdrawal, diagnostics, requests) =
                 export.into_parts();
-            let ApplicationParts {
-                disposition: work,
-                root_report: report,
-                root: native,
-                notifications,
-                families: (),
-            } = outcome.into_parts();
+            let NodeRun { work, shutdown: shutdown_report } = outcome;
+            let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
             observations.push((
                 connection,
                 initially_closed,
@@ -703,9 +641,7 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 withdrawal_polling,
                 withdrawal_disposal,
                 work,
-                report,
-                native,
-                notifications,
+                shutdown_report,
             ));
         }
         // Every actual Node has acquired cleanup and close, including any unexpected success.
@@ -732,57 +668,31 @@ async fn cold_declarations_preserve_native_constructor_refusals() {
                 withdrawal_polling,
                 withdrawal_disposal,
                 work,
-                report,
-                native,
-                notifications,
+                shutdown_report,
             ) = observation;
+            let native = whitebox::root(&shutdown_report);
+            let report = native.retirement();
+            let notifications = native.notifications();
             let target = bound
                 .expect("the actual target binding ran")
                 .expect("the owned Ledger binding succeeds");
-            let report = report.expect("the actual root report remains independent");
-            let RootRetirement { origin, retirement: native } = native.expect("the complete native Ledger remains");
-            let notifications = notifications.expect("both actual notifications remain");
+            let origin = native;
             assert!(!initially_closed && connection.is_closed() && closed.is_ok());
             assert_eq!(inputs.key, key);
             assert_eq!(inputs.limits, export_limits);
             assert_eq!(target, expected.0);
             assert!(matches!(&expected.1, Ok(address) if *address == origin.address()));
-            assert!(polling.is_none() && disposal.is_none());
+            assert!(polling.is_none() && disposal.is_empty());
             assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
             assert!(matches!(
                 &work,
-                WorkOutcome::NotInvoked {
-                    startup_error: None,
-                    cleanup: Ok(()),
-                    ..
-                }
+                NodeWork::NotInvoked(_)
             ));
             assert_eq!(report.retirement(), RetirementAssessment::Established);
             assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
             assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
             assert!(withdrawal.is_none() && diagnostics.is_empty() && requests.is_empty());
-            let ActorRetirement::Retained {
-                custody,
-                outcome:
-                    RetirementOutcome::OwnerCancelled {
-                        settlements,
-                        interpretation,
-                        source,
-                        ..
-                    },
-            } = &native
-            else {
-                panic!("startup refusal retains actual owner-cancelled root custody");
-            };
-            assert!(interpretation.is_none() && source.is_none());
-            assert_eq!(custody.child_failures, []);
-            assert!(custody.capability_failures.is_empty());
-            assert!(
-                custody.additional_failures.is_empty() && custody.retirement_failures.is_empty()
-            );
-            assert_eq!(custody.descendants, []);
-            assert_eq!(custody.behavior.base().entries, []);
-            assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
+            whitebox::assert_clean(native);
             causes.push(startup);
         }
         assert_eq!((invoked.get(), verified.get(), protected.get()), (0, 0, 0));

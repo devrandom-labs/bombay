@@ -1,8 +1,7 @@
 //! Nominal native Entity definitions, stable references, and family products.
 
-use crate::terminal::RetirementSchema;
 use core::fmt;
-use core::future::{Future, ready};
+use core::future::Future;
 use core::hash::Hash;
 use core::num::NonZeroUsize;
 use std::any::Any;
@@ -10,66 +9,38 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
-use tokio::sync::oneshot::{self, error::RecvError};
 use tokio::task::JoinError;
-#[cfg(not(bombay_layer_check))]
-#[cfg(feature = "axum")]
-use tokio::task::JoinHandle;
 
 use behavior::{
     ActionItem, AllocationRejection, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements,
-    BirthMode, ClassifySettlement, Here, InjectEvent, Inside, InterpretItem,
-    InterpretationProgress, InterpreterRequest, ItemSettlement, Never, NoBirthProtocols,
-    NoReturnToEmitter, Protocol, finish_item, prepare_item,
+    BirthMode, ClassifySettlement, Here, InjectEvent, InterpretItem, InterpretationProgress,
+    InterpreterRequest, ItemSettlement, Never, NoBirthProtocols, NoReturnToEmitter, Protocol,
+    finish_item, prepare_item,
 };
 use behavior_actors::ShutdownRequested;
-#[cfg(not(bombay_layer_check))]
-#[cfg(feature = "axum")]
-use tokio::runtime::Handle;
 
-#[cfg(not(bombay_layer_check))]
-#[cfg(feature = "axum")]
-use crate::address::ApplicationAddresses;
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
-use crate::launch::SpawnError;
+use crate::launch::{LaunchPhase, LaunchRefusal, SpawnError};
 use crate::local::endpoint::ActorRef;
-#[cfg(not(bombay_layer_check))]
-#[cfg(feature = "axum")]
-use crate::local::mailbox::MailboxCapacity;
-use crate::local::reply::{ApplicationCallResult, Reply};
-use crate::topology::Hosts as LocalHosts;
-use crate::{ActorRetirement, ActorRetirementReport, RetirementNotificationError};
-use crate::{ApplicationHandle, ExternalTarget};
+use crate::terminal::RetirementNotificationError;
+use crate::termination::ActorRetirementReport;
+use crate::topology::AppSpaces;
 
 #[cfg(feature = "durable")]
 use super::bombay::HydrationHost;
 use super::bombay::{
-    BombayEntityRuntime, EntityHost, NativeEntityHost, NativeEntityLease, bombay_entity_runtime,
+    BombayEntityRuntime, EntityHost, NativeEntity, NativeEntityLease, bombay_entity_runtime,
 };
 #[cfg(all(feature = "durable", feature = "remote"))]
 use super::runtime::DispatchWait;
 use super::runtime::EntityReceptionist;
+#[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+use super::runtime::EntityShutdown;
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
-    EntityRuntime, EntityShutdown, FamilyRetirement, Passivation, RetirementMode,
+    EntityRuntime, FamilyRetirement, Passivation, RetirementMode,
 };
-
-/// Complete result of joining one native Entity incarnation.
-///
-/// The definition supplies the actor and descendant payload types. Definitions
-/// with the same payload types share this existing result type; no wrapper or
-/// conversion is introduced. The original task join error and ordered child
-/// failures are retained. The independent [`ActorRetirementReport`] travels
-/// separately and does not replace this custody.
-pub type EntityRetirement<D> = Result<
-    ActorRetirement<
-        <D as EntityDefinition>::Behavior,
-        <D as EntityDefinition>::Terminal,
-        Vec<<<D as EntityDefinition>::Terminal as RetirementSchema>::Failure>,
-    >,
-    JoinError,
->;
 
 /// One nominal, asynchronously hydrated native Entity family.
 #[cfg_attr(
@@ -83,7 +54,6 @@ downstream definition implements `hydrate` and keeps the normal family limit.
 use bombay::behavior::Never;
 use bombay::entity::{EntityDefinition, EntityId, HydrationTiming};
 use bombay::prelude::*;
-use bombay::ActorSpace;
 
 struct Ordinary;
 #[bombay::actor(message = Never)]
@@ -93,9 +63,7 @@ struct Family;
 impl EntityDefinition for Family {
     type Id = u64;
     type Behavior = StopOnShutdown<Ordinary>;
-    type Hosts = ActorSpace<Ordinary>;
     type HydrationError = Never;
-    type Terminal = Never;
 
     async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
         Ok(Ordinary.stop_on_shutdown())
@@ -112,7 +80,10 @@ pub trait EntityDefinition: Send + Sync + 'static {
     /// Stable domain identity stored by one Entity reference.
     type Id: Clone + Eq + Hash + Send + Sync + 'static;
     /// Complete authored actor stack for one live incarnation.
-    /// Interpretation and source custody survive in the native task retirement result.
+    #[allow(
+        private_bounds,
+        reason = "only the application runtime launches Entity incarnations"
+    )]
     type Behavior: BehaviorSettlements<
             Protocol: Protocol<Addr = MailAddr, Msg: Send + 'static>,
             Event: InjectEvent<ShutdownRequested, Here> + Send + 'static,
@@ -124,17 +95,11 @@ pub trait EntityDefinition: Send + Sync + 'static {
             SourceCustody: Send + 'static,
             Ph = Never,
         > + BehaviorBase
+        + NativeEntity
         + Send
         + 'static;
-    /// Concrete application host product used by this native definition.
-    /// Launch separately proves every typed effect and descendant interpreter;
-    /// authoring does not require a recursively enumerated host inventory.
-    type Hosts: LocalHosts<<Self::Behavior as Behavior>::Protocol> + Send + Sync + 'static;
     /// Exact failure returned while reconstructing domain state.
     type HydrationError: Send + 'static;
-    /// Application terminal sum used by children of the incarnation.
-    /// Native child bindings retain its failures in an ordered owned vector.
-    type Terminal: RetirementSchema<Failure: Send + 'static> + Send + 'static;
 
     /// Reconstruct the authored actor state before it becomes routable.
     fn hydrate(
@@ -162,7 +127,7 @@ pub trait EntityDefinition: Send + Sync + 'static {
         &self,
         _id: EntityId<Self::Id>,
         _activation: ActivationId,
-        _failure: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
+        _failure: EntityActivationError<Self::HydrationError, Self::Behavior>,
     ) {
     }
 
@@ -191,20 +156,20 @@ pub trait EntityDefinition: Send + Sync + 'static {
     ) {
     }
 
-    /// Consume the original acquired actor result and its runtime assessment while borrowing identity.
-    /// The assessment covers the actor-owned subtree before this application conversion.
-    /// Separate family conversion failures cannot rewrite that snapshot.
-    /// Normal live retirement invokes this notification before later reactivation.
-    /// Values consumed and destroyed inside a panicking callback are unavailable;
-    /// outside keys, modes, prior results and original callback panics survive.
+    /// Observe one joined incarnation and its runtime assessment while borrowing identity.
+    /// `joined` is the original task join result; the assessment covers the
+    /// actor-owned subtree. The runtime destroys the retained actor state
+    /// before this notification, which runs before any later reactivation.
+    /// Outside keys, modes, prior results and original callback panics survive
+    /// a panicking callback.
     ///
-    /// The default drops the acquired actor result and its assessment without
-    /// storing them; family shutdown and metrics are unaffected.
+    /// The default drops the join result and its assessment without storing
+    /// them; family shutdown and metrics are unaffected.
     fn retired(
         &self,
         _id: &EntityId<Self::Id>,
         _activation: ActivationId,
-        _retirement: EntityRetirement<Self>,
+        _joined: Result<(), JoinError>,
         _retirement_report: ActorRetirementReport,
     ) {
     }
@@ -329,14 +294,6 @@ impl EntityCapacity {
         }
     }
 
-    // Trigger the native panic in the Axum unwind test after public validation.
-    #[cfg(all(test, not(bombay_layer_check)))]
-    #[cfg(feature = "axum")]
-    pub(crate) const OVERFLOWING_HYDRATIONS: Self = Self {
-        concurrent_hydrations: NonZeroUsize::MAX,
-        residents: NonZeroUsize::MIN,
-    };
-
     pub(crate) const fn concurrent_hydrations(self) -> NonZeroUsize {
         self.concurrent_hydrations
     }
@@ -373,15 +330,7 @@ pub enum EntityCapacityError {
 }
 
 /// Exact phase and fact that prevented native activation.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "launch refusal retains the original unboxed actor retirement; adding a Box would add an allocation and disposal owner to the actual failure"
-)]
-pub enum EntityActivationError<Hydration, B, Terminal>
-where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-    Terminal: RetirementSchema,
-{
+pub enum EntityActivationError<Hydration, B> {
     /// The exact directory activation ended before native launch.
     #[cfg(feature = "durable")]
     ActivationEnded,
@@ -394,29 +343,32 @@ where
         behavior: B,
         reason: AllocationRejection,
     },
-    /// Actor launch failed with exact native state and its acquired notification.
+    /// Actor launch failed; the runtime joined and assessed the failed actor.
     Launch {
-        retirement: ActorRetirement<B, Terminal, Vec<Terminal::Failure>>,
+        phase: LaunchPhase,
         retirement_report: ActorRetirementReport,
         termination_notification: Result<(), RetirementNotificationError>,
     },
 }
 
-impl<Hydration, B, Terminal> EntityActivationError<Hydration, B, Terminal>
+impl<Hydration, B> EntityActivationError<Hydration, B>
 where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-    Terminal: RetirementSchema,
+    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>>,
 {
-    pub(crate) fn from_launch(
-        failure: SpawnError<B, (Vec<Terminal>, Vec<Terminal::Failure>)>,
-    ) -> Self {
-        match failure.into_retirement() {
-            Ok((retirement, retirement_report, termination_notification)) => Self::Launch {
-                retirement,
+    pub(crate) fn from_launch(failure: SpawnError<B, ()>) -> Self {
+        match failure.into_refusal() {
+            LaunchRefusal::Unallocated { behavior, reason } => {
+                Self::AllocationRejected { behavior, reason }
+            }
+            LaunchRefusal::Retired {
+                phase,
+                retirement_report,
+                termination_notification,
+            } => Self::Launch {
+                phase,
                 retirement_report,
                 termination_notification,
             },
-            Err((behavior, reason)) => Self::AllocationRejected { behavior, reason },
         }
     }
 }
@@ -493,13 +445,11 @@ impl EntityMetricState {
     }
 }
 
-impl<C, N, P, Bindings, Origins, D, Path, Services>
-    InterpretItem<EntityAdmission<D>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+impl<C, N, P, Bindings, D, Path, Services> InterpretItem<EntityAdmission<D>, C::Event, Path>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
     Self: Send,
 {
     #[expect(
@@ -588,17 +538,11 @@ where
     #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
     pub(crate) async fn shutdown_for_test(
         &self,
-    ) -> EntityShutdown<JoinError, EntityRetirementFailure, D::Id>
-    where
-        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    {
+    ) -> EntityShutdown<JoinError, EntityRetirementFailure, D::Id> {
         self.receptionist.shutdown_for_test().await
     }
 
-    fn from_runtime(runtime: &InstalledRuntimeFor<D>, definition: Arc<D>) -> Self
-    where
-        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    {
+    fn from_runtime(runtime: &InstalledRuntimeFor<D>, definition: Arc<D>) -> Self {
         Self {
             receptionist: runtime.receptionist(),
             definition,
@@ -614,22 +558,24 @@ where
         }
     }
 
-    pub(crate) async fn retire_entity(
-        &self,
-        id: &D::Id,
-    ) -> Result<RetirementMode, EntityRetirementError>
-    where
-        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    {
+    /// Retire the live incarnation of `id` through its processing fence.
+    ///
+    /// Completion is published after the captured incarnation's routing entry
+    /// is removed. The mode reports graceful fencing or the original forced
+    /// reason, not error-free cleanup; native and callback failures remain in
+    /// the family's shutdown evidence.
+    ///
+    /// # Errors
+    /// Returns the exact early refusal without affecting another incarnation.
+    pub async fn retire_entity(&self, id: &D::Id) -> Result<RetirementMode, EntityRetirementError> {
         self.receptionist
             .retire_entity(&EntityId::new(id.clone()))
             .await
     }
 
-    pub(crate) fn passivate(&self, id: &D::Id) -> Passivation
-    where
-        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    {
+    /// Begin passivation of the live incarnation of `id`.
+    #[must_use]
+    pub fn passivate(&self, id: &D::Id) -> Passivation {
         self.receptionist.passivate(&EntityId::new(id.clone()))
     }
 }
@@ -669,10 +615,7 @@ where
         &self,
         origin: MailAddr,
         command: BehaviorMessage<D::Behavior>,
-    ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>>
-    where
-        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    {
+    ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
         self.entities
             .receptionist
             .admit(origin, self.id.clone(), command)
@@ -684,45 +627,10 @@ where
         &self,
         origin: MailAddr,
         command: BehaviorMessage<D::Behavior>,
-    ) -> Result<EntityDispatch<D>, AdmissionFailure<BehaviorMessage<D::Behavior>>>
-    where
-        D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    {
+    ) -> Result<EntityDispatch<D>, AdmissionFailure<BehaviorMessage<D::Behavior>>> {
         self.entities
             .receptionist
             .dispatch(origin, self.id.clone(), command)
-    }
-
-    /// Call this Entity from outside the application's actors and wait for its
-    /// correlated answer.
-    ///
-    /// The handle's allocator supplies one fresh caller identity through the
-    /// normal family admission path, following the external caller provenance
-    /// contract of [`ApplicationHandle::call_to`]. Dropping the future while
-    /// activation is pending may remove its still-linked waiter; after mailbox
-    /// admission it surrenders only reply observation. The call stays pending
-    /// while the incarnation retains, forwards or discards its token, including
-    /// across retirement; select a deadline with `tokio::time::timeout`, whose
-    /// expiry proves nothing about execution. Actor-originated one-way commands
-    /// use [`Self::request`].
-    ///
-    /// # Errors
-    /// Returns the uninvoked builder on allocation exhaustion, the native
-    /// admission refusal with the complete original command, or
-    /// [`crate::CallError::Declined`].
-    pub fn call<'call, Root: Protocol, Event, Families, Value, Build>(
-        &'call self,
-        application: &'call ApplicationHandle<Root, Event, Families>,
-        build: Build,
-    ) -> impl Future<Output = ApplicationCallResult<Value, Build, <Self as ExternalTarget>::Error>>
-    + Send
-    + use<'call, D, Root, Event, Families, Value, Build>
-    where
-        Self: ExternalTarget + Sync,
-        Value: Send,
-        Build: FnOnce(Reply<Value>) -> <Self as ExternalTarget>::Message + Send,
-    {
-        application.call_to(self, build)
     }
 
     /// Form one typed request for the emitting actor's interpreter.
@@ -793,14 +701,9 @@ where
     }
 }
 
-#[expect(
-    private_bounds,
-    reason = "native admission is constructed only by Bombay's private application host proof"
-)]
 impl<D> EntityAdmission<D>
 where
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
     pub(crate) async fn interpret(input: &mut Option<Self>, origin: MailAddr) {
         let Some(admission) = input.as_ref() else {
@@ -825,108 +728,10 @@ where
     }
 }
 
-mod application_families_sealed {
-    pub trait Sealed {}
-}
-
-/// Static application family product and its live/shutdown projections.
-pub trait EntityApplicationFamilies<Hosts>: application_families_sealed::Sealed {
-    /// Host custody retained before native startup.
-    type PreparedHosts: From<Hosts> + Send + Sync + 'static;
-    type Receptionists: Clone + Send + 'static;
-    /// Original role-indexed shutdown receiving results, including exact receiving failures.
-    /// An unfinished tail is a receiving failure, never a fabricated completed report.
-    type Shutdowns: Send + 'static;
-}
-
-impl application_families_sealed::Sealed for () {}
-
-impl<Hosts> EntityApplicationFamilies<Hosts> for ()
-where
-    Hosts: Send + Sync + 'static,
-{
-    type PreparedHosts = Hosts;
-    type Receptionists = ();
-    type Shutdowns = ();
-}
-
-impl<Role, D, Tail> application_families_sealed::Sealed
-    for (Role, D, DirectoryConfig, EntityCapacity, Tail)
-where
-    D: EntityDefinition,
-{
-}
-
-impl<Hosts, Role, D, Tail> EntityApplicationFamilies<Hosts>
-    for (Role, D, DirectoryConfig, EntityCapacity, Tail)
-where
-    Hosts: Send + Sync + 'static,
-    Role: Clone + Send + 'static,
-    D: EntityDefinition<Hosts = Hosts>,
-    Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    Tail: EntityApplicationFamilies<Hosts>,
-{
-    type PreparedHosts = Arc<Hosts>;
-    type Receptionists = (Role, Entities<D>, Tail::Receptionists);
-    type Shutdowns = (
-        Result<(Role, FamilyRetirement<D::Id>), RecvError>,
-        Tail::Shutdowns,
-    );
-}
-
-mod family_at_sealed {
-    pub trait Sealed<Role, Position> {}
-}
-
-/// Compile-time selection of one application-declared Entity family role.
-pub trait EntityFamilyAt<Role, Position>: family_at_sealed::Sealed<Role, Position> {
-    type Definition: EntityDefinition;
-
-    #[doc(hidden)]
-    fn select_family(&self) -> Entities<Self::Definition>;
-}
-
-impl<Role, D, Tail> family_at_sealed::Sealed<Role, Here> for (Role, Entities<D>, Tail) where
-    D: EntityDefinition
-{
-}
-
-impl<Role, D, Tail> EntityFamilyAt<Role, Here> for (Role, Entities<D>, Tail)
-where
-    D: EntityDefinition,
-{
-    type Definition = D;
-
-    fn select_family(&self) -> Entities<Self::Definition> {
-        self.1.clone()
-    }
-}
-
-impl<Role, HeadRole, HeadDefinition, Tail, Position>
-    family_at_sealed::Sealed<Role, Inside<Position>> for (HeadRole, Entities<HeadDefinition>, Tail)
-where
-    HeadDefinition: EntityDefinition,
-    Tail: family_at_sealed::Sealed<Role, Position>,
-{
-}
-
-impl<Role, HeadRole, HeadDefinition, Tail, Position> EntityFamilyAt<Role, Inside<Position>>
-    for (HeadRole, Entities<HeadDefinition>, Tail)
-where
-    HeadDefinition: EntityDefinition,
-    Tail: EntityFamilyAt<Role, Position>,
-{
-    type Definition = Tail::Definition;
-
-    fn select_family(&self) -> Entities<Self::Definition> {
-        self.2.select_family()
-    }
-}
-
+/// One installed native family: its runtime, receptionist and metrics.
 pub(crate) struct InstalledEntityFamily<D>
 where
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
     runtime: InstalledRuntimeFor<D>,
     entities: Entities<D>,
@@ -936,74 +741,19 @@ where
 impl<D> InstalledEntityFamily<D>
 where
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
-    async fn shutdown(
-        &self,
-    ) -> (
-        EntityShutdown<JoinError, EntityRetirementFailure, D::Id>,
-        EntityMetrics,
-    ) {
-        let directory = self.runtime.shutdown().await;
-        (directory, self.metrics.snapshot())
-    }
-}
-
-pub(crate) trait InstallEntityFamilies<Hosts>: EntityApplicationFamilies<Hosts> {
-    type Installed: InstalledEntityFamilies<Receptionists = Self::Receptionists, Shutdowns = Self::Shutdowns>
-        + Send;
-
-    fn install(self, hosts: Arc<Hosts>, host: EntityHost) -> Self::Installed;
-
-    #[cfg(not(bombay_layer_check))]
-    #[cfg(feature = "axum")]
-    fn install_prepared(
-        self,
-        hosts: &Self::PreparedHosts,
-        allocations: ApplicationAddresses,
-        executor: Handle,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Self::Installed;
-}
-
-impl<Hosts> InstallEntityFamilies<Hosts> for ()
-where
-    Hosts: Send + Sync + 'static,
-{
-    type Installed = ();
-
-    fn install(self, _: Arc<Hosts>, _: EntityHost) -> Self::Installed {}
-
-    #[cfg(not(bombay_layer_check))]
-    #[cfg(feature = "axum")]
-    fn install_prepared(
-        self,
-        _: &Self::PreparedHosts,
-        _: ApplicationAddresses,
-        _: Handle,
-        _: MailboxCapacity,
-    ) -> Self::Installed {
-    }
-}
-
-impl<Hosts, Role, D, Tail> InstallEntityFamilies<Hosts>
-    for (Role, D, DirectoryConfig, EntityCapacity, Tail)
-where
-    Hosts: Send + Sync + 'static,
-    Role: Clone + Send + 'static,
-    D: EntityDefinition<Hosts = Hosts>,
-    Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    Tail: InstallEntityFamilies<Hosts>,
-{
-    type Installed = (Role, InstalledEntityFamily<D>, Tail::Installed);
-
-    fn install(self, hosts: Arc<Hosts>, host: EntityHost) -> Self::Installed {
-        let (role, definition, directory, capacity, tail) = self;
+    pub(crate) fn install(
+        definition: D,
+        directory: DirectoryConfig,
+        capacity: EntityCapacity,
+        spaces: Arc<AppSpaces>,
+        host: &EntityHost,
+    ) -> Self {
         let definition = Arc::new(definition);
         let metrics = Arc::new(EntityMetricState::default());
         let runtime = bombay_entity_runtime(
             Arc::clone(&definition),
-            Arc::clone(&hosts),
+            spaces,
             host.allocations.clone(),
             capacity,
             Arc::clone(&metrics),
@@ -1019,155 +769,22 @@ where
         #[cfg(not(feature = "durable"))]
         let runtime = EntityRuntime::new(directory, runtime);
         let entities = Entities::from_runtime(&runtime, definition);
-        let family = InstalledEntityFamily {
+        Self {
             runtime,
             entities,
             metrics,
-        };
-        let tail = tail.install(hosts, host);
-        (role, family, tail)
-    }
-
-    #[cfg(not(bombay_layer_check))]
-    #[cfg(feature = "axum")]
-    fn install_prepared(
-        self,
-        hosts: &Self::PreparedHosts,
-        allocations: ApplicationAddresses,
-        executor: Handle,
-        mailbox_capacity: MailboxCapacity,
-    ) -> Self::Installed {
-        self.install(
-            Arc::clone(hosts),
-            EntityHost {
-                allocations,
-                executor,
-                mailbox_capacity,
-                #[cfg(feature = "durable")]
-                identity: None,
-            },
-        )
-    }
-}
-
-pub(crate) trait InstalledEntityFamilies {
-    type Receptionists: Clone + Send + 'static;
-    type Shutdowns: Send + 'static;
-    type ShutdownPublications: Send + 'static;
-
-    fn receptionists(&self) -> Self::Receptionists;
-
-    fn shutdown_receiving() -> (
-        Self::ShutdownPublications,
-        impl Future<Output = Self::Shutdowns> + Send,
-    );
-
-    fn shutdown(self, publications: Self::ShutdownPublications) -> impl Future<Output = ()> + Send;
-
-    #[cfg(not(bombay_layer_check))]
-    #[cfg(feature = "axum")]
-    fn retire_unstarted(
-        executor: Handle,
-        installed: Self,
-        publications: Self::ShutdownPublications,
-    ) -> Option<JoinHandle<()>>
-    where
-        Self: Sized + 'static;
-}
-
-impl InstalledEntityFamilies for () {
-    type Receptionists = ();
-    type Shutdowns = ();
-    type ShutdownPublications = ();
-
-    fn receptionists(&self) -> Self::Receptionists {}
-
-    fn shutdown_receiving() -> (
-        Self::ShutdownPublications,
-        impl Future<Output = Self::Shutdowns> + Send,
-    ) {
-        ((), ready(()))
-    }
-
-    async fn shutdown(self, (): Self::ShutdownPublications) {}
-
-    #[cfg(not(bombay_layer_check))]
-    #[cfg(feature = "axum")]
-    fn retire_unstarted(
-        _: Handle,
-        _installed: Self,
-        _publications: Self::ShutdownPublications,
-    ) -> Option<JoinHandle<()>> {
-        None
-    }
-}
-
-impl<Role, D, Tail> InstalledEntityFamilies for (Role, InstalledEntityFamily<D>, Tail)
-where
-    Role: Clone + Send + 'static,
-    D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
-    Tail: InstalledEntityFamilies + Send,
-{
-    type Receptionists = (Role, Entities<D>, Tail::Receptionists);
-    type Shutdowns = (
-        Result<(Role, FamilyRetirement<D::Id>), RecvError>,
-        Tail::Shutdowns,
-    );
-
-    type ShutdownPublications = (
-        oneshot::Sender<(Role, FamilyRetirement<D::Id>)>,
-        Tail::ShutdownPublications,
-    );
-
-    fn receptionists(&self) -> Self::Receptionists {
-        (
-            self.0.clone(),
-            self.1.entities.clone(),
-            self.2.receptionists(),
-        )
-    }
-
-    fn shutdown_receiving() -> (
-        Self::ShutdownPublications,
-        impl Future<Output = Self::Shutdowns> + Send,
-    ) {
-        let (head_publication, received_head) = oneshot::channel();
-        let (tail_publications, received_tail) = Tail::shutdown_receiving();
-        let receiving = async move {
-            let head = received_head.await;
-            let tail = received_tail.await;
-            (head, tail)
-        };
-        ((head_publication, tail_publications), receiving)
-    }
-
-    async fn shutdown(self, publications: Self::ShutdownPublications) {
-        let (role, family, tail) = self;
-        let (head_publication, tail_publications) = publications;
-        let (shutdown, metrics) = family.shutdown().await;
-        let family_disposal_failure = catch_unwind(AssertUnwindSafe(|| drop(family))).err();
-        match head_publication.send((
-            role,
-            FamilyRetirement::new(shutdown, metrics, family_disposal_failure),
-        )) {
-            Ok(()) => {}
-            // Only the final receiver's surrender permits this exact one-time discharge.
-            Err(head) => drop(head),
         }
-        tail.shutdown(tail_publications).await;
     }
 
-    #[cfg(not(bombay_layer_check))]
-    #[cfg(feature = "axum")]
-    fn retire_unstarted(
-        executor: Handle,
-        installed: Self,
-        publications: Self::ShutdownPublications,
-    ) -> Option<JoinHandle<()>>
-    where
-        Self: 'static,
-    {
-        Some(executor.spawn(installed.shutdown(publications)))
+    pub(crate) fn entities(&self) -> Entities<D> {
+        self.entities.clone()
+    }
+
+    /// Shut the family down and join every owned incarnation.
+    pub(crate) async fn retire(self) -> FamilyRetirement<D::Id> {
+        let shutdown = self.runtime.shutdown().await;
+        let metrics = self.metrics.snapshot();
+        let disposal_failure = catch_unwind(AssertUnwindSafe(|| drop(self))).err();
+        FamilyRetirement::new(shutdown, metrics, disposal_failure)
     }
 }

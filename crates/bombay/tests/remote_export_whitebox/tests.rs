@@ -14,15 +14,17 @@ use super::{
     Attempt, Export, ExportError, ExportLimits, QueryIngress, RefusalRetention, RequestKey,
 };
 use super::{ReplyOriginal, SubmissionOriginal};
+use crate::App;
 use crate::actor_execution::tests::allocation_sizes_during;
 use crate::actors::ActorExt;
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
+use crate::remote::{InstalledFamilies, NodeRun, NodeWork};
 use crate::{
-    ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
-    Completion, MailAddr, MailboxCapacity, RetirementAssessment, TrySendError,
+    ActorFailureAssessment, MailAddr, MailboxCapacity, RetirementAssessment, TrySendError,
 };
 use behavior::{Behavior, EstablishedRecipient, Never, User};
 use behavior_actors::StopOnShutdown;
-use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -46,12 +48,10 @@ use zenoh::bytes::ZBytes;
 use zenoh::query::{ConsolidationMode, Reply as QueryReply};
 use zenoh::sample::Locality;
 
-#[path = "../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../examples/remote-counter/src/counter.rs"]
 pub(super) mod counter;
 use counter::{Counter, CounterIncremented, CounterMessage, CounterValue};
 
-#[path = "../protected_counter/custody.rs"]
-mod custody;
 #[path = "../application_clients/ledger.rs"]
 mod ledger;
 #[path = "../application_clients/protocol.rs"]
@@ -60,7 +60,6 @@ mod ledger;
     reason = "reuse the owning nominal provider and native configuration fixture"
 )]
 mod protocol;
-use custody::completed_actor;
 use ledger::{LedgerCommand, MailLedger, Receipts};
 use protocol::{
     Binding, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadRequest, ReadRequestRef,
@@ -126,13 +125,13 @@ fn request_originals(
 
 async fn query_replies<Declarations>(
     export: &mut Declarations,
-    application: &ApplicationHandle<Counter, Event>,
+    application: &NodeHandle<StopOnShutdown<Counter>>,
     session: &Session,
     path: &str,
     originals: &[&ProtectedMessage],
 ) -> Vec<Vec<QueryReply>>
 where
-    Declarations: Exports<Counter, Event, (), EstablishedRecipient<Counter>>,
+    Declarations: Exports<Counter, Event, InstalledFamilies, EstablishedRecipient<Counter>>,
 {
     let target = application.root().established_recipient();
     let controls = export
@@ -220,8 +219,9 @@ async fn redeclared_counter() {
     let encoded = Cell::new(0);
     let protected = Cell::new(0);
     let authorized = Cell::new(0);
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+        App::new().actor(Counter::new().stop_on_shutdown()),
+        |application: NodeHandle<StopOnShutdown<Counter>>| {
             let session = &session;
             let before = &before;
             let decoded = &decoded;
@@ -443,33 +443,35 @@ async fn redeclared_counter() {
                     claims.request_sequence,
                 )
             }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the actual Application enters its host"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (processing, read_rows, declarations, replies, origin, shutdown, sequence),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("actual Work and joined cleanup remain acquired"));
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the actual Application enters its host"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        processing,
+        read_rows,
+        declarations,
+        replies,
+        origin,
+        shutdown,
+        sequence,
+    )) = work
+    else {
+        panic!("actual Work and joined cleanup remain acquired")
+    };
     let closed = session.close().await;
-    cleanup.expect("actual Application cleanup joins");
     closed.expect("the actual native Session closes");
-    let RootRetirement {
-        origin: root_origin,
-        retirement: root,
-    } = native.expect("the complete original Counter remains acquired");
+    let root_origin = native;
     let root_address = root_origin.address();
-    let _counter = completed_actor(root_origin, root);
-    let report = report.expect("the actual root report remains independent");
-    let notifications = notifications.expect("both actual notification receipts remain");
+    whitebox::assert_clean(root_origin);
     let before = before.into_inner();
     assert!(shutdown.is_ok() && session.is_closed());
     assert_eq!(root_address, origin);
@@ -727,9 +729,11 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                     },
                 );
                 let canonical_count = &commitments;
-                let outcome = Application::new(Counter::new().stop_on_shutdown())
-                    .mailbox_capacity(MailboxCapacity::new(2).unwrap())
-                    .run_with(|application| async move {
+                let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+                    App::new()
+                        .actor(Counter::new().stop_on_shutdown())
+                        .mailbox_capacity(MailboxCapacity::new(2).unwrap()),
+                    async move |application: NodeHandle<StopOnShutdown<Counter>>| {
                         let interface =
                             application.interface(application.root().established_recipient());
                         let mut ordinary = application
@@ -849,26 +853,23 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                             native,
                             shutdown,
                         )
-                    })
-                    .await
-                    .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-                let ApplicationParts {
-                    disposition: work,
-                    root_report,
-                    root,
-                    notifications,
-                    families: (),
-                } = outcome.into_parts();
-                let CompletedWork { output, cleanup } = work
-                    .try_into_completed()
-                    .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
-                cleanup.expect("the actual Application cleanup joins");
-                let RootRetirement {
-                    origin,
-                    retirement: root,
-                } = root.expect("the original Counter retirement survives");
-                let notifications = notifications.expect("both native notifications survive");
-                let root_report = root_report.expect("the runtime retains its actual root report");
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
+                let NodeRun {
+                    work,
+                    shutdown: shutdown_report,
+                } = outcome;
+                let shutdown_report =
+                    shutdown_report.expect("the application joins every registered actor");
+                let root = whitebox::root(&shutdown_report);
+                let root_report = root.retirement();
+                let notifications = root.notifications();
+                let NodeWork::Completed(output) = work else {
+                    panic!("the original caller output survives cleanup")
+                };
+                let origin = root;
                 assert_eq!(root_report.retirement(), RetirementAssessment::Established);
                 assert_eq!(
                     root_report.failures(),
@@ -899,8 +900,8 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
                     shutdown,
                 ) = output;
                 assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-                assert!(root.custody().is_some() && shutdown.is_ok() && entered.is_ok());
-                assert_eq!(root.completion(), Some(&Completion::Stopped));
+                assert!(shutdown.is_ok() && entered.is_ok());
+                whitebox::assert_clean(root);
                 let (announced, released) = worker.expect("the blocked worker joins");
                 assert!(announced.is_ok() && released.is_err());
                 assert_eq!(prefix.len(), 2);
@@ -947,8 +948,9 @@ fn full_read_reuses_its_original_reply_endpoint_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn acquired_first_eof_prevents_another_tail_receive() {
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| async move {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+        App::new().actor(Counter::new().stop_on_shutdown()),
+        |application: NodeHandle<StopOnShutdown<Counter>>| async move {
             let declarations = reply(
                 |()| Ok::<_, ()>(CounterMessage::Read),
                 |(): &(), original: &User<MailAddr, u64>| {
@@ -988,49 +990,39 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
             };
             let shutdown = application.shutdown();
             (commitment, admitted, observed, native, shutdown)
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the actual Application host is entered"));
-    let ApplicationParts {
-        disposition: work,
-        root_report,
-        root: native_root,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                commitment,
-                admitted,
-                observed,
-                ReplyOriginal {
-                    construction: constructor,
-                    client,
-                    admission,
-                    received,
-                    tail,
-                },
-                _shutdown,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the finite owning observation survives actual cleanup"));
-    cleanup.expect("the Application cleanup task joins");
-    let RootRetirement {
-        origin,
-        retirement: root,
-    } = native_root.expect("the actual root retirement remains independently owned");
-    let root_report = root_report.expect("the runtime retains its actual root report");
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the actual Application host is entered"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native_root = whitebox::root(&shutdown_report);
+    let root_report = native_root.retirement();
+    let notifications = native_root.notifications();
+    let NodeWork::Completed((
+        commitment,
+        admitted,
+        observed,
+        ReplyOriginal {
+            construction: constructor,
+            client,
+            admission,
+            received,
+            tail,
+        },
+        _shutdown,
+    )) = work
+    else {
+        panic!("the finite owning observation survives actual cleanup")
+    };
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert!(root.custody().is_some());
-    let notifications = notifications.expect("both actual notification receipts survive");
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
     assert_eq!(commitment, Some(()));
     assert!(matches!(admitted, Ok(Some(()))));
@@ -1054,142 +1046,138 @@ async fn acquired_first_eof_prevents_another_tail_receive() {
 async fn cancelled_native_wait_keeps_its_original_reply_client() {
     let outcome = timeout(
         Duration::from_secs(10),
-        Application::new(Counter::new().stop_on_shutdown()).run_with(|application| async move {
-            let declarations = reply(
-                |()| Ok::<_, ()>(CounterMessage::Read),
-                |(): &(), original: &User<MailAddr, u64>| {
-                    Ok::<_, Never>(original.message.to_ne_bytes().to_vec().into_boxed_slice())
-                },
-            );
-            let interface = application.interface(application.root().established_recipient());
-            let mut native = Commands::<(), (), Counter>::select(&declarations, ())
-                .unwrap_or_else(|()| panic!("the actual Read constructor is selected"));
-            let prepared =
-                Commands::<(), (), Counter>::prepare(&declarations, &mut native, &interface);
-            prepared
-                .expect("Reply owns preparation")
-                .expect("the real reply endpoint allocates");
-            let original_endpoint = match &native.client {
-                Attempt::Returned(Ok(client)) => Some(client.address()),
-                _ => None,
-            };
-            let control = Some(application.lifecycle());
-            let commitments = Cell::new(0);
-            let canonical = || commitments.set(commitments.get() + 1);
-            let admitted =
-                Delivery::prepare_attempt(&declarations, &mut native, &control, canonical)
-                    .map(|attempt| attempt.map(|attempt| attempt()));
-            let cancelled = if let Some(receiving) = Delivery::receive(
-                &declarations,
-                &mut native,
-                &control,
-                application.retirement(),
-            ) {
-                let mut receiving = pin!(receiving);
-                Some(poll_fn(|cx| Poll::Ready(receiving.as_mut().poll(cx))).await)
-            } else {
-                None
-            };
-            // The whole borrowing receive is now gone; the native tuple/client survives.
-            let unreceived = native
-                .received
-                .as_ref()
-                .map(|original| original.as_ref().map(|reply| (reply.from, reply.message)));
-            let mut ordinary = application.client::<CounterValue>().unwrap();
-            let (waiting, before, after, resumed, incremented, fenced, fence) = {
-                let mut receiving = pin!(OptionFuture::from(Delivery::receive(
+        whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+            App::new().actor(Counter::new().stop_on_shutdown()),
+            |application: NodeHandle<StopOnShutdown<Counter>>| async move {
+                let declarations = reply(
+                    |()| Ok::<_, ()>(CounterMessage::Read),
+                    |(): &(), original: &User<MailAddr, u64>| {
+                        Ok::<_, Never>(original.message.to_ne_bytes().to_vec().into_boxed_slice())
+                    },
+                );
+                let interface = application.interface(application.root().established_recipient());
+                let mut native = Commands::<(), (), Counter>::select(&declarations, ())
+                    .unwrap_or_else(|()| panic!("the actual Read constructor is selected"));
+                let prepared =
+                    Commands::<(), (), Counter>::prepare(&declarations, &mut native, &interface);
+                prepared
+                    .expect("Reply owns preparation")
+                    .expect("the real reply endpoint allocates");
+                let original_endpoint = match &native.client {
+                    Attempt::Returned(Ok(client)) => Some(client.address()),
+                    _ => None,
+                };
+                let control = Some(application.lifecycle());
+                let commitments = Cell::new(0);
+                let canonical = || commitments.set(commitments.get() + 1);
+                let admitted =
+                    Delivery::prepare_attempt(&declarations, &mut native, &control, canonical)
+                        .map(|attempt| attempt.map(|attempt| attempt()));
+                let cancelled = if let Some(receiving) = Delivery::receive(
                     &declarations,
                     &mut native,
                     &control,
                     application.retirement(),
-                )));
-                let awakenings = Arc::new(ReplyWake(AtomicUsize::new(0)));
-                let waker = Waker::from(Arc::clone(&awakenings));
-                let waiting = receiving.as_mut().poll(&mut Context::from_waker(&waker));
-                let before = awakenings.0.load(Ordering::SeqCst);
-                let incremented = ordinary.send(CounterMessage::Increment).await;
-                let fenced = ordinary
-                    .send(CounterMessage::Read(ordinary.recipient()))
-                    .await;
-                let fence = ordinary.receive().await;
-                // The root remains alive. Only its native reply can wake this wait.
-                let after = awakenings.0.load(Ordering::SeqCst);
-                let resumed = match waiting {
-                    Poll::Pending => {
-                        Some(receiving.as_mut().poll(&mut Context::from_waker(&waker)))
-                    }
-                    Poll::Ready(_) => None,
+                ) {
+                    let mut receiving = pin!(receiving);
+                    Some(poll_fn(|cx| Poll::Ready(receiving.as_mut().poll(cx))).await)
+                } else {
+                    None
                 };
-                (waiting, before, after, resumed, incremented, fenced, fence)
-            };
-            if let Some(draining) = declarations.drain(&mut native) {
-                draining.await;
-            }
-            ordinary.close_admission();
-            let mut ordinary_tail = Vec::new();
-            while let Some(original) = ordinary.receive().await {
-                ordinary_tail.push(original);
-            }
-            let shutdown = application.shutdown();
-            let commitments = commitments.get();
-            move |origin: MailAddr| {
-                assert!(shutdown.is_ok());
-                assert_eq!(cancelled, Some(Poll::Pending));
-                assert_eq!(unreceived, None);
-                assert!(matches!(admitted, Ok(Some(()))));
-                assert!(incremented.is_ok() && fenced.is_ok());
-                assert_eq!(fence, Some(User::new(origin, 1)));
-                assert_eq!(resumed, Some(Poll::Ready(Some(()))));
-                let ReplyOriginal {
-                    construction: constructor,
-                    client,
-                    admission,
-                    received,
-                    tail,
-                } = native;
-                assert!(constructor.is_none() && matches!(admission, Attempt::Returned(Ok(()))));
-                let Attempt::Returned(Ok(client)) = client else {
-                    panic!("the original native reply client remains");
+                // The whole borrowing receive is now gone; the native tuple/client survives.
+                let unreceived = native
+                    .received
+                    .as_ref()
+                    .map(|original| original.as_ref().map(|reply| (reply.from, reply.message)));
+                let mut ordinary = application.client::<CounterValue>().unwrap();
+                let (waiting, before, after, resumed, incremented, fenced, fence) = {
+                    let mut receiving = pin!(OptionFuture::from(Delivery::receive(
+                        &declarations,
+                        &mut native,
+                        &control,
+                        application.retirement(),
+                    )));
+                    let awakenings = Arc::new(ReplyWake(AtomicUsize::new(0)));
+                    let waker = Waker::from(Arc::clone(&awakenings));
+                    let waiting = receiving.as_mut().poll(&mut Context::from_waker(&waker));
+                    let before = awakenings.0.load(Ordering::SeqCst);
+                    let incremented = ordinary.send(CounterMessage::Increment).await;
+                    let fenced = ordinary
+                        .send(CounterMessage::Read(ordinary.recipient()))
+                        .await;
+                    let fence = ordinary.receive().await;
+                    // The root remains alive. Only its native reply can wake this wait.
+                    let after = awakenings.0.load(Ordering::SeqCst);
+                    let resumed = match waiting {
+                        Poll::Pending => {
+                            Some(receiving.as_mut().poll(&mut Context::from_waker(&waker)))
+                        }
+                        Poll::Ready(_) => None,
+                    };
+                    (waiting, before, after, resumed, incremented, fenced, fence)
                 };
-                assert_eq!(Some(client.address()), original_endpoint);
-                assert_ne!(client.address(), origin);
-                assert_eq!(commitments, 1);
-                assert_eq!(received, Some(Some(User::new(origin, 0))));
-                assert!(matches!(tail.as_slice(), [None]));
-                assert_eq!(ordinary_tail, []);
-                assert!(waiting.is_pending() && after > before);
-                drop(ordinary);
-            }
-        }),
+                if let Some(draining) = declarations.drain(&mut native) {
+                    draining.await;
+                }
+                ordinary.close_admission();
+                let mut ordinary_tail = Vec::new();
+                while let Some(original) = ordinary.receive().await {
+                    ordinary_tail.push(original);
+                }
+                let shutdown = application.shutdown();
+                let commitments = commitments.get();
+                move |origin: MailAddr| {
+                    assert!(shutdown.is_ok());
+                    assert_eq!(cancelled, Some(Poll::Pending));
+                    assert_eq!(unreceived, None);
+                    assert!(matches!(admitted, Ok(Some(()))));
+                    assert!(incremented.is_ok() && fenced.is_ok());
+                    assert_eq!(fence, Some(User::new(origin, 1)));
+                    assert_eq!(resumed, Some(Poll::Ready(Some(()))));
+                    let ReplyOriginal {
+                        construction: constructor,
+                        client,
+                        admission,
+                        received,
+                        tail,
+                    } = native;
+                    assert!(
+                        constructor.is_none() && matches!(admission, Attempt::Returned(Ok(())))
+                    );
+                    let Attempt::Returned(Ok(client)) = client else {
+                        panic!("the original native reply client remains");
+                    };
+                    assert_eq!(Some(client.address()), original_endpoint);
+                    assert_ne!(client.address(), origin);
+                    assert_eq!(commitments, 1);
+                    assert_eq!(received, Some(Some(User::new(origin, 0))));
+                    assert!(matches!(tail.as_slice(), [None]));
+                    assert_eq!(ordinary_tail, []);
+                    assert!(waiting.is_pending() && after > before);
+                    drop(ordinary);
+                }
+            },
+        ),
     )
     .await
     .expect("the native cancellation, fence and cleanup terminate")
     .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: observations,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the complete cancellation trace survives cleanup"));
-    let RootRetirement {
-        origin,
-        retirement: root,
-    } = root.expect("the actual Counter retirement remains owned");
-    let report = report.expect("the actual independent root report remains");
-    let notifications = notifications.expect("both actual native notification receipts remain");
-    assert!(cleanup.is_ok());
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let root = whitebox::root(&shutdown_report);
+    let report = root.retirement();
+    let notifications = root.notifications();
+    let NodeWork::Completed(observations) = work else {
+        panic!("the complete cancellation trace survives cleanup")
+    };
+    let origin = root;
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-    assert_eq!(root.completion(), Some(&Completion::Stopped));
-    assert!(root.custody().is_some());
+    whitebox::assert_clean(root);
     observations(origin.address());
 }
 
@@ -1268,8 +1256,7 @@ async fn first_attempt_expiry(expiry: Expiry) {
     )
     .await
     .expect("the actual private native Session opens");
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(App::new().actor(Counter::new().stop_on_shutdown()), |application: NodeHandle<StopOnShutdown<Counter>>| {
             let clock = &clock;
             let decoded_count = &decoded_count;
             let constructed = &constructed;
@@ -1358,43 +1345,36 @@ async fn first_attempt_expiry(expiry: Expiry) {
                 (replies, admitted, fence, ordinary, startup, withdrawal, diagnostics, requests, shutdown)
             }
         }).await.unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                replies,
-                admitted,
-                fence,
-                mut ordinary,
-                startup,
-                withdrawal,
-                diagnostics,
-                requests,
-                shutdown,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("original Work and cleanup remain acquired"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        replies,
+        admitted,
+        fence,
+        mut ordinary,
+        startup,
+        withdrawal,
+        diagnostics,
+        requests,
+        shutdown,
+    )) = work
+    else {
+        panic!("original Work and cleanup remain acquired")
+    };
     let closed = session.close().await;
     ordinary.close_admission();
     let mut ordinary_tail = Vec::new();
     while let Some(original) = ordinary.receive().await {
         ordinary_tail.push(original);
     }
-    let RootRetirement {
-        origin,
-        retirement: root,
-    } = native.expect("the complete original Counter retirement remains");
+    let origin = native;
     let address = origin.address();
-    let report = report.expect("the independent root report remains");
-    let notifications = notifications.expect("both original notification receipts remain");
     let [request] =
         <[_; 1]>::try_from(requests).unwrap_or_else(|_| panic!("one actual retained request"));
     let RequestParts {
@@ -1415,15 +1395,16 @@ async fn first_attempt_expiry(expiry: Expiry) {
     let after = request_originals(&raw.protected, &raw.proof, &receipt);
     let expected_originals = [after];
     let before = before.into_inner();
-    cleanup.expect("the actual Application cleanup joins");
     closed.expect("the original native Session close succeeds");
     notifications
         .termination
+        .as_ref()
         .expect("actual termination notification");
     notifications
         .retirement
+        .as_ref()
         .expect("actual retirement notification");
-    let _counter = completed_actor(origin, root);
+    whitebox::assert_clean(origin);
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     let originals = (key, decoded, native);
@@ -1554,94 +1535,111 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                     },
                 );
                 let canonical = || commitments.set(commitments.get() + 1);
-                let outcome = Application::new(MailLedger {
-                    entries: Vec::new(),
-                })
-                .mailbox_capacity(MailboxCapacity::new(2).unwrap())
-                .run_with(|application| async move {
-                    let interface =
-                        application.interface(application.root().established_recipient());
-                    let mut ordinary = application
-                        .client::<Receipts>()
-                        .unwrap_or_else(|_| panic!("the independent Ledger client allocates"));
-                    let caller = ordinary.address();
-                    let mut native = Commands::<(), (), MailLedger>::select(&declarations, ())
-                        .unwrap_or_else(|()| panic!("one actual Append constructor is selected"));
-                    let prepared = Commands::<(), (), MailLedger>::prepare(
-                        &declarations,
-                        &mut native,
-                        &interface,
-                    );
-                    prepared
-                        .expect("Submission owns sender preparation")
-                        .expect("the original native sender allocates");
-                    let (release_worker, released) = mpsc::sync_channel::<()>(1);
-                    let (announced, entered) = oneshot::channel();
-                    let worker = tokio::spawn(async move {
-                        let announced = announced.send(());
-                        let released = released.recv();
-                        (announced, released)
-                    });
-                    let entered = entered.await;
-                    let prefix = (0..2)
-                        .map(|_| ordinary.try_send(LedgerCommand::Append(Box::from([13]))))
-                        .collect::<Vec<_>>();
-                    let full = ordinary.try_send(LedgerCommand::Append(Box::from([17])));
-                    let control = Some(application.lifecycle());
-                    let first =
-                        Delivery::prepare_attempt(&declarations, &mut native, &control, canonical)
-                            .map(|attempt| attempt.map(|attempt| attempt()));
-                    let retained = match &native.admission {
-                        Attempt::Returned(Err(TrySendError::Full(LedgerCommand::Append(
-                            original,
-                        )))) => Some((original.as_ptr(), original.to_vec())),
-                        _ => None,
-                    };
-                    drop(release_worker);
-                    let worker = worker.await;
-                    let admitted = ordinary
-                        .send(LedgerCommand::Read(ordinary.recipient()))
-                        .await;
-                    let reply = if admitted.is_ok() {
-                        ordinary.receive().await
-                    } else {
-                        None
-                    };
-                    let retired = application.lifecycle().retirement().await;
-                    let retried =
-                        Delivery::prepare_attempt(&declarations, &mut native, &control, canonical)
-                            .map(|attempt| attempt.map(|attempt| attempt()));
-                    let repeated =
-                        Delivery::prepare_attempt(&declarations, &mut native, &control, canonical)
-                            .map(|attempt| attempt.map(|attempt| attempt()));
-                    ordinary.close_admission();
-                    let mut tail = Vec::new();
-                    while let Some(original) = ordinary.receive().await {
-                        tail.push(original);
-                    }
-                    (
-                        caller, entered, worker, prefix, full, first, retained, admitted, reply,
-                        retired, retried, repeated, native, tail,
-                    )
-                })
+                let outcome = whitebox::run::<StopOnShutdown<MailLedger>, _, _, _, _, _>(
+                    App::new()
+                        .actor(
+                            MailLedger {
+                                entries: Vec::new(),
+                            }
+                            .stop_on_shutdown(),
+                        )
+                        .mailbox_capacity(MailboxCapacity::new(2).unwrap()),
+                    async move |application: NodeHandle<StopOnShutdown<MailLedger>>| {
+                        let interface =
+                            application.interface(application.root().established_recipient());
+                        let mut ordinary = application
+                            .client::<Receipts>()
+                            .unwrap_or_else(|_| panic!("the independent Ledger client allocates"));
+                        let caller = ordinary.address();
+                        let mut native = Commands::<(), (), MailLedger>::select(&declarations, ())
+                            .unwrap_or_else(|()| {
+                                panic!("one actual Append constructor is selected")
+                            });
+                        let prepared = Commands::<(), (), MailLedger>::prepare(
+                            &declarations,
+                            &mut native,
+                            &interface,
+                        );
+                        prepared
+                            .expect("Submission owns sender preparation")
+                            .expect("the original native sender allocates");
+                        let (release_worker, released) = mpsc::sync_channel::<()>(1);
+                        let (announced, entered) = oneshot::channel();
+                        let worker = tokio::spawn(async move {
+                            let announced = announced.send(());
+                            let released = released.recv();
+                            (announced, released)
+                        });
+                        let entered = entered.await;
+                        let prefix = (0..2)
+                            .map(|_| ordinary.try_send(LedgerCommand::Append(Box::from([13]))))
+                            .collect::<Vec<_>>();
+                        let full = ordinary.try_send(LedgerCommand::Append(Box::from([17])));
+                        let control = Some(application.lifecycle());
+                        let first = Delivery::prepare_attempt(
+                            &declarations,
+                            &mut native,
+                            &control,
+                            canonical,
+                        )
+                        .map(|attempt| attempt.map(|attempt| attempt()));
+                        let retained = match &native.admission {
+                            Attempt::Returned(Err(TrySendError::Full(LedgerCommand::Append(
+                                original,
+                            )))) => Some((original.as_ptr(), original.to_vec())),
+                            _ => None,
+                        };
+                        drop(release_worker);
+                        let worker = worker.await;
+                        let admitted = ordinary
+                            .send(LedgerCommand::Read(ordinary.recipient()))
+                            .await;
+                        let reply = if admitted.is_ok() {
+                            ordinary.receive().await
+                        } else {
+                            None
+                        };
+                        let retired = application.lifecycle().retirement().await;
+                        let retried = Delivery::prepare_attempt(
+                            &declarations,
+                            &mut native,
+                            &control,
+                            canonical,
+                        )
+                        .map(|attempt| attempt.map(|attempt| attempt()));
+                        let repeated = Delivery::prepare_attempt(
+                            &declarations,
+                            &mut native,
+                            &control,
+                            canonical,
+                        )
+                        .map(|attempt| attempt.map(|attempt| attempt()));
+                        ordinary.close_admission();
+                        let mut tail = Vec::new();
+                        while let Some(original) = ordinary.receive().await {
+                            tail.push(original);
+                        }
+                        (
+                            caller, entered, worker, prefix, full, first, retained, admitted,
+                            reply, retired, retried, repeated, native, tail,
+                        )
+                    },
+                )
                 .await
                 .unwrap_or_else(|_| panic!("the actual Ledger Application starts"));
-                let ApplicationParts {
-                    disposition: work,
-                    root_report,
-                    root: native,
-                    notifications,
-                    families: (),
-                } = outcome.into_parts();
-                let CompletedWork { output, cleanup } = work
-                    .try_into_completed()
-                    .unwrap_or_else(|_| panic!("the original Ledger output survives cleanup"));
-                let RootRetirement {
-                    origin,
-                    retirement: native,
-                } = native.expect("the actual Ledger retirement survives");
-                let notifications = notifications.expect("both actual notifications survive");
-                let root_report = root_report.expect("the root report remains independent");
+                let NodeRun {
+                    work,
+                    shutdown: shutdown_report,
+                } = outcome;
+                let shutdown_report =
+                    shutdown_report.expect("the application joins every registered actor");
+                let native = whitebox::root(&shutdown_report);
+                let root_report = native.retirement();
+                let notifications = native.notifications();
+                let NodeWork::Completed(output) = work else {
+                    panic!("the original Ledger output survives cleanup")
+                };
+                let origin = native;
                 let (
                     caller,
                     entered,
@@ -1662,13 +1660,13 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                     },
                     tail,
                 ) = output;
-                let ledger = completed_actor(origin, native);
+                whitebox::assert_clean(origin);
                 let (announced, released) = worker.expect("the blocked worker joins");
                 let reply = reply.expect("the independent terminal Ledger Read replies");
                 let Attempt::Returned(Ok(sender)) = sender else {
                     panic!("the original native Append sender survives");
                 };
-                assert!(cleanup.is_ok() && entered.is_ok());
+                assert!(entered.is_ok());
                 assert!(announced.is_ok() && released.is_err());
                 assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
                 assert_eq!(root_report, retired);
@@ -1686,13 +1684,9 @@ fn retired_ledger_retry_keeps_the_original_full_append() {
                 assert!(matches!(first, Ok(Some(()))));
                 assert_eq!(retained, Some((allocation, vec![71, 73])));
                 assert!(admitted.is_ok());
-                assert_eq!(reply.from, MailAddr::APPLICATION_ROOT);
+                assert_eq!(reply.from, origin.address());
                 assert_eq!(reply.message, [caller, caller]);
-                assert_eq!(ledger.entries.len(), 2);
-                for (from, original) in &ledger.entries {
-                    assert_eq!(*from, caller);
-                    assert_eq!(original.as_ref(), [13]);
-                }
+
                 assert!(matches!(retried, Ok(Some(()))));
                 assert!(matches!(repeated, Ok(None)));
                 assert_ne!(sender.address(), caller);
@@ -1789,8 +1783,7 @@ async fn fragmented_ingress(refusal: Option<json::Error>) {
     let protected = Cell::new(0);
     let authorized = Cell::new(0);
     let originals = RefCell::new(Vec::new());
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(App::new().actor(Counter::new().stop_on_shutdown()), |application: NodeHandle<StopOnShutdown<Counter>>| {
             let session = &session;
             let refusal = &refusal;
             let verified = &verified;
@@ -1963,68 +1956,61 @@ async fn fragmented_ingress(refusal: Option<json::Error>) {
                 )
             }
         }).await.unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                origin,
-                records,
-                raw,
-                evidence,
-                fragments,
-                lengths,
-                bounds,
-                maximum,
-                charged,
-                waiting,
-                transfer,
-                queued,
-                dequeued,
-                observed,
-                allocations,
-                replies,
-                eof,
-                disconnected,
-                joined,
-                callback_eof,
-                released,
-                startup,
-                withdrawal,
-                diagnostics,
-                requests,
-                admitted,
-                fence,
-                mut ordinary,
-                shutdown,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original work outcome survives complete cleanup"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        origin,
+        records,
+        raw,
+        evidence,
+        fragments,
+        lengths,
+        bounds,
+        maximum,
+        charged,
+        waiting,
+        transfer,
+        queued,
+        dequeued,
+        observed,
+        allocations,
+        replies,
+        eof,
+        disconnected,
+        joined,
+        callback_eof,
+        released,
+        startup,
+        withdrawal,
+        diagnostics,
+        requests,
+        admitted,
+        fence,
+        mut ordinary,
+        shutdown,
+    )) = work
+    else {
+        panic!("the original work outcome survives complete cleanup")
+    };
     let closed = session.close().await;
     ordinary.close_admission();
     let mut ordinary_tail = Vec::new();
     while let Some(original) = ordinary.receive().await {
         ordinary_tail.push(original);
     }
-    let RootRetirement {
-        origin: root_origin,
-        retirement: root,
-    } = native.expect("the original native Counter retirement remains");
+    let root_origin = native;
     let root_address = root_origin.address();
-    let _counter = completed_actor(root_origin, root);
-    let report = report.expect("the actual root report remains independent");
-    let notifications = notifications.expect("both actual notification receipts remain");
+    whitebox::assert_clean(root_origin);
     let originals = originals.into_inner();
     let (allocation_count, largest_allocation) = allocations;
     let eof_text = eof.to_string();
-    assert!(cleanup.is_ok() && closed.is_ok() && shutdown.is_ok() && session.is_closed());
+    assert!(closed.is_ok() && shutdown.is_ok() && session.is_closed());
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
     assert_eq!(root_address, origin);
     assert_eq!(report.retirement(), RetirementAssessment::Established);

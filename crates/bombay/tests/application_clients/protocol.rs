@@ -15,9 +15,7 @@ use bombay::behavior::{EstablishedRecipient, MessageProtocol};
 use bombay::lifecycle::{Task, TaskMessage, TaskResult};
 use bombay::prelude::{MailAddr, StopOnShutdown};
 use bombay::remote::{Metadata, json};
-use bombay::{
-    ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport, RetirementAssessment,
-};
+use bombay::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, ShutdownReport};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::future::{Ready, ready};
 use std::num::NonZeroUsize;
@@ -264,14 +262,16 @@ pub(super) fn current_scope<Operation: Eq>(
     Ok(())
 }
 
-pub(super) fn assert_notifications(
-    receipts: &Result<ActorNotificationReceipts, oneshot::error::RecvError>,
-) {
-    let receipts = receipts
-        .as_ref()
-        .expect("the fixture receives its notifications");
-    assert!(receipts.termination.is_ok());
-    assert!(receipts.retirement.is_ok());
+/// Require every actor of one joined application to retire established, without
+/// failures and with both of its notifications published.
+pub(super) fn assert_retired(report: &ShutdownReport) {
+    for actor in report.actors() {
+        assert_report(actor.retirement());
+        let receipts = actor.notifications();
+        assert!(receipts.termination.is_ok());
+        assert!(receipts.retirement.is_ok());
+    }
+    assert_report(report.assessment());
 }
 pub(super) fn assert_report(report: ActorRetirementReport) {
     assert_eq!(report.retirement(), RetirementAssessment::Established);

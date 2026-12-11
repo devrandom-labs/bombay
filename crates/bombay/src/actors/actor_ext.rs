@@ -1,6 +1,8 @@
 use core::time::Duration;
 use std::time::Instant;
 
+use crate::capabilities::interpreters::{Interpreted, InterpreterFactory};
+
 use behavior::{
     Behavior, BehaviorAddr, BehaviorMessage, EndpointAddress, Never, Protocol, SendsFor, User,
 };
@@ -101,6 +103,20 @@ pub trait ActorExt: Behavior + Sized {
     #[must_use]
     fn stop_on_shutdown(self) -> StopOnShutdown<Self> {
         StopOnShutdown::new(self)
+    }
+
+    /// Run this behavior's external requests on interpreters `interpreter` builds.
+    ///
+    /// Call it last, on the complete behavior stack: the result is what an
+    /// application registers or launches, and is not itself a behavior.
+    fn with_interpreter<Interpreter: InterpreterFactory>(
+        self,
+        interpreter: Interpreter,
+    ) -> Interpreted<Self, Interpreter> {
+        Interpreted {
+            actor: self,
+            interpreter,
+        }
     }
 
     /// Run a pure final transition on shutdown, then stop normally.

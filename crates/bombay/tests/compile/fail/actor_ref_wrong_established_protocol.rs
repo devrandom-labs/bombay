@@ -1,5 +1,5 @@
 use bombay::behavior::EstablishedRecipient;
-use bombay::{ActorRef, MailAddr};
+use bombay::{ActorEndpoint, MailAddr};
 
 struct Primary;
 
@@ -15,7 +15,7 @@ impl bombay::behavior::Protocol for Secondary {
     type Msg = ();
 }
 
-fn wrong_protocol(reference: &ActorRef<Primary>) -> EstablishedRecipient<Secondary> {
+fn wrong_protocol(reference: &ActorEndpoint<Primary>) -> EstablishedRecipient<Secondary> {
     reference.established_recipient()
 }
 

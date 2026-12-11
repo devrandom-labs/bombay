@@ -1,73 +1,33 @@
-error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>: InterpretItem<OpenFile, behavior::User<bombay::MailAddr, Never>, Here>` is not satisfied
-  --> tests/compile/fail/interpreter_missing.rs:72:45
+error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>: InterpretItem<OpenFile, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Inside<Here>>` is not satisfied
+  --> tests/compile/fail/interpreter_missing.rs:69:21
    |
-72 |     let outcome = host.block_on(application.run());
-   |                                             ^^^ unsatisfied trait bound
+69 |     drop(app.launch(document().stop_on_shutdown()).await);
+   |              ------ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+   |              |
+   |              required by a bound introduced by this call
    |
-   = help: the trait `InterpretItem<OpenFile, behavior::User<bombay::MailAddr, Never>, Here>` is not implemented for `bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>`
+   = help: the trait `InterpretItem<OpenFile, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Inside<Here>>` is not implemented for `bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>`
    = help: the following other types implement trait `InterpretItem<Item, RootEvent, Path>`:
-             `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Option<Services>>` implements `InterpretItem<AsyncRequest<Operation, Uncertainty>, <Actor as behavior::Behavior>::Event, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Option<S>>` implements `InterpretItem<Request, Event, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildDelivery<Target, Occurrence>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<Creations<CreateChild<bombay::MailAddr, New>>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<Delivery<Target>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EntityAdmission<D>, <C as behavior::Behavior>::Event, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EstablishedDelivery<Target>, RootEvent, Path>`
+             `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<Services>>` implements `InterpretItem<AsyncRequest<Operation, Uncertainty>, <Actor as behavior::Behavior>::Event, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Option<S>>` implements `InterpretItem<Request, Event, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<ChildDelivery<Target, Occurrence>, RootEvent, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<Creations<CreateChild<bombay::MailAddr, New>>, RootEvent, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<Delivery<Target>, RootEvent, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<EntityAdmission<D>, <C as behavior::Behavior>::Event, Path>`
+             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Services>` implements `InterpretItem<EstablishedDelivery<Target>, RootEvent, Path>`
            and $N others
-   = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>, behavior::User<bombay::MailAddr, Never>, Here>`
-   = note: 1 redundant requirement hidden
-   = note: required for `DocumentSends` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>, behavior::User<bombay::MailAddr, Never>, Here>`
-   = note: required for `bombay::capabilities::ActionInterpreter<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>>` to implement `bombay::local::settlement::CommitActions<Document>`
-note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run`
-  --> src/application/execution.rs
+   = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Inside<Here>>`
+   = note: 2 redundant requirements hidden
+   = note: required for `SendLayer<NoSends, DocumentSends>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>, EventLayer<behavior_actors::protocol::ShutdownRequested, behavior::User<bombay::MailAddr, Never>>, Here>`
+   = note: required for `bombay::capabilities::ActionInterpreter<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>>` to implement `bombay::local::settlement::CommitActions<StopOnShutdown<Document>>`
+   = note: required for `StopOnShutdown<Document>` to implement `bombay::application::root::LaunchOn<bombay::topology::AppSpaces>`
+   = note: required for `StopOnShutdown<Document>` to implement `bombay::application::registration::Launch<StopOnShutdown<Document>, Here>`
+note: required by a bound in `RunningApp::<Actors, Families>::launch`
+  --> src/application/mod.rs
    |
-   |       pub async fn run(
-   |                    --- required by a bound in this associated function
+   |     pub async fn launch<Launched, B, Path>(
+   |                  ------ required by a bound in this associated function
 ...
-   |           >: CommitActions<
-   |  ____________^
-   | |                 Actor,
-   | |                 Retired = (
-   | |                     Vec<<Spaces as ApplicationTopology<Root, Members>>::Descendants>,
-   | |                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-   | |                 ),
-   | |             > + Send
-   | |_____________^ required by this bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run`
-
-error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>: InterpretItem<OpenFile, behavior::User<bombay::MailAddr, Never>, Here>` is not satisfied
-  --> tests/compile/fail/interpreter_missing.rs:72:19
-   |
-72 |     let outcome = host.block_on(application.run());
-   |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
-   |
-   = help: the trait `InterpretItem<OpenFile, behavior::User<bombay::MailAddr, Never>, Here>` is not implemented for `bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>`
-   = help: the following other types implement trait `InterpretItem<Item, RootEvent, Path>`:
-             `bombay::capabilities::ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Option<Services>>` implements `InterpretItem<AsyncRequest<Operation, Uncertainty>, <Actor as behavior::Behavior>::Event, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Option<S>>` implements `InterpretItem<Request, Event, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildDelivery<Target, Occurrence>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<ChildInput<Child, Source, Input, Occurrence>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<Creations<CreateChild<bombay::MailAddr, New>>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<Delivery<Target>, RootEvent, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EntityAdmission<D>, <C as behavior::Behavior>::Event, Path>`
-             `bombay::capabilities::ApplicationCapabilities<C, N, P, Bindings, Origins, Services>` implements `InterpretItem<EstablishedDelivery<Target>, RootEvent, Path>`
-           and $N others
-   = note: required for `InterpreterRequests<OpenFile>` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>, behavior::User<bombay::MailAddr, Never>, Here>`
-   = note: 1 redundant requirement hidden
-   = note: required for `DocumentSends` to implement `InterpretSends<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>, behavior::User<bombay::MailAddr, Never>, Here>`
-   = note: required for `bombay::capabilities::ActionInterpreter<bombay::capabilities::ApplicationCapabilities<Document, bombay_address::AddressSpace<bombay::MailAddr, ActorRef<Document>>>>` to implement `bombay::local::settlement::CommitActions<Document>`
-note: required by a bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run`
-  --> src/application/execution.rs
-   |
-   |       pub async fn run(
-   |                    --- required by a bound in this associated function
-...
-   |           >: CommitActions<
-   |  ____________^
-   | |                 Actor,
-   | |                 Retired = (
-   | |                     Vec<<Spaces as ApplicationTopology<Root, Members>>::Descendants>,
-   | |                     Vec<<Spaces::Descendants as RetirementSchema>::Failure>,
-   | |                 ),
-   | |             > + Send
-   | |_____________^ required by this bound in `bombay::application::execution::<impl Application<Root, Spaces, Members>>::run`
+   |         Launched: Launch<B, Path>,
+   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Families>::launch`

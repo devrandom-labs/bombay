@@ -97,6 +97,10 @@ pub(crate) struct ActivationTasks<E> {
 pub(crate) struct OwnerCancellation;
 
 /// One acquired primary retirement cause, owned exactly once by Driver completion.
+#[allow(
+    dead_code,
+    reason = "the task owner destroys the retained cause after assessing it; in-crate kernel tests inspect it"
+)]
 pub(crate) enum LocalRetirementRequest {
     OwnerCancellation(OwnerCancellation),
     CapabilityFailed(JoinError),

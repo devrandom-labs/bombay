@@ -1,5 +1,5 @@
 error[E0063]: missing field `verify` in initializer of `CallbackClientInputs<_, _, _, _, _, _>`
-  --> tests/compile/fail/remote_client_requires_verification.rs:59:9
+  --> tests/compile/fail/remote_client_requires_verification.rs:65:9
    |
-59 |         CallbackClientInputs {
+65 |         CallbackClientInputs {
    |         ^^^^^^^^^^^^^^^^^^^^ missing `verify`

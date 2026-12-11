@@ -78,4 +78,14 @@ fn actor_facade_compile_contract() {
     cases.compile_fail("tests/compile/fail/actor_duplicate_argument.rs");
     cases.compile_fail("tests/compile/fail/actor_message_is_inferred.rs");
     cases.compile_fail("tests/compile/fail/actor_unknown_argument.rs");
+    cases.pass("tests/compile/pass/actor_methods.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_async.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_generic.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_pattern_argument.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_generic_impl.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_clone.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_borrowed_argument.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_unsafe.rs");
+    cases.compile_fail("tests/compile/fail/actor_method_opaque_output.rs");
+    cases.compile_fail("tests/compile/fail/actor_without_methods.rs");
 }

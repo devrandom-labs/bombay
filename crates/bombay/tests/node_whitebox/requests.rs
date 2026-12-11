@@ -10,19 +10,22 @@ use super::requester::CounterOperation as NativeOperation;
 use super::{
     Counter, CounterMessage, CounterProofPurpose, CounterProtectedMeaning, CounterRequester,
     CounterRequesterMessage, CounterRequesterState, CounterRequests, CounterServiceInput,
-    CounterValue, Permission, Scope, completed_actor,
+    CounterValue, Permission, Scope,
 };
-use bombay::ApplicationScope;
-use bombay::RootRetirement;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
+
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
-use bombay::prelude::{Application, MailAddr};
+use bombay::prelude::MailAddr;
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, Metadata,
     NodeParts, ProducerPanics, RefusalRetention, RequestParts, json, reply, try_retain, verify,
 };
-use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
 use core::ops::AsyncFn;
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
@@ -93,21 +96,23 @@ async fn live_read<Receipt>(
     evidence: fn(&Receipt) -> Option<&[u8]>,
 ) {
     let address = "tls/localhost:0".to_owned();
-    let mut receiver = Application::new(Counter::new().stop_on_shutdown())
+    let mut receiver = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("explicit receiver Node startup"));
     let address = listener_address(receiver.listen_addresses().await);
     let receiver_connection = receiver.session.raw_session().clone();
     let receiver_session = &receiver_connection;
-    let (execution, receiving) = receiver.execute_with(|receiver| async move {
+    let outcome = receiver.run_with(async move |running: &RunningApp<_, _>| {
+        let receiver = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
         let target = receiver.root().established_recipient();
-        let target_address = receiver.root().address();
+        let target_address = receiver.actor_address(&target).expect("the receiving root is owned");
         let mut counter = receiver.export_client::<_, CounterValue>(target.clone())
             .unwrap_or_else(|_| panic!("certified actual receiving root"));
         let primed = counter.try_send(CounterMessage::Increment);
         let scope = logical_scope();
-        let application = ApplicationScope::new();
+        let application = App::new();
         let mut requests = application.external::<CounterRequests>().unwrap();
         let legacy_values = application.external::<CounterValue>().unwrap();
         let requester = CounterRequester { service: requests.recipient(), counter: target,
@@ -121,16 +126,17 @@ async fn live_read<Receipt>(
                 let original = try_retain(&incoming, &capacity, query);
                 recorded_publications.lock().unwrap().push(original);
             }).await.unwrap();
-        let mut caller = application.with_root(requester.stop_on_shutdown())
+        let mut caller = application.actor(requester.stop_on_shutdown())
             .open_node(configuration(&address, &EndpointRole::Caller)).await
             .unwrap_or_else(|_| panic!("explicit caller Node startup"));
         let service_requests = &mut requests;
         let query_receiving = &mut queries;
         let caller_connection = caller.session.raw_session().clone();
         let caller_session = &caller_connection;
-        let (caller_execution, caller_receiving) = caller.execute_with(|caller| async move {
+        let outcome = caller.run_with(async move |running: &RunningApp<_, _>| {
+            let caller = whitebox::handle::<StopOnShutdown<CounterRequester>, _, _, _>(running);
             let requester = caller.root().established_recipient();
-            let requester_address = caller.root().address();
+            let requester_address = caller.actor_address(&requester).expect("the live requester is owned");
             let command = caller.export_client::<_, CounterRequests>(requester)
                 .unwrap_or_else(|_| panic!("certified actual live requester"));
             let caller_id = caller_session.zid();
@@ -272,50 +278,29 @@ async fn live_read<Receipt>(
                 admitted, native_reply, produced_reply, protection, reply_publication, wire_reply, received_reply, reply_shape,
                 reply_declaration, reply_verification, reply_scope, delivered, acknowledged, additional_reply,
                 reply_publications, stopped, report, command, requester_address, caller_id, receiver_id)
-        }).unwrap_or_else(|_| panic!("caller Work host entry"));
-        let ((), outcome) = tokio::join!(caller_execution, caller_receiving);
-        let ApplicationParts {
-            disposition: outcome,
-            root_report: _root_report,
-            root: caller_native,
-            notifications: caller_notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: read,
-            cleanup: caller_cleanup,
-        } = outcome
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("original caller Work"));
+        }).await.unwrap_or_else(|_| panic!("caller Work host entry"));
+        let NodeRun { work, shutdown: caller_joined } = outcome;
+        let NodeWork::Completed(read) = work else { panic!("original caller Work") };
         let caller_closed = caller.close().await;
         let undeclared = queryable.undeclare().await;
         let mut remaining_queries = Vec::new();
         while let Ok(original) = queries.try_recv() { remaining_queries.push(original); }
         let stopped = receiver.shutdown();
         let report = receiver.lifecycle().retirement().await;
-        (read, caller_native, caller_notifications, caller_cleanup, caller_closed, undeclared,
+        (read, caller_joined, caller_closed, undeclared,
             remaining_queries, requests, legacy_values, publications, primed, stopped, report, target_address, scope, caller_connection)
-    }).unwrap_or_else(|_| panic!("receiver Work host entry"));
-    let ((), outcome) = tokio::join!(execution, receiving);
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: receiver_native,
-        notifications: receiver_notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output,
-        cleanup: receiver_cleanup,
-    } = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("original receiver Work"));
+    }).await.unwrap_or_else(|_| panic!("receiver Work host entry"));
+    let NodeRun {
+        work,
+        shutdown: receiver_joined,
+    } = outcome;
+    let NodeWork::Completed(output) = work else {
+        panic!("original receiver Work")
+    };
     let receiver_closed = receiver.close().await;
     let (
         read,
-        caller_native,
-        caller_notifications,
-        caller_cleanup,
+        caller_joined,
         caller_closed,
         undeclared,
         remaining_queries,
@@ -370,21 +355,17 @@ async fn live_read<Receipt>(
     // before observing the domain outcome. Original Query/Reply tuples remain here.
     assert!(receiver_connection.is_closed());
     assert!(caller_connection.is_closed());
-    assert!(receiver_cleanup.is_ok() && caller_cleanup.is_ok());
+    let caller_joined = caller_joined.expect("the caller application joins every registered actor");
+    let receiver_joined =
+        receiver_joined.expect("the receiver application joins every registered actor");
     assert!(receiver_closed.is_ok() && caller_closed.is_ok() && undeclared.is_ok());
-    for notifications in [&caller_notifications, &receiver_notifications] {
-        let notifications = notifications.as_ref().unwrap();
-        assert!(notifications.termination.is_ok());
-        assert!(notifications.retirement.is_ok());
+    for joined in [&caller_joined, &receiver_joined] {
+        whitebox::assert_clean(whitebox::root(joined));
     }
     for report in [caller_report, receiver_report] {
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     }
-    let RootRetirement { origin, retirement } = caller_native.unwrap();
-    let requester = completed_actor(origin, retirement).into_inner();
-    let RootRetirement { origin, retirement } = receiver_native.unwrap();
-    let receiver_actor = completed_actor(origin, retirement);
     // This delivery oracle remains finite when the obsolete constant proof is
     // substituted: peer refusal sends a native error, and no ACK is awaited.
     assert!(
@@ -397,8 +378,8 @@ async fn live_read<Receipt>(
     let original_allocations = original_allocations.unwrap();
     assert!(primed.is_ok() && begun.is_ok() && caller_stopped.is_ok() && receiver_stopped.is_ok());
     assert!(matches!(&issued, Some(Ok(()))));
-    assert_eq!(target_address, MailAddr::APPLICATION_ROOT);
-    assert_eq!(requester_address, MailAddr::APPLICATION_ROOT);
+    assert_eq!(target_address, whitebox::root(&receiver_joined).address());
+    assert_eq!(requester_address, whitebox::root(&caller_joined).address());
     let caller_id_text = caller_id.to_string();
     let receiver_id_text = receiver_id.to_string();
     assert_ne!(caller_id, receiver_id);
@@ -493,20 +474,7 @@ async fn live_read<Receipt>(
             purpose: CounterProofPurpose::ReadReply,
         }
     ));
-    let CounterRequesterState::Protected {
-        correlation,
-        scope,
-        receipts,
-    } = &requester.state
-    else {
-        panic!("the genuine requester retains its protected state");
-    };
-    assert_eq!(*correlation, 23);
-    assert_eq!(*scope, configured_scope);
-    // Independent final actor state is the forwarding-law oracle, not a label
-    // placed by the service after publication. The actor also emitted the fence.
-    assert_eq!(receipts.as_slice(), [CounterProtectedMeaning::ReadReply(1)]);
-    drop((command, requests, legacy_values, receiver_actor, requester));
+    drop((command, requests, legacy_values));
 }
 
 fn assert_receipt<Receipt>(
@@ -621,7 +589,8 @@ async fn cold_pending_protection<Receipt>(
     let address = "tls/localhost:0".to_owned();
     let mut network = configuration(&address, &EndpointRole::Receiver);
     network.max_retained_queries = maximum;
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
         .unwrap_or_else(|_| panic!("actual cold Counter opens"));
@@ -752,68 +721,70 @@ async fn cold_pending_protection<Receipt>(
             },
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let mut first = metadata(profile, runtime.clone(), runtime.clone());
-        let target_address = application
-            .actor_address(&target)
-            .unwrap_or_else(|_| panic!("the actual root is certified"));
-        first.actor_generation = target_address.0;
-        let mut second = metadata(profile, runtime.clone(), runtime.clone());
-        second.actor_generation = target_address.0;
-        second.request_sequence = 24;
-        let first_scope = logical_scope();
-        let mut second_scope = first_scope;
-        second_scope.identity.sequence = 24;
-        let mut duplicate_scope = first_scope;
-        duplicate_scope.authority_generation = 20;
-        let first_bytes = serde_json::to_vec(&ReadRequestRef {
-            bombay: &first,
-            kind: Purpose::Request,
-            operation: CounterOperation::Read,
-        })
-        .unwrap();
-        let second_bytes = serde_json::to_vec(&ReadRequestRef {
-            bombay: &second,
-            kind: Purpose::Request,
-            operation: CounterOperation::Read,
-        })
-        .unwrap();
-        let mut conflict_bytes = first_bytes.clone();
-        conflict_bytes.push(b' ');
-        let originals = [
-            first_bytes.clone(),
-            second_bytes,
-            first_bytes,
-            conflict_bytes,
-        ]
-        .into_iter()
-        .zip([first_scope, second_scope, duplicate_scope, first_scope])
-        .enumerate()
-        .map(|(index, (bytes, scope))| {
-            records[index].borrow_mut().push((
-                scope,
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let mut first = metadata(profile, runtime.clone(), runtime.clone());
+            let target_address = application
+                .actor_address(&target)
+                .unwrap_or_else(|_| panic!("the actual root is certified"));
+            first.actor_generation = target_address.0;
+            let mut second = metadata(profile, runtime.clone(), runtime.clone());
+            second.actor_generation = target_address.0;
+            second.request_sequence = 24;
+            let first_scope = logical_scope();
+            let mut second_scope = first_scope;
+            second_scope.identity.sequence = 24;
+            let mut duplicate_scope = first_scope;
+            duplicate_scope.authority_generation = 20;
+            let first_bytes = serde_json::to_vec(&ReadRequestRef {
+                bombay: &first,
+                kind: Purpose::Request,
+                operation: CounterOperation::Read,
+            })
+            .unwrap();
+            let second_bytes = serde_json::to_vec(&ReadRequestRef {
+                bombay: &second,
+                kind: Purpose::Request,
+                operation: CounterOperation::Read,
+            })
+            .unwrap();
+            let mut conflict_bytes = first_bytes.clone();
+            conflict_bytes.push(b' ');
+            let originals = [
+                first_bytes.clone(),
+                second_bytes,
+                first_bytes,
+                conflict_bytes,
+            ]
+            .into_iter()
+            .zip([first_scope, second_scope, duplicate_scope, first_scope])
+            .enumerate()
+            .map(|(index, (bytes, scope))| {
+                records[index].borrow_mut().push((
+                    scope,
+                    ProtectedMessage {
+                        protected: bytes.clone().into_boxed_slice(),
+                        proof: Box::from([7, 11]),
+                    },
+                ));
                 ProtectedMessage {
-                    protected: bytes.clone().into_boxed_slice(),
+                    protected: bytes.into_boxed_slice(),
                     proof: Box::from([7, 11]),
-                },
-            ));
-            ProtectedMessage {
-                protected: bytes.into_boxed_slice(),
-                proof: Box::from([7, 11]),
-            }
-        })
-        .collect::<Vec<_>>();
-        *configured.borrow_mut() = Some((first, second));
-        configured_requests
-            .send(originals)
-            .unwrap_or_else(|_| panic!("actual Work retains all configured originals"));
-        Ok::<_, VerificationError>(target)
-    });
+                }
+            })
+            .collect::<Vec<_>>();
+            *configured.borrow_mut() = Some((first, second));
+            configured_requests
+                .send(originals)
+                .unwrap_or_else(|_| panic!("actual Work retains all configured originals"));
+            Ok::<_, VerificationError>(target)
+        });
     let mut completed = None;
     let (first_poll, progress, second_poll, references, begun_calls, released, outcome) = {
         let session = &session;
-        let mut operation = pin!(node.run_with(move |application| async move {
+        let mut operation = pin!(node.run_with(async move |running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             let originals = requests
                 .await
                 .expect("the actual binder supplies four originals");
@@ -998,25 +969,23 @@ async fn cold_pending_protection<Receipt>(
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual binding and Session close are retained"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications: notes,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: observations,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("all original Work observations survive"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = native.retirement();
+    let notes = native.notifications();
+    let NodeWork::Completed(observations) = work else {
+        panic!("all original Work observations survive")
+    };
     let (_inputs, _declarations, startup, withdrawal, diagnostics, requests) = export.into_parts();
     let rows = requests
         .into_iter()
@@ -1026,11 +995,9 @@ async fn cold_pending_protection<Receipt>(
                 .unwrap_or_else(|_| panic!("actual producer custody leases end"))
         })
         .collect::<Vec<_>>();
-    let RootRetirement { origin, retirement } = native.expect("actual Counter root remains");
+    let origin = native;
     let root_address = origin.address();
-    let _counter = completed_actor(origin, retirement);
-    let report = report.expect("independent root report remains");
-    let notes = notes.expect("both actual notification receipts remain");
+    whitebox::assert_clean(origin);
     let (
         originals,
         primed,
@@ -1063,7 +1030,7 @@ async fn cold_pending_protection<Receipt>(
         .map(|records| records.borrow().len())
         .collect::<Vec<_>>();
     // Every application/native/wire/withdrawal/Session result is owned above.
-    assert!(cleanup.is_ok() && closed.is_ok() && session.is_closed());
+    assert!(closed.is_ok() && session.is_closed());
     assert!(notes.termination.is_ok() && notes.retirement.is_ok());
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
@@ -1072,7 +1039,7 @@ async fn cold_pending_protection<Receipt>(
         work_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert!(matches!(&bound, Some(Ok(_))) && polling.is_none() && disposal.is_none());
+    assert!(matches!(&bound, Some(Ok(_))) && polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(&startup, Some(Ok(()))) && matches!(&withdrawal, Some(Ok(()))));
     assert!(diagnostics.is_empty() && primed.is_ok() && advanced.is_ok() && stopped.is_ok());

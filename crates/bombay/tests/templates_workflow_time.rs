@@ -1,20 +1,35 @@
-use behavior_actors::TimerGeneration;
-use bombay::behavior::{Actions, BehaviorActed, EstablishedDelivery, User};
-use bombay::composition::StashRoute;
-use bombay::prelude::{ActorExt as _, Application, MailAddr, TimerId};
-use bombay::timing::{Lease, LeaseMessage, LeaseOutcome, LeaseRejection, LeaseRequest};
-use bombay::workflow::{
-    Workflow, WorkflowDefinition, WorkflowMessage, WorkflowOutcome, WorkflowRejection,
-};
-use bombay::{ApplicationScope, MailboxCapacity};
-use core::time::Duration;
-
 mod application_support;
 #[path = "application_support/templates.rs"]
 mod templates;
 
-use application_support::assert_completed;
-use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, joined, reply};
+use application_support::{retired_clean, within};
+use behavior_actors::TimerGeneration;
+use bombay::MailboxCapacity;
+use bombay::behavior::{Actions, BehaviorActed, EstablishedDelivery, User};
+use bombay::composition::StashRoute;
+use bombay::prelude::{ActorEndpoint, ActorExt as _, App, MailAddr, Protocol, RunningApp, TimerId};
+use bombay::timing::{Lease, LeaseMessage, LeaseOutcome, LeaseRejection, LeaseRequest};
+use bombay::workflow::{
+    Workflow, WorkflowDefinition, WorkflowMessage, WorkflowOutcome, WorkflowRejection,
+};
+use core::time::Duration;
+use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
+
+async fn started() -> RunningApp {
+    App::new()
+        .start()
+        .await
+        .expect("an application without registrations starts")
+}
+
+/// Retire the application and require its single launched template to retire clean.
+async fn retired_template<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
+    let report = retired_clean(app).await;
+    let [template] = report.actors() else {
+        panic!("the launched template is the application's only actor");
+    };
+    assert_eq!(template.address(), root.address());
+}
 
 #[tokio::test(flavor = "current_thread")]
 #[expect(
@@ -24,12 +39,14 @@ use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, j
 async fn renewed_lease_expires_at_the_new_generation_and_fences_the_old_holder() {
     type Outcome = LeaseOutcome<&'static str>;
     let root = Lease::<MailAddr, _, Route<Outcome>>::new(TimerId(9)).stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut first = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut first = app
             .external::<Inbox<Outcome>>()
             .expect("original lease customer");
-        let mut second = application
+        let mut second = app
             .external::<Inbox<Outcome>>()
             .expect("next lease customer");
         let long = Duration::from_secs(60);
@@ -164,14 +181,11 @@ async fn renewed_lease_expires_at_the_new_generation_and_fences_the_old_holder()
             }
         );
 
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        (first, second)
-    });
-    let ((mut first, mut second), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut first).await;
-    assert_drained(&mut second).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut first).await;
+        assert_drained(&mut second).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -183,11 +197,11 @@ async fn workflow_cancellation_rejects_late_completion_and_prevents_further_acti
     })
     .expect("acyclic workflow")
     .stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Outcome>>()
-            .expect("workflow client");
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Outcome>>().expect("workflow client");
         let route = caller.recipient();
         let started = exchange(
             &mut caller,
@@ -256,13 +270,10 @@ async fn workflow_cancellation_rejects_late_completion_and_prevents_further_acti
             restart,
             WorkflowOutcome::Rejected(WorkflowRejection::AlreadyStarted)
         );
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        caller
-    });
-    let (mut caller, terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut caller).await;
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
+    })
+    .await;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -304,12 +315,15 @@ impl Ledger {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bounded_stash_replays_the_held_fifo_prefix_before_already_queued_new_work() {
-    let scope = ApplicationScope::new()
-        .mailbox_capacity(MailboxCapacity::new(4).expect("room for the release and queued suffix"));
-    let mut notices = scope
+    let mut app = App::new()
+        .mailbox_capacity(MailboxCapacity::new(4).expect("room for the release and queued suffix"))
+        .start()
+        .await
+        .expect("an application without registrations starts");
+    let mut notices = app
         .external::<Inbox<LedgerNotice>>()
         .expect("ledger notices");
-    let mut overflow = scope
+    let mut overflow = app
         .external::<Inbox<User<MailAddr, LedgerCommand>>>()
         .expect("overflow inbox");
     let root = Ledger {
@@ -325,51 +339,42 @@ async fn bounded_stash_replays_the_held_fifo_prefix_before_already_queued_new_wo
         },
     })
     .stop_on_shutdown();
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let first = app.external::<Inbox<()>>().expect("first invoice sender");
+        let second = app.external::<Inbox<()>>().expect("second invoice sender");
 
-    let run = scope
-        .with_root(root)
-        .run_with(move |application| async move {
-            let target = application.root().established_recipient();
-            let first = application
-                .external::<Inbox<()>>()
-                .expect("first invoice sender");
-            let second = application
-                .external::<Inbox<()>>()
-                .expect("second invoice sender");
+        admit(&first, &target, LedgerCommand::Invoice(10)).await;
+        admit(&second, &target, LedgerCommand::Invoice(20)).await;
+        admit(&first, &target, LedgerCommand::Checkpoint).await;
+        let checkpoint = reply(&mut notices).await;
+        assert_eq!(checkpoint, LedgerNotice::Checkpoint);
+        assert_pending(&mut notices).await;
+        assert_pending(&mut overflow).await;
 
-            admit(&first, &target, LedgerCommand::Invoice(10)).await;
-            admit(&second, &target, LedgerCommand::Invoice(20)).await;
-            admit(&first, &target, LedgerCommand::Checkpoint).await;
-            let checkpoint = reply(&mut notices).await;
-            assert_eq!(checkpoint, LedgerNotice::Checkpoint);
-            assert_pending(&mut notices).await;
-            assert_pending(&mut overflow).await;
-
-            // On this current-thread host, the actor cannot take Open until all
-            // three nonblocking admissions have queued the release and suffix.
-            for (sender, command) in [
-                (&first, LedgerCommand::Open),
-                (&second, LedgerCommand::Invoice(30)),
-                (&first, LedgerCommand::Invoice(40)),
-            ] {
-                let admitted = sender.try_send(&target, command);
-                assert!(admitted.is_ok());
-            }
-            for (from, message) in [
-                (first.address(), 10),
-                (second.address(), 20),
-                (second.address(), 30),
-                (first.address(), 40),
-            ] {
-                let booked = reply(&mut notices).await;
-                assert_eq!(booked, LedgerNotice::Booked(User { from, message }));
-            }
-            let shutdown = application.shutdown();
-            assert_eq!(shutdown, Ok(()));
-            (notices, overflow)
-        });
-    let ((mut notices, mut overflow), terminal) = joined(run).await;
-    assert_completed(terminal, None);
-    assert_drained(&mut notices).await;
-    assert_drained(&mut overflow).await;
+        // On this current-thread host, the actor cannot take Open until all
+        // three nonblocking admissions have queued the release and suffix.
+        for (sender, command) in [
+            (&first, LedgerCommand::Open),
+            (&second, LedgerCommand::Invoice(30)),
+            (&first, LedgerCommand::Invoice(40)),
+        ] {
+            let admitted = sender.try_send(&target, command);
+            assert!(admitted.is_ok());
+        }
+        for (from, message) in [
+            (first.address(), 10),
+            (second.address(), 20),
+            (second.address(), 30),
+            (first.address(), 40),
+        ] {
+            let booked = reply(&mut notices).await;
+            assert_eq!(booked, LedgerNotice::Booked(User { from, message }));
+        }
+        retired_template(app, &root).await;
+        assert_drained(&mut notices).await;
+        assert_drained(&mut overflow).await;
+    })
+    .await;
 }

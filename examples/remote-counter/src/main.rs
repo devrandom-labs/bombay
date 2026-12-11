@@ -4,13 +4,11 @@ use bombay::behavior::User;
 use bombay::prelude::*;
 use bombay::remote::{
     CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export, ExportLimits,
-    NodeCloseError, NodeExecutionRefusal, NodeOpenError, NodeParts, NodeStartupRefusal,
-    RefusalRetention, json, reply, stop,
+    NodeCloseError, NodeExecutionRefusal, NodeOpenError, NodeParts, NodeRun, NodeStartupRefusal,
+    NodeWork, RefusalRetention, json, reply, stop,
 };
-use bombay::{
-    ActorFailureAssessment, ActorRetirementReport, ApplicationParts, ApplicationScope,
-    RetirementAssessment, WorkOutcome,
-};
+use bombay::timing::ReceiveTimeout;
+use bombay::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 use std::any::Any;
 use std::cell::RefCell;
 use std::env;
@@ -24,12 +22,10 @@ use thiserror::Error;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::runtime::TryCurrentError;
-use tokio::sync::oneshot::error::RecvError;
 
-#[path = "../../counter/src/counter.rs"]
 #[expect(
     dead_code,
-    reason = "the remote application uses the shared counter's correlated increment rather than its local one-way increment"
+    reason = "the remote application uses the counter's correlated increment rather than its local one-way increment"
 )]
 mod counter;
 mod deployment;
@@ -39,6 +35,9 @@ mod protocol;
 use counter::Counter;
 use deployment::{Binding, Deployment, Operation, Purpose, Receipt, Role};
 use protocol::{Caller, Journey, Requests, Results};
+
+/// The registered customer: the pure caller with its inactivity timeout.
+type Customer = StopOnShutdown<ReceiveTimeout<Caller>>;
 
 // These are application dispositions, not new runtime or delivery outcomes.
 enum Outcome {
@@ -69,17 +68,17 @@ enum Refusal {
     },
     #[error("counter assignment IO failed")]
     Io {
-        #[source]
+        #[from]
         cause: std::io::Error,
     },
     #[error("counter deployment was refused")]
     Deployment {
-        #[source]
+        #[from]
         cause: deployment::Refusal,
     },
     #[error("counter JSON was refused")]
     Json {
-        #[source]
+        #[from]
         cause: serde_json::Error,
     },
     #[error("counter protocol was refused")]
@@ -89,12 +88,12 @@ enum Refusal {
     },
     #[error("counter application endpoint was refused")]
     Endpoint {
-        #[source]
+        #[from]
         cause: ExternalActorError,
     },
     #[error("counter target is not owned by this application")]
     Target {
-        #[source]
+        #[from]
         cause: bombay::remote::ExportError,
     },
     #[error("counter deployment is not configured")]
@@ -115,13 +114,20 @@ enum Refusal {
         #[source]
         cause: TryCurrentError,
     },
+    #[error("counter application did not start")]
+    Application {
+        #[source]
+        cause: StartupError,
+    },
+    #[error("counter actor `{actor}` is not registered")]
+    Unregistered { actor: &'static str },
     #[error("counter joined execution did not return its inputs ({node})")]
     Handoff { node: String },
     #[error("counter binding result is absent")]
     Binding,
     #[error("counter close failed")]
     Close {
-        #[source]
+        #[from]
         cause: NodeCloseError,
     },
     #[error("counter execution polling panicked")]
@@ -132,26 +138,18 @@ enum Refusal {
     WithdrawalPoll { original: Box<dyn Any + Send> },
     #[error("counter withdrawal disposal panicked")]
     WithdrawalDisposal { original: Box<dyn Any + Send> },
-    #[error("counter cleanup did not establish successful retirement")]
-    Retirement {
-        report: Option<ActorRetirementReport>,
+    #[error("counter application shutdown was not joined")]
+    Shutdown {
+        #[from]
+        cause: ShutdownError,
     },
+    #[error("counter cleanup did not establish successful retirement")]
+    Retirement { report: ActorRetirementReport },
     #[error("counter customer did not return a domain result")]
     Result,
-    #[error("counter customer work was rejected during staging")]
-    WorkStagingRejected,
-    #[error("counter customer work did not start")]
-    WorkUnstarted,
-    #[error("counter customer work stopped during preparation")]
-    WorkPrepared,
-    #[error("counter customer work was never invoked")]
+    #[error("counter work was never invoked")]
     WorkNotInvoked,
-    #[error("counter startup notification failed: {cause}")]
-    StartupNotification {
-        #[source]
-        cause: RecvError,
-    },
-    #[error("counter customer work was interrupted")]
+    #[error("counter work was interrupted")]
     WorkInterrupted,
     #[error("counter customer refused an unexpected reply")]
     Reply {
@@ -169,21 +167,48 @@ impl fmt::Debug for Refusal {
     }
 }
 
-fn handoff_refusal<Inputs, Work, Output, Staging, Prepared, Cold>(
-    node: &impl fmt::Debug,
-    work: &WorkOutcome<Inputs, Work, Output, (), Staging, Prepared, Cold>,
-) -> Refusal {
-    if let WorkOutcome::NotInvoked {
-        startup_error: Some(cause),
-        ..
-    } = work
-    {
-        return Refusal::StartupNotification {
-            cause: cause.clone(),
-        };
+fn refused<Work>(cause: NodeExecutionRefusal<Work>) -> Refusal {
+    match cause {
+        NodeExecutionRefusal::ExecutionIssued { .. } => Refusal::ExecutionIssued,
+        NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
+        NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
+        NodeExecutionRefusal::Startup { cause, .. } => Refusal::Application { cause },
+        NodeExecutionRefusal::Unregistered { actor, .. } => Refusal::Unregistered { actor },
     }
-    Refusal::Handoff {
+}
+
+/// The output of one joined Node execution, or its first applicable refusal.
+fn joined<Exports, Targets, Work, Output>(
+    parts: Result<NodeParts<Exports, Targets, Refusal>, impl fmt::Debug>,
+    run: NodeRun<Work, Output>,
+) -> Result<Output, Refusal> {
+    let parts = parts.map_err(|node| Refusal::Handoff {
         node: format!("{node:?}"),
+    })?;
+    parts.binding.ok_or(Refusal::Binding)??;
+    parts.close?;
+    if let Some(original) = parts.execution_poll_panic {
+        return Err(Refusal::Poll { original });
+    }
+    if let Some(original) = parts.execution_disposal_panics.into_iter().next() {
+        return Err(Refusal::Disposal { original });
+    }
+    if let Some(original) = parts.withdrawal_poll_panic {
+        return Err(Refusal::WithdrawalPoll { original });
+    }
+    if let Some(original) = parts.withdrawal_disposal_panic {
+        return Err(Refusal::WithdrawalDisposal { original });
+    }
+    let report = run.shutdown?.assessment();
+    if report.retirement() != RetirementAssessment::Established
+        || report.failures() != ActorFailureAssessment::NoFailuresFound
+    {
+        return Err(Refusal::Retirement { report });
+    }
+    match run.work {
+        NodeWork::Completed(output) => Ok(output),
+        NodeWork::NotInvoked(_) => Err(Refusal::WorkNotInvoked),
+        NodeWork::Interrupted => Err(Refusal::WorkInterrupted),
     }
 }
 
@@ -264,14 +289,18 @@ fn limits() -> json::Limits {
     }
 }
 
-async fn assignment(socket: &Path, actual: &Binding) -> Result<Deployment, Refusal> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .map_err(|cause| Refusal::Io { cause })?;
-    let (input, output) = stream.into_split();
-    deployment::configure(actual, BufReader::new(input), output, &limits())
-        .await
-        .map_err(|cause| Refusal::Deployment { cause })
+/// Read the assigned deployment once this process's binding has configured it.
+fn assigned<Value>(
+    identity: &RefCell<Option<Deployment>>,
+    read: impl FnOnce(&Deployment) -> Result<Value, Refusal>,
+) -> Result<Value, Refusal> {
+    read(identity.borrow().as_ref().ok_or(Refusal::NotConfigured)?)
+}
+
+/// Report this process's actual binding to the trusted operator and validate its assignment.
+async fn assignment(socket: &Path, actual: Binding) -> Result<Deployment, Refusal> {
+    let (input, output) = UnixStream::connect(socket).await?.into_split();
+    Ok(deployment::configure(&actual, BufReader::new(input), output, &limits()).await?)
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -307,10 +336,6 @@ async fn execute() -> Result<Outcome, Refusal> {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one receiving application composition preserves declaration, execution and joined cleanup together"
-)]
 async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
     let identity = RefCell::new(None::<Deployment>);
     let network = network::configuration(
@@ -318,62 +343,50 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
         &configuration.certificates,
         Role::Serve,
     );
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
         .map_err(|NodeOpenError { cause, .. }| Refusal::Startup { cause })?;
     let runtime = node.runtime_id();
     let current = |receipt: &Receipt, runtime: &str, target: MailAddr| {
-        let identity = identity.borrow();
-        let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-        let configured = identity
-            .metadata(receipt.operation())
-            .map_err(|cause| Refusal::Deployment { cause })?;
-        if receipt.metadata() == configured
-            && configured.runtime_generation.as_ref() == runtime
-            && configured.actor_generation == target.0
-        {
-            Ok(())
-        } else {
-            Err(Refusal::Scope)
-        }
+        assigned(&identity, |identity| {
+            let configured = identity.metadata(receipt.operation())?;
+            if receipt.metadata() == configured
+                && configured.runtime_generation.as_ref() == runtime
+                && configured.actor_generation == target.0
+            {
+                Ok(())
+            } else {
+                Err(Refusal::Scope)
+            }
+        })
     };
-    let maximum = NonZeroUsize::new(3).expect("constant capacity is positive");
     let export = Export::new(
         CallbackExportInputs {
             key: protocol::KEY.to_owned(),
             limits: ExportLimits {
                 refusals: RefusalRetention::Discharge,
-                queued_queries: maximum,
-                retained_queries: maximum,
-                retained_requests: maximum,
-                diagnostics: maximum,
+                ..ExportLimits::standard()
             },
             json_limits: limits(),
             decode: |bytes: &[u8]| serde_json::from_slice::<protocol::Request>(bytes),
             verify: async |bytes: &[u8], proof: &[u8]| {
-                identity
-                    .borrow()
-                    .as_ref()
-                    .ok_or(Refusal::NotConfigured)?
-                    .verify(Purpose::Request, bytes, proof)
-                    .map_err(|cause| Refusal::Deployment { cause })
+                assigned(&identity, |identity| {
+                    Ok(identity.verify(Purpose::Request, bytes, proof)?)
+                })
             },
             protect: async |bytes: &[u8], receipt: &Receipt| {
-                let parsed: protocol::Response =
-                    serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
+                let parsed: protocol::Response = serde_json::from_slice(bytes)?;
                 if parsed.bombay != *receipt.metadata()
                     || parsed.operation != receipt.operation()
                     || parsed.kind != Purpose::Reply
                 {
                     return Err(Refusal::Scope);
                 }
-                identity
-                    .borrow()
-                    .as_ref()
-                    .ok_or(Refusal::NotConfigured)?
-                    .protect(Purpose::Reply, bytes)
-                    .map_err(|cause| Refusal::Deployment { cause })
+                assigned(&identity, |identity| {
+                    Ok(identity.protect(Purpose::Reply, bytes)?)
+                })
             },
             same_request: |left: &Receipt, right: &Receipt| {
                 left.operation() == right.operation() && left.metadata() == right.metadata()
@@ -389,58 +402,26 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
             ),
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let address = application
-            .actor_address(&target)
-            .map_err(|cause| Refusal::Target { cause })?;
-        let actual = Binding {
-            role: Role::Serve,
-            runtime,
-            actor: address.0,
-        };
-        *identity.borrow_mut() = Some(assignment(&configuration.assignment, &actual).await?);
-        Ok::<_, Refusal>(target)
-    });
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let actual = Binding {
+                role: Role::Serve,
+                runtime,
+                actor: application.actor_address(&target)?.0,
+            };
+            *identity.borrow_mut() = Some(assignment(&configuration.assignment, actual).await?);
+            Ok::<_, Refusal>(target)
+        });
     for address in node.listen_addresses().await {
         eprintln!("counter listening: {address}");
     }
-    let outcome = node.run().await.map_err(|cause| match cause {
-        NodeExecutionRefusal::ExecutionIssued { .. } => Refusal::ExecutionIssued,
-        NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
-        NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
-    })?;
-    let NodeParts {
-        exports: _export,
-        binding,
-        close: closed,
-        execution_poll_panic: poll,
-        execution_disposal_panic: disposal,
-        withdrawal_poll_panic: withdrawal_poll,
-        withdrawal_disposal_panic: withdrawal_disposal,
-    } = node
-        .into_parts()
-        .map_err(|node| handoff_refusal(&node, outcome.work()))?;
-    binding.ok_or(Refusal::Binding)??;
-    closed.map_err(|cause| Refusal::Close { cause })?;
-    if let Some(original) = poll {
-        return Err(Refusal::Poll { original });
-    }
-    if let Some(original) = disposal {
-        return Err(Refusal::Disposal { original });
-    }
-    if let Some(original) = withdrawal_poll {
-        return Err(Refusal::WithdrawalPoll { original });
-    }
-    if let Some(original) = withdrawal_disposal {
-        return Err(Refusal::WithdrawalDisposal { original });
-    }
-    let report = outcome.root_report();
-    if !outcome.cleanup().is_some_and(Result::is_ok)
-        || !matches!(report, Some(report) if report.retirement() == RetirementAssessment::Established && report.failures() == ActorFailureAssessment::NoFailuresFound)
-    {
-        return Err(Refusal::Retirement { report });
-    }
+    // A serving Node's work is to wait until its Counter stops.
+    let run = node
+        .run_with(async |application: &RunningApp<_, _>| application.stopped().await)
+        .await
+        .map_err(refused)?;
+    joined(node.into_parts(), run)?;
     Ok(Outcome::Stopped)
 }
 
@@ -450,26 +431,23 @@ async fn serve(configuration: Configuration) -> Result<Outcome, Refusal> {
 )]
 async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, Refusal> {
     let identity = RefCell::new(None::<Deployment>);
-    let scope = ApplicationScope::new();
-    let requests = scope
-        .external::<Requests>()
-        .map_err(|cause| Refusal::Endpoint { cause })?;
-    let mut results = scope
-        .external::<Results>()
-        .map_err(|cause| Refusal::Endpoint { cause })?;
+    let application = App::new();
+    let requests = application.external::<Requests>()?;
+    let mut results = application.external::<Results>()?;
     let caller = Caller {
         service: requests.recipient(),
         results: results.recipient(),
         journey: Journey::Increment,
     }
-    .with_receive_timeout(wait, Caller::expire);
+    .with_receive_timeout(wait, Caller::expire)
+    .stop_on_shutdown();
     let network = network::configuration(
         configuration.address,
         &configuration.certificates,
         Role::Call,
     );
-    let node = scope
-        .with_root(caller)
+    let node = application
+        .actor(caller)
         .open_node(network)
         .await
         .map_err(|NodeOpenError { cause, .. }| Refusal::Startup { cause })?;
@@ -478,42 +456,28 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
         requests,
         CallbackClientInputs {
             key: protocol::KEY.to_owned(),
-            limits: ClientLimits {
-                concurrent_requests: NonZeroUsize::new(1).expect("constant capacity is positive"),
-                retained_requests: NonZeroUsize::new(4).expect("constant capacity is positive"),
-                retained_responses: NonZeroUsize::new(1).expect("constant capacity is positive"),
-            },
+            limits: ClientLimits::standard(),
             json_limits: limits(),
             timeout: wait,
             encode: |original: &User<MailAddr, Operation>, _: &str, _: MailAddr| {
-                let identity = identity.borrow();
-                let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-                let metadata = identity
-                    .metadata(original.message)
-                    .map_err(|cause| Refusal::Deployment { cause })?;
-                protocol::request(metadata, original.message)
-                    .map(Some)
-                    .map_err(|cause| Refusal::Protocol { cause })
+                assigned(&identity, |identity| {
+                    protocol::request(identity.metadata(original.message)?, original.message)
+                        .map(Some)
+                        .map_err(|cause| Refusal::Protocol { cause })
+                })
             },
             protect: async |bytes: &[u8], _: &User<MailAddr, Operation>| {
-                identity
-                    .borrow()
-                    .as_ref()
-                    .ok_or(Refusal::NotConfigured)?
-                    .protect(Purpose::Request, bytes)
-                    .map_err(|cause| Refusal::Deployment { cause })
+                assigned(&identity, |identity| {
+                    Ok(identity.protect(Purpose::Request, bytes)?)
+                })
             },
             verify: async |bytes: &[u8], proof: &[u8]| {
-                identity
-                    .borrow()
-                    .as_ref()
-                    .ok_or(Refusal::NotConfigured)?
-                    .verify(Purpose::Reply, bytes, proof)
-                    .map_err(|cause| Refusal::Deployment { cause })
+                assigned(&identity, |identity| {
+                    Ok(identity.verify(Purpose::Reply, bytes, proof)?)
+                })
             },
             decode: |receipt: &Receipt, bytes: &[u8], original: &User<MailAddr, Operation>| {
-                let parsed: protocol::Response =
-                    serde_json::from_slice(bytes).map_err(|cause| Refusal::Json { cause })?;
+                let parsed: protocol::Response = serde_json::from_slice(bytes)?;
                 if parsed.bombay != *receipt.metadata()
                     || parsed.kind != Purpose::Reply
                     || parsed.operation != receipt.operation()
@@ -530,109 +494,55 @@ async fn call(configuration: Configuration, wait: Duration) -> Result<Outcome, R
             current_request: |original: &User<MailAddr, Operation>,
                               runtime: &str,
                               target: MailAddr| {
-                let identity = identity.borrow();
-                let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-                if original.from == target
-                    && identity.caller().runtime == runtime
-                    && identity.caller().actor == target.0
-                {
-                    Ok(())
-                } else {
-                    Err(Refusal::Scope)
-                }
+                assigned(&identity, |identity| {
+                    if original.from == target
+                        && identity.caller().runtime == runtime
+                        && identity.caller().actor == target.0
+                    {
+                        Ok(())
+                    } else {
+                        Err(Refusal::Scope)
+                    }
+                })
             },
             current_reply: |receipt: &Receipt,
                             original: &User<MailAddr, Operation>,
                             runtime: &str,
                             target: MailAddr| {
-                let identity = identity.borrow();
-                let identity = identity.as_ref().ok_or(Refusal::NotConfigured)?;
-                let metadata = identity
-                    .metadata(receipt.operation())
-                    .map_err(|cause| Refusal::Deployment { cause })?;
-                if original.from == target
-                    && identity.caller().runtime == runtime
-                    && identity.caller().actor == target.0
-                    && receipt.metadata() == metadata
-                    && original.message == receipt.operation()
-                {
-                    Ok(())
-                } else {
-                    Err(Refusal::Scope)
-                }
+                assigned(&identity, |identity| {
+                    let metadata = identity.metadata(receipt.operation())?;
+                    if original.from == target
+                        && identity.caller().runtime == runtime
+                        && identity.caller().actor == target.0
+                        && receipt.metadata() == metadata
+                        && original.message == receipt.operation()
+                    {
+                        Ok(())
+                    } else {
+                        Err(Refusal::Scope)
+                    }
+                })
             },
         },
     );
-    let mut node = node.exports(client, async |application| {
+    let mut node = node.exports::<Customer, _, _, _, _>(client, async |application| {
         let target = application.root().established_recipient();
-        let address = application
-            .actor_address(&target)
-            .map_err(|cause| Refusal::Target { cause })?;
         let actual = Binding {
             role: Role::Call,
             runtime,
-            actor: address.0,
+            actor: application.actor_address(&target)?.0,
         };
-        *identity.borrow_mut() = Some(assignment(&configuration.assignment, &actual).await?);
+        *identity.borrow_mut() = Some(assignment(&configuration.assignment, actual).await?);
         Ok::<_, Refusal>(target)
     });
-    // The only Work is useful domain output. Node owns joined cleanup; no
-    // explicit drop, notification bookkeeping or extra retirement barrier.
-    let outcome = node
-        .run_with(move |_| async move { results.receive().await.map(|result| result.message) })
+    // The only Work is useful domain output. Node owns joined cleanup.
+    let run = node
+        .run_with(async move |_: &RunningApp<_, _>| {
+            results.receive().await.map(|result| result.message)
+        })
         .await
-        .map_err(|cause| match cause {
-            NodeExecutionRefusal::ExecutionIssued { .. } => Refusal::ExecutionIssued,
-            NodeExecutionRefusal::SessionClosed { .. } => Refusal::SessionClosed,
-            NodeExecutionRefusal::Host { cause, .. } => Refusal::Host { cause },
-        })?;
-    let NodeParts {
-        exports: _client,
-        binding,
-        close: closed,
-        execution_poll_panic: poll,
-        execution_disposal_panic: disposal,
-        withdrawal_poll_panic: withdrawal_poll,
-        withdrawal_disposal_panic: withdrawal_disposal,
-    } = node
-        .into_parts()
-        .map_err(|node| handoff_refusal(&node, outcome.work()))?;
-    binding.ok_or(Refusal::Binding)??;
-    closed.map_err(|cause| Refusal::Close { cause })?;
-    if let Some(original) = poll {
-        return Err(Refusal::Poll { original });
-    }
-    if let Some(original) = disposal {
-        return Err(Refusal::Disposal { original });
-    }
-    if let Some(original) = withdrawal_poll {
-        return Err(Refusal::WithdrawalPoll { original });
-    }
-    if let Some(original) = withdrawal_disposal {
-        return Err(Refusal::WithdrawalDisposal { original });
-    }
-    let report = outcome.root_report();
-    if !outcome.cleanup().is_some_and(Result::is_ok)
-        || !matches!(report, Some(report) if report.retirement() == RetirementAssessment::Established && report.failures() == ActorFailureAssessment::NoFailuresFound)
-    {
-        return Err(Refusal::Retirement { report });
-    }
-    let ApplicationParts {
-        disposition: work, ..
-    } = outcome.into_parts();
-    let output = match work {
-        WorkOutcome::Completed { output, .. } => output.ok_or(Refusal::Result)?,
-        WorkOutcome::StagingRejected { .. } => return Err(Refusal::WorkStagingRejected),
-        WorkOutcome::Unstarted { .. } => return Err(Refusal::WorkUnstarted),
-        WorkOutcome::Prepared { .. } => return Err(Refusal::WorkPrepared),
-        WorkOutcome::NotInvoked { startup_error, .. } => {
-            return Err(startup_error.map_or(Refusal::WorkNotInvoked, |cause| {
-                Refusal::StartupNotification { cause }
-            }));
-        }
-        WorkOutcome::Interrupted { .. } => return Err(Refusal::WorkInterrupted),
-    };
-    match output {
+        .map_err(refused)?;
+    match joined(node.into_parts(), run)?.ok_or(Refusal::Result)? {
         protocol::Outcome::Complete(value) => Ok(Outcome::Complete(value)),
         protocol::Outcome::Uncertain(operation) => Ok(Outcome::Uncertain(operation)),
         protocol::Outcome::Failed(cause) => Err(Refusal::Reply { cause }),

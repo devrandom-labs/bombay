@@ -2,14 +2,16 @@
 use super::{Binding, Counter, CounterMessage, CounterOperation, EndpointRole};
 use super::{LedgerCommand, LedgerOperation, MailLedger, ProtectedMessage, Purpose};
 use super::{ReadReply, ReadReplyRef, ReadRequest, VerificationError};
-use super::{assert_completed, assert_notifications, configuration, limits, recorded, scheduled};
+use super::{assert_retired, configuration, limits, recorded, scheduled};
+use bombay::RunningApp;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
-use bombay::prelude::{Application, MailAddr};
+use bombay::prelude::{App, MailAddr, StopOnShutdown};
 use bombay::remote::{
     CallbackExportInputs, Export, ExportLimits, NodeParts, RefusalRetention, reply,
 };
-use bombay::{ActorFailureAssessment, ApplicationParts, CompletedWork, RetirementAssessment};
+use bombay::remote::{NodeRun, NodeWork};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
 use std::cell::RefCell;
 use std::num::NonZeroUsize;
 
@@ -119,15 +121,24 @@ async fn recorded_counter_joined_node_issues_export() {
             },
         ),
     );
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Node opens"));
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, VerificationError>(application.root().established_recipient())
-    });
+    let root_handle = RefCell::new(None);
+    let work_handle = &root_handle;
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            *root_handle.borrow_mut() = Some(application.clone());
+            Ok::<_, VerificationError>(application.root().established_recipient())
+        });
     let outcome = node
-        .run_with(|application| async move {
+        .run_with(async move |_: &RunningApp<_, _>| {
+            let application = work_handle
+                .borrow_mut()
+                .take()
+                .expect("the actual binding retains the root handle before Work");
             let target = application.root().established_recipient();
             let stopped = application.shutdown();
             let retired = application.lifecycle().retirement().await;
@@ -140,7 +151,7 @@ async fn recorded_counter_joined_node_issues_export() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
@@ -148,33 +159,29 @@ async fn recorded_counter_joined_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (expected, stopped, retired),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed((expected, stopped, retired)) = work else {
+        panic!("the original Work and cleanup remain acquired");
+    };
     let target = bound
         .expect("binding was invoked")
         .expect("the root binding succeeds");
-    let report = report.expect("the independent root report remains acquired");
-    let native = native.expect("the complete original Counter remains acquired");
+    let shutdown_report = cleanup.expect("the application cleanup joins");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered root retires with the application");
+    };
+    let report = root_actor.retirement();
     let protected_replies = protected_replies.borrow();
-    assert_completed(native, None);
-    assert_notifications(&notifications);
-    assert!(cleanup.is_ok() && closed.is_ok() && stopped.is_ok());
+    assert_retired(&shutdown_report);
+    assert!(closed.is_ok() && stopped.is_ok());
     assert_eq!(target, expected);
     assert_eq!(report, retired);
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert_eq!(diagnostic, "Export { .. }");
     assert!(matches!(&declared, Some(Ok(()))) && matches!(&withdrawn, Some(Ok(()))));
@@ -271,15 +278,24 @@ async fn scheduled_counter_joined_node_issues_export() {
             },
         ),
     );
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Node opens"));
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, VerificationError>(application.root().established_recipient())
-    });
+    let root_handle = RefCell::new(None);
+    let work_handle = &root_handle;
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            *root_handle.borrow_mut() = Some(application.clone());
+            Ok::<_, VerificationError>(application.root().established_recipient())
+        });
     let outcome = node
-        .run_with(|application| async move {
+        .run_with(async move |_: &RunningApp<_, _>| {
+            let application = work_handle
+                .borrow_mut()
+                .take()
+                .expect("the actual binding retains the root handle before Work");
             let target = application.root().established_recipient();
             let stopped = application.shutdown();
             let retired = application.lifecycle().retirement().await;
@@ -292,7 +308,7 @@ async fn scheduled_counter_joined_node_issues_export() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
@@ -300,33 +316,29 @@ async fn scheduled_counter_joined_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (expected, stopped, retired),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed((expected, stopped, retired)) = work else {
+        panic!("the original Work and cleanup remain acquired");
+    };
     let target = bound
         .expect("binding was invoked")
         .expect("the root binding succeeds");
-    let report = report.expect("the independent root report remains acquired");
-    let native = native.expect("the complete original Counter remains acquired");
+    let shutdown_report = cleanup.expect("the application cleanup joins");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered root retires with the application");
+    };
+    let report = root_actor.retirement();
     let protected_replies = protected_replies.borrow();
-    assert_completed(native, None);
-    assert_notifications(&notifications);
-    assert!(cleanup.is_ok() && closed.is_ok() && stopped.is_ok());
+    assert_retired(&shutdown_report);
+    assert!(closed.is_ok() && stopped.is_ok());
     assert_eq!(target, expected);
     assert_eq!(report, retired);
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert_eq!(diagnostic, "Export { .. }");
     assert!(matches!(&declared, Some(Ok(()))) && matches!(&withdrawn, Some(Ok(()))));
@@ -428,20 +440,29 @@ async fn recorded_ledger_public_node_issues_export() {
             },
         ),
     );
-    let node = Application::new(
-        MailLedger {
-            entries: Vec::new(),
-        }
-        .stop_on_shutdown(),
-    )
-    .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
-    .await
-    .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, VerificationError>(application.root().established_recipient())
-    });
+    let node = App::new()
+        .actor(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
+        .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+        .await
+        .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
+    let root_handle = RefCell::new(None);
+    let work_handle = &root_handle;
+    let mut node =
+        node.exports::<StopOnShutdown<MailLedger>, _, _, _, _>(export, async |application| {
+            *root_handle.borrow_mut() = Some(application.clone());
+            Ok::<_, VerificationError>(application.root().established_recipient())
+        });
     let outcome = node
-        .run_with(|application| async move {
+        .run_with(async move |_: &RunningApp<_, _>| {
+            let application = work_handle
+                .borrow_mut()
+                .take()
+                .expect("the actual binding retains the root handle before Work");
             let target = application.root().established_recipient();
             let stopped = application.shutdown();
             let retired = application.lifecycle().retirement().await;
@@ -454,7 +475,7 @@ async fn recorded_ledger_public_node_issues_export() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
@@ -462,33 +483,29 @@ async fn recorded_ledger_public_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (expected, stopped, retired),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed((expected, stopped, retired)) = work else {
+        panic!("the original Work and cleanup remain acquired");
+    };
     let target = bound
         .expect("binding was invoked")
         .expect("the root binding succeeds");
-    let report = report.expect("the independent root report remains acquired");
-    let native = native.expect("the complete original Ledger remains acquired");
+    let shutdown_report = cleanup.expect("the application cleanup joins");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered root retires with the application");
+    };
+    let report = root_actor.retirement();
     let protected_replies = protected_replies.borrow();
-    assert_completed(native, None);
-    assert_notifications(&notifications);
-    assert!(cleanup.is_ok() && closed.is_ok() && stopped.is_ok());
+    assert_retired(&shutdown_report);
+    assert!(closed.is_ok() && stopped.is_ok());
     assert_eq!(target, expected);
     assert_eq!(report, retired);
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert_eq!(diagnostic, "Export { .. }");
     assert!(matches!(&declared, Some(Ok(()))) && matches!(&withdrawn, Some(Ok(()))));
@@ -590,20 +607,29 @@ async fn scheduled_ledger_public_node_issues_export() {
             },
         ),
     );
-    let node = Application::new(
-        MailLedger {
-            entries: Vec::new(),
-        }
-        .stop_on_shutdown(),
-    )
-    .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
-    .await
-    .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, VerificationError>(application.root().established_recipient())
-    });
+    let node = App::new()
+        .actor(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
+        .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+        .await
+        .unwrap_or_else(|_| panic!("the actual Ledger Node opens"));
+    let root_handle = RefCell::new(None);
+    let work_handle = &root_handle;
+    let mut node =
+        node.exports::<StopOnShutdown<MailLedger>, _, _, _, _>(export, async |application| {
+            *root_handle.borrow_mut() = Some(application.clone());
+            Ok::<_, VerificationError>(application.root().established_recipient())
+        });
     let outcome = node
-        .run_with(|application| async move {
+        .run_with(async move |_: &RunningApp<_, _>| {
+            let application = work_handle
+                .borrow_mut()
+                .take()
+                .expect("the actual binding retains the root handle before Work");
             let target = application.root().established_recipient();
             let stopped = application.shutdown();
             let retired = application.lifecycle().retirement().await;
@@ -616,7 +642,7 @@ async fn scheduled_ledger_public_node_issues_export() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
@@ -624,33 +650,29 @@ async fn scheduled_ledger_public_node_issues_export() {
         .unwrap_or_else(|_| panic!("joined Node finalization remains acquired"));
     let diagnostic = format!("{export:?}");
     let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (expected, stopped, retired),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original Work and cleanup remain acquired"));
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeWork::Completed((expected, stopped, retired)) = work else {
+        panic!("the original Work and cleanup remain acquired");
+    };
     let target = bound
         .expect("binding was invoked")
         .expect("the root binding succeeds");
-    let report = report.expect("the independent root report remains acquired");
-    let native = native.expect("the complete original Ledger remains acquired");
+    let shutdown_report = cleanup.expect("the application cleanup joins");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered root retires with the application");
+    };
+    let report = root_actor.retirement();
     let protected_replies = protected_replies.borrow();
-    assert_completed(native, None);
-    assert_notifications(&notifications);
-    assert!(cleanup.is_ok() && closed.is_ok() && stopped.is_ok());
+    assert_retired(&shutdown_report);
+    assert!(closed.is_ok() && stopped.is_ok());
     assert_eq!(target, expected);
     assert_eq!(report, retired);
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert_eq!(diagnostic, "Export { .. }");
     assert!(matches!(&declared, Some(Ok(()))) && matches!(&withdrawn, Some(Ok(()))));

@@ -1,4 +1,6 @@
-use bombay::behavior::{ActiveTurn, Behavior, BehaviorActed, Never, NoBirths, Protocol, User};
+use bombay::behavior::{
+    ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Never, NoBirths, Protocol, User,
+};
 use bombay::{composition::StashRoute, prelude::*};
 
 struct Root;
@@ -6,6 +8,14 @@ struct Root;
 impl Protocol for Root {
     type Addr = MailAddr;
     type Msg = Never;
+}
+
+impl BehaviorBase for Root {
+    type Base = Self;
+
+    fn base(&self) -> &Self {
+        self
+    }
 }
 
 impl Behavior for Root {
@@ -27,5 +37,5 @@ const fn route(_: &Root, message: &Never) -> StashRoute {
 
 fn main() {
     let root = bombay::composition::UnlimitedStash::new(Root, route).stop_on_shutdown();
-    let _application = Application::new(root);
+    let _application = App::new().actor(root);
 }

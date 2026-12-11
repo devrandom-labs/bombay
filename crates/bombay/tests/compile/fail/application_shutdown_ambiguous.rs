@@ -1,14 +1,20 @@
 use bombay::behavior::Behavior;
-use bombay::prelude::StopOnShutdown;
+use bombay::prelude::*;
 use bombay::ApplicationLifecycle;
 
-#[path = "../../../../../examples/counter/src/counter.rs"]
-mod counter;
+struct Counter;
+
+#[bombay::actor]
+impl Counter {
+    fn receive(&mut self, _: u64) -> BehaviorActed<Self> {
+        Ok(Actions::cont())
+    }
+}
 
 fn request(
     lifecycle: ApplicationLifecycle<
-        counter::Counter,
-        <StopOnShutdown<StopOnShutdown<counter::Counter>> as Behavior>::Event,
+        Counter,
+        <StopOnShutdown<StopOnShutdown<Counter>> as Behavior>::Event,
     >,
 ) {
     lifecycle.shutdown().expect("a shutdown lane must be selected");

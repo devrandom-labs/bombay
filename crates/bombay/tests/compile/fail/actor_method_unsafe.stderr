@@ -1,0 +1,5 @@
+error: an actor method is called from a message and cannot be `unsafe`
+ --> tests/compile/fail/actor_method_unsafe.rs:5:5
+  |
+5 |     unsafe fn open(&self) -> u64 {
+  |     ^^^^^^

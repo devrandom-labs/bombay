@@ -13,7 +13,7 @@ pub use ::behavior_actors::{
     supervisor, time as timing, worker, workflow,
 };
 pub use bombay_engine::{Completion, SettlementFailure};
-pub use bombay_macros::{ActorSpaces, TerminalProjection, actor, topology};
+pub use bombay_macros::actor;
 pub use communication::TrySendError;
 
 #[path = "../../../../crates/bombay/src/actor_execution.rs"]
@@ -73,12 +73,11 @@ pub use local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use retirement::Retirement;
 pub use terminal::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
-    ProjectTerminal, RetainedActor, RetirementNotificationError, RetirementOutcome,
-    RetirementSchema, RootOrigin,
+    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
+    ShutdownReport,
 };
 pub use termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
-pub use topology::{ApplicationTopology, Hosts, RootRegistration};
+pub use topology::Hosts;
 pub use worker_preparation::{WorkerFactory, WorkerPreparationSource, WorkerPreparationStart};
 
 /// Conventional imports for actors in the standalone runtime.

@@ -15,9 +15,8 @@ impl Clock {}
 
 fn same_actor<Actor>(_: &Actor, _: &Actor) {}
 
-fn main() {
-    let scope = bombay::ApplicationScope::new();
-    let refused = scope
+async fn compose(app: &mut bombay::RunningApp) {
+    let refused = app
         .external::<bombay::behavior::MessageProtocol<
             bombay::MailAddr,
             bombay::behavior::User<bombay::MailAddr, Box<[u8]>>,
@@ -35,14 +34,19 @@ fn main() {
         });
     same_actor(&root, &direct);
     let root = bombay::actors::ActorExt::stop_on_shutdown(root);
-    let _documents = scope.with_root(root).run();
+    let _documents = app.launch(root).await;
 
     // No user input can enter this advanced composition. It needs no refusal
-    // recipient, logical protocol host, cloned message or structural alias.
+    // recipient, cloned message or structural alias.
     let clock = bombay::composition::UnlimitedStash::new(Clock, |_, message| match *message {});
     let clock =
         bombay::actors::ActorExt::with_one_shot(clock, core::time::Duration::from_secs(1), |_| {
             bombay::behavior::Actions::stop()
         });
-    let _clock = bombay::Application::new(clock).run();
+    let clock = bombay::actors::ActorExt::stop_on_shutdown(clock);
+    let _clock = app.launch(clock).await;
+}
+
+fn main() {
+    let _ = compose;
 }

@@ -1,14 +1,9 @@
 mod application_support;
-use application_support::current_thread_host;
-use bombay::RetirementOutcome;
-use bombay::behavior::{
-    BehaviorBase, ClassifySettlement, EstablishedDelivery, MessageProtocol, NoSends,
-    SettlementStatus, Step,
-};
+use application_support::{retired_clean, within};
+use bombay::TrySendError;
+use bombay::behavior::{EstablishedDelivery, MessageProtocol};
 use bombay::prelude::*;
-use bombay::{
-    ActorCustody, ActorNotificationReceipts, ApplicationParts, TrySendError, WorkOutcome,
-};
+use core::mem;
 use core::ops::AsyncFn;
 use tokio::sync::oneshot;
 
@@ -164,7 +159,16 @@ enum AdmissionCommand {
     Prefix(usize),
     Protected(Box<[u8]>),
     Snapshot(EstablishedRecipient<ProcessingReplies>),
+    Audit(EstablishedRecipient<AuditReplies>),
 }
+/// The complete ledger, surrendered to the independent actor-effect oracle.
+struct AdmissionAudit {
+    prefix: Vec<(MailAddr, usize)>,
+    protected: Vec<(MailAddr, Box<[u8]>)>,
+    snapshots: usize,
+    verification: Option<VerificationObservation>,
+}
+type AuditReplies = MessageProtocol<MailAddr, AdmissionAudit>;
 #[derive(Default)]
 struct AdmissionLedger {
     prefix: Vec<(MailAddr, usize)>,
@@ -173,7 +177,10 @@ struct AdmissionLedger {
     verification: Option<VerificationObservation>,
 }
 
-#[bombay::actor(sends = pub(crate) { processing: Vec<EstablishedDelivery<ProcessingReplies>>, })]
+#[bombay::actor(sends = pub(crate) {
+    processing: Vec<EstablishedDelivery<ProcessingReplies>>,
+    audits: Vec<EstablishedDelivery<AuditReplies>>,
+})]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "the pure owning Behavior contract returns typed Actions"
@@ -199,6 +206,15 @@ impl AdmissionLedger {
             AdmissionCommand::Snapshot(reply_to) => {
                 self.snapshots += 1;
                 Some(reply_to)
+            }
+            AdmissionCommand::Audit(reply_to) => {
+                let audit = AdmissionAudit {
+                    prefix: mem::take(&mut self.prefix),
+                    protected: mem::take(&mut self.protected),
+                    snapshots: self.snapshots,
+                    verification: self.verification.take(),
+                };
+                return Ok(Actions::cont().send_audits(EstablishedDelivery::new(reply_to, audit)));
             }
         };
         let actions = match reply_to {
@@ -227,13 +243,13 @@ enum AdmissionCase {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one temporal trace retains provider, payload, Actions and complete native custody"
+    reason = "one temporal trace retains provider, payload, Actions and the complete ledger"
 )]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn verify_provider_admission<Provider>(
+async fn verify_provider_admission<Provider>(
     provider: Provider,
     consume_verification: fn(
         &Result<VerifiedFixture, VerificationError>,
@@ -252,196 +268,136 @@ where
         AdmissionCase::Stale,
         AdmissionCase::Unavailable,
     ] {
-        let host = current_thread_host();
-        let provider = &provider;
-        let received = host
-            .block_on(
-                Application::new(AdmissionLedger::default().stop_on_shutdown()).run_with(
-                    |application| async move {
-                        let credential = FixtureCredential {
-                            marker: match case {
-                                AdmissionCase::Invalid => 72,
-                                _ => 71,
-                            },
-                            revision: match case {
-                                AdmissionCase::Stale => 2,
-                                _ => 3,
-                            },
-                            availability: match case {
-                                AdmissionCase::Unavailable => ProviderAvailability::Unavailable,
-                                _ => ProviderAvailability::Connected,
-                            },
-                        };
-                        let verification = provider(credential).await;
-                        let mut admission = PermissionAdmission {
-                            permission: Permission::Granted,
-                            now: 9,
-                        };
-                        let interface = application.interface(());
-                        let mut service = interface
-                            .external::<ProcessingReplies>()
-                            .expect("the service endpoint");
-                        let target = application.root().established_recipient();
-                        let actor_address = application.root().address();
-                        let verification_input =
-                            consume_verification(&verification, service.recipient());
-                        let verification_admission =
-                            service.send(&target, verification_input).await;
-                        assert!(verification_admission.is_ok());
-                        let verification_receipt = service
-                            .receive()
-                            .await
-                            .expect("the provider result reached pure Behavior Actions");
-                        assert_eq!(verification_receipt.from, actor_address);
-                        assert_eq!(
-                            verification_receipt.message,
-                            ProcessingReceipt {
-                                prefix_count: 0,
-                                protected_count: 0
-                            }
-                        );
-                        // Existing native capacity, not a new protected-admission default.
-                        for sequence in 0..1_024 {
-                            let accepted =
-                                service.try_send(&target, AdmissionCommand::Prefix(sequence));
-                            match accepted {
-                                Ok(()) => {}
-                                Err(TrySendError::Full(_)) => panic!("the native prefix fits"),
-                                Err(TrySendError::Closed(_)) => {
-                                    panic!("the native prefix remains open")
-                                }
-                            }
-                        }
-                        let payload = vec![23, 29].into_boxed_slice();
-                        let allocation = payload.as_ptr();
-                        let first = admission.attempt(
-                            &verification,
-                            &service,
-                            &target,
-                            AdmissionCommand::Protected(payload),
-                        );
-                        let (initial_refusal, original) =
-                            first.expect_err("no protected command fits this prefix");
-                        let AdmissionCommand::Protected(payload) = &original else {
-                            panic!("same typed command")
-                        };
-                        assert_eq!(payload.as_ptr(), allocation);
-                        match case {
-                            AdmissionCase::Revoked => {
-                                admission.permission = Permission::Revoked;
-                            }
-                            AdmissionCase::Expired => admission.now = 10,
-                            _ => {}
-                        }
-                        // A useful Actions receipt proves all prefix work has run before retry.
-                        let snapshot = service
-                            .send(&target, AdmissionCommand::Snapshot(service.recipient()))
-                            .await;
-                        assert!(snapshot.is_ok());
-                        let before = service
-                            .receive()
-                            .await
-                            .expect("the Actions processing receipt");
-                        assert_eq!(before.from, actor_address);
-                        assert_eq!(
-                            before.message,
-                            ProcessingReceipt {
-                                prefix_count: 1_024,
-                                protected_count: 0
-                            }
-                        );
-                        let retried = admission.attempt(&verification, &service, &target, original);
-                        let snapshot = service
-                            .send(&target, AdmissionCommand::Snapshot(service.recipient()))
-                            .await;
-                        assert!(snapshot.is_ok());
-                        let after = service
-                            .receive()
-                            .await
-                            .expect("the final Actions processing receipt");
-                        assert_eq!(after.from, actor_address);
-                        service.close_admission();
-                        let exhausted = service.receive().await;
-                        assert!(
-                            exhausted.is_none(),
-                            "the complete processing reply trace has no duplicate"
-                        );
-                        let stopped = application.lifecycle().shutdown();
-                        assert_eq!(stopped, Ok(()));
-                        (
-                            actor_address,
-                            service.address(),
-                            allocation,
-                            initial_refusal,
-                            retried,
-                            verification,
-                            after.message,
-                        )
-                    },
-                ),
-            )
-            .unwrap_or_else(|failure| {
-                drop(failure);
-                panic!("the native Application remains successful")
-            })
-            .into_parts();
-        drop(host);
-        let ApplicationParts {
-            disposition:
-                WorkOutcome::Completed {
-                    output:
-                        (actor_address, sender, allocation, initial, retried, verification, after),
-                    cleanup: Ok(()),
-                },
-            root_report: _root_report,
-            root:
-                Ok(RootRetirement {
-                    origin,
-                    retirement:
-                        ActorRetirement::Retained {
-                            custody:
-                                ActorCustody {
-                                    behavior,
-                                    control,
-                                    user,
-                                    descendants,
-                                    child_failures,
-                                    capability_failures,
-                                    unread_owner_cancellation,
-                                    additional_failures,
-                                    received_interpretation,
-                                    received_source,
-                                    source_index,
-                                    acquired_ingress,
-                                    retirement_failures,
-                                    terminal_report,
-                                },
-                            outcome:
-                                RetirementOutcome::Completed {
-                                    settlements,
-                                    completion,
-                                    interpretation,
-                                    source,
-                                },
-                        },
-                }),
-            notifications:
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-            families: (),
-        } = received
-        else {
-            panic!("Work, full native retirement and both notification receipts remain acquired")
+        let mut app = within(App::new().start())
+            .await
+            .expect("the application starts");
+        let ledger = within(app.launch(AdmissionLedger::default().stop_on_shutdown()))
+            .await
+            .expect("the admission ledger starts");
+        let credential = FixtureCredential {
+            marker: match case {
+                AdmissionCase::Invalid => 72,
+                _ => 71,
+            },
+            revision: match case {
+                AdmissionCase::Stale => 2,
+                _ => 3,
+            },
+            availability: match case {
+                AdmissionCase::Unavailable => ProviderAvailability::Unavailable,
+                _ => ProviderAvailability::Connected,
+            },
         };
+        let verification = provider(credential).await;
+        let mut admission = PermissionAdmission {
+            permission: Permission::Granted,
+            now: 9,
+        };
+        let mut service = app
+            .external::<ProcessingReplies>()
+            .expect("the service endpoint");
+        let target = ledger.established_recipient();
+        let actor_address = ledger.address();
+        let sender = service.address();
+        let verification_input = consume_verification(&verification, service.recipient());
+        let verification_admission = service.send(&target, verification_input).await;
+        assert!(verification_admission.is_ok());
+        let verification_receipt = within(service.receive())
+            .await
+            .expect("the provider result reached pure Behavior Actions");
+        assert_eq!(verification_receipt.from, actor_address);
+        assert_eq!(
+            verification_receipt.message,
+            ProcessingReceipt {
+                prefix_count: 0,
+                protected_count: 0
+            }
+        );
+        // Existing native capacity, not a new protected-admission default.
+        for sequence in 0..1_024 {
+            let accepted = service.try_send(&target, AdmissionCommand::Prefix(sequence));
+            match accepted {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => panic!("the native prefix fits"),
+                Err(TrySendError::Closed(_)) => {
+                    panic!("the native prefix remains open")
+                }
+            }
+        }
+        let payload = vec![23, 29].into_boxed_slice();
+        let allocation = payload.as_ptr();
+        let first = admission.attempt(
+            &verification,
+            &service,
+            &target,
+            AdmissionCommand::Protected(payload),
+        );
+        let (initial, original) = first.expect_err("no protected command fits this prefix");
+        let AdmissionCommand::Protected(payload) = &original else {
+            panic!("same typed command")
+        };
+        assert_eq!(payload.as_ptr(), allocation);
+        match case {
+            AdmissionCase::Revoked => {
+                admission.permission = Permission::Revoked;
+            }
+            AdmissionCase::Expired => admission.now = 10,
+            _ => {}
+        }
+        // A useful Actions receipt proves all prefix work has run before retry.
+        let snapshot = service
+            .send(&target, AdmissionCommand::Snapshot(service.recipient()))
+            .await;
+        assert!(snapshot.is_ok());
+        let before = within(service.receive())
+            .await
+            .expect("the Actions processing receipt");
+        assert_eq!(before.from, actor_address);
+        assert_eq!(
+            before.message,
+            ProcessingReceipt {
+                prefix_count: 1_024,
+                protected_count: 0
+            }
+        );
+        let retried = admission.attempt(&verification, &service, &target, original);
+        let snapshot = service
+            .send(&target, AdmissionCommand::Snapshot(service.recipient()))
+            .await;
+        assert!(snapshot.is_ok());
+        let after = within(service.receive())
+            .await
+            .expect("the final Actions processing receipt");
+        assert_eq!(after.from, actor_address);
+        let after = after.message;
+        service.close_admission();
+        let exhausted = within(service.receive()).await;
+        assert!(
+            exhausted.is_none(),
+            "the complete processing reply trace has no duplicate"
+        );
+        let mut auditor = app.external::<AuditReplies>().expect("the audit endpoint");
+        let audited = auditor
+            .send(&target, AdmissionCommand::Audit(auditor.recipient()))
+            .await;
+        assert!(audited.is_ok());
+        let audit = within(auditor.receive())
+            .await
+            .expect("the ledger surrenders its complete state");
+        assert_eq!(audit.from, actor_address);
+        let audit = audit.message;
+        let report = retired_clean(app).await;
+        let [retired] = report.actors() else {
+            panic!("the ledger is the application's only actor")
+        };
+        assert_eq!(retired.address(), actor_address);
         let expected_count = match case {
             AdmissionCase::Granted => 1,
             _ => 0,
         };
-        // This independent actor-effect oracle runs only after native cleanup.
+        // This independent actor-effect oracle is asserted only after the actor is joined.
         assert_eq!(
-            behavior.base().protected.len(),
+            audit.protected.len(),
             expected_count,
             "{case:?}: fresh permission refuses stale admission"
         );
@@ -452,15 +408,14 @@ where
                 protected_count: expected_count
             }
         );
-        assert_eq!(origin.address(), actor_address);
-        assert_eq!(behavior.base().prefix.len(), 1_024);
-        for (sequence, &(from, admitted_sequence)) in behavior.base().prefix.iter().enumerate() {
+        assert_eq!(audit.prefix.len(), 1_024);
+        for (sequence, &(from, admitted_sequence)) in audit.prefix.iter().enumerate() {
             assert_eq!((from, admitted_sequence), (sender, sequence));
         }
-        assert_eq!(behavior.base().snapshots, 2);
+        assert_eq!(audit.snapshots, 2);
         match (case, initial, retried) {
             (AdmissionCase::Granted, PermissionRejection::Full, Ok(())) => {
-                let [(from, original)] = behavior.base().protected.as_slice() else {
+                let [(from, original)] = audit.protected.as_slice() else {
                     panic!("one exact original")
                 };
                 assert_eq!(*from, sender);
@@ -493,7 +448,7 @@ where
             }
             _ => panic!("the exact expected ownership-bearing admission result"),
         }
-        match (case, &verification, &behavior.base().verification) {
+        match (case, &verification, &audit.verification) {
             (
                 AdmissionCase::Granted | AdmissionCase::Revoked | AdmissionCase::Expired,
                 Ok(_),
@@ -521,44 +476,22 @@ where
         if let Err(VerificationError::Unavailable(original_receipt)) = verification {
             unavailable_receipt = original_receipt;
         }
-        assert_eq!(completion, Completion::Stopped);
-        assert_eq!(child_failures, []);
-        assert!(control.is_empty() && user.is_empty() && descendants.is_empty());
-        assert!(capability_failures.is_empty() && unread_owner_cancellation.is_none());
-        assert!(interpretation.is_none() && source.is_none() && additional_failures.is_empty());
-        assert!(
-            received_interpretation.is_none()
-                && received_source.is_none()
-                && source_index.is_none()
-        );
-        assert!(
-            acquired_ingress.is_none()
-                && retirement_failures.is_empty()
-                && terminal_report.is_none()
-        );
-        let [settlement] = settlements.as_slice() else {
-            panic!("the final retained action product")
-        };
-        assert_eq!(settlement.settlement_status(), SettlementStatus::Accepted);
-        assert!(settlement.creations.is_empty());
-        assert!(matches!(settlement.sends.owned, NoSends));
-        assert_eq!(settlement.sends.inner.processing.len(), 0);
-        assert!(matches!(settlement.become_, Step::Stop(_)));
     }
     unavailable_receipt
 }
 
-#[test]
-fn lookup_permission_is_rechecked_after_actual_capacity_pressure() {
-    let receiving = verify_provider_admission(lookup_provider, verification_command);
+#[tokio::test]
+async fn lookup_permission_is_rechecked_after_actual_capacity_pressure() {
+    let receiving = verify_provider_admission(lookup_provider, verification_command).await;
     assert!(
         receiving.is_none(),
         "lookup has no Tokio transaction cause to invent"
     );
 }
-#[test]
-fn scheduled_permission_is_rechecked_after_actual_capacity_pressure() {
-    let original_receipt = verify_provider_admission(scheduled_provider, verification_command);
+#[tokio::test]
+async fn scheduled_permission_is_rechecked_after_actual_capacity_pressure() {
+    let original_receipt =
+        verify_provider_admission(scheduled_provider, verification_command).await;
     assert!(
         original_receipt.is_some(),
         "the dropped transaction's original RecvError remains owned"

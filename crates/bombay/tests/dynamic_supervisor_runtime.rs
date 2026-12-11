@@ -1,4 +1,4 @@
-//! Live `Application` witnesses for `DynamicSupervisor` replacement,
+//! Live `App` witnesses for `DynamicSupervisor` replacement,
 //! cancellation, unexpected stops, failed replacements and shutdown during an
 //! activation (SUP-02, SUP-06, SUP-07).
 
@@ -8,14 +8,14 @@ mod supervised_worker;
 #[path = "application_support/templates.rs"]
 mod templates;
 
-use std::time::Duration;
+use core::fmt::Display;
 
-use application_support::current_thread_host;
+use application_support::within;
 use bombay::behavior::{Behavior, ChildReport, EstablishedRecipient, MessageProtocol};
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
-use bombay::prelude::{ActorRetirement, Crash, Exit, MailAddr, RootRetirement};
+use bombay::prelude::{Crash, Exit, MailAddr};
 use bombay::proxy::{InitialWorkerOutcome, ProxyDrain, ProxyOutcome, WorkerStartResult};
 use bombay::supervisor::directory::{
     self, CancelAuthority, CancellationOutcome, CancellationReceipt, DynamicCommand,
@@ -26,15 +26,15 @@ use bombay::supervisor::directory::{
 };
 use bombay::worker::{StartupLimit, WorkerSubmission};
 use bombay::{
-    ActorNotificationReceipts, ApplicationParts, ApplicationScope, ExternalActor, WorkOutcome,
+    ActorEndpoint, ActorFailureAssessment, ActorNotificationReceipts, App, ExternalActor,
+    ExternalTarget, RetirementAssessment, RunningApp, ShutdownError, ShutdownReport,
 };
 use supervised_worker::{
-    Activation, ActivationDecision, Ending, Held, Initialization, SupervisedWorker, WorkerCommand,
-    WorkerGeneration, ending, held,
+    Activation, ActivationDecision, Held, Initialization, SupervisedWorker, WorkerCommand,
+    WorkerGeneration, held,
 };
 use templates::{Inbox, admit, assert_drained, exchange, reply};
-
-const BOUND: Duration = Duration::from_secs(5);
+use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Service {
@@ -57,14 +57,6 @@ type Cancellations = Inbox<CancellationReceipt<Service, SupervisedWorker, Activa
 type Reads = Inbox<WorkerGeneration>;
 type Diagnostics = Inbox<DynamicDiagnostic<Service, SupervisedWorker, Activation>>;
 type Submission = WorkerSubmission<SupervisedWorker, Activation>;
-
-bombay::topology! {
-    directory_application {
-        root { Proxy => proxy; }
-        proxy { Worker => worker; }
-        worker {}
-    }
-}
 
 fn scripted(generation: u32, initialization: Initialization, activation: Activation) -> Submission {
     WorkerSubmission::with_startup(
@@ -111,10 +103,7 @@ impl Clients {
             submission,
             reply_to: self.starts.recipient(),
         };
-        accepted(
-            key,
-            exchange(&mut self.starts, &self.directory, command).await,
-        )
+        accepted(key, ask(&mut self.starts, &self.directory, command).await)
     }
 
     /// Start `key` and require it to publish readiness, returning its proxy.
@@ -132,7 +121,7 @@ impl Clients {
     }
 
     async fn started(&mut self, expected: Service) -> EstablishedRecipient<SupervisedWorker> {
-        let DynamicLifecycle::Started { key, proxy, .. } = reply(&mut self.lifecycle).await else {
+        let DynamicLifecycle::Started { key, proxy, .. } = next(&mut self.lifecycle).await else {
             panic!("the worker change publishes readiness");
         };
         assert_eq!(key, expected);
@@ -140,7 +129,7 @@ impl Clients {
     }
 
     async fn replaced(&mut self, expected: Service) -> EstablishedRecipient<SupervisedWorker> {
-        let DynamicLifecycle::Replaced { key, proxy, .. } = reply(&mut self.lifecycle).await else {
+        let DynamicLifecycle::Replaced { key, proxy, .. } = next(&mut self.lifecycle).await else {
             panic!("the replacement publishes readiness");
         };
         assert_eq!(key, expected);
@@ -152,7 +141,7 @@ impl Clients {
             key,
             cause: retired,
             ..
-        } = reply(&mut self.lifecycle).await
+        } = next(&mut self.lifecycle).await
         else {
             panic!("the entry retires");
         };
@@ -168,7 +157,7 @@ impl Clients {
                 key,
                 cause: EntryRetirement::Shutdown,
                 ..
-            } = reply(&mut self.lifecycle).await
+            } = next(&mut self.lifecycle).await
             else {
                 panic!("shutdown retires every retained entry");
             };
@@ -188,7 +177,7 @@ impl Clients {
         };
         accepted(
             key,
-            exchange(&mut self.replacements, &self.directory, command).await,
+            ask(&mut self.replacements, &self.directory, command).await,
         )
     }
 
@@ -200,7 +189,7 @@ impl Clients {
             authority,
             reply_to: self.cancellations.recipient(),
         };
-        exchange(&mut self.cancellations, &self.directory, command).await
+        ask(&mut self.cancellations, &self.directory, command).await
     }
 
     async fn phase(&mut self, expected: Service) -> Phase {
@@ -208,7 +197,7 @@ impl Clients {
             key: expected,
             reply_to: self.queries.recipient(),
         };
-        let (key, phase) = match exchange(&mut self.queries, &self.directory, command).await {
+        let (key, phase) = match ask(&mut self.queries, &self.directory, command).await {
             QueryReply::Unknown { key } => (key, Phase::Unknown),
             QueryReply::Known { key, status } => (key, phase_of(&status)),
         };
@@ -219,13 +208,27 @@ impl Clients {
     async fn read(&mut self, proxy: &EstablishedRecipient<SupervisedWorker>) -> WorkerGeneration {
         let command = WorkerCommand::Read(self.reads.recipient());
         admit(&self.reads, proxy, command).await;
-        // The worker answers, not the root, so `reply` does not apply.
-        self.reads
-            .receive()
-            .await
-            .expect("the ready worker answers through its proxy")
-            .message
+        next(&mut self.reads).await
     }
+}
+
+/// The next message of one publication stream; a missing one fails the test.
+async fn next<Message: Send>(caller: &mut ExternalActor<Inbox<Message>>) -> Message {
+    within(reply(caller)).await
+}
+
+/// One command and its correlated reply; a missing reply fails the test.
+async fn ask<Replies, Target>(
+    caller: &mut ExternalActor<Inbox<Replies>>,
+    target: &Target,
+    message: Target::Message,
+) -> Replies
+where
+    Replies: Send,
+    Target: ExternalTarget,
+    Target::Error: Display,
+{
+    within(exchange(caller, target, message)).await
 }
 
 fn accepted<Rejection>(expected: Service, change: Change<Rejection>) -> CancelAuthority<Service> {
@@ -268,326 +271,332 @@ async fn only_departure_reports(diagnostics: &mut ExternalActor<Diagnostics>, re
     assert!(reports <= replaced, "{reports} departure reports");
 }
 
-/// Run one directory as the application root while `scenario` drives it and
-/// requests its shutdown. Require
-/// completed work and cleanup, no unread lifecycle publication, and a drained
-/// actor graph. Yields each retained proxy's worker endings in creation order.
-macro_rules! directed {
-    ($exit:expr, replaced $replaced:expr, |$clients:ident, $application:ident| $scenario:block) => {{
-        let scope = ApplicationScope::new();
-        let lifecycle = scope.external::<Lifecycle>().expect("a lifecycle client");
-        let diagnostics = scope.external::<Diagnostics>().expect("a diagnostic client");
-        let supervisor = directory::new(directory::Config {
-            entries: EntryCapacity::new(3).expect("a bounded service table"),
-            startup: StartupLimit::new(1).expect("one active startup"),
-            exit: $exit,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            lifecycle: lifecycle.recipient(),
-            diagnostics: DiagnosticDisposition::deliver_to(diagnostics.recipient()),
-        });
-        let run = scope
-            .with_topology(supervisor, directory_application::Topology::new())
-            .run_with(|$application| async move {
-                let mut $clients = Clients {
-                    directory: $application.root().established_recipient(),
-                    lifecycle,
-                    starts: $application.external().expect("a start client"),
-                    replacements: $application.external().expect("a replacement client"),
-                    queries: $application.external().expect("a query client"),
-                    cancellations: $application.external().expect("a cancellation client"),
-                    reads: $application.external().expect("a worker client"),
-                    diagnostics,
-                };
-                $scenario
-                let termination = $application.termination().await;
-                assert_drained(&mut $clients.lifecycle).await;
-                only_departure_reports(&mut $clients.diagnostics, $replaced).await;
-                termination
-            });
-        // One bound covers the scenario and the cleanup that follows it.
-        let outcome = current_thread_host()
-            .block_on(async { tokio::time::timeout(BOUND, run).await })
-            .expect("the application and its cleanup finish")
-            .unwrap_or_else(|_| panic!("the application enters the Tokio host"));
-        let ApplicationParts {
-            disposition: WorkOutcome::Completed {
-                output,
-                cleanup: Ok(()),
-            },
-            root: Ok(RootRetirement { retirement, .. }),
-            notifications: Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-            ..
-        } = outcome.into_parts()
-        else {
-            panic!("the application completes its work, cleanup and root retirement");
-        };
-        assert_eq!(output, Ok(Exit::Normal));
-        assert_eq!(ending(&retirement), Ending::Stopped);
-        let ActorRetirement::Retained { custody, .. } = retirement else {
-            panic!("the directory returns its custody");
-        };
-        assert!(custody.child_failures.is_empty());
-        custody
-            .descendants
-            .into_iter()
-            .map(|proxy| {
-                assert_eq!(ending(&proxy.retirement), Ending::Stopped);
-                let ActorRetirement::Retained { custody, .. } = *proxy.retirement else {
-                    panic!("the proxy returns its custody");
-                };
-                custody
-                    .descendants
-                    .into_iter()
-                    .map(|worker| ending(&worker.retirement))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-    }};
+/// One directory running as an application actor and the clients that drive it.
+struct Directory {
+    app: RunningApp,
+    root: ActorEndpoint<Management>,
+    clients: Clients,
 }
 
-/// Replace a ready worker behind its proxy and yield the worker endings.
-fn ready_replacement(departure_reports: usize) -> Vec<Vec<Ending>> {
-    directed!(UnexpectedExit::KeepEmpty, replaced departure_reports, |clients, application| {
-        let (_, proxy) = clients.ready(Service::Index, 1).await;
-        let first = clients.read(&proxy).await;
-        assert_eq!(first, WorkerGeneration(1));
-        let _retained = clients.replace(Service::Index, submission(2)).await;
-        let replacement = clients.replaced(Service::Index).await;
-        assert_eq!(replacement, proxy);
-        let second = clients.read(&proxy).await;
-        assert_eq!(second, WorkerGeneration(2));
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        clients.retired_by_shutdown(&[Service::Index]).await;
-    })
+async fn directory(exit: UnexpectedExit) -> Directory {
+    let mut app = App::new().start().await.expect("the application starts");
+    let lifecycle = app.external::<Lifecycle>().expect("a lifecycle client");
+    let diagnostics = app.external::<Diagnostics>().expect("a diagnostic client");
+    let supervisor = directory::new(directory::Config {
+        entries: EntryCapacity::new(3).expect("a bounded service table"),
+        startup: StartupLimit::new(1).expect("one active startup"),
+        exit,
+        shutdown: ActorDrainPolicy::WaitForActorGraph,
+        lifecycle: lifecycle.recipient(),
+        diagnostics: DiagnosticDisposition::deliver_to(diagnostics.recipient()),
+    });
+    let root = app
+        .launch(supervisor)
+        .await
+        .expect("the directory launches");
+    let clients = Clients {
+        directory: root.established_recipient(),
+        lifecycle,
+        starts: app.external().expect("a start client"),
+        replacements: app.external().expect("a replacement client"),
+        queries: app.external().expect("a query client"),
+        cancellations: app.external().expect("a cancellation client"),
+        reads: app.external().expect("a worker client"),
+        diagnostics,
+    };
+    Directory { app, root, clients }
 }
 
-#[test]
-fn replacing_a_ready_worker_keeps_its_proxy_and_routes_to_the_successor() {
-    let workers = ready_replacement(1);
-    assert_eq!(workers, [vec![Ending::Stopped, Ending::Stopped]]);
+/// The application's shutdown, running beside the scenario that observes it.
+type Retiring = JoinHandle<Result<ShutdownReport, ShutdownError>>;
+
+/// Request the directory's shutdown through the application. The scenario
+/// keeps observing the drain while the returned task joins it.
+fn shut_down(app: RunningApp) -> Retiring {
+    tokio::spawn(app.shutdown_with_report())
 }
 
-#[test]
+/// Require the directory's own normal exit, no unread lifecycle publication,
+/// at most `replaced` departure reports and a drained actor graph. Yields the
+/// failure assessment the runtime joined for the directory, its proxies and
+/// every worker.
+async fn drained(
+    retiring: Retiring,
+    root: &ActorEndpoint<Management>,
+    clients: &mut Clients,
+    replaced: usize,
+) -> ActorFailureAssessment {
+    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    within(assert_drained(&mut clients.lifecycle)).await;
+    within(only_departure_reports(&mut clients.diagnostics, replaced)).await;
+    let report = within(retiring)
+        .await
+        .expect("the shutdown task is joined")
+        .unwrap_or_else(|error| panic!("the application joins the directory: {error}"));
+    let [directory] = report.actors() else {
+        panic!("the application launched exactly the directory");
+    };
+    assert_eq!(directory.address(), root.address());
+    assert!(matches!(
+        directory.notifications(),
+        ActorNotificationReceipts {
+            termination: Ok(()),
+            retirement: Ok(()),
+        }
+    ));
+    let retirement = directory.retirement();
+    assert_eq!(retirement.retirement(), RetirementAssessment::Established);
+    retirement.failures()
+}
+
+/// Replace a ready worker behind its proxy and yield the failure assessment.
+async fn ready_replacement(departure_reports: usize) -> ActorFailureAssessment {
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let (_, proxy) = clients.ready(Service::Index, 1).await;
+    let first = clients.read(&proxy).await;
+    assert_eq!(first, WorkerGeneration(1));
+    let _retained = clients.replace(Service::Index, submission(2)).await;
+    let replacement = clients.replaced(Service::Index).await;
+    assert_eq!(replacement, proxy);
+    let second = clients.read(&proxy).await;
+    assert_eq!(second, WorkerGeneration(2));
+    let retiring = shut_down(app);
+    clients.retired_by_shutdown(&[Service::Index]).await;
+    drained(retiring, &root, &mut clients, departure_reports).await
+}
+
+#[tokio::test]
+async fn replacing_a_ready_worker_keeps_its_proxy_and_routes_to_the_successor() {
+    let failures = ready_replacement(1).await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
+}
+
+#[tokio::test]
 #[ignore = "devrandom-labs/bombay-behavior#140: the predecessor's requested stop is reported as a rejected proxy outcome"]
-fn replacing_a_ready_worker_raises_no_diagnostic() {
-    let workers = ready_replacement(0);
-    assert_eq!(workers, [vec![Ending::Stopped, Ending::Stopped]]);
+async fn replacing_a_ready_worker_raises_no_diagnostic() {
+    let failures = ready_replacement(0).await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
 }
 
-#[test]
-fn an_unexpected_stop_under_keep_empty_leaves_an_entry_that_replace_refills() {
-    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 0, |clients, application| {
-        let (_, proxy) = clients.ready(Service::Index, 1).await;
-        admit(&clients.reads, &proxy, WorkerCommand::Fail).await;
-        let DynamicLifecycle::UnexpectedWorkerStopped {
-            key,
-            stopped,
-            disposition,
-            ..
-        } = reply(&mut clients.lifecycle).await
-        else {
-            panic!("the directory reports the unexpected stop");
-        };
-        assert_eq!(key, Service::Index);
-        assert_eq!(stopped.outcome, Err(Crash::Failed));
-        assert_eq!(disposition, UnexpectedExit::KeepEmpty);
-        let observed = clients.phase(Service::Index).await;
-        assert_eq!(observed, Phase::Empty);
-        let _retained = clients.replace(Service::Index, submission(2)).await;
-        let replacement = clients.replaced(Service::Index).await;
-        assert_eq!(replacement, proxy);
-        let observed = clients.read(&proxy).await;
-        assert_eq!(observed, WorkerGeneration(2));
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        clients.retired_by_shutdown(&[Service::Index]).await;
-    });
-    assert_eq!(workers, [vec![Ending::Failed, Ending::Stopped]]);
+#[tokio::test]
+async fn an_unexpected_stop_under_keep_empty_leaves_an_entry_that_replace_refills() {
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let (_, proxy) = clients.ready(Service::Index, 1).await;
+    admit(&clients.reads, &proxy, WorkerCommand::Fail).await;
+    let DynamicLifecycle::UnexpectedWorkerStopped {
+        key,
+        stopped,
+        disposition,
+        ..
+    } = next(&mut clients.lifecycle).await
+    else {
+        panic!("the directory reports the unexpected stop");
+    };
+    assert_eq!(key, Service::Index);
+    assert_eq!(stopped.outcome, Err(Crash::Failed));
+    assert_eq!(disposition, UnexpectedExit::KeepEmpty);
+    let observed = clients.phase(Service::Index).await;
+    assert_eq!(observed, Phase::Empty);
+    let _retained = clients.replace(Service::Index, submission(2)).await;
+    let replacement = clients.replaced(Service::Index).await;
+    assert_eq!(replacement, proxy);
+    let observed = clients.read(&proxy).await;
+    assert_eq!(observed, WorkerGeneration(2));
+    let retiring = shut_down(app);
+    clients.retired_by_shutdown(&[Service::Index]).await;
+    let failures = drained(retiring, &root, &mut clients, 0).await;
+    assert_eq!(failures, ActorFailureAssessment::FailuresFound);
 }
 
-#[test]
-fn an_unexpected_stop_under_retire_removes_the_entry() {
-    let workers = directed!(UnexpectedExit::Retire, replaced 0, |clients, application| {
-        let (_, proxy) = clients.ready(Service::Index, 1).await;
-        admit(&clients.reads, &proxy, WorkerCommand::Fail).await;
-        let DynamicLifecycle::UnexpectedWorkerStopped {
-            key,
-            stopped,
-            disposition,
-            ..
-        } = reply(&mut clients.lifecycle).await
-        else {
-            panic!("the directory reports the unexpected stop");
-        };
-        assert_eq!(key, Service::Index);
-        assert_eq!(stopped.outcome, Err(Crash::Failed));
-        assert_eq!(disposition, UnexpectedExit::Retire);
-        clients
-            .retired(Service::Index, EntryRetirement::UnexpectedWorkerStopped)
-            .await;
-        let observed = clients.phase(Service::Index).await;
-        assert_eq!(observed, Phase::Unknown);
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        clients.retired_by_shutdown(&[]).await;
-    });
-    assert_eq!(workers, [vec![Ending::Failed]]);
+#[tokio::test]
+async fn an_unexpected_stop_under_retire_removes_the_entry() {
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::Retire).await;
+    let (_, proxy) = clients.ready(Service::Index, 1).await;
+    admit(&clients.reads, &proxy, WorkerCommand::Fail).await;
+    let DynamicLifecycle::UnexpectedWorkerStopped {
+        key,
+        stopped,
+        disposition,
+        ..
+    } = next(&mut clients.lifecycle).await
+    else {
+        panic!("the directory reports the unexpected stop");
+    };
+    assert_eq!(key, Service::Index);
+    assert_eq!(stopped.outcome, Err(Crash::Failed));
+    assert_eq!(disposition, UnexpectedExit::Retire);
+    clients
+        .retired(Service::Index, EntryRetirement::UnexpectedWorkerStopped)
+        .await;
+    let observed = clients.phase(Service::Index).await;
+    assert_eq!(observed, Phase::Unknown);
+    let retiring = shut_down(app);
+    clients.retired_by_shutdown(&[]).await;
+    let failures = drained(retiring, &root, &mut clients, 0).await;
+    assert_eq!(failures, ActorFailureAssessment::FailuresFound);
 }
 
-#[test]
-fn cancelling_a_held_start_is_pending_then_cancelled_then_stale() {
+#[tokio::test]
+async fn cancelling_a_held_start_is_pending_then_cancelled_then_stale() {
     let Held {
         activation,
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 0, |clients, application| {
-        let authority = clients
-            .start(
-                Service::Index,
-                scripted(1, Initialization::Succeeds, activation),
-            )
-            .await;
-        reached.await.expect("the start is activating");
-        let CancellationReceipt::Pending {
-            authority,
-            phase: DynamicStatus::AwaitingProxy,
-        } = clients.cancel(authority).await
-        else {
-            panic!("the held activation is still owned");
-        };
-        let CancellationReceipt::Cancelled { authority } = clients.cancel(authority).await else {
-            panic!("the same operation is already cancelling");
-        };
-        decision
-            .send(ActivationDecision::Ready)
-            .unwrap_or_else(|_| panic!("the activation is still held"));
-        let DynamicLifecycle::OperationCancelled {
-            key,
-            change: WorkerChange::Start,
-            outcome:
-                CancellationOutcome::ProxyReported {
-                    outcome:
-                        ProxyOutcome::Initial {
-                            outcome:
-                                InitialWorkerOutcome::Resolved {
-                                    result:
-                                        WorkerStartResult::Unavailable {
-                                            drain: ProxyDrain::StartupCompleted { .. },
-                                            ..
-                                        },
-                                },
-                        },
-                },
-            ..
-        } = reply(&mut clients.lifecycle).await
-        else {
-            panic!("the cancelled start returns the proxy report and never publishes readiness");
-        };
-        assert_eq!(key, Service::Index);
-        clients
-            .retired(Service::Index, EntryRetirement::Cancellation)
-            .await;
-        let receipt = clients.cancel(authority).await;
-        assert!(matches!(receipt, CancellationReceipt::Stale { .. }));
-        let observed = clients.phase(Service::Index).await;
-        assert_eq!(observed, Phase::Unknown);
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        clients.retired_by_shutdown(&[]).await;
-    });
-    assert_eq!(workers, [vec![Ending::Stopped]]);
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let authority = clients
+        .start(
+            Service::Index,
+            scripted(1, Initialization::Succeeds, activation),
+        )
+        .await;
+    reached.await.expect("the start is activating");
+    let CancellationReceipt::Pending {
+        authority,
+        phase: DynamicStatus::AwaitingProxy,
+    } = clients.cancel(authority).await
+    else {
+        panic!("the held activation is still owned");
+    };
+    let CancellationReceipt::Cancelled { authority } = clients.cancel(authority).await else {
+        panic!("the same operation is already cancelling");
+    };
+    decision
+        .send(ActivationDecision::Ready)
+        .unwrap_or_else(|_| panic!("the activation is still held"));
+    let DynamicLifecycle::OperationCancelled {
+        key,
+        change: WorkerChange::Start,
+        outcome:
+            CancellationOutcome::ProxyReported {
+                outcome:
+                    ProxyOutcome::Initial {
+                        outcome:
+                            InitialWorkerOutcome::Resolved {
+                                result:
+                                    WorkerStartResult::Unavailable {
+                                        drain: ProxyDrain::StartupCompleted { .. },
+                                        ..
+                                    },
+                            },
+                    },
+            },
+        ..
+    } = next(&mut clients.lifecycle).await
+    else {
+        panic!("the cancelled start returns the proxy report and never publishes readiness");
+    };
+    assert_eq!(key, Service::Index);
+    clients
+        .retired(Service::Index, EntryRetirement::Cancellation)
+        .await;
+    let receipt = clients.cancel(authority).await;
+    assert!(matches!(receipt, CancellationReceipt::Stale { .. }));
+    let observed = clients.phase(Service::Index).await;
+    assert_eq!(observed, Phase::Unknown);
+    let retiring = shut_down(app);
+    clients.retired_by_shutdown(&[]).await;
+    let failures = drained(retiring, &root, &mut clients, 0).await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
 }
 
 /// `Search` holds the one startup slot, so every command here acts on another
 /// key and `Logs`' replacement stays queued until it is cancelled.
-#[test]
-fn commands_on_other_keys_correlate_while_an_activation_is_held() {
+#[tokio::test]
+async fn commands_on_other_keys_correlate_while_an_activation_is_held() {
     let Held {
         activation,
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 1, |clients, application| {
-        let (index_start, _) = clients.ready(Service::Index, 1).await;
-        let (_, logs) = clients.ready(Service::Logs, 3).await;
-        let _retained = clients
-            .start(
-                Service::Search,
-                scripted(1, Initialization::Succeeds, activation),
-            )
-            .await;
-        reached.await.expect("the search start is activating");
-        let query = DynamicCommand::Query {
-            key: Service::Search,
-            reply_to: clients.queries.recipient(),
-        };
-        let replace = DynamicCommand::Replace {
-            key: Service::Logs,
-            submission: submission(4),
-            reply_to: clients.replacements.recipient(),
-        };
-        let cancel = DynamicCommand::Cancel {
-            authority: index_start,
-            reply_to: clients.cancellations.recipient(),
-        };
-        let (queried, replaced, cancelled) = tokio::join!(
-            exchange(&mut clients.queries, &clients.directory, query),
-            exchange(&mut clients.replacements, &clients.directory, replace),
-            exchange(&mut clients.cancellations, &clients.directory, cancel),
-        );
-        assert!(matches!(
-            queried,
-            QueryReply::Known {
-                key: Service::Search,
-                status: DynamicStatus::AwaitingProxy
-            }
-        ));
-        let queued = accepted(Service::Logs, replaced);
-        let CancellationReceipt::Committed { authority, .. } = cancelled else {
-            panic!("the ready start is already committed");
-        };
-        assert_eq!(authority.key(), &Service::Index);
-
-        let CancellationReceipt::Returned {
-            authority,
-            submission,
-        } = clients.cancel(queued).await
-        else {
-            panic!("a queued replacement returns its submission");
-        };
-        let receipt = clients.cancel(authority).await;
-        assert!(matches!(receipt, CancellationReceipt::Cancelled { .. }));
-        let observed = clients.read(&logs).await;
-        assert_eq!(observed, WorkerGeneration(3));
-
-        decision
-            .send(ActivationDecision::Ready)
-            .unwrap_or_else(|_| panic!("the activation is still held"));
-        clients.started(Service::Search).await;
-        let _retained = clients.replace(Service::Logs, submission).await;
-        let replacement = clients.replaced(Service::Logs).await;
-        assert_eq!(replacement, logs);
-        let observed = clients.read(&logs).await;
-        assert_eq!(observed, WorkerGeneration(4));
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        clients
-            .retired_by_shutdown(&[Service::Index, Service::Search, Service::Logs])
-            .await;
-    });
-    assert_eq!(
-        workers,
-        [
-            vec![Ending::Stopped],
-            vec![Ending::Stopped, Ending::Stopped],
-            vec![Ending::Stopped]
-        ]
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let (index_start, _) = clients.ready(Service::Index, 1).await;
+    let (_, logs) = clients.ready(Service::Logs, 3).await;
+    let _retained = clients
+        .start(
+            Service::Search,
+            scripted(1, Initialization::Succeeds, activation),
+        )
+        .await;
+    reached.await.expect("the search start is activating");
+    let query = DynamicCommand::Query {
+        key: Service::Search,
+        reply_to: clients.queries.recipient(),
+    };
+    let replace = DynamicCommand::Replace {
+        key: Service::Logs,
+        submission: submission(4),
+        reply_to: clients.replacements.recipient(),
+    };
+    let cancel = DynamicCommand::Cancel {
+        authority: index_start,
+        reply_to: clients.cancellations.recipient(),
+    };
+    let (queried, replaced, cancelled) = tokio::join!(
+        ask(&mut clients.queries, &clients.directory, query),
+        ask(&mut clients.replacements, &clients.directory, replace),
+        ask(&mut clients.cancellations, &clients.directory, cancel),
     );
+    assert!(matches!(
+        queried,
+        QueryReply::Known {
+            key: Service::Search,
+            status: DynamicStatus::AwaitingProxy
+        }
+    ));
+    let queued = accepted(Service::Logs, replaced);
+    let CancellationReceipt::Committed { authority, .. } = cancelled else {
+        panic!("the ready start is already committed");
+    };
+    assert_eq!(authority.key(), &Service::Index);
+
+    let CancellationReceipt::Returned {
+        authority,
+        submission,
+    } = clients.cancel(queued).await
+    else {
+        panic!("a queued replacement returns its submission");
+    };
+    let receipt = clients.cancel(authority).await;
+    assert!(matches!(receipt, CancellationReceipt::Cancelled { .. }));
+    let observed = clients.read(&logs).await;
+    assert_eq!(observed, WorkerGeneration(3));
+
+    decision
+        .send(ActivationDecision::Ready)
+        .unwrap_or_else(|_| panic!("the activation is still held"));
+    clients.started(Service::Search).await;
+    let _retained = clients.replace(Service::Logs, submission).await;
+    let replacement = clients.replaced(Service::Logs).await;
+    assert_eq!(replacement, logs);
+    let observed = clients.read(&logs).await;
+    assert_eq!(observed, WorkerGeneration(4));
+    let retiring = shut_down(app);
+    clients
+        .retired_by_shutdown(&[Service::Index, Service::Search, Service::Logs])
+        .await;
+    let failures = drained(retiring, &root, &mut clients, 1).await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
 }
 
 /// Where a replacement that never became ready stopped.
@@ -600,63 +609,67 @@ enum Refusal {
 }
 
 /// Replace a ready worker with one that never becomes ready, require the
-/// `expected` refusal and an empty entry, and yield the worker endings.
-fn failed_replacement(
+/// `expected` refusal and an empty entry, and yield the failure assessment.
+async fn failed_replacement(
     initialization: Initialization,
     activation: Activation,
     expected: Refusal,
-) -> Vec<Vec<Ending>> {
-    directed!(UnexpectedExit::KeepEmpty, replaced 1, |clients, application| {
-        let _initial = clients.ready(Service::Index, 1).await;
-        let _retained = clients
-            .replace(Service::Index, scripted(2, initialization, activation))
-            .await;
-        let DynamicLifecycle::ReplacementFailed { key, failure, .. } =
-            reply(&mut clients.lifecycle).await
-        else {
-            panic!("the replacement never publishes readiness");
-        };
-        assert_eq!(key, Service::Index);
-        let refusal = match failure {
-            // The rejection's variants are not nameable downstream
-            // (bombay-behavior#139).
-            ReplacementFailure::WorkerCreationRejected { stopped: None, .. } => {
-                Some(Refusal::Creation)
-            }
-            ReplacementFailure::WorkerUnavailable {
-                drain: ProxyDrain::StartupRejected { .. },
-            } => Some(Refusal::Startup),
-            _ => None,
-        };
-        assert_eq!(refusal, Some(expected));
-        let observed = clients.phase(Service::Index).await;
-        assert_eq!(observed, Phase::Empty);
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-        clients.retired_by_shutdown(&[Service::Index]).await;
-    })
+) -> ActorFailureAssessment {
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let _initial = clients.ready(Service::Index, 1).await;
+    let _retained = clients
+        .replace(Service::Index, scripted(2, initialization, activation))
+        .await;
+    let DynamicLifecycle::ReplacementFailed { key, failure, .. } =
+        next(&mut clients.lifecycle).await
+    else {
+        panic!("the replacement never publishes readiness");
+    };
+    assert_eq!(key, Service::Index);
+    let refusal = match failure {
+        // The rejection's variants are not nameable downstream
+        // (bombay-behavior#139).
+        ReplacementFailure::WorkerCreationRejected { stopped: None, .. } => Some(Refusal::Creation),
+        ReplacementFailure::WorkerUnavailable {
+            drain: ProxyDrain::StartupRejected { .. },
+        } => Some(Refusal::Startup),
+        _ => None,
+    };
+    assert_eq!(refusal, Some(expected));
+    let observed = clients.phase(Service::Index).await;
+    assert_eq!(observed, Phase::Empty);
+    let retiring = shut_down(app);
+    clients.retired_by_shutdown(&[Service::Index]).await;
+    drained(retiring, &root, &mut clients, 1).await
 }
 
-#[test]
-fn a_replacement_failing_in_init_is_not_ready() {
-    let workers = failed_replacement(Initialization::Fails, Activation::Ready, Refusal::Creation);
-    assert_eq!(workers, [vec![Ending::Stopped]]);
+#[tokio::test]
+async fn a_replacement_failing_in_init_is_not_ready() {
+    let failures =
+        failed_replacement(Initialization::Fails, Activation::Ready, Refusal::Creation).await;
+    // No replacement was committed, yet its failed `init` is a recorded failure.
+    assert_eq!(failures, ActorFailureAssessment::FailuresFound);
 }
 
-#[test]
-fn a_replacement_rejected_by_its_startup_plan_is_not_ready() {
-    let workers = failed_replacement(
+#[tokio::test]
+async fn a_replacement_rejected_by_its_startup_plan_is_not_ready() {
+    let failures = failed_replacement(
         Initialization::Succeeds,
         Activation::Rejected,
         Refusal::Startup,
-    );
-    assert_eq!(workers, [vec![Ending::Stopped, Ending::Stopped]]);
+    )
+    .await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
 }
 
 /// Queue `Search` behind the held activation, then shut down. The queued start
 /// is interrupted by the shutdown transition itself, so receiving that report
 /// proves a later release cannot overtake the shutdown.
-async fn shut_down_behind_held_activation(clients: &mut Clients, shutdown: impl FnOnce()) {
+async fn shut_down_behind_held_activation(clients: &mut Clients, app: RunningApp) -> Retiring {
     let _queued = clients.start(Service::Search, submission(7)).await;
     loop {
         match clients.phase(Service::Search).await {
@@ -665,7 +678,7 @@ async fn shut_down_behind_held_activation(clients: &mut Clients, shutdown: impl 
             phase => panic!("Search must queue behind the held activation, not be {phase:?}"),
         }
     }
-    shutdown();
+    let retiring = shut_down(app);
     let DynamicLifecycle::WorkerChangeInterrupted {
         key: Service::Search,
         interruption:
@@ -674,108 +687,109 @@ async fn shut_down_behind_held_activation(clients: &mut Clients, shutdown: impl 
             },
         worker: InterruptedWorker::Submission(_),
         ..
-    } = reply(&mut clients.lifecycle).await
+    } = next(&mut clients.lifecycle).await
     else {
         panic!("shutdown returns the queued start's submission");
     };
     clients
         .retired(Service::Search, EntryRetirement::Shutdown)
         .await;
+    retiring
 }
 
-#[test]
-fn shutdown_while_a_start_is_held_drains_it_without_readiness() {
+#[tokio::test]
+async fn shutdown_while_a_start_is_held_drains_it_without_readiness() {
     let Held {
         activation,
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 0, |clients, application| {
-        let _retained = clients
-            .start(
-                Service::Index,
-                scripted(1, Initialization::Succeeds, activation),
-            )
-            .await;
-        reached.await.expect("the start is activating");
-        shut_down_behind_held_activation(&mut clients, || {
-            let shutdown = application.shutdown();
-            assert_eq!(shutdown, Ok(()));
-        })
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let _retained = clients
+        .start(
+            Service::Index,
+            scripted(1, Initialization::Succeeds, activation),
+        )
         .await;
-        decision
-            .send(ActivationDecision::Ready)
-            .unwrap_or_else(|_| panic!("the activation is still held"));
-        let DynamicLifecycle::WorkerChangeInterrupted {
-            key,
-            interruption:
-                WorkerChangeInterruption::SupervisorShutdown {
-                    change: WorkerChange::Start,
-                },
-            worker:
-                InterruptedWorker::ProxyReported(ProxyOutcome::Initial {
-                    outcome:
-                        InitialWorkerOutcome::Resolved {
-                            result:
-                                WorkerStartResult::Unavailable {
-                                    drain: ProxyDrain::StartupCompleted { .. },
-                                    ..
-                                },
-                        },
-                }),
-            ..
-        } = reply(&mut clients.lifecycle).await
-        else {
-            panic!("shutdown interrupts the held start");
-        };
-        assert_eq!(key, Service::Index);
-        clients
-            .retired(Service::Index, EntryRetirement::Shutdown)
-            .await;
-    });
-    assert_eq!(workers, [vec![Ending::Stopped], vec![]]);
+    reached.await.expect("the start is activating");
+    let retiring = shut_down_behind_held_activation(&mut clients, app).await;
+    decision
+        .send(ActivationDecision::Ready)
+        .unwrap_or_else(|_| panic!("the activation is still held"));
+    let DynamicLifecycle::WorkerChangeInterrupted {
+        key,
+        interruption:
+            WorkerChangeInterruption::SupervisorShutdown {
+                change: WorkerChange::Start,
+            },
+        worker:
+            InterruptedWorker::ProxyReported(ProxyOutcome::Initial {
+                outcome:
+                    InitialWorkerOutcome::Resolved {
+                        result:
+                            WorkerStartResult::Unavailable {
+                                drain: ProxyDrain::StartupCompleted { .. },
+                                ..
+                            },
+                    },
+            }),
+        ..
+    } = next(&mut clients.lifecycle).await
+    else {
+        panic!("shutdown interrupts the held start");
+    };
+    assert_eq!(key, Service::Index);
+    clients
+        .retired(Service::Index, EntryRetirement::Shutdown)
+        .await;
+    let failures = drained(retiring, &root, &mut clients, 0).await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "devrandom-labs/bombay-behavior#137: the proxy stops without a replacement outcome, so the drain never ends"]
-fn shutdown_while_a_replacement_is_held_drains_the_replacement() {
+async fn shutdown_while_a_replacement_is_held_drains_the_replacement() {
     let Held {
         activation,
         reached,
         decision,
     } = held();
-    let workers = directed!(UnexpectedExit::KeepEmpty, replaced 1, |clients, application| {
-        let _initial = clients.ready(Service::Index, 1).await;
-        let _retained = clients
-            .replace(
-                Service::Index,
-                scripted(2, Initialization::Succeeds, activation),
-            )
-            .await;
-        reached.await.expect("the replacement is activating");
-        shut_down_behind_held_activation(&mut clients, || {
-            let shutdown = application.shutdown();
-            assert_eq!(shutdown, Ok(()));
-        })
+    let Directory {
+        app,
+        root,
+        mut clients,
+    } = directory(UnexpectedExit::KeepEmpty).await;
+    let _initial = clients.ready(Service::Index, 1).await;
+    let _retained = clients
+        .replace(
+            Service::Index,
+            scripted(2, Initialization::Succeeds, activation),
+        )
         .await;
-        decision
-            .send(ActivationDecision::Ready)
-            .unwrap_or_else(|_| panic!("the activation is still held"));
-        let DynamicLifecycle::WorkerChangeInterrupted {
-            key,
-            interruption:
-                WorkerChangeInterruption::SupervisorShutdown {
-                    change: WorkerChange::Replacement,
-                },
-            ..
-        } = reply(&mut clients.lifecycle).await
-        else {
-            panic!("shutdown interrupts the held replacement");
-        };
-        assert_eq!(key, Service::Index);
-        clients
-            .retired(Service::Index, EntryRetirement::Shutdown)
-            .await;
-    });
-    assert_eq!(workers, [vec![Ending::Stopped, Ending::Stopped], vec![]]);
+    reached.await.expect("the replacement is activating");
+    let retiring = shut_down_behind_held_activation(&mut clients, app).await;
+    decision
+        .send(ActivationDecision::Ready)
+        .unwrap_or_else(|_| panic!("the activation is still held"));
+    let DynamicLifecycle::WorkerChangeInterrupted {
+        key,
+        interruption:
+            WorkerChangeInterruption::SupervisorShutdown {
+                change: WorkerChange::Replacement,
+            },
+        ..
+    } = next(&mut clients.lifecycle).await
+    else {
+        panic!("shutdown interrupts the held replacement");
+    };
+    assert_eq!(key, Service::Index);
+    clients
+        .retired(Service::Index, EntryRetirement::Shutdown)
+        .await;
+    let failures = drained(retiring, &root, &mut clients, 1).await;
+    assert_eq!(failures, ActorFailureAssessment::NoFailuresFound);
 }

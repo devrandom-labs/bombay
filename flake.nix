@@ -420,20 +420,6 @@
               '';
             }
           );
-          bombay-child-no-default-features = craneLib.mkCargoDerivation (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              buildPhaseCargoCommand = "cargo test --locked -p bombay-rs --no-default-features --test application_children";
-            }
-          );
-          bombay-child-all-features = craneLib.mkCargoDerivation (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              buildPhaseCargoCommand = "cargo test --locked -p bombay-rs --all-features --test application_children";
-            }
-          );
           bombay-remote-debug = craneLib.mkCargoDerivation (
             commonArgs
             // {
@@ -749,16 +735,6 @@
               buildPhaseCargoCommand = ''
                 cargo test --locked -p bombay-example-actor-templates
                 cargo run --locked -p bombay-example-actor-templates
-              '';
-            }
-          );
-          bombay-example-application-topology = craneLib.mkCargoDerivation (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              buildPhaseCargoCommand = ''
-                cargo test --locked -p bombay-example-application-topology
-                cargo run --locked -p bombay-example-application-topology
               '';
             }
           );

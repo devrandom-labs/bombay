@@ -1,165 +1,92 @@
 # Bombay
 
-Bombay runs pure, statically typed Behavior actors with runtime-owned local
-mailboxes, address spaces, observation, timers, and task hierarchy. Ordinary
-downstream examples live under [`examples/`](examples/README.md).
+Bombay runs statically typed Behavior actors on Tokio. The runtime owns each
+actor's mailbox, address and task. An application registers its actors on one
+`bombay::App` and reaches them through typed references.
 
-The optional `axum` feature consumes the same typed external boundary used by
-CLI, tests, and embedded clients. The [Axum example](examples/axum/src/main.rs)
-and its [HTTP integration tests](crates/bombay/tests/orders.rs) execute that
-boundary.
+The crate is `bombay-rs`; its library name is `bombay`.
 
-`ActorInterface<Api>` contains only the application-defined static product of
-exported exact actor capabilities plus external-customer creation. Lifecycle
-authority can be projected separately. The ordinary router receives its
-application handle directly, with messaging and shutdown available together.
-No actor is wrapped in an HTTP state mutex,
-no target address is fabricated as the sender, and no dynamic registry is
-introduced.
+```rust
+use bombay::prelude::*;
 
-Bombay is an application and local runtime layer over closed,
-deterministic Behaviors and the reusable templates owned by Behavior Actors.
-Applications describe actors, topology, routing, supervision, timers, and
-shutdown through Bombay. The foundational Behavior API remains available for
-power users; Behavior Actors owns reusable policy and Bombay supplies local
-execution. Full catalogue policy verification, durable execution and
-distributed hosting remain separate requirements. EXEC acceptance and delivery
-status are recorded in the selected PRD; source formation alone is not acceptance.
+#[derive(Default)]
+struct Counter {
+    value: u64,
+}
 
-The [application topology example](examples/application-topology/src/main.rs)
-executes the ordinary async root boundary and receives its joined application
-outcome, with complete native retirement available for inspection.
+#[bombay::actor]
+impl Counter {
+    fn increment(&mut self, by: u64) -> u64 {
+        self.value += by;
+        self.value
+    }
+}
 
-The [counter](examples/counter/src/main.rs) uses inferred `.run_with(work)`
-and consumes its complete raw retirement directly. A closed `topology!`
-declaration derives spaces and actor-indexed recursive descendant custody for
-child graphs; see the [executable topology tests](crates/bombay/tests/application_topology.rs).
-Finite supervisor and pool chains infer actor types from their owning
-constructors. A recursive born class can name its nominal role owner with
-`node for Node`, without repeating its wrapped child type. Cold or multi-role
-roots name their domain actor once; constructor decorations remain inferred.
-An application may additionally use `#[derive(TerminalProjection)]` for a total
-owned presentation. That optional inclusion grants no native startup authority.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let app = App::new().actor(Counter::default()).start().await?;
+    let counter: ActorRef<Counter> = app.actor();
+    assert_eq!(counter.increment(2).await?, 2);
+    app.shutdown().await?;
+    Ok(())
+}
+```
 
-`run`, `run_with`, and feature-gated `run_axum` are inherent async methods.
-They use an entered, caller-owned Tokio host. `Application::run_blocking`
-accepts the caller's configured Tokio `Builder`, constructs an owned host,
-and drives the same paired execution and receiving path. It rejects an entered
-runtime before effects and returns the original application, Builder, and
-`RunError` on that refusal or a native build failure. The Builder selects
-current-thread or multithread execution; Bombay adds no scheduler enum.
+The [API guide](docs/user-facing-api.md) is the crate's rustdoc front page, and
+its code blocks compile and run as doctests.
 
-`execute` and `execute_with` return separate execution and result futures.
-Keep the result future when execution may be dropped or may unwind. The
-[run_with tests](crates/bombay/tests/run_with.rs) exercise supplied Work, exact
-output, shutdown, and raw root custody. Work futures and outputs may borrow
-caller values and need not be `Send`; independently spawned actor tasks retain
-their actual `Send + 'static` requirements.
+## What an application uses
 
-Returning from Work does not stop the actor. Use
-`application.shutdown()` and `application.termination()` directly.
-Project `application.lifecycle()` when a separate consumer needs only lifecycle
-authority. Termination retains the exact incarnation fact. A boundary-owned `Result<T, E>` remains the exact bare supplied Work output.
-A user-returned `Option<T>` also remains unchanged, including `None`. The output
-coexists with the independent complete cleanup result. When no Work is supplied, both callable and output are `None` in
-`Option<Never>`; no unit callable is fabricated. The raw root result retains `RootOrigin<Owner>` and the actual
-`ActorRetirement<Actor, Terminal, ChildFailures>`. Its `ActorTaskFailed` variant
-owns the original actor `JoinError`. `ApplicationCleanupError::PublicationClosed`
-and `TaskFailed` separately retain cleanup receiving and cleanup-task errors.
-The topology selects actor-indexed descendant custody and its complete child
-failure vector; root presentation is a separate ownership-preserving choice.
-Inspect normal stop or exhaustion with `retirement.completion()`; independent
-child and cleanup failures still require their own decisions.
-Borrow retained state with `retirement.behavior()` and shared runtime custody
-with `retirement.custody()`. Consuming matches move the named `custody` product;
-phase-specific outcomes and unfinished actions remain in the retirement.
-See the [retirement migration guidance](docs/user-facing-api.md) for field changes.
-A no-birth root uses `.run().await` without a topology declaration or type
-arguments. Its empty descendant and failure types are inferred. Project the root
-outside the runtime only when the application selects that policy.
+- **Method actors.** `#[bombay::actor]` on an `impl` of ordinary synchronous
+  methods generates a typed client with one `async` method per actor method.
+  The methods remain callable directly, without a runtime.
+- **Pools.** `actor.workers(n)` runs `n` clones of a method actor behind one
+  bounded queue.
+- **Supervision.** `actor.supervise()` restarts a method actor from a clone of
+  its registered state when a method panics, up to a restart limit.
+- **Raw behaviors.** An `impl` with a `receive` method, or any behavior from
+  `bombay::behavior` and the Behavior Actors templates, registers as
+  `behavior.stop_on_shutdown()` or starts on a running application with
+  `app.launch(behavior)`.
+- **Entities.** `App::entities(definition)` declares a family of actors that
+  are started on demand under stable identities.
+- **Optional features.** `durable` adds durable Entity families over `mnesis`,
+  `axum` adds `App::serve`, and `remote` adds mutual-TLS Zenoh nodes with
+  remote exports and clients. The default feature set is empty.
 
-`application.client()` binds the root and owns typed reply receiving;
-`application.sender()` supplies a real one-way sender. Use `client_to` or
-`sender_to` for another exact actor capability or Entity reference. An exported
-`ActorInterface<Api>` provides the same customer constructors. The [external actor tests](crates/bombay/tests/actor_interface.rs)
-execute the exact send, reply, and rejected-payload path.
+`App::start` uses the Tokio runtime it is awaited in and returns
+`StartupError::NoRuntime` without one. Registrations start in call order and
+retire in reverse order.
 
-The external actor owns one fresh allocated `MailAddr`, one cloneable exact reply
-capability, and one affine receiver. `send` supplies that address as truthful
-`User::from`; rejected admission returns the exact message. Dropping the
-external actor closes admission and never retargets a
-stale exact recipient.
+## Outcomes stay explicit
 
-Activated references can also issue an opaque
-`EstablishedRecipient<Protocol>`. Actors send to that exact incarnation with
-`EstablishedDelivery`; Bombay delivers directly without requiring the
-sender's application topology to host or resolve the destination protocol.
-The capability closes with its incarnation and never retargets to a
-replacement at the same logical address. Addressed `Recipient` / `Delivery`
-remain the distinct stable-name form.
+- A call that returns `LocalCallError::Unanswered` reached the actor, which
+  ended it without a value; it proves nothing about whether the method ran.
+  The other variants, `Unread` included, prove the method never ran.
+- A call has no deadline of its own. A `tokio::time::timeout` around it
+  proves nothing about execution when it expires.
+- `RunningApp::shutdown` returns `Ok(())` only when every actor's retirement
+  is established and no failure was found. `shutdown_with_report` returns the
+  `ShutdownReport` for the caller to judge.
+- Dropping a `RunningApp` without calling a shutdown method cancels its actors
+  without waiting for their retirement.
 
-Direct transport-neutral interface sends deliberately accept exact
-`EstablishedRecipient<P>` capabilities. A logical `Recipient<P>` names a
-namespace-relative stable identity and still requires a statically declared
-local host or a separately selected transport namespace. Receiving a logical
-proxy therefore does not silently turn it into an exact or globally routable
-capability. The mixed `ReplyRoute<P>` form likewise retains both static lanes;
-choosing its exact variant at runtime does not erase the logical host
-requirement from the application type.
+## Examples
 
-Bombay's `Application` is the ordinary root-first declaration-through-execution
-value. `Application::new(root).child(Role, actor)` adds an application-owned
-actor under a nominal semantic role while Rust infers its complete concrete
-type. Bombay privately stages those values through Behavior's existing
-`Children`, `BirthNodeAppend`, `DispatchBirth`, and `InstallBirth` contracts;
-it defines no second creation algebra or positional public lookup. Advanced
-compositions whose intentional logical-address effects require additional
-canonical protocol hosts may use `Application::with_topology` with the transitional static
-actor-space product.
-Ordinary state folds use the thin `#[bombay::actor]` facade. It supplies
-Bombay's fixed address and mechanical sender/lint spelling, then delegates to
-Behavior's owning attribute; the resulting nominal protocol, sends, births,
-errors, and fold are exactly owner-generated. Explicit nominal `Behavior` and
-`#[bombay::behavior::behavior]` remain deliberate power-user forms.
+Each example is a separate program; [`examples/README.md`](examples/README.md)
+describes them and how to run them.
 
-`bombay::prelude::*` is intentionally an application prelude: it contains the
-Level-1 authoring vocabulary including consuming `Activate`, common Level-2
-templates and policies, Entity handles, `ActorRef`, `Application`, and runtime
-results. Pure folds therefore run after exactly one visible `.initialize()`;
-Bombay does not add a parallel test harness. Foundational
-implementation traits and structural effect types are imported deliberately
-from `bombay::behavior`; explicit actor spaces, host proofs, topology
-representation markers are imported from `bombay` only when deliberately selecting
-explicit hosting with `Application::with_topology`.
-The reusable catalogue is also browsable through its owning semantic modules,
-including `bombay::atomic`, `bombay::routing`, and `bombay::timing`.
-Behavior Actors supplies the reusable actor templates and their policy laws;
-Bombay adds no compatibility catalogue or aggregate abstraction.
-The ordinary prelude adds one static composition trait, so wrapper policies are
-selected directly from a behavior value. The [actor-template example](examples/actor-templates/src/main.rs)
-executes a receive-timeout policy followed by shutdown policy.
-
-The inferred value is exactly the existing
-`StopOnShutdown<ReceiveTimeout<Service>>`; method order remains part of the
-concrete type and Bombay introduces no wrapper, erased behavior, or default.
-Ordinary authors select every policy input explicitly. Supervisors and worker
-pools retain the owning Behavior Actors constructors because their topology and
-capacity inputs are semantic policy rather than an inner behavior to decorate.
-
-Bombay-owned Entity integration installs nominal asynchronous
-`EntityDefinition` values on `Application` under semantic roles. Cloneable
-`Entities<D>` receptionists produce stable `EntityRef<D>` logical references;
-the application retains family shutdown and task-join authority. External and
-Behavior-originated admission preserve truthful caller provenance and exact
-rejected commands without claiming processing or durable commit. Native
-activation hydrates before routability, shares the application address source,
-preserves exact failure and descendant-terminal facts, and returns bounded
-family metrics after root-first shutdown. `run_with` returns Work
-outcome, a separate root receipt, and the recursive family receipts together.
-Each acquired root or family report leaves the cleanup producer before it
-awaits the next owner. Native cleanup failure and receiving errors remain
-separate from those acquired reports. The generic directory/runtime
-equation remains an explicit advanced `bombay::entity` integration surface.
+- [counter](examples/counter/src/main.rs): a method actor.
+- [worker-pool](examples/worker-pool/src/main.rs): a pooled method actor.
+- [supervision](examples/supervision/src/main.rs): a supervised method actor.
+- [actor-templates](examples/actor-templates/src/main.rs): launched template
+  behaviors with a receive timeout and a shutdown policy.
+- [axum](examples/axum/src/main.rs): HTTP routes over a method actor.
+- [entity](examples/entity/src/main.rs): an Entity family.
+- [durable-entity](examples/durable-entity/src/main.rs): a durable Entity
+  family over an embedded store.
+- [remote-counter](examples/remote-counter/README.md): two programs that
+  exchange requests over a remote node.
 
 ## Architecture
 
@@ -168,38 +95,20 @@ Behavior + bombay-engine::Driver
   inside Environment / ActiveEnvironment
     + Bombay Communication mailbox
     + Bombay Address lease
-    + Bombay Observe activation and termination facts
+    + Bombay Observe termination and retirement observations
     + actor-owned Bombay Timers queue
     + typed capability-lane interpreters
     + Bombay-owned task hierarchy
 ```
 
-Behavior decides; runtime capabilities perform; capability results return as
-later typed events. Ordinary applications select a live Tokio host or supply
-a Builder to `run_blocking`; they do not construct a Bombay guardian, Driver,
-mailbox, timer queue, observation subject, incarnation, or interpreter.
-Dropping a runtime limits task liveness. An entered or captured Handle is not
-a liveness guarantee: keep the selected host alive and polling through all
-required actor, cleanup, and family joins. Completion observation alone does
-not replace those owned results.
+`bombay_engine::Driver` executes Behavior turns. An application does not
+construct a Driver, mailbox, timer queue or interpreter; it registers actors
+on `App`. The crate requires `panic = "unwind"`. The
+[architecture overview](docs/arch/architecture.md) describes the layers and
+the repository layout.
 
-The standard local runtime uses Address, Communication, Observe, and Timers
-directly. Bombay does not wrap them in a second registry, namespace, mailbox,
-or timer service. Extension adapters plug into typed effect lanes. The Engine
-`Environment<B>` boundary permits complete alternative hosts for testing,
-embedded execution, or another executor.
-
-## Current status
-
-Local actors, supervision, worker pools, HTTP (`axum`), `Entity` directories,
-and mutual-TLS Zenoh remote actor exports/clients (`remote`) compose through one
-statically typed `Application` owner over the direct `Driver`, `Address`,
-`Communication`, `Observe`, and actor-owned `Timers` primitives. Active roadmap
-execution is tracked on [Bombay Project #6](https://github.com/orgs/devrandom-labs/projects/6).
-
-Every level is static: generated code reduces to ordinary concrete `Behavior`,
-`Actions`, send, birth, and interpreter types, and application communication
-remains explicit in `Actions`.
+Roadmap execution is tracked on
+[Bombay Project #6](https://github.com/orgs/devrandom-labs/projects/6).
 
 ## Documentation
 
@@ -216,11 +125,13 @@ nix develop -c cargo build --workspace
 nix develop -c cargo test --workspace
 nix develop -c cargo fmt --all -- --check
 nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+nix develop -c just local-gate
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`; `nix develop` provides the
-repository development shell.
+repository development shell. `just local-gate` runs the architecture rules,
+the step checks, `cargo deny` and the format check. `nix flake check` is the
+gate that pull requests must pass.
 
 Nix checks omit debug symbols and incremental artifacts to limit build-disk
-use. They retain debug assertions and the full target/test selection. The
-development shell keeps Cargo's normal debugger settings.
+use.

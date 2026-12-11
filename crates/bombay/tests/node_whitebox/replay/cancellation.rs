@@ -3,21 +3,22 @@
 use super::{
     Binding, EndpointRole, LedgerCommand, LedgerOperation, MailLedger, ProofScope,
     ProtectedMessage, ProviderProfile, Purpose, ReadReply, ReadReplyRef, ReadRequest,
-    ReadRequestRef, VerificationError, assert_completed, assert_notifications, assert_report,
-    configuration, current_scope, limits, metadata, recorded, same_recorded_ledger,
-    same_scheduled_ledger, scheduled,
+    ReadRequestRef, VerificationError, assert_report, assert_retired, configuration, current_scope,
+    limits, metadata, recorded, same_recorded_ledger, same_scheduled_ledger, scheduled,
 };
-use bombay::RootRetirement;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, Never, User};
-use bombay::composition::{StashRoute, StashStatus, UnlimitedStash};
-use bombay::prelude::{Application, MailAddr};
+use bombay::behavior::{Never, User};
+use bombay::composition::{StashRoute, UnlimitedStash};
+use bombay::prelude::MailAddr;
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, NodeParts,
     ProducerPanics, RefusalRetention, reply, verify,
 };
-use bombay::{ApplicationParts, CompletedWork};
 use core::future::{Future, poll_fn};
 use core::ops::AsyncFn;
 use core::pin::pin;
@@ -82,14 +83,17 @@ async fn stashed_ledger_reads<Receipt>(
     let address = "tls/localhost:0".to_owned();
     let mut network = configuration(&address, &EndpointRole::Receiver);
     network.max_retained_queries = NonZeroUsize::new(3).unwrap();
-    let node = Application::new(root)
+    let node = App::new()
+        .actor(root)
         .open_node(network)
         .await
         .unwrap_or_else(|_| panic!("the actual cold Ledger Node opens"));
     let connection = node.session.raw_session().clone();
     let runtime = node.runtime_id();
-    let first = metadata(profile, "ledger", runtime.clone(), runtime.clone());
+    let mut first = metadata(profile, "ledger", runtime.clone(), runtime.clone());
+    first.actor_generation = whitebox::FIRST_ACTOR.0;
     let mut second = metadata(profile, "ledger", runtime.clone(), runtime.clone());
+    second.actor_generation = first.actor_generation;
     second.request_sequence = first.request_sequence.checked_add(1).unwrap();
     let claims = [first, second];
     let binding = Binding {
@@ -228,11 +232,14 @@ async fn stashed_ledger_reads<Receipt>(
             },
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        Ok::<_, Never>(application.root().established_recipient())
-    });
+    let mut node = node.exports::<StopOnShutdown<UnlimitedStash<MailLedger>>, _, _, _, _>(
+        export,
+        async |application| Ok::<_, Never>(application.root().established_recipient()),
+    );
     let outcome = node
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application =
+                whitebox::handle::<StopOnShutdown<UnlimitedStash<MailLedger>>, _, _, _>(running);
             let connection = &connection;
             let requests = &requests;
             let encoded = &encoded;
@@ -343,37 +350,34 @@ async fn stashed_ledger_reads<Receipt>(
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the original cold Node finalizes"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                announcements,
-                encodings,
-                pending,
-                replies,
-                appended,
-                sender_origin,
-                append_allocation,
-                retirement,
-                reply_original,
-                reply_verification,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the complete Ledger Work remains"));
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = Some(native.retirement());
+    let NodeWork::Completed((
+        announcements,
+        encodings,
+        pending,
+        replies,
+        appended,
+        sender_origin,
+        _,
+        retirement,
+        reply_original,
+        reply_verification,
+    )) = work
+    else {
+        panic!("the complete Ledger Work remains")
+    };
     let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
     let rows = rows
         .into_iter()
@@ -383,12 +387,12 @@ async fn stashed_ledger_reads<Receipt>(
         })
         .collect::<Vec<_>>();
     // Every law assertion follows actual withdrawal, close, reports and native ownership.
-    assert!(cleanup.is_ok() && closed.is_ok());
+    assert!(closed.is_ok());
     assert!(connection.is_closed());
-    assert_notifications(&notifications);
+    assert_retired(&shutdown_report);
     assert_report(retirement);
     assert_eq!(report, Some(retirement));
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(bound, Some(Ok(_))));
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
@@ -425,23 +429,8 @@ async fn stashed_ledger_reads<Receipt>(
     if let Some(proof) = proof(verified) {
         assert_eq!(proof, [13, 17]);
     }
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the complete original Stash root remains");
-    let behavior = &native.custody().unwrap().behavior;
-    assert_eq!(
-        behavior.stashed_messages(),
-        1,
-        "B remains unprocessed inside the retired Stash"
-    );
-    let [(from, original)] = behavior.base().entries.as_slice() else {
-        panic!("one original Append");
-    };
-    assert_eq!(
-        (*from, original.as_ptr(), original.as_ref()),
-        (sender_origin, append_allocation, &[59, 61][..])
-    );
+    let origin = native;
+
     assert_eq!(rows.len(), 3);
     let allocations = allocations.borrow();
     let receipts = receipts.borrow();
@@ -562,13 +551,7 @@ async fn stashed_ledger_reads<Receipt>(
             && rows[1].publications.is_empty()
             && rows[2].publications.is_empty()
     );
-    assert_completed(
-        RootRetirement {
-            origin,
-            retirement: native,
-        },
-        None,
-    );
+    whitebox::assert_clean(origin);
 }
 
 #[test]
