@@ -755,14 +755,18 @@ expect "$name" '^run: claude provider quota or rate limit reached \(cooldown rec
 ! grep -q 'Fable limit is reached' "$dir/out" || fail "$name: the account limit was taken for the Fable limit"
 
 name="a claude session cut by its limit keeps the limit's handling while its log names the Fable limit"
-dir=$work/case$((case_number + 1))
-run_case "$name" 1 'blocked x' STEP_LIMIT=1 HARNESS_STATE="$dir/state" CLAUDE_LIMIT=timeout \
-  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
-sessions "$name" 0
-[ "$(claude_flags)" = "$(printf '%s\n' "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }")" ] ||
-  fail "$name: wrong claude calls: $(claude_flags)"
-! grep -q 'Fable limit is reached' "$dir/out" || fail "$name: a cut session was taken for the Fable limit"
-expect "$name" '^run: parked #1: failed the session reached its limit of 1 minutes$'
+if command -v timeout > /dev/null; then
+  dir=$work/case$((case_number + 1))
+  run_case "$name" 1 'blocked x' STEP_LIMIT=1 HARNESS_STATE="$dir/state" CLAUDE_LIMIT=timeout \
+    STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+  sessions "$name" 0
+  [ "$(claude_flags)" = "$(printf '%s\n' "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }")" ] ||
+    fail "$name: wrong claude calls: $(claude_flags)"
+  ! grep -q 'Fable limit is reached' "$dir/out" || fail "$name: a cut session was taken for the Fable limit"
+  expect "$name" '^run: parked #1: failed the session reached its limit of 1 minutes$'
+else
+  echo "run-test: unavailable: $name: timeout is not on PATH"
+fi
 
 name="a failure that the lead states is not taken for a lead that cannot start"
 run_case "$name" 1 'failed real|failed real|blocked b' RUN_QUICK=999
