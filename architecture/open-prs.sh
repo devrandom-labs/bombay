@@ -43,10 +43,12 @@ if [ -z "$repo" ]; then
   exit 2
 fi
 
+# shellcheck source=architecture/read-retry.sh
+. "$here/read-retry.sh" || exit 1
 now=$(date +%s) || exit 1
 # Read only the last commit so long PRs still give us the head and its checks.
 # shellcheck disable=SC2016  # GraphQL variables are supplied by gh.
-if ! prs=$(gh api graphql -f owner="${repo%/*}" -f name="${repo#*/}" -f query='
+if ! prs=$(read_retry gh api graphql -f owner="${repo%/*}" -f name="${repo#*/}" -f query='
   query($owner: String!, $name: String!) {
     repository(owner: $owner, name: $name) {
       pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {

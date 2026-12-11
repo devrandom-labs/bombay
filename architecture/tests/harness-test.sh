@@ -15,6 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 fixture_copy architecture/harness.sh
+fixture_copy architecture/read-retry.sh
 fixture_copy architecture/lane.sh
 mv "$checkout/architecture/lane.sh" "$checkout/architecture/lane-real.sh"
 
@@ -89,9 +90,12 @@ expect "$(where_lines "$checkout" "$checkout" "$worktrees" "$(fixture_state "$HO
 
 # Test discovery and missing commands without falling through to host tools.
 mkdir "$fixture/probe"
-for name in git bash mkdir dirname awk cat; do
+for name in git bash mkdir dirname awk cat mktemp rm; do
   ln -s "$(command -v "$name")" "$fixture/probe/$name"
 done
+# Only doctor's read retries sleep on this PATH; the lane stubs keep the real one.
+printf '#!%s\nprintf "%%s\\n" "$1" >> "$FIXTURE/sleeps"\n' "$BASH" > "$fixture/probe/sleep"
+chmod +x "$fixture/probe/sleep"
 for name in codex agy claude oxigraph nix just ast-grep; do
   fixture_stub "$name" <<'STUB'
 exit 98 # Doctor checks availability without starting the program.
@@ -105,13 +109,28 @@ fixture_stub gh <<'STUB'
 case "$*" in
   'api repos/example/harness -q .full_name')
     echo repo >> "$FIXTURE/api"
-    [ "${FAILED_PART:-}" != github ] || exit 1
+    timeout='Get "https://api.github.com/repos/example/harness": dial tcp 140.82.121.6:443: i/o timeout'
+    case "${FAILED_PART:-}" in
+      github) exit 1 ;;
+      github-timeout) echo "$timeout" >&2; exit 1 ;;
+      github-timeout-once)
+        if [ ! -e "$FIXTURE/timed-out" ]; then : > "$FIXTURE/timed-out"; echo "$timeout" >&2; exit 1; fi ;;
+      github-login)
+        echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
+        exit 4 ;;
+    esac
     echo example/harness ;;
   'api graphql -f query=query($login: String!, $number: Int!)'*)
     [ "$5 $6 $7 $8 $9 ${10}" = '-f login=fixture-org -F number=12 -q .data.organization.projectV2.title' ] &&
       [[ $4 == *'organization(login: $login) { projectV2(number: $number) { title } }'* ]] || exit 98
     echo board >> "$FIXTURE/api"
-    if [ "${FAILED_PART:-}" = board ]; then echo null; else echo 'Fixture Board'; fi ;;
+    case "${FAILED_PART:-}" in
+      board) echo null ;;
+      board-timeout)
+        echo 'Post "https://api.github.com/graphql": dial tcp 140.82.121.5:443: i/o timeout' >&2
+        exit 1 ;;
+      *) echo 'Fixture Board' ;;
+    esac ;;
   *) exit 98 ;;
 esac
 STUB
@@ -221,6 +240,29 @@ expected=${ready/$github_ok/"$github_missing"}
 FAILED_PART=github missing 1 "$expected" probe doctor
 expected=${ready/$board_ok/"$board_missing"}
 FAILED_PART=board missing 1 "$expected" probe doctor
+
+# A read that times out is retried, and one that keeps timing out reports
+# GitHub as unreachable instead of a login to repair. A login failure is final.
+unreachable='retry later; the network or GitHub failed, not the login'
+fresh_reads() { rm -f "$fixture/api" "$fixture/sleeps" "$fixture/timed-out"; }
+fresh_reads
+FAILED_PART=github-timeout-once invoke 0 probe doctor
+expect "$ready" "$actual"
+expect $'repo\nrepo\nboard' "$(cat "$fixture/api")"
+expect 1 "$(cat "$fixture/sleeps")"
+fresh_reads
+expected=${ready/$github_ok/"MISSING  github: cannot reach GitHub to read example/harness -> $unreachable"}
+FAILED_PART=github-timeout missing 1 "$expected" probe doctor
+expect $'repo\nrepo\nrepo\nboard' "$(cat "$fixture/api")"
+expect $'1\n2' "$(cat "$fixture/sleeps")"
+fresh_reads
+expected=${ready/$board_ok/"MISSING  board: cannot reach GitHub to read fixture-org/12 -> $unreachable"}
+FAILED_PART=board-timeout missing 1 "$expected" probe doctor
+fresh_reads
+expected=${ready/$github_ok/"$github_missing"}
+FAILED_PART=github-login missing 1 "$expected" probe doctor
+expect $'repo\nboard' "$(cat "$fixture/api")"
+[ ! -e "$fixture/sleeps" ]
 lead_ok='ok       lead: bash fixture lead (from STEP_LEAD)'
 lead_default='ok       lead: claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto (from architecture/project.env)'
 unset STEP_LEAD

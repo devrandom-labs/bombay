@@ -10,6 +10,8 @@ unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=architecture/start-common.sh
 . "$architecture/start-common.sh"
+# shellcheck source=architecture/read-retry.sh
+. "$architecture/read-retry.sh"
 
 role_line() {
   case "$harness_role" in
@@ -45,24 +47,44 @@ check_tool() {
   fi
 }
 
-check_github() {
-  local repo title query
-  if repo=$(gh api "repos/$HARNESS_REPO" -q .full_name 2>/dev/null) &&
-      [ -n "$repo" ] && [ "$repo" != null ]; then
-    printf 'ok       github: %s\n' "$repo"
+# github_part <part> <target> <login hint> <command...>: read one value into
+# github_value. A failure to reach GitHub is reported as unreachable, any other
+# failure with the login hint.
+github_part() {
+  local part=$1 target=$2 hint=$3 errors
+  shift 3
+  if ! errors=$(mktemp); then
+    missing_part "$part" "cannot read $target" "$hint"
+    return 1
+  fi
+  if github_value=$(read_retry "$@" 2> "$errors") &&
+      [ -n "$github_value" ] && [ "$github_value" != null ]; then
+    rm -f -- "$errors"
+    return 0
+  fi
+  if read_failure_is_transport "$errors"; then
+    missing_part "$part" "cannot reach GitHub to read $target" 'retry later; the network or GitHub failed, not the login'
   else
-    missing_part github "cannot read $HARNESS_REPO" 'gh auth login, or set GH_TOKEN for an account with access'
+    missing_part "$part" "cannot read $target" "$hint"
+  fi
+  rm -f -- "$errors"
+  return 1
+}
+
+check_github() {
+  local github_value query
+  if github_part github "$HARNESS_REPO" 'gh auth login, or set GH_TOKEN for an account with access' \
+      gh api "repos/$HARNESS_REPO" -q .full_name; then
+    printf 'ok       github: %s\n' "$github_value"
   fi
   # shellcheck disable=SC2016 # GraphQL variables are bound by gh.
   query='query($login: String!, $number: Int!) {
     organization(login: $login) { projectV2(number: $number) { title } }
   }'
-  if title=$(gh api graphql -f "query=$query" -f "login=$HARNESS_PROJECT_OWNER" \
-      -F "number=$HARNESS_PROJECT_NUMBER" -q '.data.organization.projectV2.title' 2>/dev/null) &&
-      [ -n "$title" ] && [ "$title" != null ]; then
-    printf 'ok       board: %s/%s (%s)\n' "$HARNESS_PROJECT_OWNER" "$HARNESS_PROJECT_NUMBER" "$title"
-  else
-    missing_part board "cannot read $HARNESS_PROJECT_OWNER/$HARNESS_PROJECT_NUMBER" 'gh auth refresh -s project'
+  if github_part board "$HARNESS_PROJECT_OWNER/$HARNESS_PROJECT_NUMBER" 'gh auth refresh -s project' \
+      gh api graphql -f "query=$query" -f "login=$HARNESS_PROJECT_OWNER" \
+      -F "number=$HARNESS_PROJECT_NUMBER" -q '.data.organization.projectV2.title'; then
+    printf 'ok       board: %s/%s (%s)\n' "$HARNESS_PROJECT_OWNER" "$HARNESS_PROJECT_NUMBER" "$github_value"
   fi
 }
 
