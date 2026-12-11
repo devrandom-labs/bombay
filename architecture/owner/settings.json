@@ -1,5 +1,10 @@
 {
   "outputStyle": "default",
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
   "enabledPlugins": {
     "explanatory-output-style@claude-plugins-official": false,
     "learning-output-style@claude-plugins-official": false

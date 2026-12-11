@@ -178,7 +178,8 @@ rm -rf -- "$state" "$WORK_CALLS" "$repo_dir/.cache"
     RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_REVIEW=0 RUN_NOTIFY=true \
     "$BASH" "$supervisor" runtime --max-steps 2 > "$work/run1.out" 2>&1
 )
-grep -Fq 'claude:-p --model sonnet --strict-mcp-config -- Lead the next step of card #101' "$WORK_CALLS"
+# The lead settings that stop the Claude attribution lines go with every claude lead (#785).
+grep -Fq "claude:-p --model sonnet --strict-mcp-config --settings $root/architecture/lead-settings.json -- Lead the next step of card #101" "$WORK_CALLS"
 grep -Fq 'steps merged or planned in this run: 2' "$work/run1.out"
 grep -Fq 'ended: completed bounded batch of 2 steps (limit 2)' "$work/run1.out"
 expect 2 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
