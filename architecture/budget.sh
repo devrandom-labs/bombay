@@ -250,9 +250,9 @@ detect_model_limit() {
   [ "$provider" = claude ] || return 1
   [ -r "$log_file" ] || return 1
   model=$(tail -n 40 "$log_file" 2>/dev/null |
-    LC_ALL=C sed -nE "s/^You've hit your (Fable|Opus|Sonnet|Haiku) limit.*/\1/p" | tail -n 1) || return 1
+    env LC_ALL=C sed -nE "s/^You've hit your (Fable|Opus|Sonnet|Haiku) limit.*/\1/p" | tail -n 1) || return 1
   [ -n "$model" ] || return 1
-  printf '%s\n' "$model" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+  printf '%s\n' "$model" | env LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 usage() {
