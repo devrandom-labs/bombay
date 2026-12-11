@@ -1,0 +1,5 @@
+error: actor call arguments and return values must be owned concrete types
+ --> tests/compile/fail/actor_method_opaque_output.rs:5:26
+  |
+5 |     fn numbers(&self) -> impl Iterator<Item = u64> {
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^

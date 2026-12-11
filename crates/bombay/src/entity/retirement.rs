@@ -1,8 +1,6 @@
 use std::any::Any;
 
 use super::{EntityMetrics, EntityRetirementFailure, EntityShutdown};
-use behavior::{Here, Inside};
-use tokio::sync::oneshot::error::RecvError;
 use tokio::task::JoinError;
 
 /// Complete shutdown, metrics and original disposal failure of one Entity family.
@@ -55,30 +53,5 @@ impl<Id> FamilyRetirement<Id> {
         Option<Box<dyn Any + Send>>,
     ) {
         (self.shutdown, self.metrics, self.disposal_failure)
-    }
-}
-
-pub(crate) trait FamilyAt<Role, Position, Id> {
-    fn family(&self, role: Role) -> Result<&FamilyRetirement<Id>, &RecvError>;
-}
-
-impl<Role, Id, Tail> FamilyAt<Role, Here, Id>
-    for (Result<(Role, FamilyRetirement<Id>), RecvError>, Tail)
-{
-    fn family(&self, _role: Role) -> Result<&FamilyRetirement<Id>, &RecvError> {
-        self.0.as_ref().map(|(_, retirement)| retirement)
-    }
-}
-
-impl<Role, Position, Id, HeadRole, HeadId, Tail> FamilyAt<Role, Inside<Position>, Id>
-    for (
-        Result<(HeadRole, FamilyRetirement<HeadId>), RecvError>,
-        Tail,
-    )
-where
-    Tail: FamilyAt<Role, Position, Id>,
-{
-    fn family(&self, role: Role) -> Result<&FamilyRetirement<Id>, &RecvError> {
-        self.1.family(role)
     }
 }

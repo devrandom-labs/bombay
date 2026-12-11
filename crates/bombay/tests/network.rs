@@ -5,22 +5,23 @@
 #![cfg(feature = "remote")]
 
 mod application_support;
-#[path = "../../../examples/counter/src/counter.rs"]
+#[path = "../../../examples/remote-counter/src/counter.rs"]
 #[expect(dead_code, reason = "the network caller exercises increment and read")]
 mod counter;
 mod network_support;
 
-use application_support::assert_completed;
+use application_support::retired_clean;
 use bombay::actors::ActorExt;
+use bombay::prelude::StopOnShutdown;
 use bombay::remote::{
-    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeOpenError,
-    NodeStartupRefusal,
+    ConnectionEndpoints, CredentialSource, Network, NetworkLayout, NodeOpenError, NodeRun,
+    NodeStartupRefusal, NodeWork,
 };
 use bombay::{
-    ActorFailureAssessment, Application, ApplicationParts, CompletedApplicationWork,
-    RetirementAssessment,
+    ActorFailureAssessment, App, FamilyDeclarations, HasActor, RetirementAssessment, RunningApp,
+    ShutdownReport,
 };
-use counter::{Counter, CounterMessage};
+use counter::{Counter, CounterMessage, CounterValue};
 use network_support::certificates::Holder;
 use network_support::network::listening;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
@@ -29,11 +30,41 @@ use std::time::Duration;
 use tokio::runtime::RuntimeFlavor;
 use tokio::time::timeout;
 
+/// Read the registered Counter through its exported read command.
+async fn read<Actors, Families, Index>(application: &RunningApp<Actors, Families>) -> u64
+where
+    Actors: HasActor<StopOnShutdown<Counter>, Index>,
+    Families: FamilyDeclarations,
+{
+    let counter = application.actor::<StopOnShutdown<Counter>, _>();
+    let target = counter
+        .recipient()
+        .expect("a single Counter has its exact recipient");
+    let mut caller = application
+        .external::<CounterValue>()
+        .expect("the Counter caller");
+    caller
+        .send(&target, CounterMessage::Read(caller.recipient()))
+        .await
+        .expect("the Counter read is admitted");
+    caller.receive().await.expect("the Counter value").message
+}
+
+fn assert_counter_retired(report: &ShutdownReport) {
+    let [root] = report.actors() else {
+        panic!("the Counter is the application's only actor")
+    };
+    let retirement = root.retirement();
+    assert_eq!(retirement.retirement(), RetirementAssessment::Established);
+    assert_eq!(
+        retirement.failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
+    assert!(root.notifications().termination.is_ok());
+    assert!(root.notifications().retirement.is_ok());
+}
+
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "inspect every original network allocation and the complete recovered application retirement"
-)]
 async fn host_refusal_returns_original_network_and_usable_application() {
     let completed = timeout(Duration::from_secs(10), async {
         let network = listening(&Holder::Recipient);
@@ -61,7 +92,8 @@ async fn host_refusal_returns_original_network_and_usable_application() {
         };
         let roots_allocation = roots.as_os_str().as_encoded_bytes().as_ptr();
         let original_roots = roots.clone();
-        let refused = Application::new(Counter::new().stop_on_shutdown())
+        let refused = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await;
         let Err(NodeOpenError {
@@ -88,35 +120,12 @@ async fn host_refusal_returns_original_network_and_usable_application() {
         let CredentialSource::File(private_key) = &listener.private_key else {
             panic!("the original private-key declaration must survive refusal");
         };
-        let outcome = application
-            .run_with(|application| async move {
-                let mut caller = application.client().expect("original Counter client");
-                caller
-                    .send(CounterMessage::Read(caller.recipient()))
-                    .await
-                    .expect("original Counter read");
-                let reply = caller.receive().await.expect("original Counter value");
-                application.shutdown().expect("original Counter stop");
-                reply.message
-            })
+        let application = application
+            .start()
             .await
-            .unwrap_or_else(|_| panic!("the returned Application remains executable"));
-        let CompletedApplicationWork {
-            output: value,
-            retirement,
-        } = outcome
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the original Counter work completes"));
-        let ApplicationParts {
-            disposition: cleanup,
-            root_report,
-            root,
-            notifications,
-            families: (),
-        } = retirement.into_parts();
-        let notifications = notifications.expect("original notification receipts");
-        let root_report =
-            root_report.expect("the recovered Application publishes its joined report");
+            .expect("the returned application remains startable");
+        let value = read(&application).await;
+        let report = retired_clean(application).await;
         assert_eq!(listener.addresses.as_ptr(), addresses_allocation);
         assert_eq!(listener.addresses.len(), 1);
         assert_eq!(listener.addresses[0].as_ptr(), address_allocation);
@@ -143,16 +152,8 @@ async fn host_refusal_returns_original_network_and_usable_application() {
                 flavor: RuntimeFlavor::CurrentThread
             }
         ));
-        assert_completed(root.expect("original native Counter retirement"), None);
-        assert_eq!(root_report.retirement(), RetirementAssessment::Established);
-        assert_eq!(
-            root_report.failures(),
-            ActorFailureAssessment::NoFailuresFound
-        );
+        assert_counter_retired(&report);
         assert_eq!(value, 0);
-        assert!(cleanup.is_ok());
-        assert!(notifications.termination.is_ok());
-        assert!(notifications.retirement.is_ok());
     })
     .await;
     completed.expect("network startup, work and retirement finish within the watchdog");
@@ -163,57 +164,37 @@ async fn network_opens_actual_node_with_local_work_and_complete_retirement() {
     let completed = timeout(Duration::from_secs(10), async {
         let original = Rc::new(41_u64);
         let acquired = Rc::clone(&original);
-        let mut node = Application::new(Counter::new().stop_on_shutdown())
+        let mut node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(listening(&Holder::Recipient))
             .await
             .unwrap_or_else(|NodeOpenError { cause, .. }| {
                 panic!("actual private TLS listener: {cause:?}")
             });
-        let outcome = node
-            .run_with(|application| async move {
-                let mut caller = application.client().expect("Counter client");
-                caller
+        let run = node
+            .run_with(async move |application: &RunningApp<_, _>| {
+                application
+                    .actor::<StopOnShutdown<Counter>, _>()
                     .send(CounterMessage::Increment)
                     .await
                     .expect("increment admitted");
-                caller
-                    .send(CounterMessage::Read(caller.recipient()))
-                    .await
-                    .expect("read admitted");
-                let reply = caller.receive().await.expect("Counter value");
-                application.shutdown().expect("Counter stop admitted");
-                (reply.message, acquired)
+                (read(application).await, acquired)
             })
             .await
             .unwrap_or_else(|_| panic!("the existing Node execution starts"));
-        let CompletedApplicationWork {
-            output: (value, acquired),
-            retirement,
-        } = outcome
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("actual Node work completes"));
-        let ApplicationParts {
-            disposition: cleanup,
-            root_report,
-            root,
-            notifications,
-            families: (),
-        } = retirement.into_parts();
-        let notifications = notifications.expect("complete notification receipts");
+        let NodeRun {
+            work: NodeWork::Completed((value, acquired)),
+            shutdown,
+        } = run
+        else {
+            panic!("actual Node work completes");
+        };
+        let report = shutdown.expect("the actual Node joins its application shutdown");
         let closed = node.close().await;
-        let root_report = root_report.expect("the actual Node retains its joined root report");
-        assert_completed(root.expect("actual native Counter retirement"), None);
-        assert_eq!(root_report.retirement(), RetirementAssessment::Established);
-        assert_eq!(
-            root_report.failures(),
-            ActorFailureAssessment::NoFailuresFound
-        );
+        assert_counter_retired(&report);
         assert_eq!(value, 1);
         assert!(Rc::ptr_eq(&acquired, &original));
         assert_eq!(*acquired, 41);
-        assert!(cleanup.is_ok());
-        assert!(notifications.termination.is_ok());
-        assert!(notifications.retirement.is_ok());
         assert!(closed.is_ok());
     })
     .await;
@@ -233,7 +214,8 @@ async fn endpoint_options_refuse_before_open_with_original_address() {
         };
         listener.addresses[0] = "localhost:0#use_public_pki=true".to_owned();
         let allocation = listener.addresses[0].as_ptr();
-        let refused = Application::new(Counter::new().stop_on_shutdown())
+        let refused = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await;
         let Err(NodeOpenError {

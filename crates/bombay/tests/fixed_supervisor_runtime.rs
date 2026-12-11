@@ -1,13 +1,8 @@
 mod application_support;
-use application_support::current_thread_host;
+use application_support::{retired_clean, within};
 #[path = "application_services/requests.rs"]
 mod requests;
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
-use bombay::WorkOutcome;
-use bombay::{
-    ActorCustody, ActorNotificationReceipts, ApplicationParts, ApplicationScope, ExternalActor,
-};
+use bombay::{App, ExternalActor};
 use core::convert::Infallible;
 use core::time::Duration;
 use requests::{FileAccess, OpenFile, Services};
@@ -31,10 +26,10 @@ use bombay::behavior::{
     SendEffects as _, SendLayer, SettledItem,
 };
 use bombay::composition::replies::ExactReplies;
-use bombay::prelude::{ActorRetirement, Completion, MailAddr, RootOrigin};
+use bombay::prelude::MailAddr;
 use bombay::{WorkerPreparationSource, WorkerPreparationStart};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use tokio::sync::{Notify, oneshot};
 
 impl bombay::ExternalRequest for OpenFile {
@@ -124,7 +119,6 @@ type Supervisor = FixedSupervisor<
 >;
 type Lifecycle =
     MessageProtocol<MailAddr, FixedLifecycle<WorkerRole, ManagedWorker, ActivationNotice>>;
-type RootSupervisor = StopOnShutdown<Witnessed>;
 
 /// One of the two inputs that settle a proxy's first startup, as the supervisor received it.
 #[derive(Debug, PartialEq)]
@@ -133,12 +127,21 @@ enum Arrival {
     Ready { readiness: usize },
 }
 
-/// The supervisor under test, recording its startup inputs. A held request, emitted
-/// behind the batch that dispatches the proxy input, keeps that batch's receipt back.
+/// The supervisor under test, reporting each startup input as it arrives. A held
+/// request, emitted behind the batch that dispatches the proxy input, keeps that
+/// batch's receipt back.
 struct Witnessed {
     supervisor: Supervisor,
     hold: Option<OpenFile>,
-    arrivals: Vec<Arrival>,
+    arrivals: mpsc::SyncSender<Arrival>,
+}
+
+impl Witnessed {
+    fn witness(&self, arrival: Arrival) {
+        self.arrivals
+            .try_send(arrival)
+            .expect("the test awaits every startup input");
+    }
 }
 
 impl BehaviorBase for Witnessed {
@@ -174,7 +177,7 @@ impl Behavior for Witnessed {
             FixedSupervisorEvent::ProxyInputSettled(SettledItem::Attempted(
                 ItemSettlement::Accepted(_),
             )) => {
-                self.arrivals.push(Arrival::Receipt);
+                self.witness(Arrival::Receipt);
                 None
             }
             FixedSupervisorEvent::ProxyReported(ChildReport {
@@ -187,7 +190,7 @@ impl Behavior for Witnessed {
                     },
                 ..
             }) => {
-                self.arrivals.push(Arrival::Ready {
+                self.witness(Arrival::Ready {
                     readiness: readiness.as_ptr().addr(),
                 });
                 None
@@ -202,15 +205,6 @@ impl Behavior for Witnessed {
                 None => actions,
             }
         })
-    }
-}
-
-bombay::topology! {
-    supervisor_application {
-        interpreter: fn() -> Services;
-        root { Proxy => proxy; }
-        proxy { Worker => worker; }
-        worker {}
     }
 }
 
@@ -261,25 +255,12 @@ enum StartupOrder {
     ReportFirst,
 }
 
-#[test]
-fn fixed_supervisor_executes_activation_and_retires_its_proxy_tree() {
-    run_supervisor(StartupOrder::ReceiptFirst);
-}
-
-#[test]
-fn fixed_supervisor_keeps_readiness_that_overtakes_its_startup_receipt() {
-    run_supervisor(StartupOrder::ReportFirst);
-}
-
 /// A request the interpreter keeps waiting until the worker's readiness is reported.
 /// It forwards the activation notice, which it must observe before releasing.
-fn held_request(
-    host: &tokio::runtime::Runtime,
-    activated: oneshot::Receiver<usize>,
-) -> (OpenFile, oneshot::Receiver<usize>) {
+fn held_request(activated: oneshot::Receiver<usize>) -> (OpenFile, oneshot::Receiver<usize>) {
     let (release, permission) = oneshot::channel();
     let (forward, forwarded) = oneshot::channel();
-    host.spawn(async move {
+    tokio::spawn(async move {
         let readiness = tokio::time::timeout(Duration::from_secs(5), activated)
             .await
             .expect("the worker activates while its receipt is held")
@@ -329,192 +310,73 @@ fn expected_arrivals(order: StartupOrder, readiness: usize) -> [Arrival; 3] {
     }
 }
 
-fn run_supervisor(order: StartupOrder) {
+#[tokio::test(flavor = "current_thread")]
+async fn fixed_supervisor_executes_activation_and_retires_its_proxy_tree() {
+    run_supervisor(StartupOrder::ReceiptFirst).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fixed_supervisor_keeps_readiness_that_overtakes_its_startup_receipt() {
+    run_supervisor(StartupOrder::ReportFirst).await;
+}
+
+async fn run_supervisor(order: StartupOrder) {
     let (activation_sender, activation_received) = oneshot::channel();
-    let scope = ApplicationScope::new();
-    let mut lifecycle = scope
+    let mut app = App::new().start().await.expect("the application starts");
+    let mut lifecycle = app
         .external::<Lifecycle>()
         .expect("the lifecycle observer is established");
     let supervisor = prepared_supervisor(activation_sender, lifecycle.recipient());
-    let spaces = supervisor_application::Topology::new(|| Services);
-    let application_host = current_thread_host();
     let (hold, activation_received) = match order {
         StartupOrder::ReceiptFirst => (None, activation_received),
         StartupOrder::ReportFirst => {
-            let (request, forwarded) = held_request(&application_host, activation_received);
+            let (request, forwarded) = held_request(activation_received);
             (Some(request), forwarded)
         }
     };
-    let witnessed = Witnessed {
-        supervisor,
-        hold,
-        arrivals: Vec::new(),
-    };
-    let application_outcome = application_host
-        .block_on(
-            scope
-                .with_topology(witnessed.stop_on_shutdown(), spaces)
-                .run_with(move |application| async move {
-                    let readiness = activation_received
-                        .await
-                        .expect("the proxy activates its exact worker");
-                    let published =
-                        tokio::time::timeout(Duration::from_secs(5), lifecycle.receive())
-                            .await
-                            .expect("the supervisor publishes its readiness")
-                            .expect("the lifecycle observer stays open");
-                    assert!(matches!(
-                        published.message.event(),
-                        FixedLifecycleEvent::Started {
-                            role: WorkerRole::Primary,
-                            ..
-                        }
-                    ));
-                    let caller = application
-                        .sender()
-                        .expect("the supervisor caller is established");
-                    caller
-                        .send(FixedCommand::shutdown())
-                        .await
-                        .expect("the supervisor accepts shutdown");
-                    let termination =
-                        tokio::time::timeout(Duration::from_secs(5), application.termination())
-                            .await
-                            .expect("the supervisor terminates after shutdown");
-                    assert_no_later_readiness(&mut lifecycle).await;
-                    (termination, readiness)
-                }),
+    let (arrivals, witnessed) = mpsc::sync_channel(8);
+    let root = app
+        .launch(
+            Witnessed {
+                supervisor,
+                hold,
+                arrivals,
+            }
+            .stop_on_shutdown()
+            .with_interpreter(|| Services),
         )
-        .unwrap_or_else(|failed| {
-            drop(failed);
-            panic!("the supervisor runs its worker and shuts down");
-        })
-        .into_parts();
-    drop(application_host);
-    assert!(
-        !matches!(
-            application_outcome.disposition,
-            WorkOutcome::NotInvoked { .. }
-        ),
-        "the supervisor stopped during startup, before its work could run"
-    );
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (termination, readiness),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                origin: root_origin,
-                retirement: joined_actor,
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        panic!("the original completed Work and joined root remain independently owned");
-    };
-    let origin = root_origin;
-    let terminal = match joined_actor {
-        ActorRetirement::ActorTaskFailed(failure) => {
-            panic!("the actual application actor task failed: {failure}")
+        .await
+        .expect("the supervisor launches");
+    let readiness = within(activation_received)
+        .await
+        .expect("the proxy activates its exact worker");
+    let published = within(lifecycle.receive())
+        .await
+        .expect("the lifecycle observer stays open");
+    assert!(matches!(
+        published.message.event(),
+        FixedLifecycleEvent::Started {
+            role: WorkerRole::Primary,
+            ..
         }
-        retirement => retirement,
-    };
-
+    ));
+    let caller = app
+        .external::<MessageProtocol<MailAddr, Never>>()
+        .expect("the supervisor caller is established");
+    caller
+        .send(&root.established_recipient(), FixedCommand::shutdown())
+        .await
+        .expect("the supervisor accepts shutdown");
+    let termination = within(root.termination()).await;
     assert_eq!(termination, Ok(Exit::Normal));
-    let arrivals = assert_orderly_supervisor_terminal(origin, terminal);
-    assert_eq!(arrivals, expected_arrivals(order, readiness));
-}
-
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn assert_orderly_supervisor_terminal(
-    origin: RootOrigin<RootSupervisor>,
-    terminal: ActorRetirement<RootSupervisor, supervisor_application::RootRetirements<RootSupervisor>, Vec<<supervisor_application::RootRetirements<RootSupervisor> as bombay::RetirementSchema>::Failure>>,
-) -> Vec<Arrival> {
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                behavior: root,
-                child_failures,
-                capability_failures,
-                unread_owner_cancellation,
-                descendants,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = terminal
-    else {
-        panic!("the supervisor completes after its proxy tree");
+    assert_no_later_readiness(&mut lifecycle).await;
+    let report = retired_clean(app).await;
+    let [retired] = report.actors() else {
+        panic!("the launched supervisor is the only reported actor");
     };
-    assert!(capability_failures.is_empty());
-    assert!(unread_owner_cancellation.is_none());
-    assert!(child_failures.is_empty());
-    assert_eq!(completion, Completion::Stopped);
-    assert_eq!(descendants.len(), 1);
-    let supervisor_application::RootRetirements {
-        origin,
-        retirement: terminal,
-    } = descendants
-        .into_iter()
-        .next()
-        .expect("the declared role retains its proxy");
-    assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                child_failures,
-                capability_failures,
-                unread_owner_cancellation,
-                descendants,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = *terminal
-    else {
-        panic!("the supervisor completes its proxy during shutdown");
-    };
-    assert!(capability_failures.is_empty());
-    assert!(unread_owner_cancellation.is_none());
-    assert!(child_failures.is_empty());
-    assert_eq!(completion, Completion::Stopped);
-    assert_eq!(descendants.len(), 1);
-    let supervisor_application::ProxyRetirements {
-        origin,
-        retirement: terminal,
-    } = descendants
-        .into_iter()
-        .next()
-        .expect("the activated worker remains in retirement custody");
-    assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                child_failures,
-                capability_failures,
-                unread_owner_cancellation,
-                descendants,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = *terminal
-    else {
-        panic!("the proxy completes its worker during shutdown");
-    };
-    assert_eq!(child_failures, []);
-    assert!(capability_failures.is_empty());
-    assert!(unread_owner_cancellation.is_none());
-    assert_eq!(completion, Completion::Stopped);
-    assert_eq!(descendants, []);
-    root.into_inner().arrivals
+    assert_eq!(retired.address(), root.address());
+    assert_eq!(
+        witnessed.try_iter().collect::<Vec<_>>(),
+        expected_arrivals(order, readiness)
+    );
 }

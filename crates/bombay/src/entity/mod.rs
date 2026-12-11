@@ -23,7 +23,6 @@ pub(crate) use bombay::EntityHost;
 pub(crate) use bombay::EntityWork;
 #[cfg(feature = "durable")]
 pub(crate) use bombay::HostIdentity;
-pub(crate) use bombay::NativeEntityHost;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 pub(crate) use bombay::Scans;
 pub use directory::{
@@ -35,18 +34,16 @@ pub(crate) use family::EntityDispatch;
 #[cfg(feature = "durable")]
 #[doc(hidden)]
 pub use family::HydrationTiming;
+pub(crate) use family::InstalledEntityFamily;
 pub use family::{
-    Entities, EntityActivationError, EntityAdmission, EntityApplicationFamilies, EntityCapacity,
-    EntityCapacityError, EntityDefinition, EntityFamilyAt, EntityMetrics, EntityRef,
-    EntityRetirement, EntityRetirementFailure,
+    Entities, EntityActivationError, EntityAdmission, EntityCapacity, EntityCapacityError,
+    EntityDefinition, EntityMetrics, EntityRef, EntityRetirementFailure,
 };
-pub(crate) use family::{InstallEntityFamilies, InstalledEntityFamilies};
 pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
     ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, LifecycleEdge, LifecyclePhase,
     Refusal, RetirementMode, SlotEvent, TransitionEvidence,
 };
-pub(crate) use retirement::FamilyAt;
 pub use retirement::FamilyRetirement;
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, EntityShutdown,

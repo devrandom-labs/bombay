@@ -1,5 +1,11 @@
 //! Protected receipt recovery through the native Node and Entity entry points.
 
+use crate::App;
+use crate::RunningApp;
+use crate::application::node::whitebox;
+use crate::remote::NodeRun;
+use crate::remote::NodeWork;
+use behavior_actors::StopOnShutdown;
 use core::error::Error;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::Ordering;
@@ -26,8 +32,9 @@ use zenoh::sample::Locality;
 
 use super::super::super::super::export::ExportRefusals;
 use super::super::super::super::{
-    DurableExport, DurableExportMismatch, DurableOutcome, DurableRoute, ExportError, durable_reply,
+    DurableExport, DurableExportMismatch, DurableOutcome, ExportError, durable_reply,
 };
+use crate::Reply;
 use crate::actors::ActorExt;
 use crate::durable::placement::Ownership;
 use crate::durable::tests::Gate as ReadGate;
@@ -35,12 +42,11 @@ use crate::durable::tests::native::assignment::{Authority, Gate};
 use crate::durable::tests::native::inbox::{Counts, Cursor, Observed, ReadReply, Reads};
 use crate::durable::tests::native::{CHANGE, FIRST, WalletModel, WalletReply, command, entity};
 use crate::durable::{
-    Answer, AssignedKeys, AuthorityError, Decision, DurableCall, DurableEntity, DurableProtocol,
-    DurableRequest, Mnesis, Model, Namespace, Resolution, ResultOf, ScopeError,
+    Answer, AssignedKeys, AuthorityError, Decision, DurableCall, DurableEntity, DurableRequest,
+    Mnesis, Model, Namespace, Resolution, ResultOf, ScopeError,
 };
 use crate::ports::identity::{ActorName, DeploymentId, ProtocolName, RuntimeSessionId, TenantId};
 use crate::remote::NodeParts;
-use crate::{Application, MailAddr, Reply};
 
 use super::{
     Action, AuthorizationRefusal, Codec, DENIAL_PROOF, DeploymentMode, EndpointRole, Envelope,
@@ -66,16 +72,6 @@ struct Ingress;
 
 #[crate::actor(message = Never)]
 impl Ingress {}
-
-#[derive(Clone, Copy)]
-struct Counters;
-
-crate::topology! {
-    topology {
-        root: Ingress {}
-        hosts { counters: DurableProtocol<Port>; }
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -432,12 +428,13 @@ fn export_config(
 async fn visit(seed: &Seed, visit: Visit) {
     let port = &seed.port;
     let original = seed.original;
-    let app = Application::with_topology(Ingress.stop_on_shutdown(), topology::Topology::new())
-        .entities(Counters, DurableEntity::new(port.clone()));
+    let app = App::new()
+        .actor(Ingress.stop_on_shutdown())
+        .entities(DurableEntity::new(port.clone()));
     let bootstrap = request(
         &RuntimeSessionId::try_from(Box::<str>::from("protected-recovery"))
             .expect("fixture runtime"),
-        MailAddr::APPLICATION_ROOT,
+        whitebox::FIRST_ACTOR,
     );
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     let maximum = NonZeroUsize::new(4).expect("four retained requests");
@@ -459,7 +456,7 @@ async fn visit(seed: &Seed, visit: Visit) {
     let connection = configuration(&format!("tls/{address}"), &EndpointRole::Caller);
     let runtime =
         RuntimeSessionId::try_from(node.runtime_id().into_boxed_str()).expect("native runtime ID");
-    let mut template = request(&runtime, MailAddr::APPLICATION_ROOT);
+    let mut template = request(&runtime, whitebox::FIRST_ACTOR);
     let node_host = template.target.node.clone();
     let operation = visit.operation();
     template.scope.operation = operation.operation();
@@ -544,7 +541,7 @@ async fn visit(seed: &Seed, visit: Visit) {
         };
         DurableExport::with_durable_target(
             config,
-            DurableRoute::new(Counters, descriptor),
+            descriptor,
             durable_reply(project, encode).with_operation(template.scope.operation.name.clone()),
             Codec {
                 template: &template,
@@ -562,18 +559,19 @@ async fn visit(seed: &Seed, visit: Visit) {
         assert_label_refusals(seed, &wrong, config, declare);
     }
     let export = declare(config()).expect("export agrees with the declared Entity route");
-    let mut node = node.exports(export, async |live| {
+    let mut node = node.exports::<StopOnShutdown<Ingress>, _, _, _, _>(export, async |live| {
         let target = live.root().established_recipient();
         assert_eq!(
             live.actor_address(&target).expect("installed root"),
-            MailAddr::APPLICATION_ROOT
+            whitebox::FIRST_ACTOR
         );
         Ok::<_, Never>(())
     });
     let records = &records;
     let authority = &authority;
     let outcome = node
-        .run_with(move |live| async move {
+        .run_with(async move |running: &RunningApp<_, _>| {
+            let live = whitebox::handle::<StopOnShutdown<Ingress>, _, _, _>(running);
             let peer = zenoh::open(
                 connection
                     .to_configuration()
@@ -601,10 +599,14 @@ async fn visit(seed: &Seed, visit: Visit) {
         .await
         .unwrap_or_else(|_| panic!("the native Node executes its Work"));
     assert_eq!(node.identity_startup(), Some(&Ok(())));
-    let completed = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the protected exchange completes"));
-    assert!(completed.retirement.cleanup().is_ok());
+    let NodeRun {
+        work: NodeWork::Completed(()),
+        shutdown,
+    } = outcome
+    else {
+        panic!("the protected exchange completes")
+    };
+    assert!(shutdown.is_ok());
     let NodeParts {
         exports,
         binding,
@@ -747,7 +749,7 @@ impl Seed {
         let template = request(
             &RuntimeSessionId::try_from(Box::<str>::from("protected-recovery"))
                 .expect("fixture runtime"),
-            MailAddr::APPLICATION_ROOT,
+            whitebox::FIRST_ACTOR,
         );
         let protocol = template.scope.protocol.clone();
         let namespace = Namespace::new(
@@ -869,9 +871,8 @@ async fn two_live_nodes_with_one_cloned_port_use_their_own_authenticated_session
     timeout(DEADLINE, async {
         let seed = Seed::configured(Visit::Fresh).await;
         let open = |port: Port| async move {
-            let app = Application::with_topology(Ingress.stop_on_shutdown(), topology::Topology::new())
-                .entities(Counters, DurableEntity::new(port));
-            let template = request(&RuntimeSessionId::try_from(Box::<str>::from("startup")).expect("template session"), MailAddr::APPLICATION_ROOT);
+            let app = App::new().actor(Ingress.stop_on_shutdown()).entities(DurableEntity::new(port));
+            let template = request(&RuntimeSessionId::try_from(Box::<str>::from("startup")).expect("template session"), whitebox::FIRST_ACTOR);
             app.open_identity_node(configuration("tls/localhost:0", &EndpointRole::Receiver), IdentityDeployment {
                 mode: DeploymentMode::ExplicitTest, deployment: template.deployment, host: template.target.node, replay_sessions: NonZeroUsize::MIN,
             }).await.unwrap_or_else(|_| panic!("native node opens"))
@@ -883,18 +884,18 @@ async fn two_live_nodes_with_one_cloned_port_use_their_own_authenticated_session
         let (ready, after_first) = oneshot::channel();
         let (done, after_second) = oneshot::channel();
         let owner = &seed.owner;
-        let (left, right) = tokio::join!(first.run_with(|live| async move {
-            let target = live.entities(Counters).entity(ENTITY.to_owned());
-            let result = target.call(&live, execute as Build).await.expect("first real writer");
+        let (left, right) = tokio::join!(first.run_with(async move |running: &RunningApp<_, _>| { let live = whitebox::handle::<StopOnShutdown<Ingress>, _, _, _>(running);
+            let target = live.entities::<DurableEntity<Port>>().expect("the durable family is declared").entity(ENTITY.to_owned());
+            let result = target.call(running, execute as Build).await.expect("first real writer");
             assert!(matches!(result, Answer::Outcome(result) if matches!(result.result, Resolution::Committed { .. })));
             assert_eq!(owner.installed_holder().expect("first holder").runtime.as_str(), first_session);
             assert!(ready.send(()).is_ok());
             after_second.await.expect("second runtime writes while first stays live");
             live.shutdown().expect("stop first node");
-        }), second.run_with(|live| async move {
+        }), second.run_with(async move |running: &RunningApp<_, _>| { let live = whitebox::handle::<StopOnShutdown<Ingress>, _, _, _>(running);
             after_first.await.expect("first runtime written");
-            let target = live.entities(Counters).entity(ENTITY.to_owned());
-            let result = target.call(&live, |reply| DurableCall::new(DurableRequest::execute(crate::durable::tests::native::offer(FIRST, 10, CHANGE)), reply)).await.expect("second real writer");
+            let target = live.entities::<DurableEntity<Port>>().expect("the durable family is declared").entity(ENTITY.to_owned());
+            let result = target.call(running, |reply| DurableCall::new(DurableRequest::execute(crate::durable::tests::native::offer(FIRST, 10, CHANGE)), reply)).await.expect("second real writer");
             assert!(matches!(result, Answer::Outcome(result) if matches!(result.result, Resolution::Committed { .. })));
             assert_eq!(owner.installed_holder().expect("second holder").runtime.as_str(), second_session);
             assert!(done.send(()).is_ok());
@@ -916,13 +917,14 @@ async fn a_retained_hit_on_a_different_native_node_deployment_never_reads_the_st
         .expect("retained target");
     let template = request(
         &RuntimeSessionId::try_from(Box::<str>::from("startup")).expect("template session"),
-        MailAddr::APPLICATION_ROOT,
+        whitebox::FIRST_ACTOR,
     );
     let actual =
         crate::ports::identity::DeploymentId::try_from(Box::<str>::from("wrong-native-deployment"))
             .expect("valid different deployment");
-    let app = Application::with_topology(Ingress.stop_on_shutdown(), topology::Topology::new())
-        .entities(Counters, DurableEntity::new(seed.port.clone()));
+    let app = App::new()
+        .actor(Ingress.stop_on_shutdown())
+        .entities(DurableEntity::new(seed.port.clone()));
     let mut node = app
         .open_identity_node(
             configuration("tls/localhost:0", &EndpointRole::Receiver),
@@ -936,9 +938,9 @@ async fn a_retained_hit_on_a_different_native_node_deployment_never_reads_the_st
         .await
         .expect("different real Node opens");
     let expected = target.scope().deployment.clone();
-    let outcome = node.run_with(move |live| async move {
-        let target = live.entities(Counters).bind_target(&target).expect("correct declared family");
-        let reply = target.call(&live, recover as Build).await.expect("native pre-read refusal");
+    let outcome = node.run_with(async move |running: &RunningApp<_, _>| { let live = whitebox::handle::<StopOnShutdown<Ingress>, _, _, _>(running);
+        let target = live.entities::<DurableEntity<Port>>().expect("the durable family is declared").bind_target(&target).expect("correct declared family");
+        let reply = target.call(running, recover as Build).await.expect("native pre-read refusal");
         assert!(matches!(reply, Answer::Outcome(outcome)
             if matches!(&outcome.result, Resolution::Authority(AuthorityError::WrongDeployment { expected: want, observed })
                 if want == &expected && observed == &actual)));
@@ -980,13 +982,14 @@ async fn preflight_refusal(refused: RefusedRoute) {
     let config = export_config(&descriptor, NonZeroUsize::MIN);
     let start = request(
         &RuntimeSessionId::try_from(Box::<str>::from("startup")).expect("session"),
-        MailAddr::APPLICATION_ROOT,
+        whitebox::FIRST_ACTOR,
     );
     let deployment = refused.deployment(start.deployment);
     let installed = refused.installed(&seed, &foreign);
     refused.remap(&seed, &descriptor);
-    let app = Application::with_topology(Ingress.stop_on_shutdown(), topology::Topology::new())
-        .entities(Counters, DurableEntity::new(installed.port.clone()));
+    let app = App::new()
+        .actor(Ingress.stop_on_shutdown())
+        .entities(DurableEntity::new(installed.port.clone()));
     let node = app
         .open_identity_node(
             configuration("tls/localhost:0", &EndpointRole::Receiver),
@@ -1001,7 +1004,7 @@ async fn preflight_refusal(refused: RefusedRoute) {
         .expect("listen with the actual authenticated deployment");
     let runtime = RuntimeSessionId::try_from(node.runtime_id().into_boxed_str())
         .expect("actual native session");
-    let mut template = request(&runtime, MailAddr::APPLICATION_ROOT);
+    let mut template = request(&runtime, whitebox::FIRST_ACTOR);
     template.deployment = deployment.clone();
     template.scope.actor = descriptor.scope().actor.clone();
     template.scope.operation = Action::Read.operation();
@@ -1028,7 +1031,7 @@ async fn preflight_refusal(refused: RefusedRoute) {
     .expect("identity agrees with actual Node");
     let export = DurableExport::with_durable_target(
         config,
-        DurableRoute::new(Counters, descriptor),
+        descriptor,
         durable_reply(
             |_: Envelope| Ok(|| DurableRequest::Recover(command(b"original"))),
             encode,
@@ -1041,18 +1044,20 @@ async fn preflight_refusal(refused: RefusedRoute) {
         identity,
     )
     .expect("labels agree with configured Entity");
-    let mut node = node.exports(export, async |_| Ok::<_, Never>(()));
+    let mut node =
+        node.exports::<StopOnShutdown<Ingress>, _, _, _, _>(export, async |_| Ok::<_, Never>(()));
     let invoked = Cell::new(0);
     let ran = &invoked;
     let outcome = node
-        .run_with(|live| async move {
+        .run_with(async move |running: &RunningApp<_, _>| {
+            let live = whitebox::handle::<StopOnShutdown<Ingress>, _, _, _>(running);
             ran.set(1);
             assert_eq!(live.shutdown(), Ok(()));
         })
         .await
         .expect("startup refusal remains in the joined application");
     assert!(
-        outcome.work_output().is_none(),
+        matches!(outcome.work, NodeWork::NotInvoked(_)),
         "a misbound export must stop before Work"
     );
     assert_eq!(invoked.get(), 0);

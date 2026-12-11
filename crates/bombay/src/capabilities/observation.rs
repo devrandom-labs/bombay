@@ -32,9 +32,9 @@ pub(super) struct ObservationRegistration {
     pub(super) revocation: oneshot::Sender<()>,
 }
 
-impl<C, N, P, Bindings, Origins, ChildProtocol, Occurrence, Path, Services>
+impl<C, N, P, Bindings, ChildProtocol, Occurrence, Path, Services>
     InterpretItem<ObserveCreation<ChildProtocol, Occurrence>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>> + ResolveChildOccurrence<Occurrence>,
     ChildProtocol: Protocol<Addr = MailAddr>,
@@ -94,9 +94,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Child, Occurrence, Path, Services>
+impl<C, N, P, Bindings, Child, Occurrence, Path, Services>
     InterpretItem<ObserveEstablishedCreation<Child, Occurrence>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>
         + ResolveChildOccurrence<Occurrence, Child = Child>,
@@ -164,9 +164,8 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Path, Services>
-    InterpretItem<ObservePeer<MailAddr>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+impl<C, N, P, Bindings, Path, Services> InterpretItem<ObservePeer<MailAddr>, C::Event, Path>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: InjectEvent<PeerStopped<MailAddr>, Path> + Send + 'static,
@@ -195,7 +194,7 @@ where
             };
             let settlement = {
                 let result = observe_peer::<C::Protocol, C::Event, Path>(
-                    self.actor_spaces.space(),
+                    &self.actor_spaces.space(),
                     request,
                     &mut self.observations,
                 );
@@ -212,9 +211,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, ChildProtocol, Occurrence, Path, Services>
+impl<C, N, P, Bindings, ChildProtocol, Occurrence, Path, Services>
     InterpretItem<ObserveChild<ChildProtocol, Occurrence>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>> + ResolveChildOccurrence<Occurrence>,
     ChildProtocol: Protocol<Addr = MailAddr>,
@@ -273,9 +272,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Child, Occurrence, Path, Services>
+impl<C, N, P, Bindings, Child, Occurrence, Path, Services>
     InterpretItem<ShutdownChild<Child, Occurrence>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>
         + ResolveChildOccurrence<Occurrence, Child = Child>,
@@ -357,11 +356,10 @@ impl<'a, Capabilities, Path> EstablishedObservationInterpreter<'a, Capabilities,
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Target, Path, Services>
-    InterpretEstablishedObservation<Target>
+impl<C, N, Parent, Bindings, Target, Path, Services> InterpretEstablishedObservation<Target>
     for EstablishedObservationInterpreter<
         '_,
-        ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>,
+        ApplicationCapabilities<C, N, Parent, Bindings, Services>,
         Path,
     >
 where
@@ -505,9 +503,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Target, Path, Services>
+impl<C, N, P, Bindings, Target, Path, Services>
     InterpretItem<ObserveEstablished<Target>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr> + Send + 'static,
@@ -543,9 +541,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Target, Path, Services>
+impl<C, N, P, Bindings, Target, Path, Services>
     InterpretItem<CancelObservation<Target>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Target: Protocol<Addr = MailAddr> + Send + 'static,
@@ -581,9 +579,9 @@ where
     }
 }
 
-impl<C, N, Parent, Bindings, Origins, Child, TargetPath, Services>
+impl<C, N, Parent, Bindings, Child, TargetPath, Services>
     InterpretEstablishedShutdown<Child, TargetPath>
-    for ApplicationCapabilities<C, N, Parent, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, Parent, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Child: Behavior<Protocol: Protocol<Addr = MailAddr>>,
@@ -599,9 +597,9 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, Child, Path, TargetPath, Services>
+impl<C, N, P, Bindings, Child, Path, TargetPath, Services>
     InterpretItem<ShutdownEstablished<Child, TargetPath>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Services>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     C::Event: InjectEvent<EstablishedShutdownResolved<Child::Protocol>, Path> + Send + 'static,
@@ -895,9 +893,7 @@ mod tests {
 
 #[cfg(test)]
 mod installed_shutdown_contract {
-    use crate::ActorCustody;
     use crate::MailboxCapacity;
-    use crate::RetirementOutcome;
 
     use behavior::{
         Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, ChildCreationOutcome,
@@ -909,7 +905,6 @@ mod installed_shutdown_contract {
         EstablishedShutdownResolved, Exit, ShutdownEstablished, ShutdownId, ShutdownRejection,
         ShutdownRequested, StopOnShutdown,
     };
-    use bombay_engine::Completion;
     use communication::{Config, mailbox_channel};
 
     use std::sync::Arc;
@@ -917,7 +912,6 @@ mod installed_shutdown_contract {
 
     use crate::address::{ApplicationAddresses, MailAddr};
 
-    use crate::capabilities::children::StructuralOrigins;
     use crate::capabilities::children::{
         ChildBinding, ChildBindingsIn, NoChildBindings, RetireChildTasks,
     };
@@ -926,8 +920,7 @@ mod installed_shutdown_contract {
     use crate::local::observation::TerminationObservations;
     use crate::local::reports::LocalTerminalReports;
     use crate::local::timers::LocalTimers;
-
-    use crate::terminal::{ActorRetirement, ChildOrigin, ProjectTerminal};
+    use crate::topology::AppSpaces;
 
     use crate::{ActorFailureAssessment, LedgerProtocol, RetirementAssessment, ShutdownLedger};
     type DirectLedger = StopOnShutdown<ShutdownLedger>;
@@ -962,133 +955,6 @@ mod installed_shutdown_contract {
             self
         }
     }
-    #[expect(
-        dead_code,
-        reason = "both exact failure payloads remain typed custody; this commitment journey produces neither failure"
-    )]
-    enum ShutdownChildFailure {
-        Direct(crate::ChildFailure<ChildOrigin<ShutdownObserver, ChildHead>, DirectLedger>),
-        Nested(crate::ChildFailure<ChildOrigin<ShutdownObserver, ChildHead>, NestedLedger>),
-    }
-    impl crate::RetirementSchema for ShutdownChildren {
-        type Failure = ShutdownChildFailure;
-    }
-    impl From<crate::ChildFailure<ChildOrigin<ShutdownObserver, ChildHead>, DirectLedger>>
-        for ShutdownChildFailure
-    {
-        fn from(
-            original: crate::ChildFailure<ChildOrigin<ShutdownObserver, ChildHead>, DirectLedger>,
-        ) -> Self {
-            Self::Direct(original)
-        }
-    }
-    impl From<crate::ChildFailure<ChildOrigin<ShutdownObserver, ChildHead>, NestedLedger>>
-        for ShutdownChildFailure
-    {
-        fn from(
-            original: crate::ChildFailure<ChildOrigin<ShutdownObserver, ChildHead>, NestedLedger>,
-        ) -> Self {
-            Self::Nested(original)
-        }
-    }
-    impl crate::NativeChild<ShutdownObserver, ChildHead, DirectLedger, ShutdownChildren, Never> for () {
-        fn registration(
-            &self,
-        ) -> crate::ActorSpace<<DirectLedger as behavior::Behavior>::Protocol> {
-            crate::ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: crate::PendingChild<
-                '_,
-                ShutdownObserver,
-                Self,
-                ChildHead,
-                DirectLedger,
-                ShutdownChildren,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl core::future::Future<
-            Output = behavior::ItemSettlement<
-                behavior::RoutedCreation<crate::MailAddr, DirectLedger>,
-                behavior::ChildCreationOutcome<DirectLedger, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            ShutdownChildren:
-                crate::ProjectTerminal<Origin, DirectLedger, Descendants = Never> + Send + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(crate::MailAddr, u64, behavior::CreationId, behavior::CreationKind) -> Origin
-                + Send,
-        {
-            <Self as crate::EstablishNativeChild<ShutdownObserver, DirectLedger, Never>>::establish_native_child::<ChildHead, ShutdownChildren, Origin, OriginFn>(pending)
-        }
-    }
-    impl crate::NativeChild<ShutdownObserver, ChildHead, NestedLedger, ShutdownChildren, Never> for () {
-        fn registration(
-            &self,
-        ) -> crate::ActorSpace<<NestedLedger as behavior::Behavior>::Protocol> {
-            crate::ActorSpace::new()
-        }
-        fn establish<Origin, OriginFn>(
-            pending: crate::PendingChild<
-                '_,
-                ShutdownObserver,
-                Self,
-                ChildHead,
-                NestedLedger,
-                ShutdownChildren,
-                Never,
-                OriginFn,
-            >,
-        ) -> impl core::future::Future<
-            Output = behavior::ItemSettlement<
-                behavior::RoutedCreation<crate::MailAddr, NestedLedger>,
-                behavior::ChildCreationOutcome<NestedLedger, ChildHead>,
-                behavior::CreationRejection,
-                Never,
-            >,
-        > + Send
-        where
-            ShutdownChildren:
-                crate::ProjectTerminal<Origin, NestedLedger, Descendants = Never> + Send + 'static,
-            Origin: Send + 'static,
-            OriginFn: Fn(crate::MailAddr, u64, behavior::CreationId, behavior::CreationKind) -> Origin
-                + Send,
-        {
-            <Self as crate::EstablishNativeChild<ShutdownObserver, NestedLedger, Never>>::establish_native_child::<ChildHead, ShutdownChildren, Origin, OriginFn>(pending)
-        }
-    }
-    enum ShutdownChildren {
-        Direct {
-            origin: ChildOrigin<ShutdownObserver, ChildHead>,
-            retirement: ActorRetirement<DirectLedger, Never, Vec<Never>>,
-        },
-        Nested {
-            origin: ChildOrigin<ShutdownObserver, ChildHead>,
-            retirement: ActorRetirement<NestedLedger, Never, Vec<Never>>,
-        },
-    }
-    impl ProjectTerminal<ChildOrigin<ShutdownObserver, ChildHead>, DirectLedger> for ShutdownChildren {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<ShutdownObserver, ChildHead>,
-            retirement: ActorRetirement<DirectLedger, Never, Vec<Never>>,
-        ) -> Self {
-            Self::Direct { origin, retirement }
-        }
-    }
-    impl ProjectTerminal<ChildOrigin<ShutdownObserver, ChildHead>, NestedLedger> for ShutdownChildren {
-        type Descendants = Never;
-        fn project(
-            origin: ChildOrigin<ShutdownObserver, ChildHead>,
-            retirement: ActorRetirement<NestedLedger, Never, Vec<Never>>,
-        ) -> Self {
-            Self::Nested { origin, retirement }
-        }
-    }
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -1096,6 +962,7 @@ mod installed_shutdown_contract {
     )]
     async fn committed_distinct_event_targets_transfer_to_unrelated_shutdown_interpreter() {
         let allocations = ApplicationAddresses::new();
+        let spaces = Arc::new(AppSpaces::default());
         let (direct_control, direct_owner, direct_mailbox, direct_receiver) =
             mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
                 Config::new(1),
@@ -1103,21 +970,13 @@ mod installed_shutdown_contract {
         let (direct_terminal, direct_report) = oneshot::channel();
         let mut direct_creator = ApplicationCapabilities::<
             ShutdownObserver,
-            (),
+            AppSpaces,
             NoParent,
-            ChildBinding<
-                ChildHead,
-                DirectLedger,
-                ShutdownChildren,
-                StructuralOrigins<ShutdownObserver>,
-                NoChildBindings<ShutdownChildren>,
-                Never,
-            >,
-            StructuralOrigins<ShutdownObserver>,
+            ChildBinding<ChildHead, DirectLedger, NoChildBindings>,
         >::new_with_bindings(
             ApplicationCapabilityInputs {
                 address: MailAddr(501),
-                actor_spaces: Arc::new(()),
+                actor_spaces: spaces.clone(),
                 allocations: allocations.clone(),
                 mailbox_capacity: MailboxCapacity::default(),
                 control: direct_control,
@@ -1125,7 +984,7 @@ mod installed_shutdown_contract {
                 observations: TerminationObservations::new(),
                 terminal_reports: LocalTerminalReports::new(direct_terminal),
             },
-            ChildBinding::new_in(&()),
+            ChildBindingsIn::<ShutdownObserver, AppSpaces>::new_in(spaces.as_ref()),
         );
         let (nested_control, nested_owner, nested_mailbox, nested_receiver) =
             mailbox_channel::<<ShutdownObserver as Behavior>::Event, User<MailAddr, Never>>(
@@ -1134,21 +993,13 @@ mod installed_shutdown_contract {
         let (nested_terminal, nested_report) = oneshot::channel();
         let mut nested_creator = ApplicationCapabilities::<
             ShutdownObserver,
-            (),
+            AppSpaces,
             NoParent,
-            ChildBinding<
-                ChildHead,
-                NestedLedger,
-                ShutdownChildren,
-                StructuralOrigins<ShutdownObserver>,
-                NoChildBindings<ShutdownChildren>,
-                Never,
-            >,
-            StructuralOrigins<ShutdownObserver>,
+            ChildBinding<ChildHead, NestedLedger, NoChildBindings>,
         >::new_with_bindings(
             ApplicationCapabilityInputs {
                 address: MailAddr(503),
-                actor_spaces: Arc::new(()),
+                actor_spaces: spaces.clone(),
                 allocations,
                 mailbox_capacity: MailboxCapacity::default(),
                 control: nested_control,
@@ -1156,13 +1007,12 @@ mod installed_shutdown_contract {
                 observations: TerminationObservations::new(),
                 terminal_reports: LocalTerminalReports::new(nested_terminal),
             },
-            ChildBinding::new_in(&()),
+            ChildBindingsIn::<ShutdownObserver, AppSpaces>::new_in(spaces.as_ref()),
         );
         let mut creations = CreationSequence::new();
         let direct_id = creations.issue().expect("direct child identity");
         let nested_id = creations.issue().expect("nested child identity");
         let direct_entries = vec![11, 13];
-        let direct_allocation = direct_entries.as_ptr();
         let direct = EstablishChild::<ChildHead, DirectLedger>::establish_child(
             &mut direct_creator,
             RoutedCreation::new(
@@ -1189,7 +1039,6 @@ mod installed_shutdown_contract {
             .into_actor()
             .unwrap_or_else(|_| panic!("original direct installed authority"));
         let nested_entries = vec![17, 19];
-        let nested_allocation = nested_entries.as_ptr();
         let nested = EstablishChild::<ChildHead, NestedLedger>::establish_child(
             &mut nested_creator,
             RoutedCreation::new(
@@ -1238,7 +1087,7 @@ mailbox_capacity: MailboxCapacity::default(),
                 observations: TerminationObservations::new(),
                 terminal_reports: LocalTerminalReports::new(observer_terminal),
             },
-            NoChildBindings::default(),
+            NoChildBindings,
         );
         let direct_request = ShutdownEstablished::new(
             ShutdownId(23),
@@ -1357,13 +1206,13 @@ mailbox_capacity: MailboxCapacity::default(),
                 (ShutdownId(37), Err(ShutdownRejection::AlreadyStopped))
             ]
         );
-        let (direct_retired, direct_failures, direct_retirement_report) = direct_creator
+        let direct_retirement_report = direct_creator
             .child_bindings
             .take()
             .expect("original child bindings remain installed")
             .retire_child_tasks()
             .await;
-        let (nested_retired, nested_failures, nested_retirement_report) = nested_creator
+        let nested_retirement_report = nested_creator
             .child_bindings
             .take()
             .expect("original child bindings remain installed")
@@ -1385,123 +1234,6 @@ mailbox_capacity: MailboxCapacity::default(),
             nested_retirement_report.failures(),
             ActorFailureAssessment::NoFailuresFound
         );
-        assert!(direct_failures.is_empty());
-        assert!(nested_failures.is_empty());
-        let [ShutdownChildren::Direct { origin, retirement }] = direct_retired.as_slice() else {
-            panic!("one original direct result")
-        };
-        assert_eq!(origin.address(), direct_endpoint.address());
-        assert_eq!(origin.nonce(), 0);
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    received_interpretation: retirement_received_interpretation,
-                    received_source: retirement_received_source,
-                    source_index: retirement_source_index,
-                    acquired_ingress: retirement_acquired_ingress,
-                    terminal_report: retirement_terminal_report,
-                    retirement_failures: retirement_native_failures,
-                    additional_failures: retirement_additional_failures,
-                    child_failures,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    capability_failures,
-                    unread_owner_cancellation,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation: retirement_interpretation,
-                    source: retirement_source,
-                    settlements,
-                    completion,
-                },
-        } = retirement
-        else {
-            panic!("direct completed result")
-        };
-        assert_eq!(child_failures.as_slice(), []);
-        assert!(retirement_interpretation.is_none());
-        assert!(retirement_source.is_none());
-        assert!(retirement_received_interpretation.is_none());
-        assert!(retirement_received_source.is_none());
-        assert!(retirement_source_index.is_none());
-        assert!(retirement_acquired_ingress.is_none());
-        assert!(retirement_terminal_report.is_none());
-        assert!(retirement_native_failures.is_empty());
-        assert!(retirement_additional_failures.is_empty());
-
-        assert_eq!(behavior.base().entries, [11, 13]);
-        assert_eq!(behavior.base().entries.as_ptr(), direct_allocation);
-        assert_eq!(behavior.base().received.len(), 0);
-        assert!(capability_failures.is_empty());
-        assert!(unread_owner_cancellation.is_none());
-        assert_eq!(*completion, Completion::Stopped);
-        assert!(control.is_empty() && user.is_empty() && descendants.is_empty());
-        assert_eq!(settlements.len(), 1);
-        assert!(settlements[0].creations.is_empty());
-        assert!(matches!(settlements[0].sends.owned, NoSends));
-        assert!(matches!(settlements[0].sends.inner, NoSends));
-        assert!(matches!(settlements[0].become_, Step::Stop(_)));
-        let [ShutdownChildren::Nested { origin, retirement }] = nested_retired.as_slice() else {
-            panic!("one original nested result")
-        };
-        assert_eq!(origin.address(), nested_endpoint.address());
-        assert_eq!(origin.nonce(), 1);
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    received_interpretation: retirement_received_interpretation,
-                    received_source: retirement_received_source,
-                    source_index: retirement_source_index,
-                    acquired_ingress: retirement_acquired_ingress,
-                    terminal_report: retirement_terminal_report,
-                    retirement_failures: retirement_native_failures,
-                    additional_failures: retirement_additional_failures,
-                    child_failures,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    capability_failures,
-                    unread_owner_cancellation,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation: retirement_interpretation,
-                    source: retirement_source,
-                    settlements,
-                    completion,
-                },
-        } = retirement
-        else {
-            panic!("nested completed result")
-        };
-        assert_eq!(child_failures.as_slice(), []);
-        assert!(retirement_interpretation.is_none());
-        assert!(retirement_source.is_none());
-        assert!(retirement_received_interpretation.is_none());
-        assert!(retirement_received_source.is_none());
-        assert!(retirement_source_index.is_none());
-        assert!(retirement_acquired_ingress.is_none());
-        assert!(retirement_terminal_report.is_none());
-        assert!(retirement_native_failures.is_empty());
-        assert!(retirement_additional_failures.is_empty());
-
-        assert_eq!(behavior.base().entries, [17, 19]);
-        assert_eq!(behavior.base().entries.as_ptr(), nested_allocation);
-        assert_eq!(behavior.base().received.len(), 0);
-        assert!(capability_failures.is_empty());
-        assert!(unread_owner_cancellation.is_none());
-        assert_eq!(*completion, Completion::Stopped);
-        assert!(control.is_empty() && user.is_empty() && descendants.is_empty());
-        assert_eq!(settlements.len(), 1);
-        assert!(settlements[0].creations.is_empty());
-        assert!(matches!(settlements[0].sends.owned, NoSends));
-        assert!(matches!(settlements[0].sends.inner.owned, NoSends));
-        assert!(matches!(settlements[0].sends.inner.inner, NoSends));
-        assert!(matches!(settlements[0].become_, Step::Stop(_)));
         drop((
             direct_owner,
             direct_mailbox,

@@ -1,0 +1,5 @@
+error: #[actor] requires a `&self` or `&mut self` method, a `receive` fold, or an explicit uninhabited `message`
+ --> tests/compile/fail/actor_without_methods.rs:4:6
+  |
+4 | impl Counter {
+  |      ^^^^^^^

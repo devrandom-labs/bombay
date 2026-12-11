@@ -7,9 +7,8 @@ use std::any::Any;
 use std::error::Error;
 use std::future::{Future, poll_fn};
 use std::ops::ControlFlow;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
-#[cfg(any(test, feature = "remote"))]
 use std::sync::Weak;
 use std::task::Poll;
 
@@ -19,9 +18,8 @@ use crate::local::settlement::ActionSettlementOf;
 use crate::local::timers::LocalTimers;
 use crate::observe;
 use crate::terminal::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, ActorRetirementReport, LocalOutcome,
-    ProjectTerminal, RetirementNotificationError, RetirementOutcome, RetirementSchema,
-    publish_retirement_report, retirement_ingress,
+    ActorNotificationReceipts, ActorRetirementReport, LocalOutcome, RetirementNotificationError,
+    UnreadMail, publish_retirement_report,
 };
 use crate::{ActorExecutionOutcome, Retirement};
 #[cfg(test)]
@@ -47,7 +45,9 @@ use crate::local::settlement::InterpretedActionSettlement;
 
 use super::ActorExecution;
 use super::termination::TerminationPublication;
-use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
+use crate::local::environment::{
+    LocalEnvironment, LocalResidual, PrivateCommitment, RetirementResources,
+};
 use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
 use crate::local::ingress::{EntityIngress, IngressMode, StandardIngress};
 use crate::local::reports::LocalTerminalReports;
@@ -55,7 +55,7 @@ use crate::local::reports::LocalTerminalReports;
 use crate::local::settlement::CapabilityRetirement;
 use crate::local::settlement::CommitActions;
 use crate::local::{ActorRef, LocalActivationRejection};
-use crate::termination::Termination;
+use crate::termination::{ActorFailureAssessment, Termination};
 
 /// Failure before a launched actor publishes its live reference.
 pub(crate) enum SpawnError<B, Descendants = ()>
@@ -227,6 +227,133 @@ where
             | Self::Unpublished { .. }
             | Self::Panicked { .. }
             | Self::Cancelled { .. } => None,
+        }
+    }
+}
+
+/// The phase in which one actor failed to launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchPhase {
+    /// The actor's own initialization returned its error.
+    InitializationRejected,
+    /// The actor's initialization panicked.
+    InitializationPanicked,
+    /// The runtime could not claim the actor's allocated address.
+    AddressRejected,
+    /// The actor ended before publishing its reference.
+    Unpublished,
+    /// The actor's task failed outside its behavior.
+    TaskFailed,
+    /// The actor was cancelled before it started.
+    Cancelled,
+}
+
+/// One failed launch after the runtime destroyed its retained native custody.
+pub(crate) enum LaunchRefusal<B> {
+    Unallocated {
+        behavior: B,
+        reason: behavior::AllocationRejection,
+    },
+    Retired {
+        phase: LaunchPhase,
+        retirement_report: ActorRetirementReport,
+        termination_notification: Result<(), RetirementNotificationError>,
+    },
+}
+
+impl<B, Descendants> SpawnError<B, Descendants>
+where
+    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>>,
+{
+    /// Classify this failure, then destroy the retained actor state.
+    ///
+    /// A panicking user destructor is caught and recorded as a found failure.
+    pub(crate) fn into_refusal(self) -> LaunchRefusal<B> {
+        let mut retained = match self {
+            Self::AllocationRejected { behavior, reason } => {
+                return LaunchRefusal::Unallocated { behavior, reason };
+            }
+            retained => retained,
+        };
+        let (phase, retirement_report, termination_notification) = match &mut retained {
+            Self::AllocationRejected { .. } => {
+                unreachable!("an unallocated launch returned its behavior above")
+            }
+            Self::InitializationRejected {
+                retirement_report,
+                termination_notification,
+                ..
+            } => (
+                LaunchPhase::InitializationRejected,
+                retirement_report,
+                termination_notification,
+            ),
+            Self::InitializationPanicked {
+                retirement_report,
+                termination_notification,
+                ..
+            } => (
+                LaunchPhase::InitializationPanicked,
+                retirement_report,
+                termination_notification,
+            ),
+            Self::HostRejected {
+                retirement_report,
+                termination_notification,
+                ..
+            } => (
+                LaunchPhase::AddressRejected,
+                retirement_report,
+                termination_notification,
+            ),
+            Self::BindingAbandoned {
+                retirement_report,
+                termination_notification,
+                ..
+            }
+            | Self::Unpublished {
+                retirement_report,
+                termination_notification,
+                ..
+            } => (
+                LaunchPhase::Unpublished,
+                retirement_report,
+                termination_notification,
+            ),
+            Self::ActorTaskFailed {
+                retirement_report,
+                termination_notification,
+                ..
+            }
+            | Self::Panicked {
+                retirement_report,
+                termination_notification,
+                ..
+            } => (
+                LaunchPhase::TaskFailed,
+                retirement_report,
+                termination_notification,
+            ),
+            Self::Cancelled {
+                retirement_report,
+                termination_notification,
+                ..
+            } => (
+                LaunchPhase::Cancelled,
+                retirement_report,
+                termination_notification,
+            ),
+        };
+        let retirement_report = *retirement_report;
+        let termination_notification = core::mem::replace(termination_notification, Ok(()));
+        let disposal = match catch_unwind(AssertUnwindSafe(|| drop(retained))) {
+            Ok(()) => ActorFailureAssessment::NoFailuresFound,
+            Err(_destructor_panic) => ActorFailureAssessment::FailuresFound,
+        };
+        LaunchRefusal::Retired {
+            phase,
+            retirement_report: retirement_report.with_failures(disposal),
+            termination_notification,
         }
     }
 }
@@ -451,232 +578,6 @@ where
     }
 }
 
-impl<B, Root, ChildFailures> SpawnError<B, (Vec<Root>, ChildFailures)>
-where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-{
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive owning phase/failure conversion preserves every original typed field; forwarding functions or aliases would only relocate the same conservation obligation"
-    )]
-    #[expect(
-        clippy::type_complexity,
-        reason = "started native retirement and its independent notification coexist; unstarted rejection returns the original behavior and allocation reason without a fabricated receipt or hiding wrapper"
-    )]
-    pub(crate) fn into_retirement(
-        self,
-    ) -> Result<
-        (
-            ActorRetirement<B, Root, ChildFailures>,
-            ActorRetirementReport,
-            Result<(), RetirementNotificationError>,
-        ),
-        (B, behavior::AllocationRejection),
-    > {
-        match self {
-            Self::AllocationRejected { behavior, reason } => Err((behavior, reason)),
-            Self::InitializationRejected {
-                retirement_report,
-                termination_notification,
-                error,
-                behavior,
-                control,
-                user,
-                descendants: (descendants, child_failures),
-                capability_failures,
-                unread_owner_cancellation,
-                additional_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-            } => Ok((
-                ActorRetirement::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                    },
-                    outcome: RetirementOutcome::InitializationRejected { error },
-                },
-                retirement_report,
-                termination_notification,
-            )),
-            Self::InitializationPanicked {
-                retirement_report,
-                termination_notification,
-                payload,
-                behavior,
-                control,
-                user,
-                descendants: (descendants, child_failures),
-                capability_failures,
-                unread_owner_cancellation,
-                additional_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-            } => Ok((
-                ActorRetirement::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                    },
-                    outcome: RetirementOutcome::InitializationPanicked { payload },
-                },
-                retirement_report,
-                termination_notification,
-            )),
-            Self::HostRejected {
-                retirement_report,
-                termination_notification,
-                initialization,
-                error,
-                behavior,
-                control,
-                user,
-                descendants: (descendants, child_failures),
-                capability_failures,
-                unread_owner_cancellation,
-                additional_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-            } => Ok((
-                ActorRetirement::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                    },
-                    outcome: RetirementOutcome::HostRejected {
-                        initialization,
-                        error,
-                    },
-                },
-                retirement_report,
-                termination_notification,
-            )),
-            Self::BindingAbandoned {
-                retirement_report,
-                termination_notification,
-                initialization,
-                behavior,
-                control,
-                user,
-                descendants: (descendants, child_failures),
-                capability_failures,
-                unread_owner_cancellation,
-                additional_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-            } => Ok((
-                ActorRetirement::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                    },
-                    outcome: RetirementOutcome::BindingAbandoned { initialization },
-                },
-                retirement_report,
-                termination_notification,
-            )),
-            Self::Unpublished {
-                outcome,
-                retirement_report,
-                termination_notification,
-            } => Ok((
-                ActorRetirement::from_local(outcome),
-                retirement_report,
-                termination_notification,
-            )),
-            Self::ActorTaskFailed {
-                error,
-                retirement_report,
-                termination_notification,
-            } => Ok((
-                ActorRetirement::ActorTaskFailed(error),
-                retirement_report,
-                termination_notification,
-            )),
-            Self::Panicked {
-                retirement_report,
-                termination_notification,
-            } => Ok((
-                ActorRetirement::Panicked,
-                retirement_report,
-                termination_notification,
-            )),
-            Self::Cancelled {
-                retirement_report,
-                termination_notification,
-            } => Ok((
-                ActorRetirement::Cancelled,
-                retirement_report,
-                termination_notification,
-            )),
-        }
-    }
-}
-
 pub(crate) struct OwnedActor<B, Descendants>
 where
     B: BehaviorSettlements,
@@ -765,17 +666,35 @@ impl Drop for OwnerCancellationAuthority {
     }
 }
 
-pub(crate) struct ProjectedTask<B, Root>
+/// The joined actor, its outcome disposal, its two notification results and
+/// the messages its mailbox held unread.
+pub(crate) struct ReportedJoin {
+    /// The disposal task's join around the original actor task's join.
+    pub(crate) joined: Result<Result<(), JoinError>, JoinError>,
+    pub(crate) notifications: Result<ActorNotificationReceipts, oneshot::error::RecvError>,
+    pub(crate) unread: Result<UnreadMail, oneshot::error::RecvError>,
+}
+
+/// Settles the user messages an actor's mailbox held unread at retirement,
+/// outside every transition, before they are kept as evidence.
+pub(crate) type SettleUnread<B> = fn(&mut Vec<User<MailAddr, BehaviorMessage<B>>>);
+
+/// Keep every unread message untouched.
+pub(crate) const fn keep_unread<Message>(_unread: &mut Vec<User<MailAddr, Message>>) {}
+
+/// One established actor's join, report publication and outcome disposal.
+pub(crate) struct ReportedTask<B>
 where
     B: Behavior,
 {
-    task: Option<JoinHandle<Result<Root, JoinError>>>,
+    task: Option<JoinHandle<Result<(), JoinError>>>,
     notifications: oneshot::Receiver<ActorNotificationReceipts>,
+    unread: oneshot::Receiver<UnreadMail>,
     cancellation: OwnerCancellationAuthority,
     behavior: core::marker::PhantomData<fn() -> B>,
 }
 
-#[cfg(test)]
+/// One published application-registered actor with its shutdown lane and join.
 pub(crate) struct RootActor<B, Descendants>
 where
     B: BehaviorSettlements,
@@ -888,14 +807,17 @@ where
     }
 }
 
-async fn settle_local_outcome<B, Descendants>(
-    mut outcome: LocalOutcome<B, Descendants>,
-) -> LocalOutcome<B, Descendants>
+type OutcomeResidual<B, Descendants> =
+    LocalResidual<B, User<behavior::BehaviorAddr<B>, BehaviorMessage<B>>, Descendants>;
+
+/// The retained residual of an outcome that kept one.
+const fn residual_mut<B, Descendants>(
+    outcome: &mut LocalOutcome<B, Descendants>,
+) -> Option<&mut OutcomeResidual<B, Descendants>>
 where
     B: BehaviorSettlements,
-    B::Event: Send + 'static,
 {
-    let residual = match &mut outcome {
+    match outcome {
         ActorExecutionOutcome::Completed { residual, .. }
         | ActorExecutionOutcome::BehaviorFailed { residual, .. }
         | ActorExecutionOutcome::InitializationPanicked { residual, .. }
@@ -907,7 +829,17 @@ where
         | ActorExecutionOutcome::RetirementPanicked { residual, .. }
         | ActorExecutionOutcome::InterpreterContractFailed { residual, .. } => Some(residual),
         ActorExecutionOutcome::Panicked | ActorExecutionOutcome::Cancelled => None,
-    };
+    }
+}
+
+async fn settle_local_outcome<B, Descendants>(
+    mut outcome: LocalOutcome<B, Descendants>,
+) -> LocalOutcome<B, Descendants>
+where
+    B: BehaviorSettlements,
+    B::Event: Send + 'static,
+{
+    let residual = residual_mut(&mut outcome);
     if let Some(residual) = residual {
         residual.receive_activation_tasks().await;
     }
@@ -938,7 +870,7 @@ where
     }
 }
 
-impl<B, Root> ProjectedTask<B, Root>
+impl<B> ReportedTask<B>
 where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
     B::Event: Send + 'static,
@@ -949,25 +881,15 @@ where
     B::InterpretationCustody: Send + 'static,
     B::SourceCustody: Send + 'static,
     ActionSettlementOf<B>: Send + 'static,
-    Root: Send + 'static,
 {
-    pub(crate) fn project<Origin, Descendants>(
-        task: OwnedTask<
-            B,
-            (
-                Vec<Descendants>,
-                Vec<<Descendants as RetirementSchema>::Failure>,
-            ),
-        >,
-        origin: Origin,
+    /// Publish the joined report, settle the unread mailbox with `settle`,
+    /// then dispose the native outcome on this task so a panicking user
+    /// destructor surfaces as its join error.
+    pub(crate) fn report(
+        task: OwnedTask<B, ()>,
         retirement_publisher: observe::Publisher<ActorRetirementReport>,
-    ) -> Self
-    where
-        Origin: Send + 'static,
-        Descendants: RetirementSchema + Send + 'static,
-        Descendants::Failure: Send + 'static,
-        Root: ProjectTerminal<Origin, B, Descendants = Descendants>,
-    {
+        settle: SettleUnread<B>,
+    ) -> Self {
         let OwnedTask {
             task: actor_task,
             termination_notification,
@@ -975,35 +897,52 @@ where
         } = task;
         let actor_task = actor_task.expect("a newly bound child owns its original actor join");
         let (notification_publication, notification_receipt) = oneshot::channel();
+        let (unread_publication, unread_receipt) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let joined = actor_task.await;
+            let mut joined = actor_task.await;
             let notification = termination_notification
                 .await
                 .unwrap_or_else(|error| Err(RetirementNotificationError::ReceiptClosed { error }));
             let retirement_report = ActorRetirementReport::from_joined(&joined, &notification);
             let retirement = publish_retirement_report(retirement_publisher, retirement_report);
+            let mut unread = joined
+                .as_mut()
+                .ok()
+                .and_then(residual_mut)
+                .map(LocalResidual::take_unread)
+                .unwrap_or_default();
+            let count = unread.len();
+            // Settlement publishes answers to waiting callers; a caller's
+            // panicking waker surfaces as this task's join error, after the
+            // evidence is transferred and the outcome disposed.
+            let settled = catch_unwind(AssertUnwindSafe(|| settle(&mut unread)));
+            let refused_unread = unread_publication
+                .send(UnreadMail::new(count, unread))
+                .err();
             let notifications = ActorNotificationReceipts {
                 termination: notification,
                 retirement,
             };
             let refused_notifications = notification_publication.send(notifications).err();
-            let projected = match joined {
-                Ok(outcome) => Ok(Root::project(origin, ActorRetirement::from_local(outcome))),
-                Err(error) => Err(error),
-            };
+            let disposed = joined.map(drop);
             drop(refused_notifications);
-            projected
+            drop(refused_unread);
+            if let Err(panic) = settled {
+                resume_unwind(panic);
+            }
+            disposed
         });
         Self {
             task: Some(task),
             notifications: notification_receipt,
+            unread: unread_receipt,
             cancellation,
             behavior: core::marker::PhantomData,
         }
     }
 }
 
-impl<B, Root> ProjectedTask<B, Root>
+impl<B> ReportedTask<B>
 where
     B: Behavior,
 {
@@ -1011,11 +950,11 @@ where
         self.cancellation.request();
     }
 
-    /// Request the exact projected child's retirement and acquire the whole
-    /// actor/projection result before the borrowing join producer is disposed.
+    /// Request the exact reported child's retirement and acquire the whole
+    /// actor/disposal result before the borrowing join producer is disposed.
     pub(crate) async fn receive_retirement(
         owned: &mut Option<Self>,
-        received: &mut Option<Result<Result<Root, JoinError>, JoinError>>,
+        received: &mut Option<Result<Result<(), JoinError>, JoinError>>,
         notifications: &mut Option<Result<ActorNotificationReceipts, oneshot::error::RecvError>>,
     ) {
         if received.is_some() && notifications.is_some() {
@@ -1060,16 +999,37 @@ where
         .await;
     }
 
+    /// Await the reported actor without requesting its cancellation.
+    pub(crate) async fn join(self) -> ReportedJoin {
+        let Self {
+            task,
+            notifications,
+            unread,
+            cancellation,
+            behavior: _,
+        } = self;
+        let task = task.expect("the unobserved reported actor owns its original join");
+        let joined = cancellation.finish(task).await;
+        let notifications = notifications.await;
+        let unread = unread.await;
+        ReportedJoin {
+            joined,
+            notifications,
+            unread,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn finish(
         self,
     ) -> (
-        Result<Result<Root, JoinError>, JoinError>,
+        Result<Result<(), JoinError>, JoinError>,
         Result<ActorNotificationReceipts, oneshot::error::RecvError>,
     ) {
         let Self {
             task,
             notifications,
+            unread: _,
             cancellation,
             behavior: _,
         } = self;
@@ -1126,10 +1086,16 @@ where
     .await
 }
 
-#[expect(
-    clippy::type_complexity,
-    reason = "startup transfers the original private receipt, actor control and typed native task together"
-)]
+/// One spawned owned actor whose private binding commitment is still pending.
+pub(crate) struct StartingActor<B, Retired>
+where
+    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+{
+    pub(crate) startup: oneshot::Receiver<PrivateCommitment<B::Protocol>>,
+    pub(crate) control: communication::ControlSender<B::Event>,
+    pub(crate) task: OwnedTask<B, Retired>,
+}
+
 pub(crate) fn spawn_owned_execution<B, I>(
     addresses: ActorSpace<B::Protocol>,
     config: Config,
@@ -1142,11 +1108,7 @@ pub(crate) fn spawn_owned_execution<B, I>(
         LocalTimers<B::Event>,
         TerminationObservations<MailAddr, B::Event>,
     ) -> I,
-) -> (
-    oneshot::Receiver<(ActorRef<B::Protocol>, oneshot::Sender<()>)>,
-    communication::ControlSender<B::Event>,
-    OwnedTask<B, I::Retired>,
-)
+) -> StartingActor<B, I::Retired>
 where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
     B::Event: Send + 'static,
@@ -1179,15 +1141,15 @@ where
                 )
             },
         );
-    (
+    StartingActor {
         startup,
         control,
-        OwnedTask {
+        task: OwnedTask {
             task: Some(task),
             termination_notification,
             cancellation,
         },
-    )
+    }
 }
 
 #[cfg(test)]
@@ -1318,7 +1280,7 @@ where
     ActionSettlementOf<Actor>: ClassifySettlement + Send,
     Interpreter::Retired: Send + 'static,
 {
-    let ((actor, binding), control, task) =
+    let (PrivateCommitment { actor, acknowledge }, control, task) =
         spawn_local_with::<Actor, Interpreter, Ingress, _, _, _>(
             addresses,
             config,
@@ -1339,7 +1301,63 @@ where
         actor,
         control,
         task,
-        binding: Some(binding),
+        binding: Some(acknowledge),
+    })
+}
+
+/// Launch one application-registered actor and await its published endpoint.
+#[expect(
+    clippy::result_large_err,
+    reason = "Return the complete original actor rejection by value without adding allocation."
+)]
+pub(crate) async fn spawn_registered_with<B, I>(
+    addresses: ActorSpace<B::Protocol>,
+    config: Config,
+    address: MailAddr,
+    behavior: B,
+    #[cfg(feature = "remote")] application: Weak<AtomicU64>,
+    make_interpreter: impl FnOnce(
+        communication::ControlSender<B::Event>,
+        LocalTerminalReports,
+        LocalTimers<B::Event>,
+        TerminationObservations<MailAddr, B::Event>,
+    ) -> I,
+) -> Result<RootActor<B, I::Retired>, SpawnError<B, I::Retired>>
+where
+    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
+    B::Event: Send + 'static,
+    BehaviorMessage<B>: Send + 'static,
+    B::Sends: Send + 'static,
+    B::Error: Send + 'static,
+    B::InterpretationCustody: Send + 'static,
+    B::SourceCustody: Send + 'static,
+    <B::Birth as BirthMode>::Child: Send + 'static,
+    I: CommitActions<B> + Send + 'static,
+    ActionSettlementOf<B>: ClassifySettlement + Send,
+    I::Retired: Send + 'static,
+{
+    let (actor, shutdown_control, task) = spawn_local_with::<B, I, StandardIngress, _, _, _>(
+        addresses,
+        config,
+        address,
+        behavior,
+        #[cfg(feature = "remote")]
+        Some(application),
+        make_interpreter,
+        |environment| {
+            let (publication, activation) = oneshot::channel();
+            let shutdown_control = environment.shutdown_control();
+            let environment = environment.publish_with(move |actor| {
+                drop(publication.send(actor));
+            });
+            (environment, activation, shutdown_control)
+        },
+    )
+    .await?;
+    Ok(RootActor {
+        actor,
+        shutdown_control,
+        task,
     })
 }
 
@@ -1830,9 +1848,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::ActorCustody;
-    use crate::RetirementOutcome;
-    use crate::terminal::{ActorFailureAssessment, ChildOrigin, RetirementAssessment};
+    use crate::terminal::{ActorFailureAssessment, RetirementAssessment};
     use std::any::Any;
     use std::convert::Infallible;
     use std::error::Error as StdError;
@@ -1842,8 +1858,8 @@ mod tests {
     use std::sync::Arc;
 
     use behavior::{
-        ActionSettlement, Actions, BehaviorActed, CreationSequence, Creations, EventLayer,
-        InitializationTurn, MessageProtocol, Never, NoBirths, NoSends, SettlementStatus, User,
+        ActionSettlement, Actions, BehaviorActed, Creations, EventLayer, InitializationTurn,
+        MessageProtocol, Never, NoBirths, NoSends, SettlementStatus, User,
     };
     use behavior_actors::{Crash, ShutdownRequested};
     use bombay_engine::Completion;
@@ -1857,43 +1873,7 @@ mod tests {
         terminal_marker: u8,
     }
 
-    struct ProbeChildRole;
-
-    #[derive(crate::TerminalProjection)]
-    #[expect(
-        clippy::type_complexity,
-        reason = "retain the complete actual native child custody without a forwarding type alias"
-    )]
-    enum ProbeTerminal {
-        #[application_actor]
-        Probe {
-            origin: ChildOrigin<RootProbe, ProbeChildRole>,
-            terminal: ActorRetirement<
-                RootProbe,
-                Self,
-                Vec<crate::ChildFailure<ChildOrigin<RootProbe, ProbeChildRole>, RootProbe>>,
-            >,
-        },
-    }
-
-    impl RetirementSchema for ProbeTerminal {
-        type Failure = crate::ChildFailure<ChildOrigin<RootProbe, ProbeChildRole>, RootProbe>;
-    }
-    impl ProjectTerminal<ChildOrigin<RootProbe, ProbeChildRole>, RootProbe> for ProbeTerminal {
-        type Descendants = Self;
-        fn project(
-            origin: ChildOrigin<RootProbe, ProbeChildRole>,
-            terminal: ActorRetirement<RootProbe, Self, Vec<<Self as RetirementSchema>::Failure>>,
-        ) -> Self {
-            Self::from((origin, terminal))
-        }
-    }
-
     fn ignore_root_actions(_: &ActionsOf<RootProbe>) {}
-
-    fn closed_parent_admission<T>(terminal: T) -> Result<(), T> {
-        Err(terminal)
-    }
 
     impl Behavior for RootProbe {
         type Protocol = MessageProtocol<MailAddr, Never>;
@@ -2731,154 +2711,6 @@ mod tests {
         let replay = child.actor.termination().await;
         assert_eq!(replay, termination);
     }
-
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one complete native child product proves exact origin, original state, descendants, and every residual lane"
-    )]
-    async fn projected_child_retirement_preserves_origin_state_and_descendants() {
-        let mut descendant_creations = CreationSequence::new();
-        let descendant_id = descendant_creations
-            .issue()
-            .expect("the descendant's first creator-local ID exists");
-        let descendant_nonce = descendant_id.get();
-        let descendant_origin = ChildOrigin::<RootProbe, ProbeChildRole>::new(
-            MailAddr(2),
-            descendant_nonce,
-            descendant_id,
-            behavior::CreationKind::Birth,
-        );
-        let descendant = ProbeTerminal::Probe {
-            origin: descendant_origin,
-            terminal: ActorRetirement::Cancelled,
-        };
-        let mut child =
-            spawn_owned_with(
-                ActorSpace::new(),
-                Config::new(2),
-                MailAddr(1),
-                RootProbe { terminal_marker: 0 },
-                |_, _, _, _| ObserveActionsWithRetirement {
-                    observe: ignore_root_actions,
-                    retirement:
-                        (
-                            vec![descendant],
-                            Vec::<
-                                crate::ChildFailure<
-                                    ChildOrigin<RootProbe, ProbeChildRole>,
-                                    RootProbe,
-                                >,
-                            >::new(),
-                        ),
-                },
-            )
-            .await
-            .expect("the child must transfer private commitment before publication");
-        child.acknowledge_binding();
-        assert!(child.binding.is_none());
-        let mut child_creations = CreationSequence::new();
-        let child_id = child_creations
-            .issue()
-            .expect("the child's first creator-local ID exists");
-        let child_nonce = child_id.get();
-        let child_origin = ChildOrigin::<RootProbe, ProbeChildRole>::new(
-            MailAddr(1),
-            child_nonce,
-            child_id,
-            behavior::CreationKind::Birth,
-        );
-
-        let (retirement_publisher, retirement_report) = observe::pair();
-        let terminal = ProjectedTask::project(child.task, child_origin, retirement_publisher)
-            .finish()
-            .await;
-        let notifications = terminal
-            .1
-            .expect("both actual notification results transferred");
-        notifications
-            .termination
-            .expect("the actual first termination publication succeeded");
-        notifications
-            .retirement
-            .expect("the actual joined report publication succeeded");
-        let report = retirement_report.await;
-        assert_eq!(
-            report,
-            ActorRetirementReport::new(
-                RetirementAssessment::NotEstablished,
-                ActorFailureAssessment::Incomplete
-            )
-        );
-        let terminal = terminal
-            .0
-            .expect("the projection task returns its exact result")
-            .expect("the child actor returns its exact terminal");
-        let rejected = closed_parent_admission(terminal)
-            .expect_err("closed parent admission returns the exact terminal value");
-        let ProbeTerminal::Probe { origin, terminal } = rejected;
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-                    additional_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation,
-                    source,
-                    settlements,
-                    completion,
-                },
-        } = terminal
-        else {
-            panic!("the projected child must preserve its completed disposition")
-        };
-        assert!(child_failures.is_empty());
-        assert!(interpretation.is_none());
-        assert!(source.is_none());
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
-        assert!(terminal_report.is_none());
-        assert!(retirement_failures.is_empty());
-        assert!(additional_failures.is_empty());
-        assert!(capability_failures.is_empty());
-        assert!(unread_owner_cancellation.is_none());
-
-        assert_eq!(origin, child_origin);
-        assert_eq!(behavior.terminal_marker, 19);
-        let settlement_status = settlements.settlement_status();
-        assert_eq!(settlement_status, SettlementStatus::Accepted);
-        assert_eq!(control.len(), 0);
-        assert_eq!(user.len(), 0);
-        assert_eq!(descendants.len(), 1);
-        let ProbeTerminal::Probe {
-            origin,
-            terminal: ActorRetirement::Cancelled,
-        } = descendants
-            .into_iter()
-            .next()
-            .expect("the nested terminal remains in the child retirement")
-        else {
-            panic!("the exact nested cancellation must remain classified")
-        };
-        assert_eq!(origin, descendant_origin);
-        assert!(matches!(completion, Completion::Stopped));
-    }
 }
 
 #[cfg(test)]
@@ -3040,9 +2872,7 @@ mod ordinary_owner_retirement {
 
 #[cfg(test)]
 mod transitive_source_cancellation {
-    use crate::ActorCustody;
     use crate::MailboxCapacity;
-    use crate::RetirementOutcome;
 
     use super::ActorExecution;
     use crate::ActorExecutionOutcome;
@@ -3053,14 +2883,14 @@ mod transitive_source_cancellation {
     use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs};
     use crate::launch::LocalRetirement;
     use crate::local::endpoint::ActorSpace;
-    use crate::local::environment::{LocalEnvironment, LocalResidual};
+    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
     use crate::local::reports::LocalTerminalReports;
     use crate::local::settlement::ActionSettlementOf;
     use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::observe;
-    use crate::terminal::{ActorRetirement, LocalOutcome, RetainedActor};
+    use crate::terminal::LocalOutcome;
     use crate::termination::TerminationPublication;
     use behavior::{
         ActionItemResult, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorSettlements,
@@ -3072,8 +2902,7 @@ mod transitive_source_cancellation {
         Crash, ScheduleAfter, ShutdownRequested, TimerElapsed, TimerGeneration, TimerId,
     };
     use bombay_engine::{ActionsOf, Completion, Driver};
-    use communication::Config;
-    use std::ptr;
+    use communication::{Config, Drained};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::sync::oneshot;
@@ -3174,7 +3003,7 @@ mod transitive_source_cancellation {
         release_progress: Option<oneshot::Receiver<()>>,
     }
     impl CommitActions<SourceCycleActor> for YieldingSourceInterpreter {
-        type Retired = (Vec<Never>, Vec<Never>);
+        type Retired = ();
         async fn commit(
             &mut self,
             progress: &mut Option<
@@ -3332,7 +3161,7 @@ mod transitive_source_cancellation {
                             observations,
                             terminal_reports: LocalTerminalReports::new(report),
                         },
-                        NoChildBindings::default(),
+                        NoChildBindings,
                     );
                 YieldingSourceInterpreter {
                     interpreter: Some(ActionInterpreter::new(capabilities)),
@@ -3446,7 +3275,7 @@ mod transitive_source_cancellation {
                             observations,
                             terminal_reports: LocalTerminalReports::new(report),
                         },
-                        NoChildBindings::default(),
+                        NoChildBindings,
                     );
                 YieldingSourceInterpreter {
                     interpreter: Some(ActionInterpreter::new(capabilities)),
@@ -3485,29 +3314,27 @@ mod transitive_source_cancellation {
             .await
             .expect("the real termination notification is independently received");
         notification.expect("publication succeeds beside the source panic");
-        let retirement =
-            ActorRetirement::<SourceCycleActor, Never, Vec<Never>>::from_local(retirement);
-        let ActorRetirement::Retained {
-            outcome: RetirementOutcome::HostExecutionPanicked { payload, .. },
-            ..
-        } = &retirement
+        let ActorExecutionOutcome::HostExecutionPanicked {
+            behavior,
+            residual:
+                LocalResidual::Retired {
+                    interpretation,
+                    source,
+                    settlements,
+                    received_interpretation,
+                    received_source,
+                    source_index,
+                    acquired_ingress,
+                    resources,
+                },
+            additional_failures,
+            payload: _,
+        } = retirement
         else {
-            panic!("the original source-offer panic remains the primary outcome");
+            panic!(
+                "the original source-offer panic remains the primary outcome with complete native custody"
+            );
         };
-        let original_cause = ptr::from_ref(payload.as_ref()).cast::<()>();
-        let RetainedActor { custody, outcome } = retirement
-            .try_into_custody()
-            .unwrap_or_else(|_| panic!("the interrupted source returns complete native custody"));
-        let RetirementOutcome::HostExecutionPanicked {
-            payload,
-            interpretation,
-            source,
-            settlements,
-        } = outcome
-        else {
-            panic!("consuming custody preserves the original host-execution panic");
-        };
-        assert_eq!(ptr::from_ref(payload.as_ref()).cast::<()>(), original_cause);
         assert!(interpretation.is_none());
         assert!(settlements.is_empty());
         let Some(SourceProgress::Completed(SourceCustody::Admitted(settlement))) = source else {
@@ -3531,23 +3358,22 @@ mod transitive_source_cancellation {
             (receipt.id, receipt.generation),
             (TimerId(2), TimerGeneration(1))
         );
-        assert_eq!(custody.behavior.scheduling_receipts, 0);
-        assert_eq!(custody.source_index, Some(0));
-        assert!(custody.received_source.is_none());
-        assert!(custody.received_interpretation.is_none());
-        assert!(custody.acquired_ingress.is_none());
-        assert!(custody.terminal_report.is_none());
-        assert!(custody.retirement_failures.is_empty());
-        assert!(custody.additional_failures.is_empty());
-        assert_eq!(custody.child_failures.len(), 0);
-        assert!(custody.capability_failures.is_empty());
-        assert!(custody.unread_owner_cancellation.is_none());
-        assert_eq!(custody.user.len(), 0);
-        assert_eq!(custody.descendants.len(), 0);
-        assert_eq!(custody.control.len(), 1);
+        assert_eq!(behavior.scheduling_receipts, 0);
+        assert_eq!(source_index, Some(0));
+        assert!(received_source.is_none());
+        assert!(received_interpretation.is_none());
+        assert!(acquired_ingress.is_none());
+        assert!(resources.terminal_report.is_none());
+        assert!(resources.retirement_failures.is_empty());
+        assert!(additional_failures.is_empty());
+        assert!(resources.capability_failures.is_empty());
+        assert!(resources.unread_owner_cancellation.is_none());
+        assert_eq!(resources.ingress.user.len(), 0);
+        assert_eq!(resources.ingress.control.len(), 1);
         let SourceCycleEvent::Scheduling(behavior::SettledItem::Attempted(
             ItemSettlement::Accepted(receipt),
-        )) = custody
+        )) = resources
+            .ingress
             .control
             .into_iter()
             .next()
@@ -3568,7 +3394,7 @@ mod transitive_source_cancellation {
         reason = "keep the complete test scenario and its assertions together"
     )]
     fn verify_source_retirement_custody(
-        retirement: LocalOutcome<SourceCycleActor, (Vec<Never>, Vec<Never>)>,
+        retirement: LocalOutcome<SourceCycleActor, ()>,
         observer: &ActorSpace<<SourceCycleActor as Behavior>::Protocol>,
         address: MailAddr,
     ) {
@@ -3577,44 +3403,40 @@ mod transitive_source_cancellation {
                 Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
                     OwnerCancellation,
                 )),
-            residual: LocalResidual::Retired { resources, .. },
-            ..
-        } = &retirement
+            residual:
+                LocalResidual::Retired {
+                    interpretation,
+                    source,
+                    settlements,
+                    received_interpretation,
+                    received_source,
+                    source_index,
+                    acquired_ingress,
+                    resources:
+                        RetirementResources {
+                            ingress:
+                                Drained {
+                                    control: admitted,
+                                    user,
+                                },
+                            activation_tasks,
+                            descendants: (),
+                            capability_failures,
+                            terminal_report,
+                            retirement_failures,
+                            unread_owner_cancellation,
+                            ..
+                        },
+                },
+            additional_failures,
+            behavior,
+        } = retirement
         else {
             panic!(
                 "the single affine request selects retirement while complete retired fields remain owned"
             );
         };
-        let activation_tasks = &resources.activation_tasks;
         assert!(activation_tasks.is_empty());
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-                    additional_failures,
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    behavior,
-                    control: admitted,
-                    user,
-                    descendants,
-                },
-            outcome:
-                RetirementOutcome::OwnerCancelled {
-                    interpretation,
-                    source,
-                    settlements,
-                },
-        } = ActorRetirement::<SourceCycleActor, Never, Vec<Never>>::from_local(retirement)
-        else {
-            panic!("the public exact projection preserves the same selected owner fact");
-        };
         assert!(interpretation.is_none());
         assert!(source.is_none());
         assert!(received_interpretation.is_none());
@@ -3626,12 +3448,10 @@ mod transitive_source_cancellation {
         assert!(additional_failures.is_empty());
         assert!(capability_failures.is_empty());
         assert!(unread_owner_cancellation.is_none());
-        assert_eq!(child_failures.as_slice(), []);
         assert_eq!(
             behavior.scheduling_receipts, 0,
             "an admitted receipt remains exact custody when owner retirement wins before its fold"
         );
-        assert_eq!(descendants.len(), 0);
         assert_eq!(user.len(), 0);
         assert_eq!(admitted.len(), 1);
         let SourceCycleEvent::Scheduling(behavior::SettledItem::Attempted(
@@ -5026,11 +4846,10 @@ pub(crate) mod independent_actor_execution {
 
 #[cfg(test)]
 mod root_join_custody {
-    use crate::RetirementOutcome;
     use crate::address::MailAddr;
     use crate::launch::{
         InertCapabilities, LocalRetirement, ObserveActionsWithRetirement, ObserveInertActions,
-        OwnedTask, ProjectedTask, SpawnError, spawn_local_execution, spawn_owned_with,
+        OwnedTask, ReportedTask, SpawnError, keep_unread, spawn_local_execution, spawn_owned_with,
         spawn_root_with,
     };
     use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
@@ -5039,9 +4858,8 @@ mod root_join_custody {
     use crate::local::settlement::ActionSettlementOf;
     use crate::local::settlement::{CapabilityRetirement, CommitActions};
     use crate::terminal::{
-        ActorCustody, ActorFailureAssessment, ActorNotificationReceipts, ActorRetirement,
-        ActorRetirementReport, LocalOutcome, ProjectTerminal, RetirementAssessment,
-        RetirementNotificationError, RetirementSchema,
+        ActorFailureAssessment, ActorNotificationReceipts, ActorRetirementReport, LocalOutcome,
+        RetirementAssessment, RetirementNotificationError,
     };
     use crate::termination::TerminationPublication;
     use crate::{ActorExecution, ActorExecutionOutcome, ActorSpace, observe};
@@ -6283,208 +6101,13 @@ mod root_join_custody {
             assert_eq!(original_panic.strong_count(), 0);
         }
     }
-    struct ChildRetirement {
-        address: MailAddr,
-        retirement: ActorRetirement<RootState, Self, Vec<Never>>,
-    }
-
-    impl RetirementSchema for ChildRetirement {
-        type Failure = Never;
-    }
-
-    impl ProjectTerminal<MailAddr, RootState> for ChildRetirement {
-        type Descendants = Self;
-
-        fn project(
-            address: MailAddr,
-            retirement: ActorRetirement<RootState, Self, Vec<Never>>,
-        ) -> Self {
-            Self {
-                address,
-                retirement,
-            }
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum ChildCompletion {
-        Stopped,
-        OwnerCancelled,
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the exhaustive native child assertion preserves original allocation, completion, all residual fields, and every settlement lane"
-    )]
-    #[allow(
-        clippy::cognitive_complexity,
-        reason = "keep the complete test scenario and its assertions together"
-    )]
-    fn assert_child_retirement(
-        retirement: &ChildRetirement,
-        expected_address: MailAddr,
-        expected_finish: RootFinish,
-        expected_completion: ChildCompletion,
-        allocation: usize,
-    ) {
-        let ChildRetirement {
-            address,
-            retirement,
-        } = retirement;
-        assert_eq!(*address, expected_address);
-        let (
-            behavior,
-            interpretation,
-            source,
-            settlements,
-            received_interpretation,
-            received_source,
-            source_index,
-            acquired_ingress,
-            control,
-            user,
-            descendants,
-            capability_failures,
-            unread_owner_cancellation,
-            additional_failures,
-            terminal_report,
-            retirement_failures,
-        ) = match (retirement, expected_completion) {
-            (
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            unread_owner_cancellation,
-                            additional_failures,
-                            terminal_report,
-                            retirement_failures,
-                        },
-                    outcome:
-                        RetirementOutcome::Completed {
-                            interpretation,
-                            source,
-                            settlements,
-                            completion,
-                        },
-                },
-                ChildCompletion::Stopped,
-            ) => {
-                assert_eq!(child_failures.as_slice(), []);
-                assert!(matches!(completion, Completion::Stopped));
-                (
-                    behavior,
-                    interpretation,
-                    source,
-                    settlements,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    control,
-                    user,
-                    descendants,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    additional_failures,
-                    terminal_report,
-                    retirement_failures,
-                )
-            }
-            (
-                ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            behavior,
-                            received_interpretation,
-                            received_source,
-                            source_index,
-                            acquired_ingress,
-                            control,
-                            user,
-                            descendants,
-                            child_failures,
-                            capability_failures,
-                            unread_owner_cancellation,
-                            additional_failures,
-                            terminal_report,
-                            retirement_failures,
-                        },
-                    outcome:
-                        RetirementOutcome::OwnerCancelled {
-                            interpretation,
-                            source,
-                            settlements,
-                        },
-                },
-                ChildCompletion::OwnerCancelled,
-            ) => {
-                assert_eq!(child_failures.as_slice(), []);
-                (
-                    behavior,
-                    interpretation,
-                    source,
-                    settlements,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    control,
-                    user,
-                    descendants,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    additional_failures,
-                    terminal_report,
-                    retirement_failures,
-                )
-            }
-            _ => panic!("the complete original native result keeps its actual completion policy"),
-        };
-        assert_eq!(behavior.values.as_slice(), [31, 37]);
-        assert_eq!(behavior.values.as_ptr() as usize, allocation);
-        assert_eq!(behavior.finish, expected_finish);
-        assert!(interpretation.is_none());
-        assert!(source.is_none());
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
-        assert_eq!(control.len(), 0);
-        assert_eq!(user.len(), 0);
-        assert!(descendants.is_empty());
-        assert!(capability_failures.is_empty());
-        assert!(unread_owner_cancellation.is_none());
-        assert!(additional_failures.is_empty());
-        assert!(terminal_report.is_none());
-        assert!(retirement_failures.is_empty());
-        match expected_completion {
-            ChildCompletion::Stopped => {
-                assert_eq!(settlements.len(), 1);
-                let settlement = &settlements[0];
-                assert_eq!(settlement.sends, NoSends);
-                assert!(settlement.creations.is_empty());
-                assert!(matches!(settlement.become_, Step::Stop(Stopped)));
-            }
-            ChildCompletion::OwnerCancelled => assert_eq!(settlements.len(), 0),
-        }
-    }
 
     #[tokio::test(flavor = "current_thread")]
     #[expect(
         clippy::too_many_lines,
-        reason = "the complete occupied-destination matrix proves projector join ordering and preserves both real notification stages"
+        reason = "the complete occupied-destination matrix proves reported join ordering and preserves both real notification stages"
     )]
-    async fn termination_notification_preserves_coexisting_destinations_before_actual_projector_join()
+    async fn termination_notification_preserves_coexisting_destinations_before_actual_reported_join()
      {
         for destinations in [
             RetirementDestinations::Native,
@@ -6492,7 +6115,6 @@ mod root_join_custody {
             RetirementDestinations::Both,
         ] {
             let other_values = Arc::new(vec![31, 37]);
-            let other_allocation = other_values.as_ptr() as usize;
             let other_state = Arc::downgrade(&other_values);
             let mut unrelated = spawn_owned_with(
                 ActorSpace::new(),
@@ -6508,7 +6130,7 @@ mod root_join_custody {
                         assert!(actions.creates.is_empty());
                         assert!(matches!(actions.become_, Step::Stop(Stopped)));
                     },
-                    retirement: (Vec::<ChildRetirement>::new(), Vec::<Never>::new()),
+                    retirement: (),
                 },
             )
             .await
@@ -6516,18 +6138,16 @@ mod root_join_custody {
             unrelated.acknowledge_binding();
             let (other_publisher, other_report) = observe::pair();
             let (other_native, other_notification) =
-                ProjectedTask::project(unrelated.task, unrelated.actor.address(), other_publisher)
+                ReportedTask::report(unrelated.task, other_publisher, keep_unread)
                     .finish()
                     .await;
-            let other_native = other_native
-                .expect("the actual unrelated projector joined")
+            other_native
+                .expect("the actual unrelated disposal joined")
                 .expect("the actual unrelated actor joined");
-            assert_child_retirement(
-                &other_native,
-                MailAddr(283),
-                RootFinish::Unpublished,
-                ChildCompletion::Stopped,
-                other_allocation,
+            assert_eq!(
+                other_state.strong_count(),
+                0,
+                "the reported join disposes the unrelated native outcome"
             );
             let other_report = other_report.await;
             assert_eq!(
@@ -6547,18 +6167,12 @@ mod root_join_custody {
                     other_notification
                         .retirement
                         .expect("the unrelated actual joined report publication succeeded");
-                    (Some(Ok(Ok(other_native))), None)
+                    (Some(Ok(Ok(()))), None)
                 }
-                RetirementDestinations::Notification => {
-                    drop(other_native);
-                    (None, Some(other_notification))
-                }
-                RetirementDestinations::Both => {
-                    (Some(Ok(Ok(other_native))), Some(other_notification))
-                }
+                RetirementDestinations::Notification => (None, Some(other_notification)),
+                RetirementDestinations::Both => (Some(Ok(Ok(()))), Some(other_notification)),
             };
             let values = Arc::new(vec![31, 37]);
-            let allocation = values.as_ptr() as usize;
             let original_state = Arc::downgrade(&values);
             let panic = Arc::new(vec![107_u8, 109]);
             let original_panic = Arc::downgrade(&panic);
@@ -6580,7 +6194,7 @@ mod root_join_custody {
                         assert!(actions.creates.is_empty());
                         interpreted.lock().unwrap().push(actions.become_);
                     },
-                    retirement: (Vec::<ChildRetirement>::new(), Vec::<Never>::new()),
+                    retirement: (),
                 },
             )
             .await
@@ -6595,16 +6209,16 @@ mod root_join_custody {
             let registered = termination.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(matches!(registered, Poll::Pending));
             let (retirement_publisher, retirement_report) = observe::pair();
-            let mut owned = Some(ProjectedTask::project(
+            let mut owned = Some(ReportedTask::report(
                 actor.task,
-                actor.actor.address(),
                 retirement_publisher,
+                keep_unread,
             ));
             let blocked = Arc::new(CoexistingRetirementWaiter {
                 attempts: AtomicUsize::new(0),
             });
             let waker = Waker::from(blocked.clone());
-            let mut receiving = Box::pin(ProjectedTask::receive_retirement(
+            let mut receiving = Box::pin(ReportedTask::receive_retirement(
                 &mut owned,
                 &mut native,
                 &mut notification,
@@ -6618,14 +6232,14 @@ mod root_join_custody {
             assert!(
                 owned
                     .as_ref()
-                    .expect("the exact projector owner remains")
+                    .expect("the exact reported owner remains")
                     .task
                     .is_some()
             );
             assert!(
                 owned
                     .as_ref()
-                    .expect("the original projector owner remains")
+                    .expect("the original reported owner remains")
                     .cancellation
                     .sender
                     .is_some()
@@ -6633,21 +6247,10 @@ mod root_join_custody {
 
             match destinations {
                 RetirementDestinations::Native | RetirementDestinations::Both => {
-                    let original = native
-                        .as_ref()
-                        .expect("the unrelated native remains")
-                        .as_ref()
-                        .unwrap_or_else(|_| panic!("the actual unrelated projector joined"))
-                        .as_ref()
-                        .unwrap_or_else(|_| panic!("the actual unrelated actor joined"));
-                    assert_child_retirement(
-                        original,
-                        MailAddr(283),
-                        RootFinish::Unpublished,
-                        ChildCompletion::Stopped,
-                        other_allocation,
+                    assert!(
+                        matches!(native, Some(Ok(Ok(())))),
+                        "the unrelated occupied join result stays in place"
                     );
-                    assert_eq!(other_state.strong_count(), 1);
                 }
                 RetirementDestinations::Notification => assert!(native.is_none()),
             }
@@ -6669,29 +6272,22 @@ mod root_join_custody {
             drop(native.take());
             drop(notification.take());
             assert_eq!(other_state.strong_count(), 0);
-            ProjectedTask::receive_retirement(&mut owned, &mut native, &mut notification).await;
+            ReportedTask::receive_retirement(&mut owned, &mut native, &mut notification).await;
             assert!(owned.is_none());
-            let outcome = native
-                .as_ref()
-                .expect("the actual projected native is acquired")
-                .as_ref()
-                .unwrap_or_else(|_| panic!("the original projector keeps native custody"))
-                .as_ref()
-                .unwrap_or_else(|_| {
-                    panic!("the original actor state remains after its first publication fault")
-                });
-            assert_child_retirement(
-                outcome,
-                MailAddr(293),
-                RootFinish::Stop,
-                ChildCompletion::OwnerCancelled,
-                allocation,
+            assert!(
+                matches!(native, Some(Ok(Ok(())))),
+                "the original actor and its disposal both join after the first publication fault"
+            );
+            assert_eq!(
+                original_state.strong_count(),
+                0,
+                "the reported join disposes the original native outcome"
             );
             let notifications = notification
                 .as_ref()
                 .expect("the complete notification product is acquired")
                 .as_ref()
-                .expect("the actual projector transferred both results");
+                .expect("the actual reported join transferred both results");
             assert!(notifications.retirement.is_ok());
             let report = retirement_report.await;
             assert_eq!(
@@ -6711,80 +6307,81 @@ mod root_join_custody {
             assert_eq!(blocked.attempts.load(Ordering::SeqCst), 0);
             assert_eq!(waiter.attempts.load(Ordering::SeqCst), 1);
             assert_eq!(*decisions.lock().unwrap(), [Step::Continue]);
-            ProjectedTask::receive_retirement(&mut owned, &mut native, &mut notification).await;
+            ReportedTask::receive_retirement(&mut owned, &mut native, &mut notification).await;
             drop((native, notification, actor.actor, actor.control));
             assert_eq!(original_state.strong_count(), 0);
             assert_eq!(original_panic.strong_count(), 0);
         }
     }
-    struct ChildRetirementCustody {
-        address: MailAddr,
-        publication: oneshot::Sender<ChildRetirement>,
-        projection_panic: Box<dyn Any + Send>,
+
+    struct PanickingDisposal {
+        state: RootState,
+        payload: Option<Box<dyn Any + Send>>,
     }
 
-    impl ProjectTerminal<ChildRetirementCustody, RootState> for ChildRetirement {
-        type Descendants = Self;
-
-        fn project(
-            origin: ChildRetirementCustody,
-            retirement: ActorRetirement<RootState, Self, Vec<Never>>,
-        ) -> Self {
-            let ChildRetirementCustody {
-                address,
-                publication,
-                projection_panic,
-            } = origin;
-            let transferred = publication.send(Self {
-                address,
-                retirement,
-            });
-            if let Err(original) = transferred {
-                drop(original);
+    impl Drop for PanickingDisposal {
+        fn drop(&mut self) {
+            if let Some(payload) = self.payload.take() {
+                resume_unwind(payload);
             }
-            resume_unwind(projection_panic)
+        }
+    }
+
+    impl Behavior for PanickingDisposal {
+        type Protocol = MessageProtocol<MailAddr, Never>;
+        type Event = EventLayer<ShutdownRequested, User<MailAddr, Never>>;
+        type Sends = NoSends;
+        type Ph = Never;
+        type Error = Never;
+        type Birth = NoBirths;
+        fn init(&mut self, turn: InitializationTurn) -> BehaviorActed<Self> {
+            self.state.init(turn)
+        }
+        fn transition(&mut self, turn: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
+            self.state.transition(turn, event)
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
     #[expect(
         clippy::too_many_lines,
-        reason = "the complete first-notification and later-projection panic trace retains both original causes and native state"
+        reason = "the complete first-notification and later-disposal panic trace retains both original causes"
     )]
-    async fn termination_notification_survives_later_projection_panic_with_original_native_custody()
+    async fn termination_notification_survives_later_disposal_panic_with_both_notification_results()
     {
         for report_notification in [
             NotificationWake::Return,
             NotificationWake::Unwind(Box::new(Arc::new(vec![151_u8, 157]))),
         ] {
             let values = Arc::new(vec![31, 37]);
-            let allocation = values.as_ptr() as usize;
             let original_state = Arc::downgrade(&values);
             let first_panic = Arc::new(vec![113_u8, 127]);
             let first_original = Arc::downgrade(&first_panic);
             let first_payload: Box<dyn Any + Send> = Box::new(first_panic);
             let first_identity = ptr::from_ref(first_payload.as_ref());
-            let projection_panic = Arc::new(vec![131_u8, 137]);
-            let projection_original = Arc::downgrade(&projection_panic);
-            let projection_payload: Box<dyn Any + Send> = Box::new(projection_panic);
-            let projection_identity = ptr::from_ref(projection_payload.as_ref());
+            let disposal_panic = Arc::new(vec![131_u8, 137]);
+            let disposal_original = Arc::downgrade(&disposal_panic);
+            let disposal_payload: Box<dyn Any + Send> = Box::new(disposal_panic);
+            let disposal_identity = ptr::from_ref(disposal_payload.as_ref());
             let decisions = Arc::new(Mutex::new(Vec::new()));
             let interpreted = decisions.clone();
             let mut actor = spawn_owned_with(
                 ActorSpace::new(),
                 Config::new(2),
                 MailAddr(307),
-                RootState {
-                    values,
-                    finish: RootFinish::Stop,
+                PanickingDisposal {
+                    state: RootState {
+                        values,
+                        finish: RootFinish::Stop,
+                    },
+                    payload: Some(disposal_payload),
                 },
-                |_, _, _, _| ObserveActionsWithRetirement {
-                    observe: move |actions: &ActionsOf<RootState>| {
+                |_, _, _, _| {
+                    ObserveInertActions(move |actions: &ActionsOf<PanickingDisposal>| {
                         assert_eq!(actions.sends, NoSends);
                         assert!(actions.creates.is_empty());
                         interpreted.lock().unwrap().push(actions.become_);
-                    },
-                    retirement: (Vec::<ChildRetirement>::new(), Vec::<Never>::new()),
+                    })
                 },
             )
             .await
@@ -6798,7 +6395,6 @@ mod root_join_custody {
             let mut termination = Box::pin(actor.actor.termination());
             let registered = termination.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(matches!(registered, Poll::Pending));
-            let (publication, native_receipt) = oneshot::channel();
             let (retirement_publisher, retirement_report) = observe::pair();
             let expected_report_panic = match &report_notification {
                 NotificationWake::Return => None,
@@ -6820,39 +6416,25 @@ mod root_join_custody {
                 .as_mut()
                 .poll(&mut Context::from_waker(&report_waker));
             assert!(matches!(registered_report, Poll::Pending));
-            let projected: ProjectedTask<RootState, ChildRetirement> = ProjectedTask::project(
-                actor.task,
-                ChildRetirementCustody {
-                    address: actor.actor.address(),
-                    publication,
-                    projection_panic: projection_payload,
-                },
-                retirement_publisher,
-            );
-            let task_id = projected
+            let reported = ReportedTask::report(actor.task, retirement_publisher, keep_unread);
+            let task_id = reported
                 .task
                 .as_ref()
-                .expect("the exact native projector join remains owned")
+                .expect("the exact disposal join remains owned")
                 .id();
             let sent = actor.control.send(EventLayer::Owned(ShutdownRequested));
-            sent.expect("the exact child accepts ordinary shutdown before its projection");
-            let (joined, notification) = projected.finish().await;
-            let error = match joined {
-                Err(error) => error,
-                Ok(original) => {
-                    drop(original);
-                    panic!("the actual parent projection preserves its genuine task panic");
-                }
-            };
+            sent.expect("the exact child accepts ordinary shutdown before its disposal");
+            let (joined, notification) = reported.finish().await;
+            let error = joined.expect_err("the disposal task preserves its genuine task panic");
             assert_eq!(error.id(), task_id);
             assert!(error.is_panic());
-            let projection_payload = error.into_panic();
+            let disposal_payload = error.into_panic();
             assert!(ptr::eq(
-                ptr::from_ref(projection_payload.as_ref()),
-                projection_identity
+                ptr::from_ref(disposal_payload.as_ref()),
+                disposal_identity
             ));
             let notifications = notification
-                .expect("both real notification results transfer before projection unwind");
+                .expect("both real notification results transfer before disposal unwind");
             let report = report_wait.await;
             match (expected_report_panic, notifications.retirement) {
                 (None, Ok(())) => {}
@@ -6866,7 +6448,7 @@ mod root_join_custody {
                     assert_eq!(original.strong_count(), 0);
                 }
                 _ => panic!(
-                    "the original report notification cause must coexist with native, first-notification and projection custody"
+                    "the original report notification cause must coexist with first-notification and disposal custody"
                 ),
             }
             let replayed_report = replay_report.await;
@@ -6883,23 +6465,19 @@ mod root_join_custody {
                 payload: first_payload,
             }) = notifications.termination
             else {
-                panic!("the first cause must transfer before the consuming projection can panic");
+                panic!("the first cause must transfer before the consuming disposal can panic");
             };
             assert!(ptr::eq(
                 ptr::from_ref(first_payload.as_ref()),
                 first_identity
             ));
             assert_eq!(first_original.strong_count(), 1);
-            assert_eq!(projection_original.strong_count(), 1);
-            let native = native_receipt.await.expect("the original whole native retirement was explicitly transferred before projection unwind");
-            assert_child_retirement(
-                &native,
-                MailAddr(307),
-                RootFinish::Stop,
-                ChildCompletion::Stopped,
-                allocation,
+            assert_eq!(disposal_original.strong_count(), 1);
+            assert_eq!(
+                original_state.strong_count(),
+                0,
+                "the unwinding disposal still releases the remaining native state"
             );
-            assert_eq!(original_state.strong_count(), 1);
             let terminated = termination.await;
             assert_eq!(terminated, Ok(behavior_actors::Exit::Normal));
             let replay = actor.actor.termination().await;
@@ -6909,16 +6487,9 @@ mod root_join_custody {
                 *decisions.lock().unwrap(),
                 [Step::Continue, Step::Stop(Stopped)]
             );
-            drop((
-                native,
-                first_payload,
-                projection_payload,
-                actor.actor,
-                actor.control,
-            ));
-            assert_eq!(original_state.strong_count(), 0);
+            drop((first_payload, disposal_payload, actor.actor, actor.control));
             assert_eq!(first_original.strong_count(), 0);
-            assert_eq!(projection_original.strong_count(), 0);
+            assert_eq!(disposal_original.strong_count(), 0);
         }
     }
 
@@ -6933,7 +6504,6 @@ mod root_join_custody {
             NotificationWake::Unwind(Box::new(Arc::new(vec![139_u8, 149]))),
         ] {
             let values = Arc::new(vec![31, 37]);
-            let allocation = values.as_ptr() as usize;
             let original_state = Arc::downgrade(&values);
             let completed_tasks = Arc::new(AtomicUsize::new(0));
             let completed = completed_tasks.clone();
@@ -6965,7 +6535,7 @@ mod root_join_custody {
                     retiring: Some(retiring),
                     release: released,
                     activation_tasks,
-                    descendants: (Vec::<ChildRetirement>::new(), Vec::<Never>::new()),
+                    descendants: (),
                     descendant_report: ActorRetirementReport::new(
                         RetirementAssessment::Established,
                         ActorFailureAssessment::NoFailuresFound,
@@ -6995,7 +6565,7 @@ mod root_join_custody {
             let mut report_wait = Box::pin(report.clone().into_future());
             let registered = report_wait.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(matches!(registered, Poll::Pending));
-            let projected = ProjectedTask::project(child.task, child.actor.address(), publisher);
+            let reported = ReportedTask::report(child.task, publisher, keep_unread);
             let accepted = child.control.send(EventLayer::Owned(ShutdownRequested));
             accepted.expect("the exact child accepts ordinary shutdown");
             retirement
@@ -7013,7 +6583,7 @@ mod root_join_custody {
                 "ordinary termination cannot establish joined child retirement while owned work is held"
             );
             assert_eq!(waiter.attempts.load(Ordering::SeqCst), 0);
-            let mut joining = Box::pin(projected.finish());
+            let mut joining = Box::pin(reported.finish());
             let pending_join = joining
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()));
@@ -7022,20 +6592,13 @@ mod root_join_custody {
             completed.expect("the original child-owned task remains held");
             let (native, notifications) = joining.await;
             assert_eq!(completed_tasks.load(Ordering::SeqCst), 1);
+            native
+                .expect("the actual disposal joins")
+                .expect("the actual child joins");
             assert_eq!(
                 original_state.strong_count(),
-                1,
-                "joined report notification must conserve the original acquired native child state"
-            );
-            let native = native
-                .expect("the actual projector joins")
-                .expect("the actual child keeps its native result");
-            assert_child_retirement(
-                &native,
-                MailAddr(311),
-                RootFinish::Stop,
-                ChildCompletion::Stopped,
-                allocation,
+                0,
+                "the reported join disposes the native child state only after the actual join"
             );
             let notifications = notifications.expect("both actual notification results transfer");
             notifications
@@ -7076,8 +6639,7 @@ mod root_join_custody {
             assert!(addresses.resolve(&MailAddr(311)).is_none());
             let replayed = child.actor.termination().await;
             assert_eq!(replayed, terminated);
-            assert_eq!(original_state.strong_count(), 1);
-            drop((native, child.actor, child.control));
+            drop((child.actor, child.control));
             assert_eq!(original_state.strong_count(), 0);
         }
     }

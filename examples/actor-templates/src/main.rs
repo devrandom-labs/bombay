@@ -2,66 +2,48 @@
 
 use core::time::Duration;
 
-use bombay::CompletedApplicationWork;
+use bombay::behavior::MessageProtocol;
 use bombay::prelude::*;
 use processor::{ProcessorMessage, ProcessorPhase, ProcessorState, transition};
 
 mod processor;
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let actor = Machine::new(ProcessorState::new(), ProcessorPhase::Closed, transition)
-        .with_receive_timeout(Duration::from_millis(50), |processor| {
-            if processor.state().completed(7) {
-                Actions::stop()
-            } else {
-                Actions::cont()
-            }
-        })
-        .stop_on_shutdown();
-    let outcome = Application::new(actor)
-        .run_with(|application| async move {
-            let sender = application.sender().expect("the sender is established");
-            sender
-                .send(ProcessorMessage::Work(7))
-                .await
-                .expect("deferred work admitted");
-            sender
-                .send(ProcessorMessage::Open)
-                .await
-                .expect("open admitted");
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the processor application starts"));
-    let CompletedApplicationWork {
-        output: (),
-        retirement,
-    } = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the processor work completes"));
-    let report = retirement
-        .root_report()
-        .expect("the joined processor published its report");
-    println!("receive timeout: {report:?}");
-    println!("cleanup: {:?}", retirement.cleanup());
+async fn main() -> Result<(), Box<dyn core::error::Error>> {
+    let mut app = App::new().start().await?;
+    // A template stack built from closures has no type to register and look
+    // up by, so it is launched and reached through the returned endpoint.
+    let timed = app
+        .launch(
+            Machine::new(ProcessorState::new(), ProcessorPhase::Closed, transition)
+                .with_receive_timeout(Duration::from_millis(50), |processor| {
+                    if processor.state().completed(7) {
+                        Actions::stop()
+                    } else {
+                        Actions::cont()
+                    }
+                })
+                .stop_on_shutdown(),
+        )
+        .await?
+        .established_recipient();
+    let plain = app
+        .launch(
+            Machine::new(ProcessorState::new(), ProcessorPhase::Closed, transition)
+                .stop_on_shutdown(),
+        )
+        .await?;
 
-    let outcome = Application::new(
-        Machine::new(ProcessorState::new(), ProcessorPhase::Closed, transition).stop_on_shutdown(),
-    )
-    .run_with(|application| async move {
-        application.shutdown().expect("shutdown admitted");
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the processor application starts"));
-    let CompletedApplicationWork {
-        output: (),
-        retirement,
-    } = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the processor work completes"));
-    let report = retirement
-        .root_report()
-        .expect("the joined processor published its report");
-    println!("shutdown: {report:?}");
-    println!("cleanup: {:?}", retirement.cleanup());
+    // Closed, the machine defers the work; opening it runs the deferred work.
+    let caller = app.external::<MessageProtocol<MailAddr, Never>>()?;
+    caller.send(&timed, ProcessorMessage::Work(7)).await?;
+    caller.send(&timed, ProcessorMessage::Open).await?;
+    // Idle with its work done, the first processor stops at its receive timeout.
+    app.stopped().await;
+
+    // Shutdown stops the second processor, which no timer ends.
+    let report = app.shutdown_with_report().await?;
+    println!("receive timeout and shutdown: {:?}", report.assessment());
+    println!("shutdown alone: {:?}", plain.termination().await);
+    Ok(())
 }

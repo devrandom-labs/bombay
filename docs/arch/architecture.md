@@ -9,7 +9,7 @@ bombay/
 ├── crates/                  # Publishable production crates ONLY
 │   ├── bombay/              # bombay-rs (Layers 1–4 packaged as one lean crate)
 │   ├── bombay-engine/       # Universal direct-Behavior causal-turn Driver
-│   └── bombay-macros/       # #[bombay::actor] and topology! proc-macros
+│   └── bombay-macros/       # The #[bombay::actor] attribute macro
 ├── examples/                # Runnable standalone and multi-process examples
 ├── tests/                   # Non-published verification, fuzz, perf & layer checks
 │   ├── engine-fuzz/         # Causal-turn libFuzzer harness

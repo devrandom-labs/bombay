@@ -27,22 +27,19 @@ pub use ::behavior_actors::{
     supervisor, time as timing, worker, workflow,
 };
 pub mod actors;
-pub use crate::application::{
-    ActorInterface, ApplicationBehavior, ApplicationCleanupError, ApplicationClient,
-    ApplicationDefinitionError, ApplicationHandle, ApplicationLifecycle, ApplicationOutcome,
-    ApplicationParts, ApplicationRetirement, ApplicationSender, ApplicationStagingError,
-    ClientTargetError, CompletedApplicationWork, CompletedWork, EntityStagingRejection,
-    ExternalActor, ExternalActorError, ExternalTarget, RootRetirement, RunError, WorkOutcome,
-};
-pub use crate::application::{
-    Application, ApplicationScope, MailboxCapacity, MailboxCapacityError,
-};
 #[cfg(feature = "axum")]
+pub use crate::application::ServeError;
 pub use crate::application::{
-    HttpInputs, HttpOpenError, HttpOutcome, HttpStagingRejection, HttpWork,
+    ActorInterface, ActorRef, Answer, App, ApplicationClient, ApplicationSender, BehaviorOf,
+    CallReply, ClientTargetError, DeclaredFamily, ExternalActor, ExternalActorError,
+    ExternalTarget, FamilyDeclarations, HasActor, HasFamily, LaunchError, LocalCallError,
+    LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls,
+    Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, RunningApp, ShutdownError,
+    StartupError, StopHandle, Supervised,
 };
+pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
 pub use bombay_engine::{Completion, SettlementFailure};
-pub use bombay_macros::{ActorSpaces, TerminalProjection, actor, topology};
+pub use bombay_macros::actor;
 pub use communication::TrySendError;
 mod actor_execution;
 mod actor_outcome;
@@ -58,7 +55,9 @@ pub mod http;
 mod interface;
 mod launch;
 mod local;
-pub use capabilities::interpreters::{ExternalRequest, InterpreterFactory, NativeHost, Runtime};
+pub use capabilities::interpreters::{
+    ExternalRequest, Interpreted, InterpreterFactory, NativeHost, Runtime,
+};
 #[allow(
     dead_code,
     reason = "Bombay uses pair publication while this same private source retains the separately verified keyed Observe API"
@@ -75,9 +74,11 @@ mod remote_adapter;
 #[cfg(feature = "remote")]
 pub mod remote {
     pub use crate::application::node::{
-        IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeOpenError, NodeParts,
+        IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeHandle, NodeOpenError, NodeParts,
+        NodeRun, NodeWork,
     };
     pub use crate::domain::wire::key;
+    pub use crate::interface::InstalledFamilies;
     pub use crate::remote_adapter::{
         Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientError, ClientLimits,
         ClientProtocol, ConnectionEndpoints, CredentialSource, Export, ExportClientError,
@@ -93,7 +94,7 @@ pub mod remote {
     #[cfg(feature = "durable")]
     pub use crate::remote_adapter::{
         DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply,
-        DurableRoute, durable_reply,
+        durable_reply,
     };
 }
 mod retirement;
@@ -106,19 +107,17 @@ mod worker_preparation;
 
 pub(crate) use crate::actor_execution::ActorExecution;
 pub(crate) use crate::actor_outcome::ActorExecutionOutcome;
-pub use crate::launch::ActorSpace;
-pub use crate::local::endpoint::{ActorRef, InstalledActor, SendError};
+pub use crate::launch::{ActorSpace, LaunchPhase};
+pub use crate::local::endpoint::{ActorRef as ActorEndpoint, InstalledActor, SendError};
 pub use crate::local::environment::LocalActivationRejection;
 pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use crate::retirement::Retirement;
 pub use crate::terminal::{
-    ActorCustody, ActorNotificationReceipts, ActorRetirement, ChildFailure, ChildOrigin,
-    ProjectTerminal, RetainedActor, RetirementNotificationError, RetirementOutcome,
-    RetirementSchema, RootOrigin,
+    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
+    ShutdownReport,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
-pub use crate::topology::hosted::{Hosted, HostedRoot};
-pub use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
+pub use crate::topology::Hosts;
 pub use crate::worker_preparation::{
     WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
 };
@@ -136,12 +135,11 @@ pub mod prelude {
         EntityMetrics, EntityRef,
     };
     pub use crate::{
-        ActorInterface, ActorRef, ActorRetirement, Application, ApplicationBehavior,
-        ApplicationCallRefusal, ApplicationClient, ApplicationHandle, ApplicationLifecycle,
-        ApplicationSender, ApplicationStagingError, CallError, ChildFailure, ChildOrigin,
-        ClientTargetError, Completion, ExternalActor, ExternalActorError, ExternalTarget, Hosted,
-        MailAddr, Reply, ReplyToCaller, RootOrigin, RootRetirement, RunError, SettlementFailure,
-        TerminalProjection,
+        ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
+        ApplicationSender, CallError, CallReply, ClientTargetError, Completion, DeclaredFamily,
+        ExternalActor, ExternalActorError, ExternalTarget, FamilyDeclarations, HasActor, HasFamily,
+        LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply,
+        ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport, StartupError,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

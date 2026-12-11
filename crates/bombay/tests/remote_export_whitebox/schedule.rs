@@ -18,14 +18,14 @@ use super::super::request::{Custody, ExportRequest, Identity};
 use super::super::tests::counter::{Counter, CounterMessage, CounterValue};
 use super::super::{Attempt, Export, ExportLimits, RefusalRetention, submission};
 use super::{ArrivalRoute, Exports};
-use crate::RetirementOutcome;
+use crate::App;
 use crate::actors::ActorExt;
-use crate::{
-    ActorFailureAssessment, ActorRetirement, Application, ApplicationParts, CompletedWork,
-    Completion, MailAddr, RetirementAssessment, TrySendError,
-};
-use behavior::{ClassifySettlement, SettlementStatus, User};
-use bombay::RootRetirement;
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment, TrySendError};
+use behavior::User;
+use behavior_actors::StopOnShutdown;
 use core::future::poll_fn;
 use core::pin::pin;
 use core::task::Poll;
@@ -626,8 +626,9 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
     let (cancellation_owner, joined) = oneshot::channel::<()>();
     let joined = joined.shared();
     let issuer = &Arc::new(Semaphore::new(maximum.get()));
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| async move {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+        App::new().actor(Counter::new().stop_on_shutdown()),
+        |application: NodeHandle<StopOnShutdown<Counter>>| async move {
             let target = application.root().established_recipient();
             let address = application.root().address();
             // Explicit deterministic fixture identity, never a native SDK ZID.
@@ -862,36 +863,41 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
                 tail,
                 shutdown,
             )
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the ordinary Application host is entered"));
+        },
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the ordinary Application host is entered"));
     println!("incoming Application joined; deliveries: {deliveries:?}");
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (export, originals, revocations, publications, addresses, admitted, value, tail, shutdown),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the complete fixed schedule and local Read remain owned"));
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the actual native Counter result remains");
-    let report = report.expect("the original joined Counter assessment remains");
-    let notifications = notifications.expect("both original notification results remain");
-    cleanup.expect("the ordinary Application cleanup joins before the oracle");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        export,
+        originals,
+        revocations,
+        publications,
+        addresses,
+        admitted,
+        value,
+        tail,
+        shutdown,
+    )) = work
+    else {
+        panic!("the complete fixed schedule and local Read remain owned")
+    };
+    let origin = native;
     notifications
         .termination
+        .as_ref()
         .expect("actual termination notification");
     notifications
         .retirement
+        .as_ref()
         .expect("actual joined-retirement notification");
     drop(cancellation_owner);
     println!("incoming deliveries: {deliveries:?}");
@@ -907,30 +913,8 @@ async fn incoming_requests(deliveries: &[Delivery], expected: &[Event]) {
     assert!(admitted.is_ok() && tail.is_none() && shutdown.is_ok());
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert_eq!(native.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                interpretation,
-                source,
-                settlements,
-                ..
-            },
-    } = native
-    else {
-        panic!("the Counter retains its original normal native retirement");
-    };
-    assert!(interpretation.is_none() && source.is_none());
-    assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-    assert!(
-        custody.user.is_empty() && custody.control.is_empty() && custody.descendants.is_empty()
-    );
-    assert!(custody.child_failures.is_empty() && custody.capability_failures.is_empty());
-    assert!(custody.additional_failures.is_empty() && custody.retirement_failures.is_empty());
-    assert!(custody.received_interpretation.is_none() && custody.received_source.is_none());
-    assert!(custody.source_index.is_none() && custody.acquired_ingress.is_none());
-    assert!(custody.terminal_report.is_none() && custody.unread_owner_cancellation.is_none());
+    whitebox::assert_clean(native);
+    whitebox::assert_clean(native);
     assert_eq!(addresses, [origin.address()]);
     assert_eq!(
         revocations,

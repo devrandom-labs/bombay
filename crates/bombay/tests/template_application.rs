@@ -1,10 +1,8 @@
-use bombay::ActorNotificationReceipts;
-use bombay::RootRetirement;
 use core::time::Duration;
 use std::time::Instant;
 
 use behavior_actors::{
-    Activate, Machine, Move, OwnedTimerElapsed, StashRoute, StopOnShutdown, TimerGeneration,
+    Activate, Exit, Machine, Move, OwnedTimerElapsed, StashRoute, StopOnShutdown, TimerGeneration,
     UnlimitedStash,
 };
 use bombay::actors::ActorExt;
@@ -13,13 +11,39 @@ use bombay::behavior::{
     Step, Stopped, User,
 };
 use bombay::timing::{Deadline, OneShot, Periodic, ReceiveTimeout};
-use bombay::{ActorRetirement, Application, ApplicationParts, MailAddr, WorkOutcome};
+use bombay::{App, MailAddr};
 
 mod application_support;
 
-use application_support::{RootTerminal, assert_completed};
+use application_support::{retired_clean, within};
 
-const TEST_BOUNDARY: MailAddr = MailAddr(u64::MAX);
+/// The origin every command of this suite is sent from.
+const OUTSIDE: MailAddr = MailAddr(u64::MAX);
+
+/// Launch `$root` as the only actor of an application, let `$drive` send to
+/// its endpoint, and require it to complete on its own and retire clean.
+///
+/// A macro because the launch contract is sealed: a generic function cannot
+/// name the bound that admits every template stack.
+macro_rules! assert_completes_as_a_launched_actor {
+    ($root:expr, |$endpoint:ident| $drive:expr) => {{
+        let mut application = within(App::new().start())
+            .await
+            .expect("the application starts");
+        let $endpoint = within(application.launch($root))
+            .await
+            .expect("the template launches as an ordinary actor");
+        $drive;
+        within(application.stopped()).await;
+        assert_eq!($endpoint.termination().await, Ok(Exit::Normal));
+        let report = retired_clean(application).await;
+        assert_eq!(report.actors().len(), 1);
+        assert_eq!(report.actors()[0].address(), $endpoint.address());
+    }};
+    ($root:expr) => {
+        assert_completes_as_a_launched_actor!($root, |_endpoint| ())
+    };
+}
 
 struct TimerRoot;
 
@@ -72,175 +96,19 @@ fn stop_at_deadline(_: &mut TimerRoot) -> Become {
 #[tokio::test(flavor = "current_thread")]
 async fn one_shot_template_runs_as_an_ordinary_application_root() {
     let root = OneShot::new(TimerRoot, Duration::from_millis(1), stop_after_timer);
-
-    let application_outcome = Application::new(root.stop_on_shutdown())
-        .run()
-        .await
-        .unwrap_or_else(|(application, error)| {
-            drop(application);
-            panic!("the caller owns the application's live entered host: {error}");
-        })
-        .into_parts();
-    if let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: _,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                retirement: ActorRetirement::ActorTaskFailed(_),
-                ..
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = &application_outcome
-    {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    }
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: None,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    };
-    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
-    assert_completed(terminal, None);
+    assert_completes_as_a_launched_actor!(root.stop_on_shutdown());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn receive_timeout_template_runs_as_an_ordinary_application_root() {
     let root = ReceiveTimeout::new(TimerRoot, Duration::from_millis(1), stop_after_timer);
-
-    let application_outcome = Application::new(root.stop_on_shutdown())
-        .run()
-        .await
-        .unwrap_or_else(|(application, error)| {
-            drop(application);
-            panic!("the caller owns the application's live entered host: {error}");
-        })
-        .into_parts();
-    if let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: _,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                retirement: ActorRetirement::ActorTaskFailed(_),
-                ..
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = &application_outcome
-    {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    }
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: None,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    };
-    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
-    assert_completed(terminal, None);
+    assert_completes_as_a_launched_actor!(root.stop_on_shutdown());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn periodic_template_runs_as_an_ordinary_application_root() {
     let root = Periodic::new(TimerRoot, Duration::from_millis(1), stop_after_timer);
-
-    let application_outcome = Application::new(root.stop_on_shutdown())
-        .run()
-        .await
-        .unwrap_or_else(|(application, error)| {
-            drop(application);
-            panic!("the caller owns the application's live entered host: {error}");
-        })
-        .into_parts();
-    if let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: _,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                retirement: ActorRetirement::ActorTaskFailed(_),
-                ..
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = &application_outcome
-    {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    }
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: None,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    };
-    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
-    assert_completed(terminal, None);
+    assert_completes_as_a_launched_actor!(root.stop_on_shutdown());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -250,59 +118,7 @@ async fn deadline_template_runs_as_an_ordinary_application_root() {
         Some(Instant::now() + Duration::from_millis(1)),
         stop_at_deadline,
     );
-
-    let application_outcome = Application::new(root.stop_on_shutdown())
-        .run()
-        .await
-        .unwrap_or_else(|(application, error)| {
-            drop(application);
-            panic!("the caller owns the application's live entered host: {error}");
-        })
-        .into_parts();
-    if let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: _,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                retirement: ActorRetirement::ActorTaskFailed(_),
-                ..
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = &application_outcome
-    {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    }
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: None,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    };
-    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
-    assert_completed(terminal, None);
+    assert_completes_as_a_launched_actor!(root.stop_on_shutdown());
 }
 
 #[derive(Clone)]
@@ -341,62 +157,20 @@ fn machine_transition(
 #[tokio::test(flavor = "current_thread")]
 async fn machine_template_runs_as_an_ordinary_application_root() {
     let root = Machine::<MailAddr, _, _, _, _>::new(0, MachinePhase::Closed, machine_transition);
-
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                origin: root_origin,
-                retirement: joined_actor,
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = Application::new(root.stop_on_shutdown())
-        .run_with(|application| async move {
-            application
-                .root()
-                .send_from(TEST_BOUNDARY, MachineCommand::DeferredWork)
-                .await
-                .expect("the machine accepts deferred work");
-            application
-                .root()
-                .send_from(TEST_BOUNDARY, MachineCommand::Open)
-                .await
-                .expect("the machine opens and drains deferred work");
-            application
-                .root()
-                .send_from(TEST_BOUNDARY, MachineCommand::Stop)
-                .await
-                .expect("the machine accepts stop after draining");
-        })
-        .await
-        .unwrap_or_else(|failed| {
-            drop(failed);
-            panic!("the machine reaches its statically defined terminal transition");
-        })
-        .into_parts()
-    else {
-        panic!("the original completed output and both cleanup join boundaries remain exact");
-    };
-    let terminal: RootTerminal<_> = RootRetirement {
-        origin: root_origin,
-        retirement: match joined_actor {
-            ActorRetirement::ActorTaskFailed(failure) => {
-                panic!("the actual application actor task failed: {failure}")
-            }
-            retirement => retirement,
-        },
-    };
-    assert_completed(terminal, None);
+    assert_completes_as_a_launched_actor!(root.stop_on_shutdown(), |machine| {
+        machine
+            .send_from(OUTSIDE, MachineCommand::DeferredWork)
+            .await
+            .unwrap_or_else(|_| panic!("the machine accepts deferred work"));
+        machine
+            .send_from(OUTSIDE, MachineCommand::Open)
+            .await
+            .unwrap_or_else(|_| panic!("the machine opens and drains deferred work"));
+        machine
+            .send_from(OUTSIDE, MachineCommand::Stop)
+            .await
+            .unwrap_or_else(|_| panic!("the machine accepts stop after draining"));
+    });
 }
 
 #[allow(
@@ -485,56 +259,5 @@ async fn fluent_template_composition_is_the_exact_existing_wrapper_stack() {
     let runtime = UnlimitedStash::new(TimerRoot, deliver_never)
         .with_receive_timeout(delay, stop_wrapped::<UnlimitedStash<TimerRoot>>)
         .stop_on_shutdown();
-    let application_outcome = Application::new(runtime)
-        .run()
-        .await
-        .unwrap_or_else(|(application, error)| {
-            drop(application);
-            panic!("the caller owns the application's live entered host: {error}");
-        })
-        .into_parts();
-    if let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: _,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                retirement: ActorRetirement::ActorTaskFailed(_),
-                ..
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = &application_outcome
-    {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    }
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: None,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        drop(application_outcome);
-        panic!("the original startup phase and complete joined root remain exact");
-    };
-    let terminal: RootTerminal<_> = RootRetirement { origin, retirement };
-    assert_completed(terminal, None);
+    assert_completes_as_a_launched_actor!(runtime);
 }

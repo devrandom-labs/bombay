@@ -9,18 +9,17 @@ use super::super::ledger::MailLedger;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Births, ChildChoice,
-    ChildCreationOutcome, ChildHead, ChildOccurrence, ChildRole, ChildTail, CreateChild,
-    CreationEvent, CreationSequence, CreationSettlement, CreationSettlements, Creations,
-    DeclaredChildOccurrence, EstablishedActor, EstablishedDelivery, EstablishedRecipient,
+    ChildCreationOutcome, CreateChild, CreationEvent, CreationSequence, CreationSettlement,
+    CreationSettlements, Creations, EstablishedActor, EstablishedDelivery, EstablishedRecipient,
     InitializationTurn, ItemSettlement, MessageProtocol, Never, Protocol, SettledItem, Step,
 };
 use bombay::entity::{
-    ActivationId, AdmissionFailure, DrainFailure, EntityActivationError, EntityDefinition,
-    EntityId, EntityRetirement,
+    ActivationId, AdmissionFailure, DrainFailure, EntityActivationError, EntityDefinition, EntityId,
 };
 use bombay::prelude::StopOnShutdown;
 use bombay::{ActorRetirementReport, MailAddr};
 use std::sync::{Arc, Mutex};
+use tokio::task::JoinError;
 
 pub(super) type ManagedCounter = StopOnShutdown<Counter>;
 type Children = ChildChoice<ManagedCounter, ChildChoice<MailLedger, Never>>;
@@ -38,28 +37,6 @@ pub(super) struct Creator {
     pub(super) counters: Vec<EstablishedActor<ManagedCounter>>,
     pub(super) ledger: Option<EstablishedActor<MailLedger>>,
     pub(super) creations: Vec<ChildCreations>,
-}
-
-pub(super) struct CountersChild;
-
-impl ChildRole<Creator> for CountersChild {
-    type Child = ManagedCounter;
-    type Position = ChildHead;
-}
-
-impl ChildOccurrence<Creator> for CountersChild {
-    type Resolution = DeclaredChildOccurrence;
-}
-
-pub(super) struct LedgerChild;
-
-impl ChildRole<Creator> for LedgerChild {
-    type Child = MailLedger;
-    type Position = ChildTail<ChildHead>;
-}
-
-impl ChildOccurrence<Creator> for LedgerChild {
-    type Resolution = DeclaredChildOccurrence;
 }
 
 impl Protocol for Creator {
@@ -159,7 +136,7 @@ pub(super) enum CounterReport {
     Activation(
         EntityId<u64>,
         ActivationId,
-        EntityActivationError<Never, ManagedCounter, Never>,
+        EntityActivationError<Never, ManagedCounter>,
     ),
     #[expect(
         dead_code,
@@ -174,7 +151,7 @@ pub(super) enum CounterReport {
     Retired(
         EntityId<u64>,
         ActivationId,
-        EntityRetirement<Counters>,
+        Result<(), JoinError>,
         ActorRetirementReport,
     ),
 }
@@ -183,15 +160,10 @@ pub(super) struct Counters {
     pub(super) reports: Arc<Mutex<Vec<CounterReport>>>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct CountersRole;
-
 impl EntityDefinition for Counters {
     type Id = u64;
     type Behavior = ManagedCounter;
-    type Hosts = topology::Topology;
     type HydrationError = Never;
-    type Terminal = Never;
 
     #[expect(
         clippy::unused_async_trait_impl,
@@ -205,7 +177,7 @@ impl EntityDefinition for Counters {
         &self,
         id: EntityId<u64>,
         activation: ActivationId,
-        failure: EntityActivationError<Never, ManagedCounter, Never>,
+        failure: EntityActivationError<Never, ManagedCounter>,
     ) {
         self.reports
             .lock()
@@ -236,22 +208,12 @@ impl EntityDefinition for Counters {
         &self,
         id: &EntityId<u64>,
         activation: ActivationId,
-        retirement: EntityRetirement<Counters>,
+        joined: Result<(), JoinError>,
         report: ActorRetirementReport,
     ) {
         self.reports
             .lock()
             .unwrap()
-            .push(CounterReport::Retired(*id, activation, retirement, report));
-    }
-}
-
-bombay::topology! {
-    pub(super) topology {
-        root: Creator { Counter(CountersChild) => counter; MailLedger(LedgerChild) => ledger; }
-        counter in counters {}
-        ledger {}
-        hosts { counters: Counter; }
-        families { counter: Counters; }
+            .push(CounterReport::Retired(*id, activation, joined, report));
     }
 }

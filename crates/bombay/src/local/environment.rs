@@ -21,7 +21,7 @@ use crate::termination::{
 use behavior::InjectEvent;
 use behavior::{
     Behavior, BehaviorAddr, BehaviorMessage, BehaviorSettlements, ClassifySettlement,
-    Interpretation, InterpretationProgress, Never, SourceCustody, SourceProgress,
+    Interpretation, InterpretationProgress, Never, Protocol, SourceCustody, SourceProgress,
 };
 use bombay_address::{AddressSpace, ClaimError, Lease, Reservation};
 use bombay_engine::{ActionsOf, ActiveEnvironment, Environment};
@@ -157,7 +157,7 @@ where
 
     pub(crate) fn with_private_commitment(
         mut self,
-        commitment: oneshot::Sender<(ActorRef<B::Protocol>, oneshot::Sender<()>)>,
+        commitment: oneshot::Sender<PrivateCommitment<B::Protocol>>,
     ) -> Self {
         self.commitment = Some(commitment);
         self
@@ -323,7 +323,10 @@ where
             if let Some(commitment) = owner.commitment.take() {
                 let (acknowledge, acknowledged) = oneshot::channel();
                 owner.acknowledgement = Some(acknowledged);
-                match commitment.send((owner.endpoint.clone(), acknowledge)) {
+                match commitment.send(PrivateCommitment {
+                    actor: owner.endpoint.clone(),
+                    acknowledge,
+                }) {
                     Ok(()) => {}
                     Err(unaccepted_commitment) => {
                         // Existing BindingAbandoned policy discharges only this
@@ -928,6 +931,10 @@ impl<Event, User, Descendants> RetirementResources<Event, User, Descendants> {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "the task owner destroys retained actor custody after assessing it; in-crate kernel tests inspect every field"
+)]
 pub(crate) enum LocalResidual<B: BehaviorSettlements, U, Descendants = ()> {
     Prepared {
         resources: RetirementResources<B::Event, U, Descendants>,
@@ -952,6 +959,14 @@ pub(crate) enum LocalResidual<B: BehaviorSettlements, U, Descendants = ()> {
 }
 
 impl<B: BehaviorSettlements, U, Descendants> LocalResidual<B, U, Descendants> {
+    /// Take the user messages the mailbox still held when the actor retired.
+    pub(crate) fn take_unread(&mut self) -> Vec<U> {
+        let (Self::Prepared { resources }
+        | Self::Uncommitted { resources, .. }
+        | Self::Retired { resources, .. }) = self;
+        core::mem::take(&mut resources.ingress.user)
+    }
+
     /// These residuals cross the standard interpreter, mailbox and address retirement barrier.
     /// Joined task custody and acquired descendant proof complete the independent resource axis.
     pub(crate) fn retirement_report(&self) -> ActorRetirementReport {
@@ -1046,31 +1061,33 @@ pub enum LocalActivationRejection<A> {
     HostCommitPanicked(Box<dyn Any + Send>),
 }
 
+/// One privately committed actor reference and its affine binding acknowledgement.
+pub(crate) struct PrivateCommitment<P: Protocol> {
+    pub(crate) actor: ActorRef<P>,
+    pub(crate) acknowledge: oneshot::Sender<()>,
+}
+
 /// The prepared local half of one mailbox-backed behavior generation.
 pub(crate) struct LocalEnvironment<
     B: BehaviorSettlements<Ph = Never>,
     I,
-    M = StandardIngress,
-    P = fn(ActorRef<<B as Behavior>::Protocol>),
+    Mode = StandardIngress,
+    Notice = fn(ActorRef<<B as Behavior>::Protocol>),
 > where
-    M: IngressMode<B>,
+    Mode: IngressMode<B>,
     I: CommitActions<B>,
     BehaviorAddr<B>: Hash,
 {
     address: BehaviorAddr<B>,
     addresses: AddressSpace<BehaviorAddr<B>, ActorRef<B::Protocol>>,
     endpoint: ActorRef<B::Protocol>,
-    consumer: Option<Consumer<B::Event, M::Item>>,
-    admission: Arc<Admission<M::Item>>,
+    consumer: Option<Consumer<B::Event, Mode::Item>>,
+    admission: Arc<Admission<Mode::Item>>,
     control_liveness: Option<Arc<ControlSender<B::Event>>>,
     interpreter: Option<I>,
     owner_cancellation: Option<oneshot::Receiver<OwnerCancellation>>,
-    #[allow(
-        clippy::type_complexity,
-        reason = "the private binding transports one exact actor reference and its affine acknowledgement"
-    )]
-    commitment: Option<oneshot::Sender<(ActorRef<B::Protocol>, oneshot::Sender<()>)>>,
-    publication_notice: PublicationNotice<P>,
+    commitment: Option<oneshot::Sender<PrivateCommitment<B::Protocol>>>,
+    publication_notice: PublicationNotice<Notice>,
     reservation: Option<Reservation<BehaviorAddr<B>, ActorRef<B::Protocol>>>,
     acknowledgement: Option<oneshot::Receiver<()>>,
     acknowledged: Option<Result<(), oneshot::error::RecvError>>,
@@ -1078,9 +1095,9 @@ pub(crate) struct LocalEnvironment<
         Option<InterpretationProgress<ActionsOf<B>, B::InterpretationCustody, B::Settlements>>,
     activation_rejection: Option<LocalActivationRejection<BehaviorAddr<B>>>,
     retirement: Option<CapabilityRetirement<B::Event, I::Retired>>,
-    retired_ingress: Option<Drained<B::Event, M::Retired>>,
+    retired_ingress: Option<Drained<B::Event, Mode::Retired>>,
     unread_owner_cancellation: Option<()>,
-    residual: Option<LocalResidual<B, M::Retired, I::Retired>>,
+    residual: Option<LocalResidual<B, Mode::Retired, I::Retired>>,
 }
 
 enum PublicationNotice<P> {
@@ -3003,7 +3020,7 @@ mod tests {
                             observations: pending,
                             terminal_reports: LocalTerminalReports::new(terminal),
                         },
-                        NoChildBindings::default(),
+                        NoChildBindings,
                     ),
                 )
             },
@@ -3405,7 +3422,7 @@ mod tests {
                 };
                 let mut capabilities = ApplicationCapabilities::<ReadyActor, ()>::new_with_bindings(
                     inputs,
-                    NoChildBindings::default(),
+                    NoChildBindings,
                 );
                 // Genuine source admission, before any Behavior fold, stores the
                 // exact SourceInput on this actor's existing control mailbox.
@@ -3508,7 +3525,8 @@ mod tests {
                     retirement_failures,
                     ingress,
                     activation_tasks,
-                    descendants,
+                    descendants: (),
+                    descendant_report,
                     capability_failures,
                     unread_owner_cancellation,
                     ..
@@ -3518,7 +3536,6 @@ mod tests {
         else {
             panic!("native acquisition comparison must return the actual joined retirement");
         };
-        let (descendants, child_failures) = descendants;
         drop((endpoint, owner_request, publication, terminal_receiver));
         let mut expected = vec![
             ReadyEvent::SourceInput(47),
@@ -3546,8 +3563,13 @@ mod tests {
         assert_eq!(ingress.control, []);
         assert_eq!(ingress.user, []);
         assert!(activation_tasks.is_empty());
-        assert_eq!(descendants.len(), 0);
-        assert_eq!(child_failures.as_slice(), []);
+        assert_eq!(
+            descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            )
+        );
         assert!(capability_failures.is_empty());
         assert_eq!(unread_owner_cancellation, None);
         assert!(interpretation.is_none());
@@ -4575,94 +4597,5 @@ mod shutdown_admission_contract {
         assert_eq!(final_replay, Err(ShutdownRejection::AlreadyStopped));
         let absent = actors.resolve(&address);
         assert!(absent.is_none());
-    }
-}
-
-#[cfg(test)]
-impl<Event, User, Descendants, Capabilities>
-    RetirementResources<Event, User, (Descendants, Capabilities)>
-{
-    fn separate_capabilities(
-        self,
-    ) -> (RetirementResources<Event, User, Descendants>, Capabilities) {
-        let Self {
-            ingress,
-            activation_tasks,
-            descendants: (descendants, capabilities),
-            operation_failures,
-            descendant_report,
-            capability_failures,
-            terminal_report,
-            retirement_failures,
-            unread_owner_cancellation,
-        } = self;
-        (
-            RetirementResources {
-                ingress,
-                activation_tasks,
-                descendants,
-                operation_failures,
-                descendant_report,
-                capability_failures,
-                terminal_report,
-                retirement_failures,
-                unread_owner_cancellation,
-            },
-            capabilities,
-        )
-    }
-}
-
-#[cfg(test)]
-impl<B: BehaviorSettlements, U, Descendants, Capabilities>
-    LocalResidual<B, U, (Descendants, Capabilities)>
-{
-    pub(crate) fn separate_capabilities(self) -> (LocalResidual<B, U, Descendants>, Capabilities) {
-        match self {
-            Self::Prepared { resources } => {
-                let (resources, capabilities) = resources.separate_capabilities();
-                (LocalResidual::Prepared { resources }, capabilities)
-            }
-            Self::Uncommitted {
-                initialization,
-                startup_rejection,
-                resources,
-            } => {
-                let (resources, capabilities) = resources.separate_capabilities();
-                (
-                    LocalResidual::Uncommitted {
-                        initialization,
-                        startup_rejection,
-                        resources,
-                    },
-                    capabilities,
-                )
-            }
-            Self::Retired {
-                interpretation,
-                source,
-                settlements,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress,
-                resources,
-            } => {
-                let (resources, capabilities) = resources.separate_capabilities();
-                (
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources,
-                    },
-                    capabilities,
-                )
-            }
-        }
     }
 }

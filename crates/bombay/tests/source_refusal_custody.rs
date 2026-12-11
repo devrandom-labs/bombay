@@ -1,25 +1,27 @@
-use bombay::RootRetirement;
+mod application_support;
+use application_support::{retired, within};
 use bombay::composition::replies::ExactReplies;
-use bombay::{ActorNotificationReceipts, ApplicationParts, RetirementOutcome, WorkOutcome};
 use core::convert::Infallible;
 use core::time::Duration;
 use std::sync::Arc;
 
-use bombay::behavior::{Actions, BehaviorBase, CreationKind};
+use bombay::behavior::{Actions, MessageProtocol};
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
-use bombay::pool::queue::{self, FifoCommand, FifoPool};
+use bombay::pool::queue::{self, FifoCommand, FifoOutcome, FifoPool};
 use bombay::pool::{
     Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
     SubmissionId, pool_worker,
 };
-use bombay::prelude::Exit;
-use bombay::prelude::{ActorRetirement, Completion, MailAddr};
+use bombay::prelude::{Exit, MailAddr};
 use bombay::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSource,
     WorkerSubmission,
 };
-use bombay::{Application, WorkerPreparationSource, WorkerPreparationStart};
+use bombay::{
+    ActorFailureAssessment, App, RetirementAssessment, WorkerPreparationSource,
+    WorkerPreparationStart,
+};
 use std::collections::VecDeque;
 use tokio::sync::Semaphore;
 
@@ -35,7 +37,11 @@ enum WorkerAvailability {
 }
 
 struct RecoverableWorker {
-    payload: Box<[u8]>,
+    #[expect(
+        dead_code,
+        reason = "held only so the test can count the worker states still alive"
+    )]
+    retained: Arc<()>,
     availability: WorkerAvailability,
 }
 
@@ -71,6 +77,10 @@ enum WorkerRejection {
 }
 
 struct WorkshopClosed {
+    #[expect(
+        dead_code,
+        reason = "the refusal returns the unstarted worker; this suite reads only its release"
+    )]
     worker: RecoverableWorker,
 }
 
@@ -125,29 +135,15 @@ type Pool = FifoPool<
     ExactReplies,
 >;
 
-bombay::topology! {
-    pool_application {
-        root { Worker => worker; }
-        worker {}
-    }
-}
+type Outcomes = MessageProtocol<MailAddr, FifoOutcome<WorkerRole, u8, u16>>;
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native source refusal trace retains original worker allocations, source diagnostic, independent caller work and complete root/child retirement"
-)]
-async fn closed_replacement_source_preserves_original_request_actor_work_and_cleanup() {
-    let first: Box<[u8]> = Box::from([2, 5]);
-    let first_allocation = first.as_ptr();
-    let replacement: Box<[u8]> = Box::from([11, 19]);
-    let replacement_allocation = replacement.as_ptr();
-    let work = Box::new(String::from("source refusal preserves caller work"));
-    let work_allocation = work.as_ptr();
+async fn closed_replacement_source_stops_the_pool_after_its_original_worker_completes() {
+    let retained = Arc::new(());
     let admission = Arc::new(Semaphore::new(1));
     admission.close();
     let mut initial = Some(RecoverableWorker {
-        payload: first,
+        retained: Arc::clone(&retained),
         availability: WorkerAvailability::RetireAfterAssignment,
     });
     let pool: Pool = queue::new(
@@ -161,7 +157,7 @@ async fn closed_replacement_source_preserves_original_request_actor_work_and_cle
                 RecoveryWorkshop {
                     admission: Arc::clone(&admission),
                     workers: VecDeque::from([RecoverableWorker {
-                        payload: replacement,
+                        retained: Arc::clone(&retained),
                         availability: WorkerAvailability::RemainAvailable,
                     }]),
                 },
@@ -179,171 +175,57 @@ async fn closed_replacement_source_preserves_original_request_actor_work_and_cle
     )
     .build()
     .unwrap_or_else(|_| panic!("initial worker definition prepared"));
-    let outcome = Application::with_topology(pool, pool_application::Topology::new())
-        .run_with(move |application| async move {
-            let mut caller = application.client().expect("real customer");
-            let customer = caller.recipient();
-            caller
-                .send(FifoCommand::submit(SubmissionId::new(41), 8, customer))
-                .await
-                .expect("job admitted");
-            let admitted = tokio::time::timeout(Duration::from_secs(5), caller.receive())
-                .await
-                .expect("pool admits original job")
-                .expect("exact admission outcome")
-                .message;
-            let (submission, job) = admitted.into_accepted().unwrap_or_else(|original| {
-                drop(original);
-                panic!("first outcome is original job admission");
-            });
-            assert_eq!(submission, SubmissionId::new(41));
-            let completed = tokio::time::timeout(Duration::from_secs(5), caller.receive())
-                .await
-                .expect("first worker completes original job")
-                .expect("exact completion outcome")
-                .message;
-            assert_eq!(completed.role(), Some(&WorkerRole::Primary));
-            let (completed_job, result) = completed.into_completed().unwrap_or_else(|original| {
-                drop(original);
-                panic!("second outcome completes the original job");
-            });
-            assert_eq!(completed_job, job);
-            assert_eq!(result, 8);
-            let termination =
-                tokio::time::timeout(Duration::from_secs(5), application.termination())
-                    .await
-                    .expect("real source refusal stops pool");
-            (work, termination)
-        })
+    let mut app = App::new().start().await.expect("the application starts");
+    let root = app.launch(pool).await.expect("the pool launches");
+    let mut caller = app.external::<Outcomes>().expect("real customer");
+    caller
+        .send(
+            &root.established_recipient(),
+            FifoCommand::submit(SubmissionId::new(41), 8, caller.recipient()),
+        )
         .await
-        .unwrap_or_else(|original| {
-            drop(original);
-            panic!("live entered application");
-        })
-        .into_parts();
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (work, termination),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = outcome
-    else {
-        panic!("caller work and full independent cleanup return");
-    };
-    assert_eq!(work.as_ptr(), work_allocation);
-    assert_eq!(&*work, "source refusal preserves caller work");
+        .expect("job admitted");
+    let admitted = within(caller.receive())
+        .await
+        .expect("exact admission outcome")
+        .message;
+    let (submission, job) = admitted.into_accepted().unwrap_or_else(|original| {
+        drop(original);
+        panic!("first outcome is original job admission");
+    });
+    assert_eq!(submission, SubmissionId::new(41));
+    let completed = within(caller.receive())
+        .await
+        .expect("exact completion outcome")
+        .message;
+    assert_eq!(completed.role(), Some(&WorkerRole::Primary));
+    let (completed_job, result) = completed.into_completed().unwrap_or_else(|original| {
+        drop(original);
+        panic!("second outcome completes the original job");
+    });
+    assert_eq!(completed_job, job);
+    assert_eq!(result, 8);
+    // The closed source refuses the replacement; the configured reaction
+    // stops the pool without any request from this caller.
+    let termination = within(root.termination()).await;
     assert_eq!(termination, Ok(Exit::Normal));
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                mut settlements,
-                interpretation,
-                source,
-                completion,
-            },
-    } = retirement
-    else {
-        panic!("source refusal follows normal configured pool shutdown");
+    let report = retired(app).await;
+    let [pool] = report.actors() else {
+        panic!("the launched pool is the only reported actor");
     };
-    assert_eq!(completion, Completion::Stopped);
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert!(custody.control.is_empty());
-    assert!(custody.user.is_empty());
-    assert!(custody.additional_failures.is_empty());
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert!(custody.retirement_failures.is_empty());
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.capability_failures.is_empty());
-    assert!(custody.unread_owner_cancellation.is_none());
-    assert!(custody.child_failures.is_empty());
-    let mut diagnostics = Vec::new();
-    for action in &mut settlements {
-        for diagnostic in core::mem::take(&mut action.sends.diagnostics) {
-            if let bombay::behavior::SettledItem::Attempted(
-                bombay::behavior::ItemSettlement::Accepted(
-                    bombay::diagnostic::DiagnosticAccepted::Terminal(diagnostic),
-                ),
-            ) = diagnostic
-            {
-                diagnostics.push(diagnostic);
-            } else {
-                panic!("complete original accepted terminal diagnostic");
-            }
-        }
-    }
-    assert_eq!(diagnostics.len(), 1);
-    let (role, previous, stopped, returned_source, rejection) = diagnostics
-        .pop()
-        .expect("original source failure")
-        .into_source_rejection()
-        .unwrap_or_else(|original| {
-            drop(original);
-            panic!("exact source rejection");
-        });
-    assert_eq!(*role, WorkerRole::Primary);
-    assert_eq!(previous.creation(), stopped.child);
-    assert_eq!(stopped.outcome, Ok(Exit::Normal));
-    assert!(
-        returned_source.is_none(),
-        "source remains restored in returned original pool"
+    assert_eq!(pool.address(), root.address());
+    assert_eq!(
+        pool.retirement().retirement(),
+        RetirementAssessment::Established
     );
-    assert_eq!(rejection.worker.payload.as_ptr(), replacement_allocation);
-    assert_eq!(rejection.worker.payload.as_ref(), [11, 19]);
-    assert_eq!(custody.descendants.len(), 1, "no replacement birth");
-    for descendant in custody.descendants {
-        let pool_application::RootRetirements {
-            origin,
-            retirement: terminal,
-        } = descendant;
-        assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-        assert_eq!(origin.creation_id(), previous.creation());
-        assert_eq!(origin.creation_kind(), CreationKind::Birth);
-        let ActorRetirement::Retained {
-            custody,
-            outcome: RetirementOutcome::Completed { .. },
-        } = *terminal
-        else {
-            panic!("original worker joined");
-        };
-        assert_eq!(custody.behavior.base().payload.as_ptr(), first_allocation);
-        assert_eq!(custody.behavior.base().payload.as_ref(), [2, 5]);
-        assert_eq!(custody.descendants, []);
-        assert_eq!(custody.child_failures, []);
-        assert!(custody.control.is_empty());
-        assert!(custody.user.is_empty());
-        assert!(custody.additional_failures.is_empty());
-        assert!(custody.received_interpretation.is_none());
-        assert!(custody.received_source.is_none());
-        assert!(custody.source_index.is_none());
-        assert!(custody.acquired_ingress.is_none());
-        assert!(custody.retirement_failures.is_empty());
-        assert!(custody.terminal_report.is_none());
-        assert!(custody.capability_failures.is_empty());
-        assert!(custody.unread_owner_cancellation.is_none());
-    }
-    drop((
-        custody.behavior,
-        previous,
-        stopped,
-        returned_source,
-        role,
-        rejection,
-        work,
-        settlements,
-    ));
+    assert_eq!(
+        pool.retirement().failures(),
+        ActorFailureAssessment::NoFailuresFound,
+        "a refused replacement follows the configured normal pool shutdown"
+    );
+    assert_eq!(
+        Arc::strong_count(&retained),
+        1,
+        "the original worker and the refused replacement are both released"
+    );
 }

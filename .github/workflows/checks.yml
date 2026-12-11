@@ -170,12 +170,10 @@ jobs:
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-test-3
-              bombay-child-no-default-features
           - shard: examples
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-example-actor-templates
-              bombay-example-application-topology
               bombay-example-axum
               bombay-example-counter
               bombay-example-durable-entity
@@ -200,7 +198,6 @@ jobs:
             verify_exhaustiveness: "false"
             derivations: >-
               bombay-protected-counter
-              bombay-child-all-features
           - shard: coverage
             verify_exhaustiveness: "false"
             derivations: >-
@@ -254,9 +251,8 @@ jobs:
             architecture-rules architecture-tests cargo-deny bombay-output-references \
             bombay-fmt bombay-clippy bombay-doc bombay-doctest bombay-build \
             bombay-test-1 bombay-test-2 bombay-test-3 \
-            bombay-child-no-default-features bombay-child-all-features \
             bombay-panic-unwind bombay-panic-abort-rejected \
-            bombay-example-actor-templates bombay-example-application-topology \
+            bombay-example-actor-templates \
             bombay-example-axum bombay-example-counter \
             bombay-example-durable-entity bombay-example-entity \
             bombay-example-remote-counter \
@@ -450,7 +446,7 @@ jobs:
           rustc --version > "$evidence/rustc.txt"
           cargo --version > "$evidence/cargo.txt"
           sha256sum Cargo.toml Cargo.lock flake.lock flake.nix \
-            crates/bombay/Cargo.toml examples/counter/src/counter.rs \
+            crates/bombay/Cargo.toml examples/remote-counter/src/counter.rs \
             crates/bombay/src/remote/export/query.rs \
             crates/bombay/tests/remote_export_whitebox/schedule.rs \
             crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions \
@@ -507,7 +503,7 @@ jobs:
           rustc --version > "$evidence/rustc.txt"
           cargo --version > "$evidence/cargo.txt"
           sha256sum Cargo.toml Cargo.lock flake.lock flake.nix \
-            crates/bombay/Cargo.toml examples/counter/src/counter.rs \
+            crates/bombay/Cargo.toml examples/remote-counter/src/counter.rs \
             crates/bombay/src/remote/client.rs \
             crates/bombay/src/remote/export/query.rs \
             crates/bombay/src/remote/export/declaration.rs \
@@ -594,12 +590,12 @@ jobs:
           git rev-parse HEAD > "$evidence/protected-counter-revision.txt"
           printf '%s\n' '${{ matrix.profile }}' > "$evidence/protected-counter-profile.txt"
           sha256sum \
-            Cargo.toml Cargo.lock flake.lock examples/counter/Cargo.toml \
+            Cargo.toml Cargo.lock flake.lock examples/remote-counter/Cargo.toml \
             crates/bombay/Cargo.toml crates/bombay/src/remote/mod.rs \
             crates/bombay/src/remote/ingress.rs crates/bombay/src/remote/verification.rs \
             tests/transport-custody/Cargo.toml \
             tests/transport-custody/Cargo.lock \
-            examples/counter/src/counter.rs crates/bombay/tests/protected_counter/mod.rs \
+            examples/remote-counter/src/counter.rs crates/bombay/tests/protected_counter/mod.rs \
             crates/bombay/tests/protected_counter/transport.rs \
             crates/bombay/tests/protected_counter/retirement.rs \
             crates/bombay/tests/protected_counter/protected/mod.rs \

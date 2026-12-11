@@ -1,4 +1,4 @@
-//! Live `Application` witnesses for the phased shutdown barrier (CAT-01): a
+//! Live `App` witnesses for the phased shutdown barrier (CAT-01): a
 //! coordinator starts the next phase only after every child of the current
 //! phase has stopped.
 //!
@@ -12,23 +12,21 @@ mod application_support;
 #[path = "application_services/requests.rs"]
 mod requests;
 
+use application_support::{retired_clean, within};
 use behavior_actors::{ShutdownRequested, TerminalOutcome};
-use bombay::CompletedWork;
 use bombay::behavior::{Behavior, InterpreterRequests, Never, NoBirths};
 use bombay::prelude::*;
+use bombay::{ActorNotificationReceipts, RunningApp};
 use core::future::Future;
 use core::pin::pin;
 use requests::{FileAccess, OpenFile, Services};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
 
 impl bombay::ExternalRequest for OpenFile {
     type Interpreter = Services;
 }
-
-const BOUND: Duration = Duration::from_secs(5);
 
 type Log = Arc<Mutex<Vec<&'static str>>>;
 
@@ -62,7 +60,7 @@ fn worker_stops(
     }
 }
 
-/// The work's side of the request that the first-phase child's interpreter holds.
+/// The test's side of the request that the first-phase child's interpreter holds.
 struct Hold {
     entered: Arc<Notify>,
     release: oneshot::Sender<()>,
@@ -81,13 +79,13 @@ fn held_request() -> (OpenFile, Hold) {
     (request, Hold { entered, release })
 }
 
-/// What the work saw of one phased shutdown.
+/// What the test saw of one phased shutdown.
 #[derive(Debug, PartialEq, Eq)]
 struct Barrier {
     /// The log 64 turns after the interpreter began holding the first-phase
     /// child's request; `None` when the root ended before it held one.
     while_held: Option<Vec<&'static str>>,
-    /// `Ok` unless that request was accepted before the work let it go.
+    /// `Ok` unless that request was accepted before the test let it go.
     release: Result<(), ()>,
     /// The log once the root ended.
     after_release: Vec<&'static str>,
@@ -140,27 +138,40 @@ async fn observe_barrier(
     }
 }
 
-/// The work's report, given that the application ran it and joined every actor.
-fn reported<Unfinished>(work: Result<CompletedWork<Barrier, ()>, Unfinished>) -> Barrier {
-    let Ok(CompletedWork {
-        output,
-        cleanup: Ok(()),
-    }) = work
-    else {
-        panic!("the application starts, its work completes and every actor is joined");
+/// Shuts the application down while the barrier is observed, and requires the
+/// launched coordinator to be its one actor, joined without failures.
+async fn shut_down_observed(
+    app: RunningApp,
+    root: MailAddr,
+    termination: impl Future<Output = TerminalOutcome<MailAddr>>,
+    log: &Log,
+    hold: Hold,
+) -> Barrier {
+    // The observer is polled first, so it waits before shutdown is requested;
+    // the shutdown stays pending until the test lets the held child go.
+    let observing =
+        async { tokio::join!(observe_barrier(log, hold, termination), retired_clean(app)) };
+    // One bound covers the scenario and the retirement that follows it.
+    let (barrier, report) = within(observing).await;
+    let [coordinator] = report.actors() else {
+        panic!("the launched coordinator is the application's only actor");
     };
-    output
+    assert_eq!(coordinator.address(), root);
+    assert!(matches!(
+        coordinator.notifications(),
+        ActorNotificationReceipts {
+            termination: Ok(()),
+            retirement: Ok(()),
+        }
+    ));
+    barrier
 }
 
 mod heterogeneous {
     //! `HeterogeneousShutdownCoordinator` through `shutdown_after_children`: the
     //! held child and the later child are two different child types.
 
-    use super::{
-        BOUND, Log, Worker, held_request, next_phase_waited, observe_barrier, reported,
-        worker_stops,
-    };
-    use crate::application_support::current_thread_host;
+    use super::{Log, Worker, held_request, next_phase_waited, shut_down_observed, worker_stops};
     use crate::requests::{OpenFile, Services};
     use behavior_actors::{FinalizeOnShutdown, ShutdownRequested};
     use bombay::actors::ActorExt;
@@ -168,7 +179,6 @@ mod heterogeneous {
     use bombay::lifecycle::shutdown_after_children;
     use bombay::prelude::*;
     use std::sync::Arc;
-    use tokio::time::timeout;
 
     struct Later {
         log: Log,
@@ -229,70 +239,41 @@ mod heterogeneous {
         }
     }
 
-    bombay::topology! {
-        layered {
-            interpreter: fn() -> Services;
-            root: Parent {
-                Later(ParentChildrenLater) => later;
-                Worker(ParentChildrenWorker) => worker;
-            }
-            later {}
-            worker {}
-        }
-    }
-
-    #[test]
-    fn next_phase_waits_for_the_held_child_of_another_type() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn next_phase_waits_for_the_held_child_of_another_type() {
         let log = Log::default();
         let (request, hold) = held_request();
-        let application = shutdown_after_children(Parent {
+        let coordinator = shutdown_after_children(Parent {
             log: Arc::clone(&log),
             held: Some(request),
         })
         .shutdown_phase(ParentChild::Worker)
         .shutdown_phase(ParentChild::Later)
         .finish();
-        let host = current_thread_host();
-        let outcome = host
-            .block_on(async {
-                let run =
-                    Application::with_topology(application, layered::Topology::new(|| Services))
-                        .run_with(|application| async move {
-                            let shutdown = application.shutdown();
-                            assert_eq!(shutdown, Ok(()));
-                            observe_barrier(&log, hold, application.termination()).await
-                        });
-                timeout(BOUND, run).await
-            })
-            .expect("the application shuts down and joins every actor within its bound")
-            .unwrap_or_else(|failed| {
-                drop(failed);
-                panic!("the two-phase topology activates and shuts down");
-            })
-            .into_parts();
-        assert_eq!(
-            reported(outcome.disposition.try_into_completed()),
-            next_phase_waited()
-        );
+        let mut app = App::new()
+            .start()
+            .await
+            .expect("an application without registrations starts");
+        let root = app
+            .launch(coordinator.with_interpreter(|| Services))
+            .await
+            .expect("the two-phase parent activates");
+        let barrier = shut_down_observed(app, root.address(), root.termination(), &log, hold).await;
+        assert_eq!(barrier, next_phase_waited());
     }
 }
 
 mod homogeneous {
-    //! `ShutdownCoordinator` through `Application`: the held child and the later
-    //! child are the one concrete child protocol, named by creation ID.
+    //! `ShutdownCoordinator` on a running application: the held child and the
+    //! later child are the one concrete child protocol, named by creation ID.
 
-    use super::{
-        BOUND, Log, Worker, held_request, next_phase_waited, observe_barrier, reported,
-        worker_stops,
-    };
-    use crate::application_support::current_thread_host;
+    use super::{Log, Worker, held_request, next_phase_waited, shut_down_observed, worker_stops};
     use crate::requests::{OpenFile, Services};
     use behavior_actors::{FinalizeOnShutdown, ShutdownCoordinator, ShutdownPlan};
     use bombay::actors::ActorExt;
     use bombay::behavior::{ChildHead, CreateChild, CreationSequence, Creations, Never};
     use bombay::prelude::*;
     use std::sync::Arc;
-    use tokio::time::timeout;
 
     struct Parent {
         log: Log,
@@ -331,18 +312,8 @@ mod homogeneous {
         }
     }
 
-    bombay::topology! {
-        pair {
-            interpreter: fn() -> Services;
-            root: Parent {
-                Worker(ParentChildrenWorker) => worker;
-            }
-            worker {}
-        }
-    }
-
-    #[test]
-    fn next_phase_waits_for_the_held_child_of_the_same_type() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn next_phase_waits_for_the_held_child_of_the_same_type() {
         let mut creations = CreationSequence::new();
         let next_child = creations.issue().expect("the next creation ID exists");
         let held_child = creations.issue().expect("the held creation ID exists");
@@ -350,33 +321,22 @@ mod homogeneous {
             .expect("two distinct children form two phases");
         let log = Log::default();
         let (request, hold) = held_request();
-        let application = ShutdownCoordinator::<Parent, FinalizeOnShutdown<Worker>, ChildHead>::new(
+        let coordinator = ShutdownCoordinator::<Parent, FinalizeOnShutdown<Worker>, ChildHead>::new(
             Parent {
                 log: Arc::clone(&log),
                 held: Some(request),
             },
             plan,
         );
-        let host = current_thread_host();
-        let outcome = host
-            .block_on(async {
-                let run = Application::with_topology(application, pair::Topology::new(|| Services))
-                    .run_with(|application| async move {
-                        let shutdown = application.shutdown();
-                        assert_eq!(shutdown, Ok(()));
-                        observe_barrier(&log, hold, application.termination()).await
-                    });
-                timeout(BOUND, run).await
-            })
-            .expect("the application shuts down and joins every actor within its bound")
-            .unwrap_or_else(|failed| {
-                drop(failed);
-                panic!("the coordinated topology activates and shuts down");
-            })
-            .into_parts();
-        assert_eq!(
-            reported(outcome.disposition.try_into_completed()),
-            next_phase_waited()
-        );
+        let mut app = App::new()
+            .start()
+            .await
+            .expect("an application without registrations starts");
+        let root = app
+            .launch(coordinator.with_interpreter(|| Services))
+            .await
+            .expect("the coordinated parent activates");
+        let barrier = shut_down_observed(app, root.address(), root.termination(), &log, hold).await;
+        assert_eq!(barrier, next_phase_waited());
     }
 }

@@ -1,25 +1,24 @@
 //! Coexisting decoder and withdrawal notification causes retain joined cleanup.
-use super::super::custody::completed_actor;
 use super::super::protocol::{
     Binding, CounterOperation, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadReply,
     ReadReplyRef, ReadRequest, ReadRequestRef, VerificationError, configuration, limits, metadata,
     recorded,
 };
 use super::super::{Counter, CounterMessage};
-use super::actors::{ActorExports, Creator, Exports as CreatorExports, topology};
+use super::actors::{ActorExports, Creator, Exports as CreatorExports};
 use crate::actors::ActorExt;
+
 use crate::application::node::Binding as NodeBinding;
-use crate::application::{Application, ApplicationParts, ApplicationScope, CompletedWork};
-use crate::behavior::{BehaviorBase, Never, User};
+use crate::application::node::whitebox;
+use crate::behavior::{Never, User};
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, NodeCloseError, NodeParts,
     RefusalRetention, reply, submission,
 };
-use crate::{
-    ActorFailureAssessment, ActorRetirement, MailAddr, RetirementAssessment, RetirementOutcome,
-    TrySendError, WorkOutcome,
-};
-use bombay::RootRetirement;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment, TrySendError};
+use crate::{App, RunningApp};
+use behavior_actors::StopOnShutdown;
 use core::future::{Future, pending, poll_fn};
 use core::task::{Context, Poll};
 use std::cell::RefCell;
@@ -75,7 +74,7 @@ fn intact_node_parts_drop_originals_in_order() {
             original: Box::new(mark("close")),
         }),
         execution_poll_panic: Some(Box::new(mark("execution poll"))),
-        execution_disposal_panic: Some(Box::new(mark("execution disposal"))),
+        execution_disposal_panics: vec![Box::new(mark("execution disposal"))],
         withdrawal_poll_panic: Some(Box::new(mark("withdrawal poll"))),
         withdrawal_disposal_panic: Some(Box::new(mark("withdrawal disposal"))),
     };
@@ -102,7 +101,7 @@ fn node_parts_debug_omits_caller_values() {
         binding: Some(Err::<(), _>("caller binding error")),
         close: Ok(()),
         execution_poll_panic: None,
-        execution_disposal_panic: None,
+        execution_disposal_panics: Vec::new(),
         withdrawal_poll_panic: None,
         withdrawal_disposal_panic: None,
     };
@@ -214,15 +213,18 @@ async fn joined_node_extraction_transfers_each_original_panic() {
                 },
             ),
         );
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("the real extraction-only Counter Node opens"));
-        let mut node = node.exports(export, async |application| {
-            Ok::<_, VerificationError>(application.root().established_recipient())
-        });
+        let mut node =
+            node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                Ok::<_, VerificationError>(application.root().established_recipient())
+            });
         let outcome = node
-            .run_with(|application| async move {
+            .run_with(async move |running: &RunningApp<_, _>| {
+                let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
                 let target = application.root().established_recipient();
                 let stopped = application.shutdown();
                 let retired = application.lifecycle().retirement().await;
@@ -231,13 +233,14 @@ async fn joined_node_extraction_transfers_each_original_panic() {
             .await
             .unwrap_or_else(|_| panic!("the real healthy Node completes before custody seeding"));
         assert!(matches!(&node.closed, Some(Ok(()))) && node.session.is_closed());
-        assert!(outcome.cleanup().is_some_and(Result::is_ok));
         let healthy = outcome
-            .root_report()
+            .shutdown
+            .as_ref()
+            .map(|report| whitebox::root(report).retirement())
             .expect("actual healthy retirement precedes custody seeding");
         assert_eq!(healthy.retirement(), RetirementAssessment::Established);
         assert_eq!(healthy.failures(), ActorFailureAssessment::NoFailuresFound);
-        assert!(node.poll_panic.is_none() && node.disposal_panic.is_none());
+        assert!(node.unwinds.poll.is_none() && node.unwinds.disposals.is_empty());
         assert!(node.withdrawal_poll_panic.is_none() && node.withdrawal_disposal_panic.is_none());
 
         // Extraction-only custody proof: these are preowned originals, not induced native failures.
@@ -249,8 +252,8 @@ async fn joined_node_extraction_transfers_each_original_panic() {
         let disposal_allocation = ptr::from_ref(disposal.as_ref());
         let withdrawal_polling_allocation = ptr::from_ref(withdrawal_polling.as_ref());
         let withdrawal_disposal_allocation = ptr::from_ref(withdrawal_disposal.as_ref());
-        node.poll_panic = Some(Box::new(polling));
-        node.disposal_panic = Some(Box::new(disposal));
+        node.unwinds.poll = Some(Box::new(polling));
+        node.unwinds.disposals.push(Box::new(disposal));
         node.withdrawal_poll_panic = Some(Box::new(withdrawal_polling));
         node.withdrawal_disposal_panic = Some(Box::new(withdrawal_disposal));
         let close = node.closed.take();
@@ -270,7 +273,7 @@ async fn joined_node_extraction_transfers_each_original_panic() {
             binding,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node
@@ -280,7 +283,8 @@ async fn joined_node_extraction_transfers_each_original_panic() {
         let polling = polling
             .downcast_ref::<Box<u64>>()
             .expect("execution poll keeps its concrete original type");
-        let disposal = disposal.expect("execution disposal original transfers");
+        let [disposal] = <[_; 1]>::try_from(disposal)
+            .unwrap_or_else(|_| panic!("execution disposal original transfers"));
         let disposal = disposal
             .downcast_ref::<Box<[u8; 3]>>()
             .expect("execution disposal keeps its concrete original type");
@@ -315,31 +319,26 @@ async fn joined_node_extraction_transfers_each_original_panic() {
             ),
             (withdrawal_disposal_allocation, [11, 13])
         );
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: (expected, stopped, retired),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("healthy Work and cleanup remain original"));
+        let NodeRun {
+            work,
+            shutdown: shutdown_report,
+        } = outcome;
+        let shutdown_report =
+            shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = Some(native.retirement());
+        let notifications = native.notifications();
+        let NodeWork::Completed((expected, stopped, retired)) = work else {
+            panic!("healthy Work and cleanup remain original")
+        };
         let target = binding
             .expect("binding was invoked")
             .expect("the exact root binding succeeded");
         assert_eq!(target, expected);
         assert_eq!(report, Some(retired));
-        assert!(closed.is_ok() && cleanup.is_ok() && stopped.is_ok());
-        let RootRetirement {
-            origin,
-            retirement: native,
-        } = native.expect("the original healthy native root remains");
-        let _counter = completed_actor(origin, native);
-        let notifications = notifications.expect("both healthy notification receipts remain");
+        assert!(closed.is_ok() && stopped.is_ok());
+        let origin = native;
+        whitebox::assert_clean(origin);
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
         let (_, _, declared, withdrawn, diagnostics, requests) = export.into_parts();
         assert!(matches!(declared, Some(Ok(()))) && matches!(withdrawn, Some(Ok(()))));
@@ -439,17 +438,15 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
             },
             submission(|()| Ok::<_, ()>(|| CounterMessage::Increment), &encode),
         );
-        let scope = ApplicationScope::new();
-        let mut exports = scope.external::<CreatorExports>().unwrap();
-        let application = scope.with_topology(
-            Creator::default().stop_on_shutdown(), topology::Topology::new(),
-        );
-        let node = application.open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+        let node = App::new()
+            .actor(Creator::default().stop_on_shutdown())
+            .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await.unwrap_or_else(|_| panic!("the actual two-export Node opens"));
         let runtime = node.runtime_id();
         let session = node.session.raw_session().clone();
         let (configured, configuration_received) = oneshot::channel();
-        let mut node = node.exports((first, sibling), async |application| {
+        let mut node = node.exports::<StopOnShutdown<Creator>, _, _, _, _>((first, sibling), async |application| {
+            let mut exports = application.external::<CreatorExports>().unwrap();
             let admitted = exports.send(
                 &application.root().established_recipient(), exports.recipient(),
             ).await;
@@ -482,7 +479,7 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
             published.expect("Work awaits the actual configured request");
             Ok::<_, Never>((counter.clone(), sibling.clone()))
         });
-        let mut operation = Box::pin(node.run_with(|_| async {
+        let mut operation = Box::pin(node.run_with(|_: &RunningApp<_, _>| async {
             let (protected, proof) = configuration_received.await.unwrap();
             let incoming = session.get("bombay/notification/decoder")
                 .allowed_destination(Locality::SessionLocal)
@@ -511,7 +508,7 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         let mut observation = observation.borrow_mut();
         let mut context = Context::from_waker(Waker::noop());
         let withdrawn = observation.as_mut().poll(&mut context);
-        let original_decoder = node.poll_panic.as_ref()
+        let original_decoder = node.unwinds.poll.as_ref()
             .and_then(|cause| cause.downcast_ref::<Box<u64>>());
         assert!(cleanup.is_ok() && disposed.is_ok() && session.is_closed());
         assert!(rescue.as_ref().is_none_or(Result::is_ok));
@@ -544,7 +541,7 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
             binding,
             close: closed,
             execution_poll_panic: poll_panic,
-            execution_disposal_panic: disposal_panic,
+            execution_disposal_panics: disposal_panic,
             withdrawal_poll_panic,
             withdrawal_disposal_panic,
         } = node.into_parts()
@@ -561,73 +558,26 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
             "the two independent original allocations survive finalization and transfer",
         );
         assert_eq!((**polling, **notification), (461, 463));
-        assert!(disposal_panic.is_none() && withdrawal_disposal_panic.is_none());
+        assert!(disposal_panic.is_empty() && withdrawal_disposal_panic.is_none());
         assert!(closed.is_ok() && rescue.is_none());
         let Some(Ok((bound_first, bound_sibling))) = binding else {
             panic!("the exact two successful binding proofs remain owned");
         };
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        assert!(matches!(work, WorkOutcome::Interrupted { cleanup: Ok(()) }));
+        let NodeRun { work, shutdown: shutdown_report } = outcome;
+        let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = Some(native.retirement());
+        let notifications = native.notifications();
+        assert!(matches!(work, NodeWork::Interrupted));
         assert_eq!(report, Some(retired));
         assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);
-        let notifications = notifications.expect("both actual root notification receipts transfer");
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-        let RootRetirement { origin, retirement: native } = native.expect("the original Creator and all child retirements transfer");
-        assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-        let ActorRetirement::Retained {
-            custody, outcome: RetirementOutcome::OwnerCancelled { .. },
-        } = native else {
-            panic!("execution disposal retains the exact owner-cancelled Creator outcome");
-        };
-        assert!(custody.child_failures.is_empty() && custody.capability_failures.is_empty());
-        assert!(custody.additional_failures.is_empty() && custody.retirement_failures.is_empty());
-        let creator = custody.behavior.base();
-        assert_eq!(creator.counters.len(), 2);
-        assert!(creator.ledger.is_some());
-        assert_eq!(
-            (creator.counters[0].recipient(), creator.counters[1].recipient()),
-            (bound_first.recipient(), bound_sibling.recipient()),
-        );
-        let addresses = addresses.borrow().expect("binding recorded all three actual child addresses");
-        assert_eq!(custody.descendants.len(), 3);
-        let mut counters = Vec::new();
-        let mut ledgers = Vec::new();
-        for child in &custody.descendants {
-            match child {
-                topology::RootRetirements::Counter { origin, retirement } => {
-                    counters.push(origin.address());
-                    let ActorRetirement::Retained {
-                        custody, outcome: RetirementOutcome::OwnerCancelled { .. },
-                    } = retirement.as_ref() else {
-                        panic!("each original Counter retains its actual owner cancellation");
-                    };
-                    assert!(custody.child_failures.is_empty() && custody.capability_failures.is_empty());
-                    assert!(custody.additional_failures.is_empty() && custody.retirement_failures.is_empty());
-                }
-                topology::RootRetirements::MailLedger { origin, retirement } => {
-                    ledgers.push(origin.address());
-                    let ActorRetirement::Retained {
-                        custody, outcome: RetirementOutcome::OwnerCancelled { .. },
-                    } = retirement.as_ref() else {
-                        panic!("the original Ledger retains its actual owner cancellation");
-                    };
-                    assert_eq!(custody.behavior.entries, []);
-                    assert!(custody.child_failures.is_empty() && custody.capability_failures.is_empty());
-                    assert!(custody.additional_failures.is_empty() && custody.retirement_failures.is_empty());
-                }
-            }
-        }
-        counters.sort_unstable();
-        let mut expected_counters = [addresses[0], addresses[1]];
-        expected_counters.sort_unstable();
-        assert_eq!(counters, expected_counters);
-        assert_eq!(ledgers, [addresses[2]]);
+        whitebox::assert_clean(native);
+        assert_ne!(bound_first.recipient(), bound_sibling.recipient());
+        let [first_child, sibling_child, ledger_child] =
+            addresses.borrow().expect("binding recorded all three actual child addresses");
+        assert!(first_child != sibling_child && first_child != ledger_child && sibling_child != ledger_child);
         let (_, _, first_startup, first_withdrawal, first_diagnostics, first_requests) = first.into_parts();
         let (_, _, sibling_startup, sibling_withdrawal, sibling_diagnostics, sibling_requests) = sibling.into_parts();
         assert!(matches!(first_startup, Some(Ok(()))) && matches!(first_withdrawal, Some(Ok(()))));
@@ -644,7 +594,7 @@ async fn decoder_and_withdrawal_notification_panics_keep_joined_node_finalizatio
         assert_eq!(first_request.received.protected.as_ref(), expected.protected.as_ref());
         assert_eq!(first_request.received.proof.as_ref(), expected.proof.as_ref());
         let receipt = first_request.verified.as_ref().expect("the original verification returned").as_ref().unwrap();
-        assert_eq!(recorded::projection(receipt).bombay.actor_generation, addresses[0].0);
+        assert_eq!(recorded::projection(receipt).bombay.actor_generation, first_child.0);
         assert_eq!(recorded::projection(receipt).kind, Purpose::Request);
     })).await.expect("the complete two-cause trace and unconditional rescue finish");
 }

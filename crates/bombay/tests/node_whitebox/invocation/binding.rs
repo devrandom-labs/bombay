@@ -1,24 +1,24 @@
 //! Public Node binding: retained waits and explicit whole-operation surrender.
 use super::super::counter::{CounterIncremented, CounterProcessed, CounterValue};
-use super::super::custody::completed_actor;
 use super::super::protocol::{
     self, CounterOperation, EndpointRole, ProtectedMessage, Purpose, ReadReplyRef, ReadRequest,
     configuration, limits, recorded,
 };
 use super::super::{Counter, CounterMessage};
+use crate::App;
+use crate::RunningApp;
 use crate::actors::ActorExt;
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
 use crate::application::node::{Binding, Node};
-use crate::behavior::{Behavior, EstablishedRecipient, Never, User};
+use crate::behavior::{EstablishedRecipient, Never, User};
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::remote::{
     CallbackExportInputs, Export, ExportLimits, NodeParts, RefusalRetention, reply,
 };
-use crate::{
-    ActorFailureAssessment, Application, ApplicationHandle, ApplicationParts, CompletedWork,
-    MailAddr, RetirementAssessment, WorkOutcome,
-};
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use behavior_actors::{Crash, StopOnShutdown};
-use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
@@ -34,14 +34,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::lookup_host;
 use tokio::sync::oneshot;
-use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::oneshot::error::{RecvError, TryRecvError};
 use tokio::time::timeout;
 use zenoh::session::SessionClosedError;
 
-type CounterHandle = ApplicationHandle<
-    <Counter as Behavior>::Protocol,
-    <StopOnShutdown<Counter> as Behavior>::Event,
->;
+type CounterHandle = NodeHandle<StopOnShutdown<Counter>>;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
@@ -98,14 +95,14 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
                 },
             ),
         );
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new().actor(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
             .unwrap_or_else(|_| panic!("the actual public Node opens before binding"));
         let connection = node.session.raw_session().clone();
         let initially_closed = connection.is_closed();
         let (entered, binding_pending) = oneshot::channel();
         let (release, permitted) = oneshot::channel::<()>();
-        let mut node = node.exports(export, async move |application: &CounterHandle| {
+        let mut node = node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async move |application: &CounterHandle| {
             let target = application.root().established_recipient();
             let origin = application.actor_address(&target).unwrap();
             let mut replies = application.client::<CounterProcessed>().unwrap();
@@ -131,7 +128,7 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
         let output = Box::new(457_u64);
         let output_allocation = ptr::from_ref(output.as_ref());
         let invoked = &calls;
-        let work = Box::new(move |application: CounterHandle| {
+        let work = Box::new(move |running: &RunningApp<_, _>| { let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             invoked.set(invoked.get() + 1);
             async move {
                 let shutdown = application.shutdown();
@@ -148,7 +145,7 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
             };
             let cancelled_wait = operation.as_mut().now_or_never();
             let before = calls.get();
-            let sibling = Application::new(Counter::new().stop_on_shutdown()).run_with(async |application| {
+            let sibling = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(App::new().actor(Counter::new().stop_on_shutdown()), async |application: NodeHandle<StopOnShutdown<Counter>>| {
                 let mut values = application.client::<CounterValue>().unwrap();
                 let increment = values.send(CounterMessage::Increment).await;
                 let read = values.send(CounterMessage::Read(values.recipient())).await;
@@ -161,63 +158,52 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
             let outcome = operation.await.unwrap_or_else(|_| panic!("the SAME retained Node operation resumes"));
             (outcome, application, origin, admission, original, cancelled_wait, before, held, sibling, released)
         };
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let ApplicationParts {
-            disposition: sibling_work,
-            root_report: sibling_report,
-            root: sibling_native,
-            notifications: sibling_notifications,
-            families: (),
-        } = sibling.into_parts();
-        let CompletedWork {
-            output: sibling_values,
-            cleanup: sibling_cleanup,
-        } = sibling_work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("independent Work retains its actual completed disposition"));
+        let NodeRun { work, shutdown: shutdown_report } = outcome;
+        let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notifications = native.notifications();
+        let NodeRun { work: sibling_work, shutdown: shutdown_report } = sibling;
+        let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
+        let sibling_native = whitebox::root(&shutdown_report);
+        let sibling_report = sibling_native.retirement();
+        let sibling_notifications = sibling_native.notifications();
+        let NodeWork::Completed(sibling_values) = sibling_work else { panic!("independent Work retains its actual completed disposition") };
         let extraction = node.into_parts();
         let (sibling_increment, sibling_read, sibling_value, sibling_shutdown) = sibling_values;
-        let RootRetirement { origin: sibling_origin, retirement: sibling_native } = sibling_native.expect("the independent native root remains");
+        let sibling_origin = sibling_native;
         let sibling_value = sibling_value.expect("the unrelated Application really progresses while binding is held");
         assert_eq!((sibling_value.from, sibling_value.message), (sibling_origin.address(), 1));
-        assert!(sibling_increment.is_ok() && sibling_read.is_ok() && sibling_shutdown.is_ok() && sibling_cleanup.is_ok());
-        let _sibling = completed_actor(sibling_origin, sibling_native);
-        let sibling_report = sibling_report.expect("the independent joined report remains");
+        assert!(sibling_increment.is_ok() && sibling_read.is_ok() && sibling_shutdown.is_ok());
+        whitebox::assert_clean(sibling_origin);
         assert_eq!(sibling_report.retirement(), RetirementAssessment::Established);
-        let sibling_notifications = sibling_notifications.expect("independent notifications remain");
         assert!(sibling_notifications.termination.is_ok() && sibling_notifications.retirement.is_ok());
         assert!(cancelled_wait.is_none() && released.is_ok());
         let expected = Some(User::new(origin, CounterIncremented { request_sequence: 449 }));
         assert!(admission.is_ok());
         assert_eq!(original, expected);
-        let WorkOutcome::Completed { output, cleanup } = work else {
+        let NodeWork::Completed(output) = work else {
             panic!("the retained pending operation must invoke its original Work once after binding");
         };
         assert_eq!((before, held, calls.get()), (0, 0, 1));
-        assert!(cleanup.is_ok() && output.1.is_ok());
+        assert!(output.1.is_ok());
         assert_eq!(ptr::from_ref(output.0.as_ref()), output_allocation);
         assert_eq!(*output.0, 457);
-        let report = report.expect("the actual joined root report remains");
         assert_eq!(report, output.2);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        let RootRetirement { origin: root_origin, retirement: root } = native.expect("the complete original root remains");
+        let root_origin = native;
         assert_eq!(root_origin.address(), origin);
-        let _counter = completed_actor(root_origin, root);
-        let notifications = notifications.expect("both original notification results remain");
+        whitebox::assert_clean(root_origin);
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
         let NodeParts {
             exports: export,
             binding: bound,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = extraction
@@ -227,7 +213,7 @@ async fn borrowed_binding_wait_keeps_the_original_node_operation() {
         let target = application.actor_address(&bound).expect("the same original bound target remains associated");
         assert_eq!(target, origin);
         assert!(!initially_closed && connection.is_closed() && closed.is_ok());
-        assert!(polling.is_none() && disposal.is_none());
+        assert!(polling.is_none() && disposal.is_empty());
         assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
         assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
         assert!(diagnostics.is_empty() && requests.is_empty());
@@ -239,6 +225,9 @@ enum NodeRetention {
     Surrendered,
 }
 
+/// What the binding-held cleanup observer received after its `run_with` operation was dropped.
+struct SurrenderedCleanup(Result<(), RecvError>);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn surrendered_binding_run_retires_its_actor_without_claiming_joined_node_close() {
     surrender_binding(NodeRetention::Retained).await;
@@ -249,11 +238,29 @@ async fn surrendered_node_releases_native_admission_and_its_listener() {
     surrender_binding(NodeRetention::Surrendered).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surrendered_binding_run_publishes_joined_cleanup_to_its_binding() {
+    let SurrenderedCleanup(cleanup) = surrender_binding(NodeRetention::Retained).await;
+    assert_eq!(cleanup, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surrendered_node_publishes_joined_cleanup_to_its_binding() {
+    let SurrenderedCleanup(cleanup) = surrender_binding(NodeRetention::Surrendered).await;
+    assert_eq!(cleanup, Ok(()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_pending_run_with_publishes_joined_cleanup_to_its_binding() {
+    let SurrenderedCleanup(cleanup) = drop_pending_run_with().await;
+    assert_eq!(cleanup, Ok(()));
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one complete pending-binding trace compares actual retained and surrendered Node ownership through weak native and actor observations"
 )]
-async fn surrender_binding(retention: NodeRetention) {
+async fn surrender_binding(retention: NodeRetention) -> SurrenderedCleanup {
     Box::pin(timeout(Duration::from_secs(30), async {
         let registered: [ProtectedMessage; 0] = [];
         let binding = protocol::Binding {
@@ -305,7 +312,7 @@ async fn surrender_binding(retention: NodeRetention) {
         );
         let withdraw = export.take_withdrawal().unwrap();
         let mut withdrawal = Box::pin(withdraw());
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new().actor(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver)).await
             .unwrap_or_else(|_| panic!("the actual public Node opens before pending binding"));
         // Both native owners retain WeakSession; neither prevents last-Session Drop.
@@ -323,7 +330,7 @@ async fn surrender_binding(retention: NodeRetention) {
         let rescue_close = node.session.raw_session().close();
         let (entered, binding_pending) = oneshot::channel();
         let (permission, permitted) = oneshot::channel::<()>();
-        let mut node = Some(node.exports(export, async move |application: &CounterHandle| {
+        let mut node = Some(node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async move |application: &CounterHandle| {
             let target = application.root().established_recipient();
             let origin = application.actor_address(&target).unwrap();
             let mut replies = application.client::<CounterProcessed>().unwrap();
@@ -351,7 +358,7 @@ async fn surrender_binding(retention: NodeRetention) {
         // The original Box payload is distinct from the retained weak control block.
         let output = Arc::new(Box::new(467_u64));
         let original_output = Arc::downgrade(&output);
-        let work = Box::new(move |application: CounterHandle| {
+        let work = Box::new(move |running: &RunningApp<_, _>| { let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             invoked.set(invoked.get() + 1);
             async move {
                 let transfer = captured.send(output);
@@ -433,7 +440,7 @@ async fn surrender_binding(retention: NodeRetention) {
                 continued.push(Some(original));
             }
         }
-        let sibling = Application::new(Counter::new().stop_on_shutdown()).run_with(async |application| {
+        let sibling = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(App::new().actor(Counter::new().stop_on_shutdown()), async |application: NodeHandle<StopOnShutdown<Counter>>| {
             let mut values = application.client::<CounterValue>().unwrap();
             let increment = values.send(CounterMessage::Increment).await;
             let read = values.send(CounterMessage::Read(values.recipient())).await;
@@ -453,29 +460,21 @@ async fn surrender_binding(retention: NodeRetention) {
         // All automatic-drop and explicit-close observations precede this real rescue.
         let rescued = rescue_close.await;
         let publisher_retirement = publisher.undeclare().await;
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = sibling.into_parts();
-        let CompletedWork {
-            output: (increment, read, value, shutdown),
-            cleanup: sibling_cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("independent Work completes before cleanup"));
-        let RootRetirement { origin: sibling_origin, retirement: sibling_native } = native.expect("the independent original native root remains");
+        let NodeRun { work, shutdown: shutdown_report } = sibling;
+        let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notifications = native.notifications();
+        let NodeWork::Completed((increment, read, value, shutdown)) = work else { panic!("independent Work completes before cleanup") };
+        let sibling_origin = native;
         let value = value.expect("the independent Application makes real progress after surrender");
         assert_eq!((value.from, value.message), (sibling_origin.address(), 1));
-        assert!(increment.is_ok() && read.is_ok() && shutdown.is_ok() && sibling_cleanup.is_ok());
-        let _sibling = completed_actor(sibling_origin, sibling_native);
-        let report = report.expect("the independent joined report remains");
+        assert!(increment.is_ok() && read.is_ok() && shutdown.is_ok());
+        whitebox::assert_clean(sibling_origin);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
-        let notifications = notifications.expect("both independent notification receipts remain");
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-        assert!(cleanup.is_ok() && rescued.is_ok() && publisher_retirement.is_ok());
+        assert!(rescued.is_ok() && publisher_retirement.is_ok());
         assert!(native_before.is_ok());
         let occupied = listener_before.expect_err("the actual listener excludes competing binds before surrender");
         let occupied = occupied.kind();
@@ -525,7 +524,7 @@ async fn surrender_binding(retention: NodeRetention) {
                 let Some(Err(node)) = extraction else {
                     panic!("whole run surrender cannot manufacture a returned binding and joined native close");
                 };
-                assert!(node.closed.is_none() && node.poll_panic.is_none() && node.disposal_panic.is_none());
+                assert!(node.closed.is_none() && node.unwinds.poll.is_none() && node.unwinds.disposals.is_empty());
                 let (_inputs, _declarations, startup, withdrawal, diagnostics, requests) = node.exports.into_parts();
                 assert!(startup.is_none() && withdrawal.is_none());
                 assert!(diagnostics.is_empty() && requests.is_empty());
@@ -543,7 +542,8 @@ async fn surrender_binding(retention: NodeRetention) {
         let closed = cause.downcast_ref::<SessionClosedError>();
         assert!(closed.is_some(), "post-cleanup refusal retains the actual SessionClosedError");
         // Original Work/native terminal products were surrendered, never reconstructed.
-    })).await.expect("failure-only watchdog; actual disposal, actor replies and cleanup prove the law");
+        SurrenderedCleanup(cleanup)
+    })).await.expect("failure-only watchdog; actual disposal, actor replies and cleanup prove the law")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,11 +564,15 @@ impl Drop for DropOrderWitness {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
+    drop_pending_run_with().await;
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one pending-binding cancellation trace verifies single-poll drop order, actor cancellation and retained Node state"
 )]
-async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
+async fn drop_pending_run_with() -> SurrenderedCleanup {
     Box::pin(timeout(Duration::from_secs(10), async {
         let registered: [ProtectedMessage; 0] = [];
         let binding = protocol::Binding {
@@ -644,7 +648,7 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
                 },
             ),
         );
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new().actor(Counter::new().stop_on_shutdown())
             .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("the public Node opens before pending binding"));
@@ -660,7 +664,7 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
         };
         let (entered, binding_pending) = oneshot::channel();
         let (_permission, permitted) = oneshot::channel::<()>();
-        let mut node = node.exports(export, async move |application: &CounterHandle| {
+        let mut node = node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async move |application: &CounterHandle| {
             let witness = binding_witness;
             let target = application.root().established_recipient();
             let mut entered = Some((entered, application.clone()));
@@ -683,7 +687,7 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
 
         let calls = Cell::new(0);
         let invoked = &calls;
-        let work = move |application: CounterHandle| {
+        let work = move |running: &RunningApp<_, _>| { let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             let witness = work_witness;
             invoked.set(invoked.get() + 1);
             async move {
@@ -719,7 +723,6 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
         let retired = application.retirement().await;
         let terminated = application.termination().await;
         let cleanup = joining.await;
-        assert!(cleanup.is_ok());
         assert_eq!(terminated, Err(Crash::Cancelled));
         assert_eq!(retired.retirement(), RetirementAssessment::Established);
         assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);
@@ -729,13 +732,14 @@ async fn dropping_pending_run_with_disposes_binding_before_uninvoked_work() {
         };
         assert!(matches!(incomplete.binding, Some(Binding::Invoked(None))));
         assert!(incomplete.closed.is_none());
-        assert!(incomplete.poll_panic.is_none());
-        assert!(incomplete.disposal_panic.is_none());
+        assert!(incomplete.unwinds.poll.is_none());
+        assert!(incomplete.unwinds.disposals.is_empty());
         assert!(incomplete.withdrawal_poll_panic.is_none());
         assert!(incomplete.withdrawal_disposal_panic.is_none());
         let explicit_close = incomplete.close().await;
         assert!(explicit_close.is_ok());
+        SurrenderedCleanup(cleanup)
     }))
     .await
-    .expect("pending-binding cancellation drop-order test finishes within watchdog");
+    .expect("pending-binding cancellation drop-order test finishes within watchdog")
 }

@@ -1,38 +1,24 @@
-//! Exact application-owned projection of local actor retirement.
+//! Joined retirement evidence of local actors and of one running application.
 
+use core::any::TypeId;
 use core::fmt;
-use core::marker::PhantomData;
-use core::ops::ControlFlow;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use behavior::{
-    Behavior, BehaviorAddr, BehaviorMessage, BehaviorSettlements, ChildRole, CreationId,
-    CreationKind, EstablishedActor, Interpretation, InterpretationProgress, Never, Protocol,
-    SourceCustody, SourceProgress, User,
-};
-use bombay_address::ClaimError;
-use bombay_engine::{ActionsOf, Completion, DriverError, SettlementFailure};
+use behavior::{Behavior, BehaviorAddr, BehaviorMessage, BehaviorSettlements, User};
+use bombay_engine::Completion;
 
 use tokio::sync::oneshot::error::RecvError;
 use tokio::task::JoinError;
 
 use crate::ActorExecutionOutcome;
 use crate::address::MailAddr;
-use crate::local::environment::{LocalActivationRejection, LocalResidual, RetirementResources};
-use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
-use crate::local::settlement::ActionSettlementOf;
+use crate::entity::{EntityDefinition, EntityMetrics, EntityShutdown, FamilyRetirement};
+use crate::local::environment::{LocalActivationRejection, LocalResidual};
+use crate::local::execution::LocalRetirementRequest;
 use crate::observe::Publisher;
-use crate::termination::Termination;
 
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
-
-fn require_joined_activation<Event>(activation_tasks: &ActivationTasks<Event>) {
-    assert!(
-        activation_tasks.is_empty(),
-        "terminal projection follows every original capability task join"
-    );
-}
 
 impl ActorRetirementReport {
     /// Inspect retained runtime evidence without invoking application policy.
@@ -166,2061 +152,305 @@ pub(crate) type LocalOutcome<B, Descendants> = ActorExecutionOutcome<
     LocalRetirementRequest,
 >;
 
-/// Exact allocated address of the application's root actor retirement.
-pub struct RootOrigin<Owner> {
-    address: MailAddr,
-    owner: PhantomData<fn() -> Owner>,
+/// The messages an actor's mailbox still held unread when it retired.
+///
+/// Dropping it never unwinds: a panicking message destructor is contained.
+pub(crate) struct UnreadMail {
+    count: usize,
+    messages: Option<Box<dyn Any + Send>>,
 }
 
-impl<Owner> Copy for RootOrigin<Owner> {}
-
-impl<Owner> Clone for RootOrigin<Owner> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Owner> RootOrigin<Owner> {
-    pub(crate) const fn new(address: MailAddr) -> Self {
-        Self {
-            address,
-            owner: PhantomData,
-        }
-    }
-
-    /// Return the exact allocated address of the root incarnation.
-    #[must_use]
-    pub const fn address(&self) -> MailAddr {
-        self.address
-    }
-}
-
-impl<Owner> core::fmt::Debug for RootOrigin<Owner> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("RootOrigin")
-            .field("address", &self.address)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<Owner> PartialEq for RootOrigin<Owner> {
-    fn eq(&self, other: &Self) -> bool {
-        self.address == other.address
-    }
-}
-
-impl<Owner> Eq for RootOrigin<Owner> {}
-
-/// Exact allocated address, creator-local route and creation provenance of a child retirement.
-/// The owner and role preserve the statically declared application meaning.
-pub struct ChildOrigin<Owner, Role> {
-    address: MailAddr,
-    nonce: u64,
-    creation_id: CreationId,
-    creation_kind: CreationKind,
-    declaration: PhantomData<fn() -> (Owner, Role)>,
-}
-
-impl<Owner, Role> Copy for ChildOrigin<Owner, Role> {}
-
-impl<Owner, Role> Clone for ChildOrigin<Owner, Role> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Owner, Role> ChildOrigin<Owner, Role> {
-    pub(crate) const fn new(
-        address: MailAddr,
-        nonce: u64,
-        creation_id: CreationId,
-        creation_kind: CreationKind,
+impl UnreadMail {
+    /// Keep the unread messages after retirement settled what it could.
+    ///
+    /// `count` is how many messages the mailbox held before settlement.
+    pub(crate) fn new<Message: Send + 'static>(
+        count: usize,
+        messages: Vec<User<MailAddr, Message>>,
     ) -> Self {
         Self {
-            address,
-            nonce,
-            creation_id,
-            creation_kind,
-            declaration: PhantomData,
+            count,
+            messages: Some(Box::new(messages)),
         }
     }
 
-    /// Return the exact allocated address of the child incarnation.
-    #[must_use]
-    pub const fn address(&self) -> MailAddr {
-        self.address
-    }
-
-    /// Return the creator-local nonce of this child occurrence.
-    #[must_use]
-    pub const fn nonce(&self) -> u64 {
-        self.nonce
-    }
-    /// Return the original creator-local identity of this child creation.
-    #[must_use]
-    pub const fn creation_id(&self) -> CreationId {
-        self.creation_id
-    }
-
-    /// Return the explicit original birth or replacement provenance.
-    #[must_use]
-    pub const fn creation_kind(&self) -> CreationKind {
-        self.creation_kind
-    }
-}
-
-impl<Owner, Position> ChildOrigin<Owner, Position>
-where
-    Owner: Behavior,
-{
-    /// Convert a structural occurrence into its statically proven child role.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn into_declared_child<Role>(self) -> ChildOrigin<Owner, Role>
-    where
-        Role: ChildRole<Owner, Position = Position>,
-    {
-        ChildOrigin {
-            address: self.address,
-            nonce: self.nonce,
-            creation_id: self.creation_id,
-            creation_kind: self.creation_kind,
-            declaration: PhantomData,
+    /// No mailbox evidence: the actor's join was lost before its drain.
+    pub(crate) const fn lost() -> Self {
+        Self {
+            count: 0,
+            messages: None,
         }
     }
 }
 
-impl<Owner, Role> core::fmt::Debug for ChildOrigin<Owner, Role> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("ChildOrigin")
-            .field("address", &self.address)
-            .field("nonce", &self.nonce)
-            .field("creation_id", &self.creation_id)
-            .field("creation_kind", &self.creation_kind)
-            .finish_non_exhaustive()
+impl Drop for UnreadMail {
+    fn drop(&mut self) {
+        if let Some(messages) = self.messages.take() {
+            // A user message destructor must not unwind application shutdown.
+            drop(catch_unwind(AssertUnwindSafe(move || drop(messages))));
+        }
     }
 }
 
-impl<Owner, Role> PartialEq for ChildOrigin<Owner, Role> {
-    fn eq(&self, other: &Self) -> bool {
-        self.address == other.address
-            && self.nonce == other.nonce
-            && self.creation_id == other.creation_id
-            && self.creation_kind == other.creation_kind
-    }
-}
-
-impl<Owner, Role> Eq for ChildOrigin<Owner, Role> {}
-
-/// Select the complete direct-child failure family carried with descendants.
-///
-/// Implementations own static native custody metadata. Every occurrence's From
-/// inclusion must preserve its complete original failure without unwinding or
-/// performing effects. Generated application schemas use only enum constructors.
-pub trait RetirementSchema {
-    type Failure;
-}
-
-impl RetirementSchema for Never {
-    type Failure = Never;
-}
-
-/// Native actor projection; child raw descendants are selected before launch.
-/// Pure owned presentation uses `From<(Origin, Retirement)>`.
-pub trait ProjectTerminal<Origin, Actor>
-where
-    Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
-{
-    /// The descendant report family owned by the child before projection.
-    type Descendants: RetirementSchema;
-
-    /// Consume the exact origin and complete retirement in the native policy context.
-    fn project(
-        origin: Origin,
-        terminal: ActorRetirement<
-            Actor,
-            Self::Descendants,
-            Vec<<Self::Descendants as RetirementSchema>::Failure>,
-        >,
-    ) -> Self;
-}
-
-/// Available failure of one exact child creation or installed incarnation.
-/// The original child is owned by its Core creation receipt or was consumed
-/// inside the failed task; this value never claims to reconstruct it.
-#[must_use = "the child failure must be inspected or explicitly discharged"]
-pub enum ChildFailure<Origin, Child>
-where
-    Child: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
-    InitializationPanicked {
-        origin: Origin,
-        payload: Box<dyn Any + Send>,
-        additional_failures: Vec<DriverError<Child::Error, LocalActivationRejection<MailAddr>>>,
-        terminal_report: Option<Result<(), Termination<MailAddr>>>,
-        retirement_failures: Vec<Box<dyn Any + Send>>,
-        termination_notification: Result<(), RetirementNotificationError>,
-        retirement_report: ActorRetirementReport,
-    },
-    /// Startup cleanup owns independent available facts after Core received the child input.
-    StartupRetirementFailed {
-        origin: Origin,
-        primary_failure: Option<DriverError<Child::Error, LocalActivationRejection<MailAddr>>>,
-        additional_failures: Vec<DriverError<Child::Error, LocalActivationRejection<MailAddr>>>,
-        terminal_report: Option<Result<(), Termination<MailAddr>>>,
-        retirement_failures: Vec<Box<dyn Any + Send>>,
-        termination_notification: Result<(), RetirementNotificationError>,
-        retirement_report: ActorRetirementReport,
-    },
-    StartupActorTaskFailed {
-        origin: Origin,
-        error: JoinError,
-        termination_notification: Result<(), RetirementNotificationError>,
-    },
-    StartupProjectionTaskFailed {
-        origin: Origin,
-        error: JoinError,
-        termination_notification: Result<(), RetirementNotificationError>,
-    },
-    /// The native startup result remains retired independently of this failure.
-    StartupTerminationNotificationFailed {
-        origin: Origin,
-        error: RetirementNotificationError,
-    },
-    ActorTaskFailed {
-        origin: Origin,
-        actor: EstablishedActor<Child>,
-        error: JoinError,
-        notifications: Result<ActorNotificationReceipts, RecvError>,
-    },
-    ProjectionTaskFailed {
-        origin: Origin,
-        actor: EstablishedActor<Child>,
-        error: JoinError,
-        notifications: Result<ActorNotificationReceipts, RecvError>,
-    },
-    /// The projected native result is retained independently of this failure.
-    NotificationsFailed {
-        id: CreationId,
-        kind: CreationKind,
-        origin: Origin,
-        actor: EstablishedActor<Child>,
-        notifications: Result<ActorNotificationReceipts, RecvError>,
-    },
-}
-
-impl<Origin, Child> fmt::Debug for ChildFailure<Origin, Child>
-where
-    Origin: fmt::Debug,
-    Child: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
+impl fmt::Debug for UnreadMail {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InitializationPanicked { origin, .. } => formatter
-                .debug_struct("InitializationPanicked")
-                .field("origin", origin)
-                .finish_non_exhaustive(),
-            Self::StartupRetirementFailed { origin, .. } => formatter
-                .debug_struct("StartupRetirementFailed")
-                .field("origin", origin)
-                .finish_non_exhaustive(),
-            Self::StartupActorTaskFailed { origin, error, .. } => formatter
-                .debug_struct("StartupActorTaskFailed")
-                .field("origin", origin)
-                .field("error", error)
-                .finish_non_exhaustive(),
-            Self::StartupProjectionTaskFailed { origin, error, .. } => formatter
-                .debug_struct("StartupProjectionTaskFailed")
-                .field("origin", origin)
-                .field("error", error)
-                .finish_non_exhaustive(),
-            Self::StartupTerminationNotificationFailed { origin, error } => formatter
-                .debug_struct("StartupTerminationNotificationFailed")
-                .field("origin", origin)
-                .field("error", error)
-                .finish_non_exhaustive(),
-            Self::ActorTaskFailed { origin, error, .. } => formatter
-                .debug_struct("ActorTaskFailed")
-                .field("origin", origin)
-                .field("error", error)
-                .finish_non_exhaustive(),
-            Self::ProjectionTaskFailed { origin, error, .. } => formatter
-                .debug_struct("ProjectionTaskFailed")
-                .field("origin", origin)
-                .field("error", error)
-                .finish_non_exhaustive(),
-            Self::NotificationsFailed {
-                id,
-                kind,
-                origin,
-                notifications,
-                ..
-            } => formatter
-                .debug_struct("NotificationsFailed")
-                .field("id", id)
-                .field("kind", kind)
-                .field("origin", origin)
-                .field("notifications", notifications)
-                .finish_non_exhaustive(),
-        }
+        formatter
+            .debug_struct("UnreadMail")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
     }
 }
 
-/// The complete coexisting custody retained after actor runtime retirement.
-///
-/// This product owns the original actor, unread communications, descendants,
-/// child failures and every acquired runtime lane. Primary outcomes and
-/// phase-specific unfinished actions remain in [`RetirementOutcome`]. No field
-/// classifies success or grants new lifecycle authority.
-#[must_use = "retained actor custody must be inspected or explicitly discharged"]
-pub struct ActorCustody<BehaviorState, Root, ChildFailures>
-where
-    BehaviorState: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
-{
-    pub behavior: BehaviorState,
-    pub control: Vec<BehaviorState::Event>,
-    pub user: Vec<User<MailAddr, BehaviorMessage<BehaviorState>>>,
-    pub descendants: Vec<Root>,
-    pub child_failures: ChildFailures,
-    pub capability_failures: Vec<JoinError>,
-    pub additional_failures:
-        Vec<DriverError<BehaviorState::Error, LocalActivationRejection<MailAddr>>>,
-    pub received_interpretation: Option<Interpretation<BehaviorState::Settlements>>,
-    pub received_source: Option<SourceCustody<BehaviorState::Settlements>>,
-    pub source_index: Option<usize>,
-    /// Continue retains the exact acquired event/exhaustion. Break(Ok(()))
-    /// passively reports the original zero-field owner-cancellation fact;
-    /// Break(Err(error)) owns the original capability `JoinError`. This report
-    /// grants no cancellation sender authority.
-    #[expect(
-        clippy::type_complexity,
-        reason = "this acquired source reply coexists with event/exhaustion and exact cancellation or capability JoinError; an alias would merely hide the owning equation"
-    )]
-    pub acquired_ingress: Option<ControlFlow<Result<(), JoinError>, Option<BehaviorState::Event>>>,
-    pub retirement_failures: Vec<Box<dyn Any + Send>>,
-    pub terminal_report: Option<Result<(), Termination<MailAddr>>>,
-    /// An accepted owner request not acquired by execution. Unit preserves all
-    /// fields of the private request without granting cancellation authority.
-    pub unread_owner_cancellation: Option<()>,
+/// Joined retirement evidence of one actor the application registered.
+#[derive(Debug)]
+pub struct RetiredActor {
+    actor: &'static str,
+    address: MailAddr,
+    retirement: ActorRetirementReport,
+    notifications: ActorNotificationReceipts,
+    unread: UnreadMail,
+    join_error: Option<JoinError>,
 }
 
-/// Complete retirement of one local actor.
-///
-/// Retained custody coexists with its exact primary outcome and unfinished
-/// operations. Availability does not certify successful execution or cleanup.
-/// Allocation refusal precedes runtime custody; executor failure, panic and
-/// cancellation can leave no returned actor. No case grants lifecycle authority.
-#[must_use = "the exact actor retirement must be inspected or explicitly discharged"]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "retained actor custody and its original outcome move together; boxing would add an allocation solely to change the returned representation"
-)]
-pub enum ActorRetirement<BehaviorState, Root, ChildFailures>
-where
-    BehaviorState: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
-{
-    Retained {
-        custody: ActorCustody<BehaviorState, Root, ChildFailures>,
-        outcome: RetirementOutcome<BehaviorState>,
-    },
-    AllocationRejected {
-        behavior: BehaviorState,
-        reason: behavior::AllocationRejection,
-    },
-    /// The executor returned no actor state or residual; the original task failure survives.
-    ActorTaskFailed(JoinError),
-    Panicked,
-    Cancelled,
-}
-
-/// The exact primary outcome and unfinished operations beside retained custody.
-///
-/// This passive protocol preserves the original cause independently of cleanup
-/// failures, which remain in [`ActorCustody`]. `CapabilityFailed` owns the first
-/// acquired task failure; other joined task failures remain in custody.
-/// Taking custody neither changes this outcome nor interprets pending effects.
-#[must_use = "the original retirement outcome must be inspected or explicitly discharged"]
-pub enum RetirementOutcome<BehaviorState>
-where
-    BehaviorState: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
-{
-    InitializationRejected {
-        error: BehaviorState::Error,
-    },
-    InitializationPanicked {
-        payload: Box<dyn Any + Send>,
-    },
-    HostCommitPanicked {
-        initialization: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        payload: Box<dyn Any + Send>,
-    },
-    TransitionPanicked {
-        payload: Box<dyn Any + Send>,
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-    },
-    HostExecutionPanicked {
-        payload: Box<dyn Any + Send>,
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-    },
-    HostRejected {
-        initialization: InterpretationProgress<
-            ActionsOf<BehaviorState>,
-            BehaviorState::InterpretationCustody,
-            BehaviorState::Settlements,
-        >,
-        error: ClaimError<MailAddr>,
-    },
-    BindingAbandoned {
-        initialization: InterpretationProgress<
-            ActionsOf<BehaviorState>,
-            BehaviorState::InterpretationCustody,
-            BehaviorState::Settlements,
-        >,
-    },
-    Completed {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-        completion: Completion,
-    },
-    BehaviorFailed {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-        error: BehaviorState::Error,
-    },
-    EffectsFailed {
-        initialization: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-        error: SettlementFailure,
-    },
-    OwnerCancelled {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-    },
-    /// Live execution acquired this exact capability task failure as its primary cause.
-    CapabilityFailed {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-        error: JoinError,
-    },
-    PreparedRetirementPanicked {
-        payload: Box<dyn Any + Send>,
-    },
-    PreparedInterpreterContractFailed,
-    InitializationRetirementPanicked {
-        initialization: InterpretationProgress<
-            ActionsOf<BehaviorState>,
-            BehaviorState::InterpretationCustody,
-            BehaviorState::Settlements,
-        >,
-        payload: Box<dyn Any + Send>,
-    },
-    InitializationInterpreterContractFailed {
-        initialization: InterpretationProgress<
-            ActionsOf<BehaviorState>,
-            BehaviorState::InterpretationCustody,
-            BehaviorState::Settlements,
-        >,
-    },
-    ActiveRetirementPanicked {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-        payload: Box<dyn Any + Send>,
-    },
-    ActiveActivationPanicked {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-        payload: Box<dyn Any + Send>,
-    },
-    ActiveInterpreterContractFailed {
-        interpretation: Option<
-            InterpretationProgress<
-                ActionsOf<BehaviorState>,
-                BehaviorState::InterpretationCustody,
-                BehaviorState::Settlements,
-            >,
-        >,
-        source: Option<SourceProgress<BehaviorState::Settlements, BehaviorState::SourceCustody>>,
-        settlements: Vec<ActionSettlementOf<BehaviorState>>,
-    },
-    PreparedEffectsFailed {
-        error: SettlementFailure,
-    },
-}
-
-/// Retained actor custody paired with its primary retirement outcome.
-#[must_use]
-pub struct RetainedActor<BehaviorState, Root, ChildFailures>
-where
-    BehaviorState: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
-{
-    pub custody: ActorCustody<BehaviorState, Root, ChildFailures>,
-    pub outcome: RetirementOutcome<BehaviorState>,
-}
-
-/// Project the exact private request into a passive existing standard sum.
-/// This consumes no event or failure and reconstructs no cancellation authority.
-pub(crate) fn retirement_ingress<E>(
-    ingress: Option<ControlFlow<LocalRetirementRequest, Option<E>>>,
-) -> Option<ControlFlow<Result<(), JoinError>, Option<E>>> {
-    ingress.map(|ingress| match ingress {
-        ControlFlow::Continue(event) => ControlFlow::Continue(event),
-        ControlFlow::Break(LocalRetirementRequest::OwnerCancellation(OwnerCancellation)) => {
-            ControlFlow::Break(Ok(()))
-        }
-        ControlFlow::Break(LocalRetirementRequest::CapabilityFailed(error)) => {
-            ControlFlow::Break(Err(error))
-        }
-    })
-}
-
-impl<BehaviorState, Root, ChildFailures> ActorRetirement<BehaviorState, Root, ChildFailures>
-where
-    BehaviorState: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
-{
-    /// Borrow the actor's normal completion without consuming its retirement.
-    ///
-    /// Only `Completed` returns a reason, distinguishing explicit stop from
-    /// source exhaustion. Failure and owner cancellation return `None` while
-    /// retaining their complete original values. A completion reason does not
-    /// certify that descendants or cleanup have no independent failures.
-    #[must_use]
-    pub const fn completion(&self) -> Option<&Completion> {
-        match self {
-            Self::Retained {
-                outcome: RetirementOutcome::Completed { completion, .. },
-                ..
-            } => Some(completion),
-            Self::Retained { .. }
-            | Self::AllocationRejected { .. }
-            | Self::ActorTaskFailed(_)
-            | Self::Panicked
-            | Self::Cancelled => None,
-        }
-    }
-
-    /// Borrow the exact actor state retained by this retirement.
-    ///
-    /// State remains available after allocation, initialization and execution
-    /// failures as well as normal completion. Its presence does not certify
-    /// success. Only `ActorTaskFailed`, `Panicked` and `Cancelled` lack state.
-    /// This inspection leaves every owned value and cause in the retirement.
-    #[must_use]
-    pub const fn behavior(&self) -> Option<&BehaviorState> {
-        if let Self::AllocationRejected { behavior, .. } = self {
-            return Some(behavior);
-        }
-        match self.custody() {
-            Some(custody) => Some(&custody.behavior),
-            None => None,
-        }
-    }
-
-    /// Borrow every coexisting actor and runtime custody value.
-    ///
-    /// Allocation refusal precedes runtime custody. Executor failure, panic
-    /// and cancellation without returned state also have no custody product.
-    /// Presence does not certify success; the exact outcome remains in `self`.
-    ///
-    /// ```
-    /// # #[cfg(bombay_runtime_layer_check)]
-    /// # extern crate bombay_runtime as bombay;
-    /// # #[cfg(all(bombay_layer_check, not(bombay_runtime_layer_check)))]
-    /// # extern crate bombay_remote as bombay;
-    /// struct Total(u32);
-    /// #[bombay::actor]
-    /// impl Total {
-    ///     fn receive(&mut self, value: u32) -> bombay::behavior::BehaviorActed<Self> {
-    ///         self.0 = value;
-    ///         Ok(bombay::behavior::Actions::cont())
-    ///     }
-    /// }
-    /// fn inspect(retirement: &bombay::ActorRetirement<Total, bombay::behavior::Never, ()>) {
-    ///     if let Some(custody) = retirement.custody() {
-    ///         let unread: &[bombay::behavior::User<bombay::MailAddr, u32>] = &custody.user;
-    ///         let total = custody.behavior.0;
-    ///         // The complete retirement, including its cause, remains owned by the caller.
-    ///     }
-    /// }
-    /// ```
-    #[must_use]
-    pub const fn custody(&self) -> Option<&ActorCustody<BehaviorState, Root, ChildFailures>> {
-        match self {
-            Self::Retained { custody, .. } => Some(custody),
-            Self::AllocationRejected { .. }
-            | Self::ActorTaskFailed(_)
-            | Self::Panicked
-            | Self::Cancelled => None,
-        }
-    }
-
-    /// Move all available actor custody together with its exact outcome.
-    ///
-    /// Success means custody is available, including after execution or cleanup
-    /// failure. Allocation refusal and executor outcomes without returned
-    /// custody return the entire original retirement unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(self)` if allocation was refused or the executor returned
-    /// no custody. The original actor or task failure remains owned by `self`.
-    #[expect(
-        clippy::result_large_err,
-        reason = "unavailable custody returns the complete original retirement without allocating or changing its ownership contract"
-    )]
-    pub fn try_into_custody(
-        self,
-    ) -> Result<RetainedActor<BehaviorState, Root, ChildFailures>, Self> {
-        match self {
-            Self::Retained { custody, outcome } => Ok(RetainedActor { custody, outcome }),
-            unavailable @ (Self::AllocationRejected { .. }
-            | Self::ActorTaskFailed(_)
-            | Self::Panicked
-            | Self::Cancelled) => Err(unavailable),
-        }
-    }
-
-    /// Borrow the exact retained primary outcome without consuming custody.
-    ///
-    /// Presence means availability, not success or failure-free cleanup.
-    /// Allocation refusal and executor outcomes without returned custody have
-    /// no retained outcome; their original alternatives remain in `self`.
-    #[must_use]
-    pub const fn outcome(&self) -> Option<&RetirementOutcome<BehaviorState>> {
-        match self {
-            Self::Retained { outcome, .. } => Some(outcome),
-            Self::AllocationRejected { .. }
-            | Self::ActorTaskFailed(_)
-            | Self::Panicked
-            | Self::Cancelled => None,
-        }
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one closed Completion conversion retains every original typed field and invariant; another forwarding function would only relocate the same conservation law"
-    )]
-    fn from_completed(outcome: LocalOutcome<BehaviorState, (Vec<Root>, ChildFailures)>) -> Self {
-        let ActorExecutionOutcome::Completed {
-            behavior,
-            residual,
-            completion,
-            additional_failures,
-        } = outcome
-        else {
-            unreachable!("the completed terminal projection received another outcome")
-        };
-        let LocalResidual::Retired {
-            interpretation,
-            source,
-            settlements,
-            received_interpretation,
-            received_source,
-            source_index,
-            acquired_ingress,
-            resources:
-                RetirementResources {
-                    operation_failures: _,
-                    descendant_report: _,
-                    ingress,
-                    activation_tasks,
-                    descendants: (descendants, child_failures),
-                    capability_failures,
-                    terminal_report,
-                    retirement_failures,
-                    unread_owner_cancellation,
-                },
-        } = residual
-        else {
-            unreachable!("standard completion follows actual active retirement")
-        };
-        assert!(
-            activation_tasks.is_empty(),
-            "terminal projection follows every original capability task join"
-        );
-        let completion = match completion {
-            Completion::Stopped => Completion::Stopped,
-            Completion::Exhausted => Completion::Exhausted,
-            Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
-                OwnerCancellation,
-            )) => {
-                return Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::OwnerCancelled {
-                        interpretation,
-                        source,
-                        settlements,
-                    },
-                };
-            }
-            Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(error)) => {
-                return Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::CapabilityFailed {
-                        interpretation,
-                        source,
-                        settlements,
-                        error,
-                    },
-                };
-            }
-        };
-        Self::Retained {
-            custody: ActorCustody {
-                behavior,
-                control: ingress.control,
-                user: ingress.user,
-                descendants,
-                child_failures,
-                capability_failures,
-                additional_failures,
-                terminal_report,
-                retirement_failures,
-                received_interpretation,
-                received_source,
-                source_index,
-                acquired_ingress: retirement_ingress(acquired_ingress),
-                unread_owner_cancellation,
-            },
-            outcome: RetirementOutcome::Completed {
-                interpretation,
-                source,
-                settlements,
-                completion,
-            },
-        }
-    }
-    /// Project each actual received residual phase without discarding current
-    /// progress, a refused report or coexisting execution/retirement failures.
-    ///
-    /// The owning caller first derives and separately preserves the joined
-    /// report. This native projection explicitly discharges its two Copy
-    /// assessment inputs after their combination into that report; all original
-    /// affine state, failures and settlement values remain in the native lanes.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one exhaustive owning phase/failure conversion preserves every original typed field; forwarding functions or aliases would only relocate the same conservation obligation"
-    )]
-    pub(crate) fn from_local(
-        outcome: LocalOutcome<BehaviorState, (Vec<Root>, ChildFailures)>,
+impl RetiredActor {
+    pub(crate) const fn new(
+        actor: &'static str,
+        address: MailAddr,
+        retirement: ActorRetirementReport,
+        notifications: ActorNotificationReceipts,
+        unread: UnreadMail,
+        join_error: Option<JoinError>,
     ) -> Self {
-        match outcome {
-            completed @ ActorExecutionOutcome::Completed { .. } => Self::from_completed(completed),
-            ActorExecutionOutcome::BehaviorFailed {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::InitializationRejected { error },
-                }
-            }
-            ActorExecutionOutcome::BehaviorFailed {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::BehaviorFailed {
-                        interpretation,
-                        source,
-                        settlements,
-                        error,
-                    },
-                }
-            }
-            ActorExecutionOutcome::InitializationPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::InitializationPanicked { payload },
-                }
-            }
-            ActorExecutionOutcome::TransitionPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::TransitionPanicked {
-                        interpretation,
-                        source,
-                        settlements,
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::HostExecutionPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::HostExecutionPanicked {
-                        interpretation,
-                        source,
-                        settlements,
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::ActivationPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            }
-            | ActorExecutionOutcome::ActivationFailed {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error: LocalActivationRejection::HostCommitPanicked(payload),
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::HostCommitPanicked {
-                        initialization: None,
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::ActivationPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            }
-            | ActorExecutionOutcome::ActivationFailed {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error: LocalActivationRejection::HostCommitPanicked(payload),
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::HostCommitPanicked {
-                        initialization: Some(initialization),
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::ActivationFailed {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error: LocalActivationRejection::Address(error),
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::HostRejected {
-                        initialization,
-                        error,
-                    },
-                }
-            }
-            ActorExecutionOutcome::ActivationFailed {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error: LocalActivationRejection::BindingAbandoned,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::BindingAbandoned { initialization },
-                }
-            }
-            ActorExecutionOutcome::SettlementFailed {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::EffectsFailed {
-                        interpretation,
-                        source,
-                        settlements,
-                        initialization: None,
-                        error,
-                    },
-                }
-            }
-            ActorExecutionOutcome::SettlementFailed {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::EffectsFailed {
-                        interpretation: None,
-                        source: None,
-                        settlements: Vec::new(),
-                        initialization: Some(initialization),
-                        error,
-                    },
-                }
-            }
-            ActorExecutionOutcome::SettlementFailed {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                error,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::PreparedEffectsFailed { error },
-                }
-            }
-            ActorExecutionOutcome::InterpreterContractFailed {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-            } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "capability tasks must join before terminal projection"
-                );
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::PreparedInterpreterContractFailed,
-                }
-            }
-            ActorExecutionOutcome::InterpreterContractFailed {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-            } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "capability tasks must join before terminal projection"
-                );
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::InitializationInterpreterContractFailed {
-                        initialization,
-                    },
-                }
-            }
-            ActorExecutionOutcome::InterpreterContractFailed {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-            } => {
-                assert!(
-                    activation_tasks.is_empty(),
-                    "capability tasks must join before terminal projection"
-                );
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::ActiveInterpreterContractFailed {
-                        interpretation,
-                        source,
-                        settlements,
-                    },
-                }
-            }
-            ActorExecutionOutcome::RetirementPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Prepared {
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::PreparedRetirementPanicked { payload },
-                }
-            }
-            ActorExecutionOutcome::RetirementPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Uncommitted {
-                        startup_rejection: _,
-                        initialization,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation: None,
-                        received_source: None,
-                        source_index: None,
-                        acquired_ingress: None,
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::InitializationRetirementPanicked {
-                        initialization,
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::RetirementPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::ActiveRetirementPanicked {
-                        interpretation,
-                        source,
-                        settlements,
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::ActivationPanicked {
-                behavior,
-                residual:
-                    LocalResidual::Retired {
-                        interpretation,
-                        source,
-                        settlements,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        resources:
-                            RetirementResources {
-                                operation_failures: _,
-                                descendant_report: _,
-                                ingress,
-                                activation_tasks,
-                                descendants: (descendants, child_failures),
-                                capability_failures,
-                                terminal_report,
-                                retirement_failures,
-                                unread_owner_cancellation,
-                            },
-                    },
-                additional_failures,
-                payload,
-            } => {
-                require_joined_activation(&activation_tasks);
-                Self::Retained {
-                    custody: ActorCustody {
-                        behavior,
-                        control: ingress.control,
-                        user: ingress.user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        additional_failures,
-                        terminal_report,
-                        retirement_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress: retirement_ingress(acquired_ingress),
-                        unread_owner_cancellation,
-                    },
-                    outcome: RetirementOutcome::ActiveActivationPanicked {
-                        interpretation,
-                        source,
-                        settlements,
-                        payload,
-                    },
-                }
-            }
-            ActorExecutionOutcome::Panicked => Self::Panicked,
-            ActorExecutionOutcome::Cancelled => Self::Cancelled,
-            ActorExecutionOutcome::BehaviorFailed {
-                residual: LocalResidual::Uncommitted { .. },
-                ..
-            }
-            | ActorExecutionOutcome::InitializationPanicked {
-                residual: LocalResidual::Uncommitted { .. } | LocalResidual::Retired { .. },
-                ..
-            }
-            | ActorExecutionOutcome::TransitionPanicked {
-                residual: LocalResidual::Prepared { .. } | LocalResidual::Uncommitted { .. },
-                ..
-            }
-            | ActorExecutionOutcome::HostExecutionPanicked {
-                residual: LocalResidual::Prepared { .. } | LocalResidual::Uncommitted { .. },
-                ..
-            }
-            | ActorExecutionOutcome::ActivationFailed { .. } => {
-                unreachable!("the standard local receiver cannot produce this residual phase")
-            }
+        Self {
+            actor,
+            address,
+            retirement,
+            notifications,
+            unread,
+            join_error,
         }
+    }
+
+    /// The registered actor's Rust type name.
+    #[must_use]
+    pub const fn actor(&self) -> &'static str {
+        self.actor
+    }
+
+    /// The address the application allocated for this actor.
+    #[must_use]
+    pub const fn address(&self) -> MailAddr {
+        self.address
+    }
+
+    /// The joined assessment of this actor and every descendant it created.
+    pub const fn retirement(&self) -> ActorRetirementReport {
+        self.retirement
+    }
+
+    /// The original results of this actor's two notification stages.
+    #[must_use]
+    pub const fn notifications(&self) -> &ActorNotificationReceipts {
+        &self.notifications
+    }
+
+    /// How many messages this actor's mailbox still held, unread, when it
+    /// retired.
+    ///
+    /// Every one was admitted and never handled. Zero also when the runtime
+    /// lost the actor's join before its mailbox drained; [`Self::join_error`]
+    /// then reports that loss.
+    #[must_use]
+    pub const fn unread_count(&self) -> usize {
+        self.unread.count
+    }
+
+    /// The unread messages, when `Message` is this actor's message type.
+    ///
+    /// An actor written with `#[bombay::actor]` methods has already answered
+    /// each unread call with `LocalCallError::Unread`;
+    /// its calls stay here without their reply. A pool's outcome settler
+    /// consumes the outcomes it settles, so only [`Self::unread_count`]
+    /// counts them.
+    #[must_use]
+    pub fn unread<Message: 'static>(&self) -> Option<&[User<MailAddr, Message>]> {
+        self.unread
+            .messages
+            .as_ref()?
+            .downcast_ref::<Vec<User<MailAddr, Message>>>()
+            .map(Vec::as_slice)
+    }
+
+    /// The runtime's original join failure of this actor's task, if any.
+    ///
+    /// The join failure that `ShutdownError::Unjoined`
+    /// reports travels in that error instead.
+    #[must_use]
+    pub const fn join_error(&self) -> Option<&JoinError> {
+        self.join_error.as_ref()
+    }
+}
+
+/// Joined retirement evidence of one Entity family the application installed.
+pub struct RetiredFamily {
+    family: &'static str,
+    definition: TypeId,
+    metrics: EntityMetrics,
+    retirement: ActorRetirementReport,
+    evidence: Box<dyn Any + Send>,
+}
+
+impl RetiredFamily {
+    pub(crate) fn new<D: EntityDefinition>(
+        family: &'static str,
+        evidence: FamilyRetirement<D::Id>,
+    ) -> Self {
+        let settled = match evidence.shutdown() {
+            EntityShutdown::Settled { .. } => ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            ),
+            EntityShutdown::AlreadyClaimed => ActorRetirementReport::new(
+                RetirementAssessment::NotEstablished,
+                ActorFailureAssessment::Incomplete,
+            ),
+            EntityShutdown::Unsettled { .. } => ActorRetirementReport::new(
+                RetirementAssessment::NotEstablished,
+                ActorFailureAssessment::FailuresFound,
+            ),
+        };
+        let disposal = match evidence.disposal_failure() {
+            None => ActorFailureAssessment::NoFailuresFound,
+            Some(_destructor_panic) => ActorFailureAssessment::FailuresFound,
+        };
+        Self {
+            family,
+            definition: TypeId::of::<D>(),
+            metrics: *evidence.metrics(),
+            retirement: settled.with_failures(disposal),
+            evidence: Box::new(evidence),
+        }
+    }
+
+    /// The family definition's Rust type name.
+    #[must_use]
+    pub const fn family(&self) -> &'static str {
+        self.family
+    }
+
+    /// The metrics captured when the family shut down.
+    #[must_use]
+    pub const fn metrics(&self) -> &EntityMetrics {
+        &self.metrics
+    }
+
+    /// Whether every incarnation settled, and whether any failure was found.
+    pub const fn retirement(&self) -> ActorRetirementReport {
+        self.retirement
+    }
+
+    /// The complete typed shutdown evidence, when `D` is this family's definition.
+    #[must_use]
+    pub fn evidence<D: EntityDefinition>(&self) -> Option<&FamilyRetirement<D::Id>> {
+        if self.definition == TypeId::of::<D>() {
+            self.evidence.downcast_ref()
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Debug for RetiredFamily {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RetiredFamily")
+            .field("family", &self.family)
+            .field("metrics", &self.metrics)
+            .field("retirement", &self.retirement)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Joined retirement evidence of everything one running application owned.
+///
+/// Actor rows keep registration order and family rows keep declaration order.
+/// Each actor row already covers the descendants its actor created, so the
+/// combined assessment covers the whole application.
+#[must_use = "the application shutdown evidence must be inspected or explicitly discharged"]
+#[derive(Debug, Default)]
+pub struct ShutdownReport {
+    actors: Vec<RetiredActor>,
+    families: Vec<RetiredFamily>,
+}
+
+impl ShutdownReport {
+    pub(crate) const fn new(actors: Vec<RetiredActor>, families: Vec<RetiredFamily>) -> Self {
+        Self { actors, families }
+    }
+
+    /// Return a join failure to the row of the actor at `address`.
+    pub(crate) fn restore_join_error(&mut self, address: MailAddr, error: JoinError) {
+        if let Some(row) = self
+            .actors
+            .iter_mut()
+            .find(|actor| actor.address == address)
+        {
+            row.join_error = Some(error);
+        }
+    }
+
+    /// Every registered actor's joined evidence, in registration order.
+    #[must_use]
+    pub fn actors(&self) -> &[RetiredActor] {
+        &self.actors
+    }
+
+    /// Every installed Entity family's joined evidence, in declaration order.
+    #[must_use]
+    pub fn families(&self) -> &[RetiredFamily] {
+        &self.families
+    }
+
+    /// Combine every actor's and family's assessment and notification results.
+    pub fn assessment(&self) -> ActorRetirementReport {
+        let actors = self.actors.iter().map(|actor| {
+            let notifications = if actor.notifications.has_failures() {
+                ActorFailureAssessment::FailuresFound
+            } else {
+                ActorFailureAssessment::NoFailuresFound
+            };
+            actor.retirement.with_failures(notifications)
+        });
+        let families = self.families.iter().map(|family| family.retirement);
+        actors.chain(families).fold(
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            ),
+            ActorRetirementReport::combine,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    use core::ptr;
-    use std::future;
-    use std::panic::resume_unwind;
-    use tokio::runtime::Builder;
-    use tokio::sync::oneshot;
-
-    struct StartupChild;
-    #[crate::actor(message = behavior::Never)]
-    impl StartupChild {}
-
-    #[test]
-    fn startup_actor_task_failure_retains_exact_native_error_without_endpoint_authority() {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("one native actor task executor");
-        let (error, termination_notification) = runtime.block_on(async {
-            let task = tokio::spawn(future::pending::<()>());
-            task.abort();
-            let joined = task.await;
-            let (publication, notification) =
-                oneshot::channel::<Result<(), RetirementNotificationError>>();
-            drop(publication);
-            let notification = notification.await;
-            (
-                joined.expect_err("original native task was cancelled"),
-                notification,
-            )
-        });
-        drop(runtime);
-        let notification_error = termination_notification
-            .expect_err("the actual independent notification producer closed");
-        let notification_diagnostic = notification_error.to_string();
-        let termination_notification = Err(RetirementNotificationError::ReceiptClosed {
-            error: notification_error,
-        });
-        let original_task = error.id();
-        let mut sequence = behavior::CreationSequence::new();
-        let id = sequence.issue().expect("one fresh creation");
-        let previous = sequence.issue().expect("one explicit predecessor");
-        let origin = ChildOrigin::<Root, behavior::ChildHead>::new(
-            MailAddr(17),
-            23,
-            id,
-            CreationKind::replacement(previous),
-        );
-        let failure = ChildFailure::<_, StartupChild>::StartupActorTaskFailed {
-            origin,
-            error,
-            termination_notification,
-        };
-        let ChildFailure::StartupActorTaskFailed {
-            origin: received_origin,
-            error,
-            termination_notification,
-        } = failure
-        else {
-            panic!("original startup task cause survives");
-        };
-        assert_eq!(received_origin.creation_id(), id);
-        assert_eq!(
-            received_origin.creation_kind(),
-            behavior::CreationKind::replacement(previous)
-        );
-        assert_eq!(received_origin, origin);
-        assert_eq!(error.id(), original_task);
-        assert!(error.is_cancelled());
-        let Err(RetirementNotificationError::ReceiptClosed { error }) = termination_notification
-        else {
-            panic!("the separate notification retains its original receiving error");
-        };
-        assert_eq!(error.to_string(), notification_diagnostic);
-    }
-
-    #[test]
-    fn startup_projection_task_failure_returns_original_native_payload_without_endpoint_authority()
-    {
-        let runtime = Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("one native projection executor");
-        let payload = Box::new(String::from("original startup projection cause"));
-        let original_allocation = ptr::from_ref(payload.as_ref()).addr();
-        let (error, termination_notification) = runtime.block_on(async move {
-            let task = tokio::spawn(async move {
-                resume_unwind(payload);
-            });
-            let joined = task.await;
-            let (publication, notification) =
-                oneshot::channel::<Result<(), RetirementNotificationError>>();
-            drop(publication);
-            let notification = notification.await;
-            (joined.expect_err("original projector failed"), notification)
-        });
-        drop(runtime);
-        let notification_error = termination_notification
-            .expect_err("the actual independent notification producer closed");
-        let notification_diagnostic = notification_error.to_string();
-        let termination_notification = Err(RetirementNotificationError::ReceiptClosed {
-            error: notification_error,
-        });
-        let original_task = error.id();
-        let mut sequence = behavior::CreationSequence::new();
-        let id = sequence.issue().expect("one fresh creation");
-        let origin = ChildOrigin::<Root, behavior::ChildHead>::new(
-            MailAddr(29),
-            31,
-            id,
-            CreationKind::Birth,
-        );
-        let failure = ChildFailure::<_, StartupChild>::StartupProjectionTaskFailed {
-            origin,
-            error,
-            termination_notification,
-        };
-        let ChildFailure::StartupProjectionTaskFailed {
-            origin: received_origin,
-            error,
-            termination_notification,
-        } = failure
-        else {
-            panic!("original startup projection cause survives");
-        };
-        assert_eq!(received_origin.creation_id(), id);
-        assert_eq!(
-            received_origin.creation_kind(),
-            behavior::CreationKind::Birth
-        );
-        assert_eq!(received_origin, origin);
-        assert_eq!(error.id(), original_task);
-        let payload = error.into_panic();
-        assert_eq!(
-            ptr::from_ref(payload.as_ref()).cast::<()>().addr(),
-            original_allocation
-        );
-        let Err(RetirementNotificationError::ReceiptClosed { error }) = termination_notification
-        else {
-            panic!("the separate notification retains its original receiving error");
-        };
-        assert_eq!(error.to_string(), notification_diagnostic);
-    }
-
-    struct Root;
-    struct ChildRole;
-
-    #[test]
-    fn root_and_child_origins_keep_distinct_exact_payloads() {
-        let id = behavior::CreationSequence::new()
-            .issue()
-            .expect("one exact origin identity");
-        let root = RootOrigin::<Root>::new(MailAddr(1));
-        let child = ChildOrigin::<Root, ChildRole>::new(MailAddr(7), 13, id, CreationKind::Birth);
-        assert_eq!(root.address(), MailAddr(1));
-        assert_eq!(child.address(), MailAddr(7));
-        assert_eq!(child.nonce(), 13);
-    }
-
-    #[test]
-    fn root_origin_identity_and_diagnostic_preserve_its_address() {
-        let first = RootOrigin::<Root>::new(MailAddr(1));
-        let same = RootOrigin::<Root>::new(MailAddr(1));
-        let other = RootOrigin::<Root>::new(MailAddr(2));
-
-        assert_eq!(first, same);
-        assert_ne!(first, other);
-        let diagnostic = format!("{first:?}");
-        assert!(diagnostic.contains("RootOrigin"));
-        assert!(diagnostic.contains("MailAddr(1)"));
-    }
-
-    #[test]
-    fn child_origin_identity_and_diagnostic_preserve_address_and_nonce() {
-        let id = behavior::CreationSequence::new()
-            .issue()
-            .expect("one exact origin identity");
-        let first = ChildOrigin::<Root, ChildRole>::new(MailAddr(7), 13, id, CreationKind::Birth);
-        let same = ChildOrigin::<Root, ChildRole>::new(MailAddr(7), 13, id, CreationKind::Birth);
-        let other_address =
-            ChildOrigin::<Root, ChildRole>::new(MailAddr(8), 13, id, CreationKind::Birth);
-        let other_nonce =
-            ChildOrigin::<Root, ChildRole>::new(MailAddr(7), 14, id, CreationKind::Birth);
-
-        assert_eq!(first, same);
-        assert_ne!(first, other_address);
-        assert_ne!(first, other_nonce);
-        let mut different_ids = behavior::CreationSequence::new();
-        let _ = different_ids.issue().expect("first correlation");
-        let other_id = different_ids.issue().expect("different correlation");
-        let same_route_other_id =
-            ChildOrigin::<Root, ChildRole>::new(MailAddr(7), 13, other_id, CreationKind::Birth);
-        let same_route_other_kind = ChildOrigin::<Root, ChildRole>::new(
-            MailAddr(7),
-            13,
-            id,
-            CreationKind::replacement(other_id),
-        );
-        assert_ne!(first, same_route_other_id);
-        assert_ne!(first, same_route_other_kind);
-        assert_eq!(first.creation_id(), id);
-        assert_eq!(first.creation_kind(), CreationKind::Birth);
-        let diagnostic = format!("{first:?}");
-        assert!(diagnostic.contains("ChildOrigin"));
-        assert!(diagnostic.contains("MailAddr(7)"));
-        assert!(diagnostic.contains("nonce: 13"));
-    }
-}
-
-#[cfg(test)]
-mod capability_retirement_projection {
-    use crate::ActorCustody;
-    use crate::RetirementOutcome;
-
     use std::panic::panic_any;
 
-    use behavior::{
-        Actions, ActiveTurn, BehaviorActed, InterpretationProgress, MessageProtocol, Never,
-        NoBirths, NoSends, Step, User,
-    };
+    use behavior::{ActiveTurn, BehaviorActed, MessageProtocol, Never, NoBirths, NoSends, User};
+    use bombay_engine::Completion;
     use communication::Drained;
-    use tokio::{sync::oneshot, task};
 
+    use super::{
+        ActorNotificationReceipts, LocalOutcome, RetiredActor, RetirementNotificationError,
+        ShutdownReport, UnreadMail,
+    };
     use crate::ActorExecutionOutcome;
     use crate::MailAddr;
-    use crate::local::environment::{LocalActivationRejection, LocalResidual, RetirementResources};
-    use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
-    use crate::terminal::{
-        ActorFailureAssessment, ActorRetirement, ActorRetirementReport, LocalOutcome,
-        RetirementAssessment,
-    };
-    use bombay_engine::Completion;
+    use crate::local::environment::{LocalResidual, RetirementResources};
+    use crate::local::execution::{ActivationTasks, LocalRetirementRequest};
+    use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 
-    struct RetiringActor {
-        values: Vec<u64>,
-    }
+    struct RetiringActor;
 
     impl behavior::Behavior for RetiringActor {
         type Protocol = MessageProtocol<MailAddr, Never>;
@@ -2235,26 +465,13 @@ mod capability_retirement_projection {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum RetirementCause {
-        InitializationPanicked,
-        BindingAbandoned,
-        Stopped,
-        Exhausted,
-        OwnerCancellation,
-        CapabilityFailed,
-    }
-
     #[tokio::test]
     async fn joined_report_preserves_primary_capability_failure_without_later_failures() {
         let task = tokio::spawn(async { panic_any(Box::new(vec![191_u64, 193])) });
-        let original_task = task.id();
         let error = task.await.expect_err("the actual capability task panics");
-        let joined: Result<LocalOutcome<RetiringActor, (Vec<u64>, ())>, _> =
+        let joined: Result<LocalOutcome<RetiringActor, ()>, _> =
             Ok(ActorExecutionOutcome::Completed {
-                behavior: RetiringActor {
-                    values: vec![197, 199],
-                },
+                behavior: RetiringActor,
                 completion: Completion::RetirementRequested(
                     LocalRetirementRequest::CapabilityFailed(error),
                 ),
@@ -2278,7 +495,7 @@ mod capability_retirement_projection {
                             user: Vec::new(),
                         },
                         activation_tasks: ActivationTasks::new(),
-                        descendants: (Vec::new(), ()),
+                        descendants: (),
                         capability_failures: Vec::new(),
                         terminal_report: None,
                         retirement_failures: Vec::new(),
@@ -2290,614 +507,88 @@ mod capability_retirement_projection {
         assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
         // This synthetic native fixture cannot certify standard-owner retirement.
         assert_eq!(report.retirement(), RetirementAssessment::NotEstablished);
-        let Ok(local) = joined else {
-            panic!("the assessed native outcome remains acquired");
-        };
-        let native = ActorRetirement::from_local(local);
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    capability_failures,
-                    additional_failures,
-                    ..
-                },
-            outcome: RetirementOutcome::CapabilityFailed { error, .. },
-        } = native
-        else {
-            panic!("the original primary capability failure remains a separate native cause");
-        };
-        assert_eq!(error.id(), original_task);
-        assert!(error.is_panic());
-        assert_eq!(behavior.values, [197, 199]);
-        assert!(capability_failures.is_empty());
-        assert!(additional_failures.is_empty());
     }
 
-    #[tokio::test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one complete typed projection trace observes all three residual phases and their separate primary causes"
-    )]
-    async fn every_residual_phase_preserves_later_failure_and_unread_owner_in_public_retirement() {
-        for cause in [
-            RetirementCause::InitializationPanicked,
-            RetirementCause::BindingAbandoned,
-            RetirementCause::Stopped,
-            RetirementCause::Exhausted,
-            RetirementCause::OwnerCancellation,
-            RetirementCause::CapabilityFailed,
-        ] {
-            let values = vec![77, 177];
-            let allocation = values.as_ptr();
-            let panic_values = Box::new(vec![88_u64, 188]);
-            let (late_started, late_received) = oneshot::channel();
-            let mut tasks = ActivationTasks::new();
-            tasks.spawn(async move {
-                let notice = late_started.send(task::id());
-                notice.expect("the late task identity observer remains live");
-                panic_any(panic_values)
-            });
-            let behavior = RetiringActor { values };
-            let resources = RetirementResources {
-                operation_failures: ActorFailureAssessment::Incomplete,
-                descendant_report: ActorRetirementReport::new(
-                    RetirementAssessment::NotEstablished,
-                    ActorFailureAssessment::Incomplete,
-                ),
-                retirement_failures: Vec::new(),
-                ingress: Drained {
-                    control: Vec::new(),
-                    user: Vec::new(),
-                },
-                activation_tasks: tasks,
-                descendants: (vec![99], ()),
-                capability_failures: Vec::new(),
-                terminal_report: None,
-                unread_owner_cancellation: match cause {
-                    RetirementCause::OwnerCancellation => None,
-                    _ => Some(()),
-                },
-            };
-            let residual = match cause {
-                RetirementCause::InitializationPanicked => LocalResidual::Prepared { resources },
-                RetirementCause::BindingAbandoned => LocalResidual::Uncommitted {
-                    startup_rejection: None,
-                    initialization: InterpretationProgress::Original(Actions::cont()),
-                    resources,
-                },
-                RetirementCause::Stopped
-                | RetirementCause::Exhausted
-                | RetirementCause::OwnerCancellation
-                | RetirementCause::CapabilityFailed => LocalResidual::Retired {
-                    interpretation: None,
-                    source: None,
-                    settlements: Vec::new(),
-                    received_interpretation: None,
-                    received_source: None,
-                    source_index: None,
-                    acquired_ingress: None,
-                    resources,
-                },
-            };
-            let residual = residual.settle_activation_tasks().await;
-            let late_task_id = late_received
-                .await
-                .expect("the joined late task issued its identity");
-            let mut acquired_primary_id = None;
-            let outcome: LocalOutcome<RetiringActor, (Vec<u64>, ())> = match cause {
-                RetirementCause::InitializationPanicked => {
-                    ActorExecutionOutcome::InitializationPanicked {
-                        additional_failures: Vec::new(),
-                        payload: Box::new(()),
-                        behavior,
-                        residual,
-                    }
-                }
-                RetirementCause::BindingAbandoned => ActorExecutionOutcome::ActivationFailed {
-                    additional_failures: Vec::new(),
-                    behavior,
-                    residual,
-                    error: LocalActivationRejection::BindingAbandoned,
-                },
-                RetirementCause::Stopped => ActorExecutionOutcome::Completed {
-                    additional_failures: Vec::new(),
-                    behavior,
-                    residual,
-                    completion: Completion::Stopped,
-                },
-                RetirementCause::Exhausted => ActorExecutionOutcome::Completed {
-                    additional_failures: Vec::new(),
-                    behavior,
-                    residual,
-                    completion: Completion::Exhausted,
-                },
-                RetirementCause::OwnerCancellation => ActorExecutionOutcome::Completed {
-                    additional_failures: Vec::new(),
-                    behavior,
-                    residual,
-                    completion: Completion::RetirementRequested(
-                        LocalRetirementRequest::OwnerCancellation(OwnerCancellation),
-                    ),
-                },
-                RetirementCause::CapabilityFailed => {
-                    let primary_task =
-                        tokio::spawn(async { panic_any(Box::new(vec![66_u64, 166])) });
-                    let primary_task_id = primary_task.id();
-                    let primary = primary_task
-                        .await
-                        .expect_err("the primary task failure is retained");
-                    assert_eq!(primary.id(), primary_task_id);
-                    acquired_primary_id = Some(primary.id());
-                    ActorExecutionOutcome::Completed {
-                        additional_failures: Vec::new(),
-                        behavior,
-                        residual,
-                        completion: Completion::RetirementRequested(
-                            LocalRetirementRequest::CapabilityFailed(primary),
-                        ),
-                    }
-                }
-            };
-            let retirement = ActorRetirement::from_local(outcome);
-            let completion = retirement.completion();
-            match cause {
-                RetirementCause::Stopped => assert_eq!(completion, Some(&Completion::Stopped)),
-                RetirementCause::Exhausted => {
-                    assert_eq!(completion, Some(&Completion::Exhausted));
-                }
-                RetirementCause::InitializationPanicked
-                | RetirementCause::BindingAbandoned
-                | RetirementCause::OwnerCancellation
-                | RetirementCause::CapabilityFailed => assert!(completion.is_none()),
-            }
-            let (behavior, control, user, descendants, mut failures, terminal_report, unread) =
-                match retirement {
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures: (),
-                                capability_failures,
-                                terminal_report,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                            },
-                        outcome: RetirementOutcome::InitializationPanicked { payload: _ },
-                    } => {
-                        assert!(additional_failures.is_empty());
-                        assert!(received_interpretation.is_none());
-                        assert!(received_source.is_none());
-                        assert!(source_index.is_none());
-                        assert!(acquired_ingress.is_none());
-                        assert!(retirement_failures.is_empty());
-                        assert_eq!(cause, RetirementCause::InitializationPanicked);
-                        (
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            capability_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        )
-                    }
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures: (),
-                                capability_failures,
-                                terminal_report,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                            },
-                        outcome: RetirementOutcome::BindingAbandoned { initialization },
-                    } => {
-                        assert!(additional_failures.is_empty());
-                        assert!(received_interpretation.is_none());
-                        assert!(received_source.is_none());
-                        assert!(source_index.is_none());
-                        assert!(acquired_ingress.is_none());
-                        assert!(retirement_failures.is_empty());
-                        assert_eq!(cause, RetirementCause::BindingAbandoned);
-                        let InterpretationProgress::Original(initialization) = initialization
-                        else {
-                            panic!("rejected binding retains the original complete initialization");
-                        };
-                        assert_eq!(initialization.sends, NoSends);
-                        assert!(initialization.creates.is_empty());
-                        assert!(matches!(initialization.become_, Step::Continue));
-                        (
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            capability_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        )
-                    }
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures: (),
-                                capability_failures,
-                                terminal_report,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                            },
-                        outcome:
-                            RetirementOutcome::Completed {
-                                settlements,
-                                completion,
-                                interpretation,
-                                source,
-                            },
-                    } => {
-                        assert!(interpretation.is_none());
-                        assert!(source.is_none());
-                        assert!(additional_failures.is_empty());
-                        assert!(received_interpretation.is_none());
-                        assert!(received_source.is_none());
-                        assert!(source_index.is_none());
-                        assert!(acquired_ingress.is_none());
-                        assert!(retirement_failures.is_empty());
-                        assert!(matches!(
-                            (&cause, completion),
-                            (RetirementCause::Stopped, Completion::Stopped)
-                                | (RetirementCause::Exhausted, Completion::Exhausted)
-                        ));
-                        assert_eq!(settlements.len(), 0);
-                        (
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            capability_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        )
-                    }
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures: (),
-                                capability_failures,
-                                terminal_report,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                            },
-                        outcome:
-                            RetirementOutcome::OwnerCancelled {
-                                settlements,
-                                interpretation,
-                                source,
-                            },
-                    } => {
-                        assert!(interpretation.is_none());
-                        assert!(source.is_none());
-                        assert!(additional_failures.is_empty());
-                        assert!(received_interpretation.is_none());
-                        assert!(received_source.is_none());
-                        assert!(source_index.is_none());
-                        assert!(acquired_ingress.is_none());
-                        assert!(retirement_failures.is_empty());
-                        assert_eq!(cause, RetirementCause::OwnerCancellation);
-                        assert_eq!(settlements.len(), 0);
-                        (
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            capability_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        )
-                    }
-                    ActorRetirement::Retained {
-                        custody:
-                            ActorCustody {
-                                behavior,
-                                control,
-                                user,
-                                descendants,
-                                child_failures: (),
-                                capability_failures,
-                                terminal_report,
-                                unread_owner_cancellation,
-                                additional_failures,
-                                received_interpretation,
-                                received_source,
-                                source_index,
-                                acquired_ingress,
-                                retirement_failures,
-                            },
-                        outcome:
-                            RetirementOutcome::CapabilityFailed {
-                                settlements,
-                                error,
-                                interpretation,
-                                source,
-                            },
-                    } => {
-                        assert!(interpretation.is_none());
-                        assert!(source.is_none());
-                        assert!(additional_failures.is_empty());
-                        assert!(received_interpretation.is_none());
-                        assert!(received_source.is_none());
-                        assert!(source_index.is_none());
-                        assert!(acquired_ingress.is_none());
-                        assert!(retirement_failures.is_empty());
-                        assert_eq!(cause, RetirementCause::CapabilityFailed);
-                        assert_eq!(settlements.len(), 0);
-                        assert!(error.is_panic());
-                        assert_eq!(Some(error.id()), acquired_primary_id);
-                        (
-                            behavior,
-                            control,
-                            user,
-                            descendants,
-                            capability_failures,
-                            terminal_report,
-                            unread_owner_cancellation,
-                        )
-                    }
-                    _ => panic!(
-                        "the selected primary cause was changed during exact public projection"
-                    ),
-                };
-            assert_eq!(behavior.values, [77, 177]);
-            assert_eq!(behavior.values.as_ptr(), allocation);
-            assert_eq!(control.len(), 0);
-            assert_eq!(user.len(), 0);
-            assert_eq!(descendants, [99]);
-            assert!(terminal_report.is_none());
-            assert_eq!(
-                unread,
-                match cause {
-                    RetirementCause::OwnerCancellation => None,
-                    _ => Some(()),
-                }
-            );
-            assert_eq!(failures.len(), 1);
-            let failure = failures
-                .pop()
-                .expect("one exact late failure survives every projection");
-            assert!(failure.is_panic());
-            assert_eq!(failure.id(), late_task_id);
-        }
+    fn retired(
+        retirement: ActorRetirementReport,
+        notifications: ActorNotificationReceipts,
+    ) -> RetiredActor {
+        RetiredActor::new(
+            "actor",
+            MailAddr(7),
+            retirement,
+            notifications,
+            UnreadMail::lost(),
+            None,
+        )
     }
-}
 
-#[cfg(test)]
-impl<B, Root, ChildFailures> ActorRetirement<B, Root, ChildFailures>
-where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = behavior::Never>,
-{
-    pub(crate) fn from_capability_local<Capabilities>(
-        outcome: LocalOutcome<B, ((Vec<Root>, ChildFailures), Capabilities)>,
-    ) -> (Self, Option<Capabilities>) {
-        let (outcome, capabilities) = separate_capability_outcome(outcome);
-        (Self::from_local(outcome), capabilities)
+    #[test]
+    fn empty_shutdown_report_establishes_clean_retirement() {
+        assert_eq!(
+            ShutdownReport::default().assessment(),
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            )
+        );
     }
-}
 
-#[cfg(test)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Split the original capability product once across every existing actor outcome without erasing any behavior, settlement, cause, ingress or child field."
-)]
-pub(crate) fn separate_capability_outcome<B, Descendants, Capabilities>(
-    outcome: LocalOutcome<B, (Descendants, Capabilities)>,
-) -> (LocalOutcome<B, Descendants>, Option<Capabilities>)
-where
-    B: BehaviorSettlements,
-{
-    match outcome {
-        ActorExecutionOutcome::Completed {
-            additional_failures,
-            behavior,
-            residual,
-            completion,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::Completed {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    completion,
-                },
-                Some(capabilities),
+    #[test]
+    fn shutdown_report_combines_actor_and_notification_failures() {
+        let clean = ActorRetirementReport::new(
+            RetirementAssessment::Established,
+            ActorFailureAssessment::NoFailuresFound,
+        );
+        let mut actors = vec![retired(
+            clean,
+            ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            },
+        )];
+        let report = ShutdownReport::new(actors, Vec::new());
+        assert_eq!(report.assessment(), clean);
+        actors = report.actors;
+
+        actors.push(retired(
+            clean,
+            ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Err(RetirementNotificationError::Panicked {
+                    payload: Box::new(()),
+                }),
+            },
+        ));
+        let report = ShutdownReport::new(actors, Vec::new());
+        assert_eq!(
+            report.assessment(),
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::FailuresFound,
             )
-        }
-        ActorExecutionOutcome::BehaviorFailed {
-            additional_failures,
-            behavior,
-            residual,
-            error,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::BehaviorFailed {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    error,
-                },
-                Some(capabilities),
+        );
+        actors = report.actors;
+
+        actors.push(retired(
+            ActorRetirementReport::new(
+                RetirementAssessment::NotEstablished,
+                ActorFailureAssessment::Incomplete,
+            ),
+            ActorNotificationReceipts {
+                termination: Ok(()),
+                retirement: Ok(()),
+            },
+        ));
+        let report = ShutdownReport::new(actors, Vec::new());
+        assert_eq!(
+            report.assessment(),
+            ActorRetirementReport::new(
+                RetirementAssessment::NotEstablished,
+                ActorFailureAssessment::FailuresFound,
             )
-        }
-        ActorExecutionOutcome::InitializationPanicked {
-            additional_failures,
-            behavior,
-            residual,
-            payload,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::InitializationPanicked {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    payload,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::TransitionPanicked {
-            additional_failures,
-            behavior,
-            residual,
-            payload,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::TransitionPanicked {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    payload,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::HostExecutionPanicked {
-            additional_failures,
-            behavior,
-            residual,
-            payload,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::HostExecutionPanicked {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    payload,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::ActivationFailed {
-            additional_failures,
-            behavior,
-            residual,
-            error,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::ActivationFailed {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    error,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::SettlementFailed {
-            additional_failures,
-            behavior,
-            residual,
-            error,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::SettlementFailed {
-                    additional_failures,
-                    behavior,
-                    residual,
-                    error,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::ActivationPanicked {
-            behavior,
-            residual,
-            additional_failures,
-            payload,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::ActivationPanicked {
-                    behavior,
-                    residual,
-                    additional_failures,
-                    payload,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::RetirementPanicked {
-            behavior,
-            residual,
-            additional_failures,
-            payload,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::RetirementPanicked {
-                    behavior,
-                    residual,
-                    additional_failures,
-                    payload,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::InterpreterContractFailed {
-            behavior,
-            residual,
-            additional_failures,
-        } => {
-            let (residual, capabilities) = residual.separate_capabilities();
-            (
-                ActorExecutionOutcome::InterpreterContractFailed {
-                    behavior,
-                    residual,
-                    additional_failures,
-                },
-                Some(capabilities),
-            )
-        }
-        ActorExecutionOutcome::Panicked => (ActorExecutionOutcome::Panicked, None),
-        ActorExecutionOutcome::Cancelled => (ActorExecutionOutcome::Cancelled, None),
+        );
+        assert_eq!(report.actors().len(), 3);
+        assert_eq!(report.actors()[0].address(), MailAddr(7));
     }
 }

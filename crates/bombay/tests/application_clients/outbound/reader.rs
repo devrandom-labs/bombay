@@ -5,11 +5,15 @@ use super::requester::{
 use bombay::behavior::{EstablishedDelivery, EstablishedRecipient};
 use bombay::prelude::{Actions, BehaviorActed};
 use std::fmt;
+use std::sync::{Arc, Mutex};
+
+/// Replies the test reads after the Reader retires: the application returns no final actor state.
+pub(super) type ObservedReplies = Arc<Mutex<Vec<CounterProtectedMeaning>>>;
 
 pub(super) struct Reader {
     pub(super) service: EstablishedRecipient<CounterRequests>,
     pub(super) scope: Scope,
-    pub(super) replies: Vec<CounterProtectedMeaning>,
+    pub(super) replies: ObservedReplies,
 }
 
 pub(super) struct ReaderReply {
@@ -46,15 +50,20 @@ impl Reader {
     }
 
     fn receive(&mut self, reply: ReaderReply) -> BehaviorActed<Self> {
+        let mut replies = self
+            .replies
+            .lock()
+            .expect("only this one-shot Reader writes its observed replies");
         if reply.scope != self.scope
             || self.scope.operation != CounterOperation::Read
             || !matches!(reply.meaning, CounterProtectedMeaning::ReadReply(_))
-            || !self.replies.is_empty()
+            || !replies.is_empty()
         {
             return Err(ReaderError(Box::new(reply)));
         }
         let purpose = reply.meaning.purpose();
-        self.replies.push(reply.meaning);
+        replies.push(reply.meaning);
+        drop(replies);
         Ok(Actions::stop().send_requests(EstablishedDelivery::new(
             self.service.clone(),
             CounterServiceInput::ProtectedConsumed {

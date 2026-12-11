@@ -1,100 +1,117 @@
-//! One-way producer sharing does not duplicate reply or lifecycle authority.
+//! One client is shared by reference across producing threads, and
+//! independent external senders keep their own origins.
 
-use bombay::RootRetirement;
-use bombay::actors::ActorExt;
-use bombay::behavior::{ClassifySettlement, SettlementStatus};
-use bombay::prelude::{ActorRetirement, Application, Completion, MailAddr};
-use bombay::{CompletedApplicationWork, RetirementOutcome};
+mod application_support;
+#[path = "counter/raw.rs"]
+mod raw;
+
+use application_support::{retired_clean, within};
+use bombay::behavior::MessageProtocol;
+use bombay::prelude::*;
+use communication::TrySendError;
+use futures_util::FutureExt;
+use raw::{Counter, CounterMessage, CounterValue};
 use std::thread;
 
-#[path = "../../../examples/counter/src/counter.rs"]
-mod counter;
+type Documents = MessageProtocol<MailAddr, Box<[u8]>>;
 
-use counter::{Counter, CounterMessage};
+async fn running() -> RunningApp {
+    within(App::new().start())
+        .await
+        .expect("the application starts")
+}
 
 #[tokio::test(flavor = "current_thread")]
-async fn two_threads_borrow_one_sender_and_the_actor_processes_both_commands() {
-    let report = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| async move {
-            let sender = application.sender().expect("one fresh sender identity");
-            let address = sender.address();
-            assert_ne!(address, application.root().address());
-            let (first, second) = thread::scope(|scope| {
-                let sender = &sender;
-                let first = scope.spawn(move || sender.try_send(CounterMessage::Increment));
-                let second = scope.spawn(move || sender.try_send(CounterMessage::Increment));
-                (
-                    first.join().expect("first producing thread joins"),
-                    second.join().expect("second producing thread joins"),
-                )
-            });
-            first.unwrap_or_else(|_| panic!("first command admitted"));
-            second.unwrap_or_else(|_| panic!("second command admitted"));
-            assert_eq!(sender.address(), address);
-            drop(sender);
-            let mut client = application.client().expect("sole counter reply receiver");
-            client
-                .send(CounterMessage::Read(client.recipient()))
-                .await
-                .unwrap_or_else(|_| panic!("the root still admits after sender destruction"));
-            let reply = client.receive().await.expect("actual counter reply");
-            assert_eq!(reply.from, application.root().address());
-            let shutdown = application.shutdown();
-            assert_eq!(shutdown, Ok(()));
-            reply.message
-        })
+async fn two_threads_borrow_one_client_and_the_actor_processes_both_commands() {
+    let application = within(App::new().actor(Counter::new().stop_on_shutdown()).start())
         .await
-        .unwrap_or_else(|_| panic!("the actual application starts"));
-    let CompletedApplicationWork {
-        output: count,
-        retirement,
-    } = report
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("both producers and native retirement complete"));
-    assert_eq!(count, 2);
-    assert!(retirement.cleanup().is_ok());
-    let notifications = retirement
-        .notifications()
-        .as_ref()
-        .expect("both notifications");
-    assert!(notifications.termination.is_ok());
-    assert!(notifications.retirement.is_ok());
-    let RootRetirement {
-        origin,
-        retirement: root,
-    } = retirement
-        .retirement()
-        .as_ref()
-        .expect("native root returns");
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(root.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                interpretation,
-                source,
-                settlements,
-                ..
-            },
-    } = root
-    else {
-        panic!("the original counter stops normally");
+        .expect("the application starts");
+    let counter = application.actor::<StopOnShutdown<Counter>, _>();
+    // Neither thread enters the runtime: each admission completes on its
+    // first poll because the mailbox has capacity.
+    let (first, second) = thread::scope(|scope| {
+        let client = &*counter;
+        let first = scope.spawn(move || client.send(CounterMessage::Increment).now_or_never());
+        let second = scope.spawn(move || client.send(CounterMessage::Increment).now_or_never());
+        (
+            first.join().expect("first producing thread joins"),
+            second.join().expect("second producing thread joins"),
+        )
+    });
+    assert!(matches!(first, Some(Ok(()))), "first command admitted");
+    assert!(matches!(second, Some(Ok(()))), "second command admitted");
+    let target = counter
+        .recipient()
+        .expect("a single actor has an exact recipient");
+    drop(counter);
+    let mut reader = application
+        .external::<CounterValue>()
+        .expect("sole counter reply receiver");
+    reader
+        .send(&target, CounterMessage::Read(reader.recipient()))
+        .await
+        .unwrap_or_else(|_| panic!("the counter still admits after the client is dropped"));
+    let reply = within(reader.receive())
+        .await
+        .expect("actual counter reply");
+    assert_eq!(reply.message, 2);
+
+    let report = retired_clean(application).await;
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(report.actors()[0].address(), reply.from);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn independent_senders_keep_their_origins_and_complete_delivery() {
+    let first = Box::<[u8]>::from([107, 109]);
+    let second = Box::<[u8]>::from([113, 127]);
+    let closed = Box::<[u8]>::from([131, 137]);
+    let pointers = [first.as_ptr(), second.as_ptr(), closed.as_ptr()];
+    let application = running().await;
+    let mut peer = application
+        .external::<Documents>()
+        .expect("document endpoint");
+    let target = peer.recipient();
+    let selected_sender = application
+        .external::<Documents>()
+        .expect("first document sender identity");
+    let exported_sender = application
+        .external::<Documents>()
+        .expect("second document sender identity");
+    assert_ne!(selected_sender.address(), peer.address());
+    assert_ne!(exported_sender.address(), peer.address());
+    assert_ne!(selected_sender.address(), exported_sender.address());
+    exported_sender
+        .try_send(&target, second)
+        .expect("second document admitted");
+    let exported_address = exported_sender.address();
+    drop(exported_sender);
+    selected_sender
+        .send(&target, first)
+        .await
+        .expect("the target still admits after another sender is dropped");
+    let second = within(peer.receive())
+        .await
+        .expect("the dropped sender's document is received first");
+    let first = within(peer.receive())
+        .await
+        .expect("the live sender's document is received next");
+    assert_eq!(second.from, exported_address);
+    assert_eq!(first.from, selected_sender.address());
+    peer.close_admission();
+    let Err(TrySendError::Closed(closed)) = selected_sender.try_send(&target, closed) else {
+        panic!("closed admission returns the original document");
     };
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-    assert_eq!(custody.descendants, []);
-    assert!(custody.control.is_empty());
-    assert!(custody.user.is_empty());
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    assert_eq!(custody.child_failures, []);
-    assert!(custody.capability_failures.is_empty());
-    assert!(custody.additional_failures.is_empty());
-    assert!(custody.retirement_failures.is_empty());
+    let exhausted = peer.receive().await;
+    assert!(exhausted.is_none());
+    let documents = [first.message, second.message, closed];
+    for (document, original) in documents.iter().zip(pointers) {
+        assert_eq!(document.as_ptr(), original);
+    }
+    assert_eq!(&*documents[0], &[107, 109]);
+    assert_eq!(&*documents[1], &[113, 127]);
+    assert_eq!(&*documents[2], &[131, 137]);
+
+    let report = retired_clean(application).await;
+    assert_eq!(report.actors().len(), 0);
 }

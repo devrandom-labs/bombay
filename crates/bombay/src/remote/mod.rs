@@ -30,8 +30,7 @@ pub use export::{
 };
 #[cfg(feature = "durable")]
 pub use export::{
-    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, DurableRoute,
-    durable_reply,
+    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, durable_reply,
 };
 
 /// Select Send or Administer for a Submission declaration.

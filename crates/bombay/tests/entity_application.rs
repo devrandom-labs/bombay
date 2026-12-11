@@ -1,36 +1,33 @@
-use application_support::current_thread_host;
-use bombay::ActorCustody;
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+//! Two native Entity families beside one registered root: bounded
+//! hydration, capacity, hydration and launch refusals, passivation,
+//! reactivation, forced retirement, an actor-originated admission, and an
+//! Entity that owns a native child.
+
+mod application_support;
+
+#[path = "entity_application/nested.rs"]
+mod nested;
+
+use application_support::{retired_clean, within};
 use core::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use behavior_actors::StopOnShutdown;
-use bombay::WorkOutcome;
-use bombay::actors::ActorExt;
 use bombay::behavior::{
-    Actions, BehaviorActed, BehaviorBase, ClassifySettlement, CreateChild, CreationSequence,
-    Creations, EventLayer, InterpreterRequests, Never, Protocol, SettlementStatus,
+    Actions, BehaviorActed, CreateChild, CreationSequence, Creations, InterpreterRequests,
+    MessageProtocol, Never,
 };
 use bombay::entity::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, DrainStage,
     EntityActivationError, EntityAdmission, EntityCapacity, EntityDefinition, EntityId, EntityRef,
-    EntityRetirement, EntityShutdown, Passivation, Refusal,
+    EntityShutdown, Passivation, Refusal,
 };
+use bombay::prelude::*;
 use bombay::{
-    ActorFailureAssessment, ActorRetirement, ActorRetirementReport, Application, ApplicationParts,
-    MailAddr, RetirementAssessment,
+    ActorFailureAssessment, ActorRetirementReport, LaunchPhase, RetiredFamily, RetirementAssessment,
 };
-use bombay_engine::Completion;
 use tokio::sync::Semaphore;
-
-mod application_support;
-
-#[path = "entity_application/recursive.rs"]
-mod recursive;
-
-use application_support::assert_completed;
+use tokio::task::JoinError;
 
 const FIRST_ACCOUNT: u64 = 20;
 const SECOND_ACCOUNT: u64 = 21;
@@ -97,13 +94,36 @@ impl Account {
     }
 }
 
-struct ProfileWorker;
+/// What the profile and the child it owns did while they ran.
+#[derive(Clone, Default)]
+struct ProfileActivity {
+    admissions: Arc<AtomicUsize>,
+    workers_started: Arc<AtomicUsize>,
+}
 
-#[bombay::actor(message = Never)]
-impl ProfileWorker {}
+struct ProfileWorker {
+    activity: ProfileActivity,
+}
+
+#[bombay::actor]
+#[allow(
+    clippy::unnecessary_wraps,
+    clippy::unused_self,
+    reason = "the Behavior fold returns the typed action algebra"
+)]
+impl ProfileWorker {
+    fn init(&mut self) -> BehaviorActed<Self> {
+        self.activity.workers_started.fetch_add(1, Ordering::SeqCst);
+        Ok(Actions::cont())
+    }
+
+    fn receive(&mut self, command: Never) -> BehaviorActed<Self> {
+        match command {}
+    }
+}
 
 struct Profile {
-    admissions: usize,
+    activity: ProfileActivity,
 }
 
 #[bombay::actor(
@@ -122,12 +142,15 @@ impl Profile {
         let worker = creations.issue().expect("the first creation ID exists");
         Ok(Actions::create(Creations::one(CreateChild::birth(
             worker,
-            ProfileWorker.stop_on_shutdown(),
+            ProfileWorker {
+                activity: self.activity.clone(),
+            }
+            .stop_on_shutdown(),
         ))))
     }
 
     fn receive(&mut self, _: u64) -> BehaviorActed<Self> {
-        self.admissions += 1;
+        self.activity.admissions.fetch_add(1, Ordering::SeqCst);
         Ok(Actions::cont())
     }
 }
@@ -137,30 +160,32 @@ enum HydrationFailure {
     Unavailable,
 }
 
-type AccountActivationFailure =
-    EntityActivationError<HydrationFailure, StopOnShutdown<Account>, Never>;
-type AccountActivationFacts =
-    Arc<Mutex<Vec<(EntityId<u64>, ActivationId, AccountActivationFailure)>>>;
-type ForcedRetirementFacts = Arc<Mutex<Vec<(EntityId<u64>, ActivationId, DrainFailure)>>>;
-type AccountRetirementFacts = Arc<
-    Mutex<
-        Vec<(
-            EntityId<u64>,
-            ActivationId,
-            EntityRetirement<Accounts>,
-            ActorRetirementReport,
-        )>,
-    >,
->;
+type AccountActivationFailure = EntityActivationError<HydrationFailure, StopOnShutdown<Account>>;
+
+struct RefusedActivation {
+    id: EntityId<u64>,
+    failure: AccountActivationFailure,
+}
+
+struct ForcedAccount {
+    id: EntityId<u64>,
+    failure: DrainFailure,
+}
+
+struct JoinedAccount {
+    id: EntityId<u64>,
+    joined: Result<(), JoinError>,
+    report: ActorRetirementReport,
+}
 
 #[derive(Clone)]
 struct Accounts {
     hydrations_started: Arc<AtomicUsize>,
     hydration_releases: Arc<Semaphore>,
     retirements_completed: Arc<Semaphore>,
-    activation_failures: AccountActivationFacts,
-    forced_retirements: ForcedRetirementFacts,
-    retirements: AccountRetirementFacts,
+    activation_failures: Arc<Mutex<Vec<RefusedActivation>>>,
+    forced_retirements: Arc<Mutex<Vec<ForcedAccount>>>,
+    retirements: Arc<Mutex<Vec<JoinedAccount>>>,
 }
 
 impl Accounts {
@@ -179,9 +204,7 @@ impl Accounts {
 impl EntityDefinition for Accounts {
     type Id = u64;
     type Behavior = StopOnShutdown<Account>;
-    type Hosts = topology::Topology;
     type HydrationError = HydrationFailure;
-    type Terminal = Never;
 
     async fn hydrate(
         &self,
@@ -220,54 +243,57 @@ impl EntityDefinition for Accounts {
     fn activation_failed(
         &self,
         id: EntityId<Self::Id>,
-        activation: ActivationId,
+        _: ActivationId,
         failure: AccountActivationFailure,
     ) {
         self.activation_failures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((id, activation, failure));
+            .push(RefusedActivation { id, failure });
     }
 
     fn admission_refused(&self, _: EntityId<Self::Id>, _: AdmissionFailure<u64>) {}
 
-    fn forced_retirement(
-        &self,
-        id: &EntityId<Self::Id>,
-        activation: ActivationId,
-        failure: DrainFailure,
-    ) {
+    fn forced_retirement(&self, id: &EntityId<Self::Id>, _: ActivationId, failure: DrainFailure) {
         self.forced_retirements
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((*id, activation, failure));
+            .push(ForcedAccount { id: *id, failure });
     }
 
     fn retired(
         &self,
         id: &EntityId<Self::Id>,
-        activation: ActivationId,
-        retirement: EntityRetirement<Accounts>,
-        retirement_report: ActorRetirementReport,
+        _: ActivationId,
+        joined: Result<(), JoinError>,
+        report: ActorRetirementReport,
     ) {
         self.retirements
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((*id, activation, retirement, retirement_report));
+            .push(JoinedAccount {
+                id: *id,
+                joined,
+                report,
+            });
         self.retirements_completed.add_permits(1);
     }
 }
 
-type ProfileRetirementFact =
-    Arc<Mutex<Option<(EntityRetirement<Profiles>, ActorRetirementReport)>>>;
+struct JoinedProfile {
+    joined: Result<(), JoinError>,
+    report: ActorRetirementReport,
+}
 
 struct Profiles {
-    retirement: ProfileRetirementFact,
+    activity: ProfileActivity,
+    retirement: Arc<Mutex<Option<JoinedProfile>>>,
 }
 
 impl Profiles {
     fn new() -> Self {
         Self {
+            activity: ProfileActivity::default(),
             retirement: Arc::new(Mutex::new(None)),
         }
     }
@@ -276,249 +302,179 @@ impl Profiles {
 impl EntityDefinition for Profiles {
     type Id = u64;
     type Behavior = StopOnShutdown<Profile>;
-    type Hosts = topology::Topology;
     type HydrationError = Never;
-    type Terminal = topology::ProfileRetirements;
 
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "Defer trait-port work and owned inputs until the future is polled."
     )]
     async fn hydrate(&self, _: EntityId<Self::Id>) -> Result<Self::Behavior, Self::HydrationError> {
-        Ok(Profile { admissions: 0 }.stop_on_shutdown())
+        Ok(Profile {
+            activity: self.activity.clone(),
+        }
+        .stop_on_shutdown())
     }
-
-    fn activation_failed(
-        &self,
-        _: EntityId<Self::Id>,
-        _: ActivationId,
-        _: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
-    ) {
-    }
-
-    fn admission_refused(&self, _: EntityId<Self::Id>, _: AdmissionFailure<u64>) {}
-
-    fn forced_retirement(&self, _: &EntityId<Self::Id>, _: ActivationId, _: DrainFailure) {}
 
     fn retired(
         &self,
         _: &EntityId<Self::Id>,
         _: ActivationId,
-        retirement: EntityRetirement<Self>,
-        retirement_report: ActorRetirementReport,
+        joined: Result<(), JoinError>,
+        report: ActorRetirementReport,
     ) {
         *self
             .retirement
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((retirement, retirement_report));
+            .unwrap_or_else(PoisonError::into_inner) = Some(JoinedProfile { joined, report });
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AccountsRole;
+/// The reply protocol of a caller that only sends.
+type Silent = MessageProtocol<MailAddr, Never>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProfilesRole;
-
-struct Replies;
-
-impl Protocol for Replies {
-    type Addr = MailAddr;
-    type Msg = Never;
+fn capacity(hydrations: usize, residents: usize) -> EntityCapacity {
+    EntityCapacity::new(
+        NonZeroUsize::new(hydrations).expect("a non-zero hydration limit"),
+        NonZeroUsize::new(residents).expect("a non-zero resident limit"),
+    )
+    .expect("valid entity capacity")
 }
 
-bombay::topology! {
-    topology {
-        root: Root {}
-        hosts { accounts: Account; profiles: Profile; }
-        families { account: Accounts; profile: Profiles; }
-        account {}
-        profile { worker(ProfileChildrenWorker) => worker; }
-        worker {}
-    }
+/// The family row of definition `D` and its position in declaration order.
+fn settled_family<D: EntityDefinition>(report: &ShutdownReport, position: usize) -> &RetiredFamily {
+    let family = &report.families()[position];
+    assert_eq!(family.family(), core::any::type_name::<D>());
+    let evidence = family
+        .evidence::<D>()
+        .expect("the family evidence is typed by its definition");
+    assert!(evidence.disposal_failure().is_none());
+    family
 }
 
-#[test]
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "one end-to-end journey asserts the complete native Entity composition law"
 )]
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn application_runs_two_native_entity_families() {
-    let account_capacity = EntityCapacity::new(
-        NonZeroUsize::new(1).expect("one is non-zero"),
-        NonZeroUsize::new(2).expect("two is non-zero"),
-    )
-    .expect("valid entity capacity");
-    let profile_capacity = EntityCapacity::new(
-        NonZeroUsize::new(1).expect("one is non-zero"),
-        NonZeroUsize::new(1).expect("one is non-zero"),
-    )
-    .expect("valid entity capacity");
+async fn application_runs_two_native_entity_families() {
     let accounts = Accounts::new();
-    let hydrations_started = Arc::clone(&accounts.hydrations_started);
-    let hydration_releases = Arc::clone(&accounts.hydration_releases);
-    let retirements_completed = Arc::clone(&accounts.retirements_completed);
-    let activation_failures = Arc::clone(&accounts.activation_failures);
-    let forced_retirements = Arc::clone(&accounts.forced_retirements);
-    let retirements = Arc::clone(&accounts.retirements);
+    let observed = accounts.clone();
     let profiles = Profiles::new();
+    let profile_activity = profiles.activity.clone();
     let profile_retirement = Arc::clone(&profiles.retirement);
-    let application =
-        Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entity_family(
-                AccountsRole,
-                accounts,
-                DirectoryConfig::default(),
-                account_capacity,
-            )
-            .entity_family(
-                ProfilesRole,
-                profiles,
-                DirectoryConfig::default(),
-                profile_capacity,
-            );
-    let application_host = current_thread_host();
-    let ApplicationParts {
-        disposition: outcome,
-        root_report: _root_report,
-        root: root_receiving,
-        notifications: notification_receiving,
-        families: shutdowns,
-    } = application_host
-        .block_on(application.run_with(move |application| async move {
-            let accounts = application.entities(AccountsRole);
-            let profiles = application.entities(ProfilesRole);
-            let first = accounts.entity(FIRST_ACCOUNT);
-            let second = accounts.entity(SECOND_ACCOUNT);
-            let profile = profiles.entity(9);
-            let root = application.root().established_recipient();
-            let caller = application
-                .external::<Replies>()
-                .expect("the application establishes one external actor");
+    let app = within(
+        App::new()
+            .actor(Root.stop_on_shutdown())
+            .entity_family(accounts, DirectoryConfig::default(), capacity(1, 2))
+            .entity_family(profiles, DirectoryConfig::default(), capacity(1, 1))
+            .start(),
+    )
+    .await
+    .expect("the application starts");
+    let accounts = app.entities::<Accounts, _>();
+    let profiles = app.entities::<Profiles, _>();
+    let first = accounts.entity(FIRST_ACCOUNT);
+    let second = accounts.entity(SECOND_ACCOUNT);
+    let profile = profiles.entity(9);
+    let root = app
+        .actor::<StopOnShutdown<Root>, _>()
+        .recipient()
+        .expect("a single actor has an exact recipient");
+    let caller = app
+        .external::<Silent>()
+        .expect("the application establishes one external actor");
 
-            let release_hydrations = async {
-                while hydrations_started.load(Ordering::Acquire) < 1 {
-                    tokio::task::yield_now().await;
-                }
-                let first_peak = hydrations_started.load(Ordering::Acquire);
-                assert_eq!(first_peak, 1);
-                hydration_releases.add_permits(1);
-                while hydrations_started.load(Ordering::Acquire) < 2 {
-                    tokio::task::yield_now().await;
-                }
-                hydration_releases.add_permits(1);
-            };
-            let (first_admission, second_admission, ()) = tokio::join!(
-                caller.send(&first, 41),
-                caller.send(&second, 43),
-                release_hydrations,
-            );
-            require_admitted(first_admission, "first account");
-            require_admitted(second_admission, "second account");
-            let profile_admission = caller.send(&profile, 73).await;
-            require_admitted(profile_admission, "profile");
-
-            let capacity_refusal = caller.send(&accounts.entity(CAPACITY_REFUSAL), 47).await;
-            assert_unavailable(capacity_refusal, 47);
-            let first_passivation = application.passivate_entity(AccountsRole, &FIRST_ACCOUNT);
-            assert_eq!(first_passivation, Passivation::Begun);
-            let second_passivation = application.passivate_entity(AccountsRole, &SECOND_ACCOUNT);
-            assert_eq!(second_passivation, Passivation::Begun);
-            Arc::clone(&retirements_completed)
-                .acquire_many_owned(2)
-                .await
-                .expect("both passivated accounts retire")
-                .forget();
-            let hydration_refusal = caller.send(&accounts.entity(HYDRATION_REFUSAL), 53).await;
-            assert_unavailable(hydration_refusal, 53);
-            let launch_refusal = caller.send(&accounts.entity(LAUNCH_REFUSAL), 59).await;
-            assert_unavailable(launch_refusal, 59);
-            let reactivation_admission = caller.send(&first, 61).await;
-            require_admitted(reactivation_admission, "reactivated account");
-            let forced = accounts.entity(FORCED_RETIREMENT);
-            let stop_admission = caller.send(&forced, STOP_ACCOUNT).await;
-            require_admitted(stop_admission, "stopping account");
-            let forced_passivation = application.passivate_entity(AccountsRole, &FORCED_RETIREMENT);
-            assert_eq!(forced_passivation, Passivation::Begun);
-            Arc::clone(&retirements_completed)
-                .acquire_owned()
-                .await
-                .expect("the forced account retirement completes")
-                .forget();
-            caller
-                .send(&root, RootCommand::Admit(profile, 97))
-                .await
-                .expect("the actor-originated command enters the root mailbox");
-        }))
-        .unwrap_or_else(|(application, work, error)| {
-            drop((application, work));
-            panic!("the explicit application host must be entered: {error}");
-        })
-        .into_parts();
-    drop(application_host);
-    let notifications = notification_receiving
-        .expect("the existing cleanup owner transferred both original notifications");
-    notifications
-        .termination
-        .expect("ordinary root termination notification succeeded");
-    notifications
-        .retirement
-        .expect("joined root report notification succeeded");
-    let WorkOutcome::Completed {
-        output: (),
-        cleanup: Ok(()),
-    } = outcome
-    else {
-        panic!("the original application work completes beside its joined cleanup");
+    let release_hydrations = async {
+        while observed.hydrations_started.load(Ordering::Acquire) < 1 {
+            tokio::task::yield_now().await;
+        }
+        let first_peak = observed.hydrations_started.load(Ordering::Acquire);
+        assert_eq!(first_peak, 1);
+        observed.hydration_releases.add_permits(1);
+        while observed.hydrations_started.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+        observed.hydration_releases.add_permits(1);
     };
-    let RootRetirement {
-        origin: root_origin,
-        retirement: joined_actor,
-    } = root_receiving.expect("the independent original root retirement is acquired");
-    let terminal = RootRetirement {
-        origin: root_origin,
-        retirement: match joined_actor {
-            ActorRetirement::ActorTaskFailed(failure) => {
-                panic!("the actual application actor task failed: {failure}")
-            }
-            retirement => retirement,
-        },
-    };
+    let (first_admission, second_admission, ()) = within(async {
+        tokio::join!(
+            caller.send(&first, 41),
+            caller.send(&second, 43),
+            release_hydrations,
+        )
+    })
+    .await;
+    require_admitted(first_admission, "first account");
+    require_admitted(second_admission, "second account");
+    let profile_admission = caller.send(&profile, 73).await;
+    require_admitted(profile_admission, "profile");
 
-    let (profile_receiving, tail) = shutdowns;
-    let (ProfilesRole, family_retirement) =
-        profile_receiving.expect("the whole profile family retirement is acquired");
-    let (profile_shutdown, profile_metrics, profile_family_disposal_failure) =
-        family_retirement.into_parts();
-    let (account_receiving, ()) = tail;
-    let (AccountsRole, family_retirement) =
-        account_receiving.expect("the whole account family retirement is acquired");
-    let (account_shutdown, account_metrics, account_family_disposal_failure) =
-        family_retirement.into_parts();
-    assert!(profile_family_disposal_failure.is_none());
-    assert!(account_family_disposal_failure.is_none());
+    let capacity_refusal = caller.send(&accounts.entity(CAPACITY_REFUSAL), 47).await;
+    assert_unavailable(capacity_refusal, 47);
+    let first_passivation = accounts.passivate(&FIRST_ACCOUNT);
+    assert_eq!(first_passivation, Passivation::Begun);
+    let second_passivation = accounts.passivate(&SECOND_ACCOUNT);
+    assert_eq!(second_passivation, Passivation::Begun);
+    within(Arc::clone(&observed.retirements_completed).acquire_many_owned(2))
+        .await
+        .expect("both passivated accounts retire")
+        .forget();
+    let hydration_refusal = caller.send(&accounts.entity(HYDRATION_REFUSAL), 53).await;
+    assert_unavailable(hydration_refusal, 53);
+    let launch_refusal = caller.send(&accounts.entity(LAUNCH_REFUSAL), 59).await;
+    assert_unavailable(launch_refusal, 59);
+    let reactivation_admission = caller.send(&first, 61).await;
+    require_admitted(reactivation_admission, "reactivated account");
+    let forced = accounts.entity(FORCED_RETIREMENT);
+    let stop_admission = caller.send(&forced, STOP_ACCOUNT).await;
+    require_admitted(stop_admission, "stopping account");
+    let forced_passivation = accounts.passivate(&FORCED_RETIREMENT);
+    assert_eq!(forced_passivation, Passivation::Begun);
+    within(Arc::clone(&observed.retirements_completed).acquire_owned())
+        .await
+        .expect("the forced account retirement completes")
+        .forget();
+    caller
+        .send(&root, RootCommand::Admit(profile, 97))
+        .await
+        .expect("the actor-originated command enters the root mailbox");
+    // The root stops in the action that admits its command to the profile.
+    within(app.stopped()).await;
+
+    let report = retired_clean(app).await;
+    let [root] = report.actors() else {
+        panic!("the application retires exactly its registered root");
+    };
+    assert_eq!(root.actor(), core::any::type_name::<StopOnShutdown<Root>>());
+    assert_eq!(report.families().len(), 2);
+    let account_family = settled_family::<Accounts>(&report, 0);
+    let profile_family = settled_family::<Profiles>(&report, 1);
     let EntityShutdown::Settled {
         represented,
         entities,
-    } = profile_shutdown
+    } = profile_family
+        .evidence::<Profiles>()
+        .expect("typed profile evidence")
+        .shutdown()
     else {
         panic!("application family must settle");
     };
-    assert_eq!(represented, 1);
-    assert_eq!(entities, vec![EntityId::new(9)]);
+    assert_eq!(*represented, 1);
+    assert_eq!(entities, &vec![EntityId::new(9)]);
     let EntityShutdown::Settled {
         represented,
         entities,
-    } = account_shutdown
+    } = account_family
+        .evidence::<Accounts>()
+        .expect("typed account evidence")
+        .shutdown()
     else {
         panic!("application family must settle");
     };
-    assert_eq!(represented, 1);
-    assert_eq!(entities, vec![EntityId::new(FIRST_ACCOUNT)]);
+    assert_eq!(*represented, 1);
+    assert_eq!(entities, &vec![EntityId::new(FIRST_ACCOUNT)]);
+    let profile_metrics = profile_family.metrics();
+    let account_metrics = account_family.metrics();
     assert_eq!(profile_metrics.activations, 1);
     assert_eq!(account_metrics.activations, 4);
     assert_eq!(account_metrics.hydration_failures, 1);
@@ -528,174 +484,54 @@ fn application_runs_two_native_entity_families() {
     assert_eq!(account_metrics.peak_hydrations, 1);
     assert_eq!(profile_metrics.residents, 0);
     assert_eq!(account_metrics.residents, 0);
-    let (profile_retirement, report) = profile_retirement
+
+    let JoinedProfile {
+        joined,
+        report: profile_report,
+    } = profile_retirement
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take()
         .expect("the profile definition receives its exact retirement");
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    // The family fence drains prior deliveries; it does not select the actor's
-    // winner between shutdown acquisition and same-lease owner cancellation.
-    let (behavior, settlements, user, mut descendants, child_failures, capability_failures) =
-        match profile_retirement {
-            Ok(ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation: None | Some(()),
-                    },
-                outcome:
-                    RetirementOutcome::Completed {
-                        interpretation,
-                        source,
-                        settlements,
-                        completion,
-                    },
-            }) => {
-                assert!(interpretation.is_none());
-                assert!(source.is_none());
-                assert!(additional_failures.is_empty());
-                assert!(received_interpretation.is_none());
-                assert!(received_source.is_none());
-                assert!(source_index.is_none());
-                assert!(acquired_ingress.is_none());
-                assert!(retirement_failures.is_empty());
-                assert!(terminal_report.is_none());
-                assert_eq!(completion, Completion::Stopped);
-                assert_eq!(control.len(), 0);
-                (
-                    behavior,
-                    settlements,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                )
-            }
-            Ok(ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                    },
-                outcome:
-                    RetirementOutcome::OwnerCancelled {
-                        interpretation,
-                        source,
-                        settlements,
-                    },
-            }) => {
-                assert!(interpretation.is_none());
-                assert!(source.is_none());
-                assert!(additional_failures.is_empty());
-                assert!(received_interpretation.is_none());
-                assert!(received_source.is_none());
-                assert!(source_index.is_none());
-                assert!(acquired_ingress.is_none());
-                assert!(retirement_failures.is_empty());
-                assert!(terminal_report.is_none());
-                assert!(unread_owner_cancellation.is_none());
-                // StopOnShutdown owns a fieldless ShutdownRequested singleton.
-                assert!(matches!(control.as_slice(), [EventLayer::Owned(_)]));
-                (
-                    behavior,
-                    settlements,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                )
-            }
-            _ => panic!("the fenced profile must return its joined state"),
-        };
-    let profile_settlement_status = settlements.settlement_status();
-    assert_eq!(profile_settlement_status, SettlementStatus::Accepted);
-    assert_eq!(user.len(), 0);
-    assert!(capability_failures.is_empty());
-    assert!(child_failures.is_empty());
-    assert_eq!(behavior.base().admissions, 2);
-    assert_eq!(descendants.len(), 1);
-    let topology::ProfileRetirements {
-        origin,
-        retirement: child_retirement,
-    } = descendants
-        .pop()
-        .expect("the profile retains its child terminal");
-    assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-    match *child_retirement {
-        ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    ..
-                },
-            outcome: RetirementOutcome::OwnerCancelled { .. },
-        } => {
-            assert_eq!(child_failures, []);
-            assert!(capability_failures.is_empty());
-            assert!(unread_owner_cancellation.is_none());
-        }
-        _ => panic!("the profile child must preserve owner-cancellation custody"),
-    }
+    assert!(joined.is_ok(), "the fenced profile joins: {joined:?}");
+    assert_eq!(
+        profile_report.retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        profile_report.failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
+    // The profile received the external and the actor-originated command,
+    // and its one native child ran before retiring with it.
+    assert_eq!(profile_activity.admissions.load(Ordering::SeqCst), 2);
+    assert_eq!(profile_activity.workers_started.load(Ordering::SeqCst), 1);
 
-    let failures = activation_failures
+    let failures = observed
+        .activation_failures
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     assert_eq!(failures.len(), 3);
-    assert_eq!(failures[0].0, EntityId::new(CAPACITY_REFUSAL));
+    assert_eq!(failures[0].id, EntityId::new(CAPACITY_REFUSAL));
     assert!(matches!(
-        &failures[0].2,
+        &failures[0].failure,
         EntityActivationError::ResidentCapacity
     ));
-    assert_eq!(failures[1].0, EntityId::new(HYDRATION_REFUSAL));
+    assert_eq!(failures[1].id, EntityId::new(HYDRATION_REFUSAL));
     assert!(matches!(
-        &failures[1].2,
+        &failures[1].failure,
         EntityActivationError::Hydration(HydrationFailure::Unavailable)
     ));
-    assert_eq!(failures[2].0, EntityId::new(LAUNCH_REFUSAL));
+    assert_eq!(failures[2].id, EntityId::new(LAUNCH_REFUSAL));
     let EntityActivationError::Launch {
-        retirement:
-            ActorRetirement::Retained {
-                outcome:
-                    RetirementOutcome::InitializationRejected {
-                        error: AccountError::Initialization,
-                        ..
-                    },
-                ..
-            },
+        phase,
         retirement_report,
         termination_notification,
-    } = &failures[2].2
+    } = &failures[2].failure
     else {
         panic!("the started incarnation preserves its exact initialization rejection");
     };
+    assert_eq!(*phase, LaunchPhase::InitializationRejected);
     assert_eq!(
         retirement_report.retirement(),
         RetirementAssessment::Established
@@ -707,73 +543,29 @@ fn application_runs_two_native_entity_families() {
     assert!(termination_notification.is_ok());
     drop(failures);
 
-    let forced = forced_retirements
+    let forced = observed
+        .forced_retirements
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     assert_eq!(forced.len(), 1);
-    assert_eq!(forced[0].0, EntityId::new(FORCED_RETIREMENT));
-    assert_eq!(forced[0].2.stage, DrainStage::FenceEnqueue);
-    assert_eq!(forced[0].2.outstanding_reservations, 0);
+    assert_eq!(forced[0].id, EntityId::new(FORCED_RETIREMENT));
+    assert_eq!(forced[0].failure.stage, DrainStage::FenceEnqueue);
+    assert_eq!(forced[0].failure.outstanding_reservations, 0);
     drop(forced);
 
-    let retirements = retirements.lock().unwrap_or_else(PoisonError::into_inner);
+    let retirements = observed
+        .retirements
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     assert_eq!(retirements.len(), 4);
-    for (_, _, retirement, report) in retirements.iter() {
+    for JoinedAccount { id, joined, report } in retirements.iter() {
+        assert!(joined.is_ok(), "account {id:?} joins: {joined:?}");
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        let (settlements, user, descendants, capability_failures) = match retirement {
-            Ok(ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation: None | Some(()),
-                        control,
-                        user,
-                        descendants,
-                        ..
-                    },
-                outcome:
-                    RetirementOutcome::Completed {
-                        settlements,
-                        completion,
-                        ..
-                    },
-            }) => {
-                assert_eq!(child_failures, &[]);
-                assert_eq!(*completion, Completion::Stopped);
-                assert_eq!(control.len(), 0);
-                (settlements, user, descendants, capability_failures)
-            }
-            Ok(ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        control,
-                        user,
-                        descendants,
-                        ..
-                    },
-                outcome: RetirementOutcome::OwnerCancelled { settlements, .. },
-            }) => {
-                assert_eq!(child_failures, &[]);
-                assert!(unread_owner_cancellation.is_none());
-                assert!(matches!(control.as_slice(), [EventLayer::Owned(_)]));
-                (settlements, user, descendants, capability_failures)
-            }
-            _ => panic!("each fenced account must return its joined state"),
-        };
-        let settlement_status = settlements.settlement_status();
-        assert_eq!(settlement_status, SettlementStatus::Accepted);
-        assert_eq!(user.len(), 0);
-        assert_eq!(descendants.len(), 0);
-        assert!(capability_failures.is_empty());
     }
     let mut retired_ids = retirements
         .iter()
-        .map(|(id, _, _, _)| *id.get())
+        .map(|retirement| *retirement.id.get())
         .collect::<Vec<_>>();
     retired_ids.sort_unstable();
     assert_eq!(
@@ -785,7 +577,6 @@ fn application_runs_two_native_entity_families() {
             FORCED_RETIREMENT,
         ]
     );
-    assert_completed(terminal, None);
 }
 
 #[allow(

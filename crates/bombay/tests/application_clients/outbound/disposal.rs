@@ -4,20 +4,17 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
-use bombay::RootRetirement;
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, Step, Stopped, User};
-use bombay::prelude::Application;
+use bombay::behavior::{Step, Stopped, User};
+use bombay::prelude::{App, StopOnShutdown};
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientLimits, Export,
-    ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, ProducerPanics,
-    RefusalRetention, RequestParts, reply,
+    ExportLimits, ExportPanics, ExportRefusals, Metadata, NodeOpenError, NodeParts, NodeRun,
+    NodeWork, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use bombay::{
-    ActorFailureAssessment, ApplicationParts, ApplicationScope, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
+use bombay::timing::Deadline;
+use bombay::{ActorFailureAssessment, MailAddr, RetirementAssessment, RunningApp};
 use futures_util::future::Either;
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -26,6 +23,7 @@ use std::future::{Future, ready};
 use std::num::NonZeroUsize;
 use std::panic::panic_any;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -77,10 +75,6 @@ impl<Producer> Drop for ProviderDisposal<'_, Producer> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::large_futures,
-    reason = "the actual two-Node control retains all concrete provider and native outcomes without extra boxing"
-)]
 async fn ready_providers_deliver_the_original_checked_read() {
     tokio::time::timeout(Duration::from_secs(10), read(ProviderFault::Healthy))
         .await
@@ -88,10 +82,6 @@ async fn ready_providers_deliver_the_original_checked_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::large_futures,
-    reason = "the actual two-Node protection fault retains all concrete provider and native outcomes without extra boxing"
-)]
 async fn protection_disposal_preserves_ready_proof_without_entering_get() {
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -102,10 +92,6 @@ async fn protection_disposal_preserves_ready_proof_without_entering_get() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[expect(
-    clippy::large_futures,
-    reason = "the actual two-Node verification fault retains all concrete provider and native outcomes without extra boxing"
-)]
 async fn verification_disposal_preserves_ready_receipt_without_delivering() {
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -151,7 +137,8 @@ async fn read(fault: ProviderFault) {
     let priming = RefCell::new(None);
     let (started, observed) = oneshot::channel();
     let started = RefCell::new(Some(started));
-    let receiver = Application::new(Counter::new().stop_on_shutdown())
+    let receiver = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(protocol::configuration(
             &address,
             &protocol::EndpointRole::Receiver,
@@ -247,46 +234,52 @@ async fn read(fault: ProviderFault) {
             },
         ),
     );
-    let mut receiver = receiver.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let actual_address = application
-            .actor_address(&target)
-            .expect("the certified actual receiving root");
-        let mut counter = application
-            .client::<CounterValue>()
-            .expect("a real FIFO priming client");
-        let increment = counter.send(CounterMessage::Increment).await;
-        let admitted = counter
-            .send(CounterMessage::Read(counter.recipient()))
-            .await;
-        let fenced = counter.receive().await;
-        *priming.borrow_mut() = Some((increment, admitted, fenced));
-        let published = started
-            .borrow_mut()
-            .take()
-            .expect("one real startup publication")
-            .send((actual_address, application.lifecycle()));
-        published.unwrap_or_else(|_| panic!("the outside consumer retains startup receiving"));
-        Ok::<_, VerificationError>(target)
-    });
+    let mut receiver =
+        receiver.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let actual_address = application
+                .actor_address(&target)
+                .expect("the certified actual receiving root");
+            let mut counter = application
+                .client::<CounterValue>()
+                .expect("a real FIFO priming client");
+            let increment = counter.send(CounterMessage::Increment).await;
+            let admitted = counter
+                .send(CounterMessage::Read(counter.recipient()))
+                .await;
+            let fenced = counter.receive().await;
+            *priming.borrow_mut() = Some((increment, admitted, fenced));
+            let published = started
+                .borrow_mut()
+                .take()
+                .expect("one real startup publication")
+                .send((actual_address, application.lifecycle()));
+            published.unwrap_or_else(|_| panic!("the outside consumer retains startup receiving"));
+            Ok::<_, VerificationError>(target)
+        });
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let reader_scope = Cell::new(None);
     let outgoing = async {
         let (counter_address, lifecycle) = observed.await.expect("actual receiver binding");
         {
-            let scope = ApplicationScope::new();
-            let requests = scope.external::<CounterRequests>().unwrap();
+            let application = App::new();
+            let requests = application.external::<CounterRequests>().unwrap();
             let source_address = requests.address();
             let mut logical = logical_scope();
             logical.identity.binding.actor_generation = counter_address.0;
+            reader_scope.set(Some(logical));
             let reader = Reader {
                 service: requests.recipient(),
                 scope: logical,
-                replies: Vec::new(),
+                replies: Arc::clone(&replies),
             };
-            let caller = scope
-                .with_root(
-                    reader.with_deadline(Some(Instant::now() + Duration::from_secs(1)), |_| {
-                        Step::Stop(Stopped)
-                    }),
+            let caller = application
+                .actor(
+                    reader
+                        .with_deadline(Some(Instant::now() + Duration::from_secs(1)), |_| {
+                            Step::Stop(Stopped)
+                        })
+                        .stop_on_shutdown(),
                 )
                 .open_node(protocol::configuration(
                     &address,
@@ -456,14 +449,17 @@ async fn read(fault: ProviderFault) {
                     },
                 },
             );
-            let mut caller = caller.exports(client, async |application| {
-                let target = application.root().established_recipient();
-                let address = application.actor_address(&target)?;
-                reader_address.set(Some(address));
-                Ok::<_, bombay::remote::ExportError>(target)
-            });
+            let mut caller = caller.exports::<StopOnShutdown<Deadline<Reader>>, _, _, _, _>(
+                client,
+                async |application| {
+                    let target = application.root().established_recipient();
+                    let address = application.actor_address(&target)?;
+                    reader_address.set(Some(address));
+                    Ok::<_, bombay::remote::ExportError>(target)
+                },
+            );
             let outcome = caller
-                .run()
+                .run_with(async |application: &RunningApp<_, _>| application.stopped().await)
                 .await
                 .unwrap_or_else(|_| panic!("actual absent-Work caller startup"));
             let terminal = caller
@@ -481,7 +477,10 @@ async fn read(fault: ProviderFault) {
             )
         }
     };
-    let (counter_outcome, outgoing) = tokio::join!(receiver.run(), outgoing);
+    let (counter_outcome, outgoing) = tokio::join!(
+        receiver.run_with(async |application: &RunningApp<_, _>| application.stopped().await),
+        outgoing
+    );
     let counter_outcome =
         counter_outcome.unwrap_or_else(|_| panic!("the receiver runs with genuine Work absence"));
     let NodeParts {
@@ -489,47 +488,43 @@ async fn read(fault: ProviderFault) {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = receiver
         .into_parts()
         .unwrap_or_else(|_| panic!("all receiver originals and native close acquired"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = counter_outcome.into_parts();
-    let CompletedWork {
-        output: _absence,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the receiver has genuine Work absence"));
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("actual original receiving Counter");
-    let report = report.expect("actual receiver retirement report");
-    let notifications = notifications.expect("both actual receiver publications");
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = counter_outcome;
+    let NodeWork::Completed(()) = work else {
+        panic!("the serving receiver ends with its application");
+    };
+    let receiver_shutdown = cleanup.expect("the receiver cleanup joins");
+    let [receiver_root] = receiver_shutdown.actors() else {
+        panic!("exactly the registered receiver root retires with its application");
+    };
+    let report = receiver_root.retirement();
+    let notifications = receiver_root.notifications();
     let (_inputs, declarations, declared, withdrawn, diagnostics, rows) = export.into_parts();
     let primed = priming
         .into_inner()
         .expect("the priming producer stored its original results");
-    assert!(cleanup.is_ok() && closed.is_ok() && primed.0.is_ok() && primed.1.is_ok());
+    assert!(closed.is_ok() && primed.0.is_ok() && primed.1.is_ok());
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     notifications
         .termination
+        .as_ref()
         .expect("receiver termination published");
     notifications
         .retirement
+        .as_ref()
         .expect("receiver joined retirement published");
-    let actual_counter = completed_actor(origin, native);
+    completed_actor(&receiver_shutdown, receiver_root.address());
     let target = bound
         .expect("actual binding invoked")
         .expect("actual root association");
@@ -546,31 +541,32 @@ async fn read(fault: ProviderFault) {
             binding: bound,
             close: caller_closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = terminal;
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = caller_outcome.into_parts();
-        let CompletedWork {
-            output: _absence,
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the Reader runs with genuine Work absence"));
-        let report = report.expect("actual Reader retirement report");
-        let RootRetirement {
-            origin,
-            retirement: native,
-        } = native.expect("actual original Reader");
-        let notifications = notifications.expect("both original Reader publications");
-        let retained_reader = completed_actor(origin, native);
-        let reader = retained_reader.base();
+        let NodeRun {
+            work,
+            shutdown: cleanup,
+        } = caller_outcome;
+        let NodeWork::Completed(()) = work else {
+            panic!("the serving caller ends with its application");
+        };
+        let caller_shutdown = cleanup.expect("the caller cleanup joins");
+        let [caller_root] = caller_shutdown.actors() else {
+            panic!("exactly the registered Reader retires with its application");
+        };
+        let report = caller_root.retirement();
+        let notifications = caller_root.notifications();
+        completed_actor(&caller_shutdown, caller_root.address());
+        let reader_replies: Vec<_> = replies
+            .lock()
+            .expect("the retired Reader released its observed replies")
+            .drain(..)
+            .collect();
+        let reader_scope = reader_scope
+            .get()
+            .expect("the caller configured its logical scope");
         let recipient = bound
             .expect("actual caller binding invoked")
             .expect("the actual Reader is associated");
@@ -579,12 +575,15 @@ async fn read(fault: ProviderFault) {
             .expect("actual certified Reader address");
         notifications
             .termination
+            .as_ref()
             .expect("Reader termination published");
         notifications
             .retirement
+            .as_ref()
             .expect("Reader joined retirement published");
-        assert!(cleanup.is_ok() && caller_closed.is_ok());
-        assert!(polling.is_none() && disposal.is_none());
+        assert_eq!(caller_root.address(), reader_address);
+        assert!(caller_closed.is_ok());
+        assert!(polling.is_none() && disposal.is_empty());
         assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
@@ -688,7 +687,7 @@ async fn read(fault: ProviderFault) {
                 // but its failed disposal must not authorize native Get entry.
                 assert!(matches!(query, Attempt::Unattempted));
                 assert!(replies.is_empty() && callback_eof.is_none());
-                assert_eq!(reader.replies.as_slice(), []);
+                assert_eq!(reader_replies.as_slice(), []);
                 assert!(checked.is_empty() && acknowledged.is_empty());
                 assert_eq!(
                     (verification_polls.get(), verification_disposals.get()),
@@ -743,7 +742,7 @@ async fn read(fault: ProviderFault) {
                 assert_eq!(wire.1.as_ref(), sample_proof.as_slice());
                 assert_eq!(wire.0.as_ref(), registry[1].1.protected.as_ref());
                 assert_eq!(wire.1.as_ref(), registry[1].1.proof.as_ref());
-                assert_eq!((scope.1, scope.0.kind), (reader.scope, Purpose::ReadReply));
+                assert_eq!((scope.1, scope.0.kind), (reader_scope, Purpose::ReadReply));
                 assert_eq!(
                     (verification_polls.get(), verification_disposals.get()),
                     (1, 1)
@@ -758,7 +757,7 @@ async fn read(fault: ProviderFault) {
                         // Primary old-source failure: the actual Ready receipt
                         // survives, but disposal must stop decoding and delivery.
                         assert!(decoded.is_none());
-                        assert_eq!(reader.replies.as_slice(), []);
+                        assert_eq!(reader_replies.as_slice(), []);
                         assert!(checked.is_empty() && acknowledged.is_empty());
                         assert_eq!(outgoing_count, 1);
                         assert!(remaining_source.is_empty());
@@ -766,14 +765,14 @@ async fn read(fault: ProviderFault) {
                     ProviderFault::Healthy => {
                         assert!(verification_original.is_none());
                         assert_eq!(
-                            reader.replies.as_slice(),
+                            reader_replies.as_slice(),
                             [CounterProtectedMeaning::ReadReply(1)]
                         );
                         assert!(matches!(
                             decoded,
                             Some(Ok(Either::Right(Attempt::Returned(Ok(())))))
                         ));
-                        assert_eq!(checked.as_slice(), [(reader.scope, 1)]);
+                        assert_eq!(checked.as_slice(), [(reader_scope, 1)]);
                         assert_eq!(
                             acknowledged.as_slice(),
                             [(
@@ -832,7 +831,7 @@ async fn read(fault: ProviderFault) {
                 let receiver_scope = recorded::projection(&verified);
                 assert_eq!(
                     (receiver_scope.1, receiver_scope.0.kind),
-                    (reader.scope, Purpose::Request)
+                    (reader_scope, Purpose::Request)
                 );
                 assert_eq!(raw.protected.as_ref(), request_bytes.as_ref());
                 assert_eq!(raw.proof.as_ref(), request_proof.as_ref());
@@ -897,7 +896,6 @@ async fn read(fault: ProviderFault) {
             recipient,
             declarations,
             target,
-            actual_counter,
         ));
     }
 }

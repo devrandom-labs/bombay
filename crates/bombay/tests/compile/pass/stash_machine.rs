@@ -34,5 +34,5 @@ fn main() {
         Parcel::Arrived(_) => bombay::composition::StashRoute::Deliver,
         Parcel::Released => bombay::composition::StashRoute::Release,
     });
-    let _application = bombay::Application::new(bombay::actors::ActorExt::stop_on_shutdown(stash));
+    let _application = bombay::App::new().actor(bombay::actors::ActorExt::stop_on_shutdown(stash));
 }

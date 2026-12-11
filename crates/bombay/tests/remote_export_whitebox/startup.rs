@@ -13,16 +13,16 @@ use super::protocol::{
     VerificationError, configuration, current_scope, limits, metadata, recorded,
 };
 use super::{
-    Command, Event, Export, ExportError, ExportLimits, RefusalRetention, completed_actor,
-    query_replies, reply,
+    Command, Event, Export, ExportError, ExportLimits, RefusalRetention, query_replies, reply,
 };
+use crate::App;
 use crate::actors::ActorExt;
-use crate::{
-    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use behavior::{EstablishedRecipient, Never, User};
-use bombay::RootRetirement;
+use behavior_actors::StopOnShutdown;
 use futures_util::future::Either;
 use std::error::Error;
 use std::num::NonZeroUsize;
@@ -79,8 +79,9 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
                     .unwrap(),
             );
         }
-        let outcome = Application::new(Counter::new().stop_on_shutdown())
-            .run_with(|application| {
+        let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+            App::new().actor(Counter::new().stop_on_shutdown()),
+            |application: NodeHandle<StopOnShutdown<Counter>>| {
                 let session = &session;
                 let queriers = &queriers;
                 async move {
@@ -446,53 +447,48 @@ async fn failed_startups_restore_the_declared_prefix(declarations: Declarations)
                         shutdown,
                     )
                 }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the real Counter Application enters its host"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output:
-                (
-                    declared,
-                    advertised,
-                    complete,
-                    control_owners,
-                    observations,
-                    recovered,
-                    replies,
-                    incremented,
-                    read,
-                    before,
-                    incremented_again,
-                    read_again,
-                    after,
-                    origin,
-                    shutdown,
-                ),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("real Work and cleanup complete"));
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the real Counter Application enters its host"));
+        let NodeRun {
+            work,
+            shutdown: shutdown_report,
+        } = outcome;
+        let shutdown_report =
+            shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notifications = native.notifications();
+        let NodeWork::Completed((
+            declared,
+            advertised,
+            complete,
+            control_owners,
+            observations,
+            recovered,
+            replies,
+            incremented,
+            read,
+            before,
+            incremented_again,
+            read_again,
+            after,
+            origin,
+            shutdown,
+        )) = work
+        else {
+            panic!("real Work and cleanup complete")
+        };
         let mut inspections = Vec::new();
         for querier in queriers {
             inspections.push(querier.undeclare().await);
         }
         let closed = session.close().await;
-        let RootRetirement {
-            origin: root_origin,
-            retirement: root,
-        } = native.expect("the actual Counter retirement remains");
+        let root_origin = native;
         let root_address = root_origin.address();
-        let _counter = completed_actor(root_origin, root);
-        let report = report.expect("the actual independent retirement report remains");
-        let notifications = notifications.expect("both actual notification receipts remain");
-        assert!(cleanup.is_ok() && closed.is_ok() && shutdown.is_ok());
+        whitebox::assert_clean(root_origin);
+        assert!(closed.is_ok() && shutdown.is_ok());
         assert_eq!(inspections.len(), 3);
         assert!(inspections.iter().all(Result::is_ok));
         assert!(declared.is_ok());

@@ -7,7 +7,8 @@ use super::super::super::{
 use super::super::{
     Client, ClientLimits, ClientRoute, OutboundRequest, OutboundRoute, RequestTransport,
 };
-use crate::application::{ApplicationScope, MailboxCapacity};
+use crate::application::MailboxCapacity;
+use crate::application::node::whitebox;
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::{MailAddr, SendError};
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
@@ -43,7 +44,7 @@ use zenoh_protocol::transport::BatchSize;
 )]
 mod network_support;
 
-#[path = "../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../examples/remote-counter/src/counter.rs"]
 #[expect(
     clippy::duplicate_mod,
     dead_code,
@@ -159,7 +160,7 @@ async fn retain_requests_with_limits(counts: ClientLimits, source_slots: usize) 
         .allowed_origin(Locality::SessionLocal)
         .await
         .expect("the actual native receiving Queryable opens");
-    let scope = ApplicationScope::new().client_capacity(
+    let scope = whitebox::Externals::new(
         MailboxCapacity::new(source_slots).expect("the exact source ring size fits"),
     );
     let source = scope
@@ -808,7 +809,7 @@ async fn held_replies(traffic: ReplyTraffic) {
                     .expect("the actual Client Session owns the independent health callback"),
             ),
         };
-        let scope = ApplicationScope::new().client_capacity(
+        let scope = whitebox::Externals::new(
             MailboxCapacity::new(match traffic {
                 ReplyTraffic::Single => 2,
                 ReplyTraffic::Burst => 3,
@@ -1662,7 +1663,7 @@ async fn retained_payloads() {
         .await
         .expect("the native reply peer declares");
     let capacity = MailboxCapacity::new(1).unwrap();
-    let scope = ApplicationScope::new().client_capacity(capacity);
+    let scope = whitebox::Externals::new(capacity);
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
         .unwrap();

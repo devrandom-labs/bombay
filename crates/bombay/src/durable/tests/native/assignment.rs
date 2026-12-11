@@ -132,6 +132,7 @@ impl Authority {
         self.owner.lock().expect("fixture authority").gate = gate;
     }
 
+    #[cfg(feature = "remote")]
     pub(crate) fn remap(&self, actor: ScopedActorId) {
         self.owner.lock().expect("fixture authority").map = Some(actor);
     }
@@ -352,35 +353,24 @@ impl<Id: AsRef<[u8]> + Sync> Assignments<Id> for Authority {
 
 #[cfg(test)]
 mod tests {
-    use crate::Application;
-    use crate::actors::ActorExt;
     use crate::durable::placement::AdmissionRefusal;
     use crate::durable::{
-        Answer, AssignedKeys, AuthorityError, DurableCall, DurableEntity, DurableProtocol,
-        DurableRequest, Mnesis, Resolution, ResultOf, Retry, TransferError,
+        Answer, AssignedKeys, AuthorityError, DurableCall, DurableEntity, DurableRequest, Mnesis,
+        Resolution, ResultOf, Retry, TransferError,
     };
+    use crate::entity::{DirectoryConfig, EntityCapacity, HostIdentity};
     use bombay_durable_drivers::memory::InMemoryStore;
     use core::sync::atomic::Ordering;
     use mnesis_store::inbox::{AuthorityChange, CommandInbox, PolicyInbox};
     use mnesis_store::{RawEventStore, Store};
 
-    use super::super::super::{Gate as WorkGate, Root};
+    use super::super::super::{Gate as WorkGate, Live};
     use super::super::inbox::{Acknowledgement, Fault, Observed};
     use super::super::{CHANGE, FIRST, WalletModel, command, offer};
     use super::*;
 
     type Port = Mnesis<Observed, WalletModel, Authority>;
     type Response = ResultOf<Observed, WalletModel, Authority>;
-
-    #[derive(Clone, Copy)]
-    struct Wallets;
-
-    crate::topology! {
-        topology {
-            root: Root {}
-            hosts { wallets: DurableProtocol<Port>; }
-        }
-    }
 
     fn request(id: u128) -> DurableRequest {
         DurableRequest::Execute {
@@ -401,37 +391,29 @@ mod tests {
     }
 
     async fn visit_on(port: Port, host: Option<Holder>) -> Response {
-        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(port));
-        let app = if let Some(holder) = host {
-            let scope = namespace()
+        let identity = host.map(|holder| HostIdentity {
+            deployment: namespace()
                 .placement(&entity("wallet"))
-                .expect("host deployment");
-            app.with_test_host(crate::entity::HostIdentity {
-                deployment: scope.deployment,
-                holder,
-            })
-        } else {
-            app
-        };
-        let outcome = app
-            .run_with(|live| async move {
-                let result = answer(
-                    live.entities(Wallets)
-                        .entity("wallet".to_owned())
-                        .call(&live, |reply| DurableCall::new(request(8), reply))
-                        .await
-                        .expect("assigned call"),
-                );
-                assert_eq!(live.shutdown(), Ok(()));
-                result
-            })
-            .await
-            .unwrap_or_else(|_| panic!("assigned application starts"));
-        outcome
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("assigned call completes"))
-            .output
+                .expect("host deployment")
+                .deployment,
+            holder,
+        });
+        let live = Live::start_family(
+            DurableEntity::new(port),
+            DirectoryConfig::default(),
+            EntityCapacity::standard(),
+            identity,
+        )
+        .await;
+        let result = answer(
+            live.family()
+                .entity("wallet".to_owned())
+                .call(&live, |reply| DurableCall::new(request(8), reply))
+                .await
+                .expect("assigned call"),
+        );
+        live.shut_down().await;
+        result
     }
 
     async fn reserve_fixture(
@@ -885,33 +867,23 @@ mod binary {
     use mnesis_store::inbox::PolicyInbox;
     use mnesis_store::{PendingBatch, RawEventStore, Store, StreamKey, pending_envelope};
 
-    use crate::Application;
-    use crate::actors::ActorExt;
     use crate::durable::{
-        Answer, AssignedKeys, AuthorityError, Decision, DurableCall, DurableEntity,
-        DurableProtocol, DurableRequest, Mnesis, Resolution, ScopeError,
+        Answer, AssignedKeys, AuthorityError, Decision, DurableCall, DurableEntity, DurableRequest,
+        Mnesis, Resolution, ScopeError,
     };
-    use crate::entity::HostIdentity;
+    use crate::entity::{DirectoryConfig, EntityCapacity, HostIdentity};
     use crate::ports::identity::ActorName;
 
-    use super::super::super::Root;
+    use super::super::super::Live;
     use super::super::inbox::Observed;
     use super::super::{CHANGE, FIRST, WalletFamily, command};
     use super::*;
 
-    type Port = Mnesis<Observed, WalletFamily<StreamKey>, Authority>;
-
-    #[derive(Clone, Copy)]
-    struct Wallets;
-
-    crate::topology! {
-        topology {
-            root: Root {}
-            hosts { wallets: DurableProtocol<Port>; }
-        }
-    }
-
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one trace keeps the bound placement refusal, the native write and the confirmed owner together"
+    )]
     async fn assigned_binary_stream_keeps_native_key_and_checks_bound_placement_before_read() {
         let raw = InMemoryStore::new().into_store();
         let observed = Observed::new(raw.clone());
@@ -959,36 +931,71 @@ mod binary {
             deployment: scope.deployment.clone(),
             holder: holder("native-binary"),
         };
-        let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-            .entities(Wallets, DurableEntity::new(port))
-            .with_test_host(host.clone());
-        let result = app.run_with(move |live| async move {
-            let stable = live.entities(Wallets).bind_target(&descriptor).expect("exact installed family");
+        let live = Live::start_family(
+            DurableEntity::new(port),
+            DirectoryConfig::default(),
+            EntityCapacity::standard(),
+            Some(host.clone()),
+        )
+        .await;
+        {
+            let stable = live
+                .family()
+                .bind_target(&descriptor)
+                .expect("exact installed family");
             assert_eq!(stable.scope(), &scope);
             let mut moved = scope.actor.clone();
-            moved.name = ActorName::try_from(Box::<str>::from("new-actor")).expect("changed mapping");
+            moved.name =
+                ActorName::try_from(Box::<str>::from("new-actor")).expect("changed mapping");
             authority.owner.lock().expect("owner").map = Some(moved);
-            let refused = stable.call(&live, |reply| DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)).await.expect("native route refusal");
-            let Answer::Outcome(refused) = refused else { panic!("same-ID remap returns a typed outcome") };
-            assert!(matches!(refused.result, Resolution::Authority(AuthorityError::Scope(ScopeError::Changed { .. }))));
+            let refused = stable
+                .call(&live, |reply| {
+                    DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
+                })
+                .await
+                .expect("native route refusal");
+            let Answer::Outcome(refused) = refused else {
+                panic!("same-ID remap returns a typed outcome")
+            };
+            assert!(matches!(
+                refused.result,
+                Resolution::Authority(AuthorityError::Scope(ScopeError::Changed { .. }))
+            ));
             assert_eq!(counts.reads.load(Ordering::Relaxed), 0);
             assert_eq!(counts.transfers.load(Ordering::Relaxed), 0);
             assert_eq!(counts.submits.load(Ordering::Relaxed), 0);
             authority.owner.lock().expect("owner").map = Some(scope.actor.clone());
-            let result = stable.call(&live, |reply| DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)).await.expect("native binary write");
-            let Answer::Outcome(outcome) = result else { panic!("binary outcome") };
+            let result = stable
+                .call(&live, |reply| {
+                    DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
+                })
+                .await
+                .expect("native binary write");
+            let Answer::Outcome(outcome) = result else {
+                panic!("binary outcome")
+            };
             assert_eq!(outcome.stream, stream);
-            assert!(matches!(outcome.result, Resolution::Committed { answer, receipt_check: Ok(()) }
-                if answer.receipt.version == Version::new(2) && matches!(&answer.decision, Decision::Changed(reply) if reply.get() == 20)));
+            assert!(
+                matches!(outcome.result, Resolution::Committed { answer, receipt_check: Ok(()) }
+                if answer.receipt.version == Version::new(2) && matches!(&answer.decision, Decision::Changed(reply) if reply.get() == 20))
+            );
             assert_eq!(counts.transfers.load(Ordering::Relaxed), 1);
             assert_eq!(counts.submits.load(Ordering::Relaxed), 1);
             {
                 let owner = authority.owner.lock().expect("confirmed owner");
-                assert!(matches!(&owner.row.ownership, Ownership::Held(lease) if lease.holder() == &host.holder));
+                assert!(
+                    matches!(&owner.row.ownership, Ownership::Held(lease) if lease.holder() == &host.holder)
+                );
             }
-            assert_eq!(raw.raw().read_policy(&stream, None).await.expect("exact native head").head, Version::new(2));
-            assert_eq!(live.shutdown(), Ok(()));
-        }).await;
-        assert!(result.is_ok());
+            assert_eq!(
+                raw.raw()
+                    .read_policy(&stream, None)
+                    .await
+                    .expect("exact native head")
+                    .head,
+                Version::new(2)
+            );
+        }
+        live.shut_down().await;
     }
 }

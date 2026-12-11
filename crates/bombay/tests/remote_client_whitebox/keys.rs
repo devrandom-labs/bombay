@@ -4,15 +4,15 @@ use super::super::super::{CallbackClientInputs, ExportError, json, key, key_case
 use super::super::{Client, ClientLimits};
 use super::routes::configuration;
 use crate::MailAddr;
-use crate::application::{ApplicationScope, MailboxCapacity};
+use crate::application::MailboxCapacity;
+use crate::application::node::whitebox;
 use behavior::{EstablishedRecipient, MessageProtocol, Never, User};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use zenoh::Session;
 
 async fn declaration(session: &Session, route: String) -> Option<Result<(), ExportError>> {
-    let scope = ApplicationScope::new()
-        .client_capacity(MailboxCapacity::new(1).expect("one-slot Source ring"));
+    let scope = whitebox::Externals::new(MailboxCapacity::new(1).expect("one-slot Source ring"));
     let source = scope
         .external::<MessageProtocol<MailAddr, Box<[u8]>>>()
         .expect("the real Source endpoint allocates");

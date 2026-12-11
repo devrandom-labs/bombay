@@ -3,7 +3,6 @@
 resolver = "3"
 members = [
     "examples/actor-templates",
-    "examples/application-topology",
     "examples/axum",
     "examples/counter",
     "examples/entity",

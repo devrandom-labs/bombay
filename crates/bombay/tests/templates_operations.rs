@@ -1,28 +1,107 @@
-use bombay::RootRetirement;
-use bombay::behavior::BehaviorBase as _;
+mod application_support;
+#[path = "application_support/templates.rs"]
+mod templates;
+
+use application_support::{retired, retired_clean, within};
+use bombay::behavior::{Recipient, User, delegate_transition};
 use bombay::operations::{
     ComponentHealth, Configuration, ConfigurationError, ConfigurationMessage, ConfigurationState,
     ConfigurationVersion, DependencyReadiness, Health, HealthMessage, HealthReport, HealthStatus,
     ObservationVersion, Readiness, ReadinessEvidence, ReadinessMessage, ReadinessReport,
     ReadinessStatus,
 };
-use bombay::prelude::{ActorExt as _, Application, Crash, MailAddr};
-use bombay::{ActorRetirement, RetirementOutcome};
+use bombay::prelude::{ActorEndpoint, ActorExt as _, App, Crash, MailAddr, Protocol, RunningApp};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
+use templates::{Inbox, Route, admit, reply};
 
-mod application_support;
-#[path = "application_support/templates.rs"]
-mod templates;
+async fn started() -> RunningApp {
+    App::new()
+        .start()
+        .await
+        .expect("an application without registrations starts")
+}
 
-use application_support::assert_completed;
-use templates::{Inbox, Route, admit, joined, reply};
+/// Retire the application and require its single launched template to retire clean.
+async fn retired_template<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
+    let report = retired_clean(app).await;
+    let [template] = report.actors() else {
+        panic!("the launched template is the application's only actor");
+    };
+    assert_eq!(template.address(), root.address());
+}
+
+/// Require the single launched template to have failed its own transition and
+/// retire the application with that failure reported.
+async fn retired_failed<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
+    assert_eq!(within(root.termination()).await, Err(Crash::Failed));
+    let report = retired(app).await;
+    let [template] = report.actors() else {
+        panic!("the launched template is the application's only actor");
+    };
+    assert_eq!(template.address(), root.address());
+    assert_eq!(
+        template.retirement().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        template.retirement().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+}
+
+#[test]
+fn stale_configuration_returns_the_candidate_and_retains_the_committed_version() {
+    type Snapshot = ConfigurationState<&'static str>;
+    let mut configuration = Configuration::<MailAddr, _, Recipient<Inbox<Snapshot>>>::new();
+    let applied = delegate_transition(
+        &mut configuration,
+        User::new(
+            MailAddr(41),
+            ConfigurationMessage::Apply {
+                version: ConfigurationVersion(2),
+                value: "current",
+            },
+        ),
+    );
+    assert!(applied.is_ok());
+    let Err(error) = delegate_transition(
+        &mut configuration,
+        User::new(
+            MailAddr(41),
+            ConfigurationMessage::Apply {
+                version: ConfigurationVersion(1),
+                value: "stale",
+            },
+        ),
+    ) else {
+        panic!("the older version must be rejected");
+    };
+    assert_eq!(
+        error,
+        ConfigurationError::Stale {
+            proposed: ConfigurationVersion(1),
+            current: ConfigurationVersion(2),
+            value: "stale",
+        }
+    );
+    assert_eq!(
+        configuration.state(),
+        &ConfigurationState::Configured {
+            version: ConfigurationVersion(2),
+            value: "current",
+        }
+    );
+}
 
 #[tokio::test(flavor = "current_thread")]
-async fn stale_configuration_returns_the_candidate_and_retains_the_committed_version() {
+async fn stale_configuration_fails_the_live_configuration_after_its_committed_reply() {
     type Snapshot = ConfigurationState<&'static str>;
     let root = Configuration::<MailAddr, _, Route<Snapshot>>::new().stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app
             .external::<Inbox<Snapshot>>()
             .expect("configuration client");
         admit(
@@ -59,44 +138,20 @@ async fn stale_configuration_returns_the_candidate_and_retains_the_committed_ver
             },
         )
         .await;
-        let termination = application.termination().await;
-        assert_eq!(termination, Err(Crash::Failed));
-    });
-    let ((), RootRetirement { retirement, .. }) = joined(run).await;
-
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::BehaviorFailed { error, .. },
-    } = retirement
-    else {
-        panic!("the runtime must return the typed configuration rejection");
-    };
-    assert_eq!(
-        error,
-        ConfigurationError::Stale {
-            proposed: ConfigurationVersion(1),
-            current: ConfigurationVersion(2),
-            value: "stale",
-        }
-    );
-    assert_eq!(
-        custody.behavior.base().state(),
-        &ConfigurationState::Configured {
-            version: ConfigurationVersion(2),
-            value: "current",
-        }
-    );
+        retired_failed(app, &root).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn health_reports_the_worst_present_component_and_omits_removed_components() {
     type Snapshot = HealthReport<&'static str>;
     let root = Health::<MailAddr, _, Route<Snapshot>>::new().stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Snapshot>>()
-            .expect("health client");
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Snapshot>>().expect("health client");
         for (component, status) in [
             ("storage", HealthStatus::Healthy),
             ("network", HealthStatus::Degraded),
@@ -159,11 +214,9 @@ async fn health_reports_the_worst_present_component_and_omits_removed_components
                 status: HealthStatus::Healthy
             },]
         );
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-    });
-    let ((), terminal) = joined(run).await;
-    assert_completed(terminal, None);
+        retired_template(app, &root).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -171,11 +224,11 @@ async fn degraded_dependency_clears_previously_granted_readiness() {
     type Snapshot = ReadinessReport<&'static str>;
     let root =
         Readiness::<MailAddr, _, Route<Snapshot>>::new(["storage", "network"]).stop_on_shutdown();
-    let run = Application::new(root).run_with(|application| async move {
-        let target = application.root().established_recipient();
-        let mut caller = application
-            .external::<Inbox<Snapshot>>()
-            .expect("readiness client");
+    let mut app = started().await;
+    let root = app.launch(root).await.expect("the template starts");
+    within(async move {
+        let target = root.established_recipient();
+        let mut caller = app.external::<Inbox<Snapshot>>().expect("readiness client");
         let query = caller.recipient();
         admit(
             &caller,
@@ -248,9 +301,7 @@ async fn degraded_dependency_clears_previously_granted_readiness() {
                 },
             ]
         );
-        let shutdown = application.shutdown();
-        assert_eq!(shutdown, Ok(()));
-    });
-    let ((), terminal) = joined(run).await;
-    assert_completed(terminal, None);
+        retired_template(app, &root).await;
+    })
+    .await;
 }

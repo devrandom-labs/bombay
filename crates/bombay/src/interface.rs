@@ -1,8 +1,7 @@
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::entity::{
-    AdmissionFailure, EntityDefinition, EntityFamilyAt, EntityRef, EntityRetirementError,
-    NativeEntityHost, Passivation, RetirementMode,
-};
+#[cfg(feature = "remote")]
+use crate::entity::Entities;
+use crate::entity::{AdmissionFailure, EntityDefinition, EntityRef};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, SendError, request_actor_shutdown};
 use crate::local::ingress::{Admission, AdmissionClosure};
 use crate::local::mailbox::MailboxCapacity;
@@ -16,12 +15,16 @@ use behavior::{
 };
 use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested};
 use communication::{Consumer, ControlSender, Received, TrySendError, mailbox_channel};
+#[cfg(feature = "remote")]
+use core::any::{Any, TypeId};
 use core::fmt;
 use core::future::Future;
 #[cfg(feature = "remote")]
 use core::sync::atomic::AtomicU64;
 #[cfg(feature = "remote")]
 use futures_util::future::Shared;
+#[cfg(feature = "remote")]
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 #[cfg(feature = "remote")]
 use tokio::sync::oneshot;
@@ -56,6 +59,7 @@ impl<P: Protocol, Event, Families: Clone> Clone for ApplicationHandle<P, Event, 
 }
 
 impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
+    #[cfg(feature = "remote")]
     pub(crate) fn new(
         root: ActorRef<P>,
         shutdown_control: Weak<ControlSender<Event>>,
@@ -227,68 +231,20 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
     ) -> impl Future<Output = ActorRetirementReport> + use<P, Event, Families> {
         self.lifecycle().retirement()
     }
+}
 
-    /// Select one statically declared native Entity family by semantic role.
-    #[must_use]
-    pub fn entities<Role, Position>(
-        &self,
-        _: Role,
-    ) -> crate::entity::Entities<<Families as EntityFamilyAt<Role, Position>>::Definition>
-    where
-        Families: EntityFamilyAt<Role, Position>,
-    {
-        self.families.select_family()
-    }
-
-    /// Retire the captured incarnation through its existing processing fence.
-    /// Completion is published after the captured incarnation's routing entry is removed.
-    /// Independent observers share completion; cancelling a wait does not cancel retirement.
-    /// The mode reports graceful fencing or its original forced reason, not error-free cleanup.
-    /// Complete native and callback failures remain in the application family result.
-    /// Without an acquired completion the wait remains pending, matching other retirement observations.
+#[cfg(feature = "remote")]
+impl<P: Protocol, Event> ApplicationHandle<P, Event, InstalledFamilies> {
+    /// Look up the receptionist of Entity family `D`.
     ///
-    /// # Errors
-    /// Returns the exact early refusal without affecting another incarnation.
-    #[allow(
-        private_bounds,
-        reason = "native execution remains a sealed application composition proof"
-    )]
-    pub async fn retire_entity<Role, Position>(
-        &self,
-        role: Role,
-        id: &<<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Id,
-    ) -> Result<RetirementMode, EntityRetirementError>
-    where
-        Families: EntityFamilyAt<Role, Position>,
-        <<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Hosts:
-            NativeEntityHost<
-                <<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Behavior,
-                <<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Terminal,
-            >,
-{
-        self.entities(role).retire_entity(id).await
-    }
-
-    /// Begin passivation of one identity in a statically declared family.
+    /// Returns `None` when the application did not declare `D`.
     #[must_use]
-    #[allow(
-        private_bounds,
-        reason = "native execution remains a sealed application composition proof"
-    )]
-    pub fn passivate_entity<Role, Position>(
-        &self,
-        role: Role,
-        id: &<<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Id,
-    ) -> Passivation
-    where
-        Families: EntityFamilyAt<Role, Position>,
-        <<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Hosts:
-            NativeEntityHost<
-                <<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Behavior,
-                <<Families as EntityFamilyAt<Role, Position>>::Definition as EntityDefinition>::Terminal,
-            >,
-{
-        self.entities(role).passivate(id)
+    pub fn entities<D: EntityDefinition>(&self) -> Option<Entities<D>> {
+        self.families
+            .receptionists
+            .get(&TypeId::of::<D>())
+            .and_then(|entities| entities.downcast_ref::<Entities<D>>())
+            .cloned()
     }
 }
 
@@ -372,7 +328,7 @@ where
     }
 }
 
-async fn call_target<Target, Value, Build>(
+pub(crate) async fn call_target<Target, Value, Build>(
     allocations: &ApplicationAddresses,
     target: &Target,
     build: Build,
@@ -664,7 +620,6 @@ impl<D> target_sealed::Sealed for EntityRef<D> where D: EntityDefinition {}
 impl<D> ExternalTarget for EntityRef<D>
 where
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
     type Message = behavior::BehaviorMessage<D::Behavior>;
     type Error = AdmissionFailure<Self::Message>;
@@ -929,6 +884,22 @@ pub struct ApplicationHandle<P: Protocol, Event, Families = ()> {
     families: Families,
     #[cfg(feature = "remote")]
     cleanup: Option<Shared<oneshot::Receiver<()>>>,
+}
+
+/// The Entity families one started application installed, behind their definition types.
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub struct InstalledFamilies {
+    receptionists: Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+}
+
+#[cfg(feature = "remote")]
+impl InstalledFamilies {
+    pub(crate) const fn new(
+        receptionists: Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
+    ) -> Self {
+        Self { receptionists }
+    }
 }
 
 /// Explicit application lifecycle authority, separate from actor messaging.

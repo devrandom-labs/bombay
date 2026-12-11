@@ -1,11 +1,15 @@
 //! Actor-local service construction beside the standard native capabilities.
-use super::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
+use super::{
+    ApplicationCapabilities, ApplicationCapabilityInputs, EstablishNativeChild, NativeChild,
+    NoParent, PendingChild,
+};
 use crate::actors::external::{AsyncRequest, Outcome, Service};
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
-use crate::topology::{ApplicationTopology, Hosts, RootRegistration};
+use crate::topology::Hosts;
 use behavior::{
-    ActionItem, Behavior, BirthMode, InjectEvent, InterpretItem, ItemSettlement, Never, Protocol,
+    ActionItem, Behavior, BehaviorSettlements, ChildCreationOutcome, CreationRejection,
+    InjectEvent, InterpretItem, ItemSettlement, Never, Protocol, RoutedCreation,
 };
 use core::future::Future;
 use core::hash::Hash;
@@ -37,6 +41,18 @@ where
     fn create(&self) -> S {
         self()
     }
+}
+
+/// A behavior together with the factory of the interpreters its external
+/// requests run on.
+///
+/// Built by `ActorExt::with_interpreter`. An application registers it under
+/// the wrapped actor type or launches it. The factory builds one separately
+/// owned interpreter for each actor that runs on it.
+#[must_use = "an interpreted behavior does nothing until an application registers or launches it"]
+pub struct Interpreted<Actor, Interpreter> {
+    pub(crate) actor: Actor,
+    pub(crate) interpreter: Interpreter,
 }
 
 /// The constructor for standard native actor capabilities and optional services.
@@ -108,33 +124,41 @@ impl<N, F> NativeHost for (N, Runtime<F>) {
     }
 }
 
-impl<P, N, F> RootRegistration<P> for (N, Runtime<F>)
-where
-    P: Protocol<Addr = MailAddr>,
-    N: RootRegistration<P>,
-{
-    fn root_space(&self) -> &ActorSpace<P> {
-        self.0.root_space()
-    }
-}
-
 impl<P, N, F> Hosts<P> for (N, Runtime<F>)
 where
     P: Protocol,
     P::Addr: Hash,
     N: Hosts<P>,
 {
-    fn space(&self) -> &ActorSpace<P> {
+    fn space(&self) -> ActorSpace<P> {
         self.0.space()
     }
 }
 
-impl<Root, P, F> ApplicationTopology<Root, ()> for (ActorSpace<P>, Runtime<F>)
+impl<C, Position, Child, N, F> NativeChild<C, Position, Child> for (N, Runtime<F>)
 where
-    Root: Behavior<Protocol = P, Birth: BirthMode<Child = Never>>,
-    P: Protocol<Addr = MailAddr>,
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Position: 'static,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
+    N: Hosts<Child::Protocol>,
+    Self: EstablishNativeChild<C, Child>,
 {
-    type Descendants = Never;
+    fn registration(&self) -> ActorSpace<Child::Protocol> {
+        self.0.space()
+    }
+
+    fn establish(
+        pending: PendingChild<'_, C, Self, Position, Child>,
+    ) -> impl Future<
+        Output = ItemSettlement<
+            RoutedCreation<MailAddr, Child>,
+            ChildCreationOutcome<Child, Position>,
+            CreationRejection,
+            Never,
+        >,
+    > + Send {
+        <Self as EstablishNativeChild<C, Child>>::establish_native_child::<Position>(pending)
+    }
 }
 
 /// Complete construction is available only through the owning native runtime.
@@ -142,10 +166,10 @@ pub(crate) trait NativeConstruction: Sized {
     type Services: Send;
     fn services() -> Self::Services;
 
-    fn capabilities<C, N, Bindings, Origins>(
+    fn capabilities<C, N, Bindings>(
         inputs: ApplicationCapabilityInputs<C, N>,
         bindings: Bindings,
-    ) -> ApplicationCapabilities<C, N, NoParent, Bindings, Origins, Self::Services>
+    ) -> ApplicationCapabilities<C, N, NoParent, Bindings, Self::Services>
     where
         C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
         N: NativeHost<Runtime = Self>,
@@ -172,8 +196,8 @@ where
 
 pub(crate) type NativeServices<N> = <<N as NativeHost>::Runtime as NativeConstruction>::Services;
 
-pub(crate) type NativeCapabilities<C, N, P, Bindings, Origins> =
-    ApplicationCapabilities<C, N, P, Bindings, Origins, NativeServices<N>>;
+pub(crate) type NativeCapabilities<C, N, P, Bindings> =
+    ApplicationCapabilities<C, N, P, Bindings, NativeServices<N>>;
 
 /// The actual service is absent until guarded startup constructs it once.
 pub(crate) trait InterpreterStartup<N> {
@@ -194,8 +218,8 @@ where
     }
 }
 
-impl<C, N, P, Bindings, Origins, F, S, Request, Event, Path> InterpretItem<Request, Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Origins, Option<S>>
+impl<C, N, P, Bindings, F, S, Request, Event, Path> InterpretItem<Request, Event, Path>
+    for ApplicationCapabilities<C, N, P, Bindings, Option<S>>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     N: NativeHost<Runtime = Runtime<F>>,
@@ -220,9 +244,9 @@ where
     }
 }
 
-impl<Actor, Spaces, Parent, Bindings, Origins, Services, Operation, Uncertainty, Path>
+impl<Actor, Spaces, Parent, Bindings, Services, Operation, Uncertainty, Path>
     InterpretItem<AsyncRequest<Operation, Uncertainty>, Actor::Event, Path>
-    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Origins, Option<Services>>
+    for ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Option<Services>>
 where
     Actor: Behavior<Protocol: Protocol<Addr = MailAddr>>,
     Actor::Event: InjectEvent<Outcome<Operation, Uncertainty>, Path> + Send + 'static,
@@ -279,11 +303,13 @@ where
 mod tests {
     use super::{NativeConstruction, Runtime};
     use crate::address::{ApplicationAddresses, MailAddr};
-    use crate::capabilities::children::{NoChildBindings, StructuralOrigins};
+    use crate::capabilities::children::NoChildBindings;
     use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs};
     use crate::interface::ExternalActor;
     use crate::local::endpoint::ActorSpace;
-    use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
+    use crate::local::environment::{
+        LocalEnvironment, LocalResidual, PrivateCommitment, RetirementResources,
+    };
     use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::local::ingress::StandardIngress;
     use crate::local::mailbox::MailboxCapacity;
@@ -407,13 +433,9 @@ mod tests {
                     observations,
                     terminal_reports: LocalTerminalReports::new(terminal),
                 };
-                ActionInterpreter::new(Runtime::<_>::capabilities::<
-                    Document,
-                    _,
-                    _,
-                    StructuralOrigins<Document>,
-                >(
-                    inputs, NoChildBindings::<Never>::default()
+                ActionInterpreter::new(Runtime::<_>::capabilities::<Document, _, _>(
+                    inputs,
+                    NoChildBindings,
                 ))
             },
         )
@@ -456,7 +478,10 @@ mod tests {
             received_notice.is_pending(),
             "initialization messages cannot run before the original binding ACK"
         );
-        let (endpoint, acknowledge) = committed
+        let PrivateCommitment {
+            actor: endpoint,
+            acknowledge,
+        } = committed
             .try_recv()
             .expect("the actual private binding arrives before public visibility");
         assert_eq!(endpoint.address(), address);
@@ -591,7 +616,7 @@ mod tests {
                 RetirementResources {
                     ingress,
                     activation_tasks,
-                    descendants,
+                    descendants: (),
                     operation_failures,
                     descendant_report,
                     capability_failures,
@@ -612,8 +637,6 @@ mod tests {
         assert_eq!(ingress.control.len(), 0);
         assert_eq!(ingress.user.len(), 0);
         assert!(activation_tasks.is_empty());
-        assert_eq!(descendants.0.len(), 0);
-        assert_eq!(descendants.1.len(), 0);
         assert_eq!(operation_failures, ActorFailureAssessment::NoFailuresFound);
         assert_eq!(
             descendant_report.retirement(),

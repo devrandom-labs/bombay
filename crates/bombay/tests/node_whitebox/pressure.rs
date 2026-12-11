@@ -5,19 +5,19 @@ use super::protocol::{
     listener_address, metadata, recorded,
 };
 use super::{LedgerCommand, MailLedger, Receipts};
-use crate::RetirementOutcome;
-use crate::application::{Application, ApplicationParts, CompletedWork, MailboxCapacity};
+use crate::actors::ActorExt;
+use crate::application::MailboxCapacity;
+use crate::application::node::whitebox;
 use crate::remote::SubmissionOriginal;
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     Metadata, NodeParts, ProducerPanics, RefusalRetention, RequestParts, submission,
 };
-use crate::{
-    ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
-    TrySendError,
-};
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment, TrySendError};
+use crate::{App, RunningApp};
 use behavior::Never;
-use bombay::RootRetirement;
+use behavior_actors::StopOnShutdown;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroUsize;
@@ -217,12 +217,16 @@ async fn verifier_capacity() {
     let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
     let native_queries = NonZeroUsize::new(2 + EXCESS_QUERIES + 1 + 1).unwrap();
     network.max_retained_queries = native_queries;
-    let node = Application::new(MailLedger {
-        entries: Vec::new(),
-    })
-    .open_node(network)
-    .await
-    .unwrap_or_else(|_| panic!("the actual bounded-verifier Node opens"));
+    let node = App::new()
+        .actor(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
+        .open_node(network)
+        .await
+        .unwrap_or_else(|_| panic!("the actual bounded-verifier Node opens"));
     let runtime = node.runtime_id();
     let session = node.session.raw_session().clone();
     let address = listener_address(node.listen_addresses().await);
@@ -239,42 +243,44 @@ async fn verifier_capacity() {
         .await
         .expect("the same receiving Session owns the independent health declaration");
     let (configured, inputs) = oneshot::channel();
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let mut actual = metadata(
-            ProviderProfile::Recorded,
-            "ledger",
-            caller_id.clone(),
-            runtime.clone(),
-        );
-        actual.actor_generation = application.actor_address(&target).unwrap().0;
-        let mut originals = Vec::new();
-        for (sequence, payload) in (1..=4).zip([101_u8, 103, 109, 113]) {
-            actual.request_sequence = sequence;
-            let protected = serde_json::to_vec(&ReadRequestRef {
-                bombay: &actual,
-                kind: Purpose::Request,
-                operation: &Append(Box::from([payload])),
-            })
-            .unwrap()
-            .into_boxed_slice();
-            registered.borrow_mut().push(ProtectedMessage {
-                protected: protected.clone(),
-                proof: Box::from([137_u8, payload]),
-            });
-            let proof = match sequence {
-                1 | 2 => Box::from([139_u8, payload]),
-                _ => Box::from([137_u8, payload]),
-            };
-            originals.push(ProtectedMessage { protected, proof });
-        }
-        *claims.borrow_mut() = Some(actual);
-        let published = configured.send(originals);
-        published.unwrap_or_else(|_| panic!("Work awaits the four actual protected inputs"));
-        Ok::<_, Never>(target)
-    });
+    let mut node =
+        node.exports::<StopOnShutdown<MailLedger>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let mut actual = metadata(
+                ProviderProfile::Recorded,
+                "ledger",
+                caller_id.clone(),
+                runtime.clone(),
+            );
+            actual.actor_generation = application.actor_address(&target).unwrap().0;
+            let mut originals = Vec::new();
+            for (sequence, payload) in (1..=4).zip([101_u8, 103, 109, 113]) {
+                actual.request_sequence = sequence;
+                let protected = serde_json::to_vec(&ReadRequestRef {
+                    bombay: &actual,
+                    kind: Purpose::Request,
+                    operation: &Append(Box::from([payload])),
+                })
+                .unwrap()
+                .into_boxed_slice();
+                registered.borrow_mut().push(ProtectedMessage {
+                    protected: protected.clone(),
+                    proof: Box::from([137_u8, payload]),
+                });
+                let proof = match sequence {
+                    1 | 2 => Box::from([139_u8, payload]),
+                    _ => Box::from([137_u8, payload]),
+                };
+                originals.push(ProtectedMessage { protected, proof });
+            }
+            *claims.borrow_mut() = Some(actual);
+            let published = configured.send(originals);
+            published.unwrap_or_else(|_| panic!("Work awaits the four actual protected inputs"));
+            Ok::<_, Never>(target)
+        });
     let outcome = node
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<MailLedger>, _, _, _>(running);
             let session = &session;
             let caller = &caller;
             let active = &active;
@@ -429,57 +435,43 @@ async fn verifier_capacity() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("Node retains its actual close and export"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                originals,
-                first,
-                second,
-                overflow,
-                saturated,
-                refused,
-                permitted_reply,
-                permitted_end,
-                admission,
-                reply,
-                discovery,
-                (health_input, health_published, health_replies, health_end, health_closed),
-                live,
-                caller_closed,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("Work retains its complete native observations"));
-    cleanup.expect("the Application cleanup task joins");
-    closed.expect("the real Node Session closes");
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the original Ledger retirement remains");
-    let report = report.expect("the original root report remains");
-    let notifications = notifications.expect("both notification receipts remain");
-    let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = native
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        originals,
+        first,
+        second,
+        overflow,
+        saturated,
+        refused,
+        permitted_reply,
+        permitted_end,
+        admission,
+        reply,
+        discovery,
+        (health_input, health_published, health_replies, health_end, health_closed),
+        live,
+        caller_closed,
+    )) = work
     else {
-        panic!("the exact original Ledger state survives joined retirement");
+        panic!("Work retains its complete native observations")
     };
+    closed.expect("the real Node Session closes");
+    let origin = native;
+    let (_, _, startup, withdrawal, diagnostics, rows) = export.into_parts();
+    whitebox::assert_clean(native);
     let rows = rows
         .into_iter()
         .map(|request| {
@@ -535,19 +527,7 @@ async fn verifier_capacity() {
             )
         })
         .collect::<Vec<_>>();
-    let final_origins = custody
-        .behavior
-        .entries
-        .iter()
-        .map(|(origin, _)| *origin)
-        .collect::<Vec<_>>();
-    let final_payloads = custody
-        .behavior
-        .entries
-        .iter()
-        .map(|(_, payload)| payload.as_ref())
-        .collect::<Vec<_>>();
-    // Retain real extra replies, native admissions and actor payloads before count assertions.
+    // Retain real extra replies and native admissions before count assertions.
     assert_eq!(
         (
             excess,
@@ -556,10 +536,7 @@ async fn verifier_capacity() {
             health_input.as_deref(),
             health_end.is_err(),
             admissions,
-            reply
-                .as_ref()
-                .map(|read| (read.from, read.message.as_slice())),
-            final_payloads
+            reply.as_ref().map(|read| (read.from, read.message.len())),
         ),
         (
             vec![Vec::new(); EXCESS_QUERIES],
@@ -570,10 +547,11 @@ async fn verifier_capacity() {
             vec![(
                 originals[3].protected.as_ref(),
                 originals[3].proof.as_ref(),
-                custody.behavior.entries.first().map(|(sender, _)| *sender)
+                reply
+                    .as_ref()
+                    .and_then(|read| read.message.first().copied())
             )],
-            Some((origin.address(), final_origins.as_slice())),
-            vec![[113_u8].as_slice()]
+            Some((origin.address(), 1)),
         )
     );
     health_published.expect("the original health Query reply publishes before verifier release");
@@ -592,11 +570,10 @@ async fn verifier_capacity() {
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     assert!(matches!(bound, Some(Ok(_))));
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
     assert!(session.is_closed() && admission.is_ok());
-    assert_eq!(completion, Completion::Stopped);
     assert_eq!((first, second), (Some(0), Some(1)));
     assert_eq!(
         saturated,
@@ -633,11 +610,9 @@ async fn verifier_capacity() {
             ExportError::RetentionCapacity
         ]
     ));
-    assert_eq!(custody.behavior.entries.len(), 1);
-    assert_eq!(custody.behavior.entries[0].1.as_ref(), [113]);
     let read = reply.expect("the independent local Ledger Read returns");
     assert_eq!(read.from, origin.address());
-    assert_eq!(read.message, [custody.behavior.entries[0].0]);
+    assert_eq!(read.message.len(), 1);
     let admitted = permitted_reply.expect("the later valid request actually replies");
     let result = admitted.result();
     let admitted = result.as_ref().expect("native admission publishes success");
@@ -707,7 +682,7 @@ async fn verifier_capacity() {
     let Attempt::Returned(Ok(sender)) = sender else {
         panic!("the native sender remains");
     };
-    assert_eq!(sender.address(), custody.behavior.entries[0].0);
+    assert_eq!(read.message, [sender.address()]);
     encoded
         .expect("the actual native result was encoded")
         .unwrap();
@@ -893,45 +868,51 @@ async fn append_after_full(next_permission: Permission) {
             },
         ),
     );
-    let node = Application::new(MailLedger {
-        entries: Vec::new(),
-    })
-    .mailbox_capacity(MailboxCapacity::new(2).unwrap())
-    .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
-    .await
-    .unwrap_or_else(|_| panic!("the actual bounded Ledger Node opens"));
+    let node = App::new()
+        .actor(
+            MailLedger {
+                entries: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
+        .mailbox_capacity(MailboxCapacity::new(2).unwrap())
+        .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+        .await
+        .unwrap_or_else(|_| panic!("the actual bounded Ledger Node opens"));
     let runtime = node.runtime_id();
     // Deliberate owning-test access: one real local query on this exact Session.
     let session = node.session.raw_session().clone();
     let (configured, configured_request) = oneshot::channel();
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let mut actual = metadata(
-            ProviderProfile::Recorded,
-            "ledger",
-            runtime.clone(),
-            runtime,
-        );
-        actual.actor_generation = application.actor_address(&target).unwrap().0;
-        let protected = serde_json::to_vec(&ReadRequestRef {
-            bombay: &actual,
-            kind: Purpose::Request,
-            operation: &expected,
-        })
-        .unwrap()
-        .into_boxed_slice();
-        let proof: Box<[u8]> = [7, 11].into();
-        requests.borrow_mut().push(ProtectedMessage {
-            protected: protected.clone(),
-            proof: proof.clone(),
+    let mut node =
+        node.exports::<StopOnShutdown<MailLedger>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let mut actual = metadata(
+                ProviderProfile::Recorded,
+                "ledger",
+                runtime.clone(),
+                runtime,
+            );
+            actual.actor_generation = application.actor_address(&target).unwrap().0;
+            let protected = serde_json::to_vec(&ReadRequestRef {
+                bombay: &actual,
+                kind: Purpose::Request,
+                operation: &expected,
+            })
+            .unwrap()
+            .into_boxed_slice();
+            let proof: Box<[u8]> = [7, 11].into();
+            requests.borrow_mut().push(ProtectedMessage {
+                protected: protected.clone(),
+                proof: proof.clone(),
+            });
+            *claims.borrow_mut() = Some(actual);
+            let published = configured.send(ProtectedMessage { protected, proof });
+            published.unwrap_or_else(|_| panic!("the caller awaits the actual configured request"));
+            Ok::<_, Never>(target)
         });
-        *claims.borrow_mut() = Some(actual);
-        let published = configured.send(ProtectedMessage { protected, proof });
-        published.unwrap_or_else(|_| panic!("the caller awaits the actual configured request"));
-        Ok::<_, Never>(target)
-    });
     let outcome = node
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<MailLedger>, _, _, _>(running);
             let session = &session;
             let permission = &permission;
             async move {
@@ -998,31 +979,34 @@ async fn append_after_full(next_permission: Permission) {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the real Node acquired cleanup and close"));
-    let ApplicationParts {
-        disposition: work,
-        root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (worker_entered, worker, prefix, full, observation, admission, reply, incoming),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the original caller output survives cleanup"));
-    cleanup.expect("the Application cleanup task joins");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let root_report = native.retirement();
+    let notifications = native.notifications();
+    let NodeWork::Completed((
+        worker_entered,
+        worker,
+        prefix,
+        full,
+        observation,
+        admission,
+        reply,
+        incoming,
+    )) = work
+    else {
+        panic!("the original caller output survives cleanup")
+    };
     closed.expect("the actual Node connection closes");
-    let RootRetirement {
-        origin: _origin,
-        retirement: native,
-    } = native.expect("the original Ledger retirement survives");
     let (_inputs, _declarations, startup, withdrawal, diagnostics, rows) = export.into_parts();
     bound.expect("actual actor binding acquired").unwrap();
     startup.expect("actual declaration attempted").unwrap();
@@ -1031,14 +1015,12 @@ async fn append_after_full(next_permission: Permission) {
     while let Ok(Some(original)) = incoming.try_recv() {
         publications.push(original);
     }
-    let notifications = notifications.expect("both native notification results survive");
-    let root_report = root_report.expect("the joined root retains its actual report");
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
     assert!(worker_entered.is_ok());
@@ -1051,24 +1033,13 @@ async fn append_after_full(next_permission: Permission) {
     };
     assert_eq!(original.as_ref(), [103]);
     assert!(admission.is_ok() && session.is_closed() && diagnostics.is_empty());
-    assert_eq!(native.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::Completed { .. },
-    } = native
-    else {
-        panic!("complete original Ledger state survives retirement");
-    };
+    whitebox::assert_clean(native);
+    whitebox::assert_clean(native);
     let reply = reply.expect("the independent terminal Ledger Read returns");
     let expected_count = match next_permission {
         Permission::Granted => 3,
         Permission::Revoked => 2,
     };
-    assert_eq!(
-        custody.behavior.entries.len(),
-        expected_count,
-        "a permitted Full is retried once; a revoked Full is never admitted"
-    );
     assert_eq!(reply.message.len(), expected_count);
     assert_eq!(constructors.get(), 1);
     let allocation = {
@@ -1129,10 +1100,7 @@ async fn append_after_full(next_permission: Permission) {
         Permission::Granted => {
             assert_eq!(observation, AdmissionObservation::EncodingEntered);
             assert!(refused.is_none() && matches!(attempt, Attempt::Returned(Ok(()))));
-            let (origin, accepted) = &custody.behavior.entries[2];
-            assert_eq!(*origin, sender.address());
-            assert_eq!(accepted.as_ptr(), allocation);
-            assert_eq!(accepted.as_ref(), [107, 109]);
+
             assert_eq!(reply.message[2], sender.address());
             encoded.expect("actual admitted encoding").unwrap();
             protected.expect("actual protection").unwrap();

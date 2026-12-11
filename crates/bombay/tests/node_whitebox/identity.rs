@@ -1,18 +1,19 @@
 //! Runtime text and checked actor addresses come from their existing owners.
-use super::custody::completed_actor;
 use super::protocol::{EndpointRole, configuration, limits};
 use super::{Counter, CounterMessage, counter::CounterValue};
 use crate::actors::ActorExt;
 use crate::address::MailAddr;
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
 use crate::ports::identity::{DeploymentId, DeploymentMode, IdentityStartupError, NodeAid};
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, IdentityDeployment,
     NodeParts, RefusalRetention, submission,
 };
-use crate::{
-    Application, ApplicationParts, CompletedWork, RetirementAssessment, TrySendError, WorkOutcome,
-};
-use bombay::RootRetirement;
+use crate::remote::{NodeRun, NodeWork};
+use crate::{App, RunningApp};
+use crate::{RetirementAssessment, TrySendError};
+use behavior_actors::StopOnShutdown;
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
@@ -22,12 +23,14 @@ use std::time::Duration;
 async fn runtime_identity_matches_its_owner_before_and_after_close() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let address = "tls/localhost:0".to_owned();
-        let mut first = Application::new(Counter::new().stop_on_shutdown())
+        let mut first = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(configuration(&address, &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("actual first Node opens"));
         let address = "tls/localhost:0".to_owned();
-        let mut second = Application::new(Counter::new().stop_on_shutdown())
+        let mut second = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(configuration(&address, &EndpointRole::Receiver))
             .await
             .unwrap_or_else(|_| panic!("actual second Node opens"));
@@ -58,12 +61,14 @@ async fn runtime_identity_matches_its_owner_before_and_after_close() {
 )]
 async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
     let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-        Application::new(Counter::new().stop_on_shutdown())
-            .run_with(|first| async move {
+        whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+            App::new().actor(Counter::new().stop_on_shutdown()),
+            |first: NodeHandle<StopOnShutdown<Counter>>| async move {
                 let foreign = first.root().established_recipient();
                 let first_address = first.root().address();
-                let second = Application::new(Counter::new().stop_on_shutdown())
-                    .run_with(|second| async move {
+                let second = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+                    App::new().actor(Counter::new().stop_on_shutdown()),
+                    |second: NodeHandle<StopOnShutdown<Counter>>| async move {
                         let target = second.root().established_recipient();
                         let address = second.root().address();
                         let external = second
@@ -84,73 +89,74 @@ async fn checked_actor_address_refuses_numeric_collision_and_reply_endpoint() {
                             shutdown,
                             retirement,
                         )
-                    })
-                    .await
-                    .unwrap_or_else(|_| panic!("the second actual host accepts execution"));
+                    },
+                )
+                .await
+                .unwrap_or_else(|_| panic!("the second actual host accepts execution"));
                 let shutdown = first.shutdown();
                 let retirement = first.retirement().await;
                 (first_address, second, shutdown, retirement)
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the first actual host accepts execution"))
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the first actual host accepts execution"))
     })
     .await
     .expect("both actual applications join without a timing delay");
-    let ApplicationParts {
-        disposition: work,
-        root_report: first_report,
-        root: first_native,
-        notifications: first_notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (first_address, second, first_shutdown, first_retirement),
-        cleanup: first_cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("first actual Work completes"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: second_report,
-        root: second_native,
-        notifications: second_notifications,
-        families: (),
-    } = second.into_parts();
-    let CompletedWork {
-        output:
-            (second_address, own, after_retirement, foreign, reply, second_shutdown, second_retirement),
-        cleanup: second_cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("second actual Work completes"));
-    let RootRetirement {
-        origin: first_origin,
-        retirement: first_native,
-    } = first_native.expect("first original root retirement");
-    let RootRetirement {
-        origin: second_origin,
-        retirement: second_native,
-    } = second_native.expect("second original root retirement");
-    let first_notifications = first_notifications.expect("first notification originals");
-    let second_notifications = second_notifications.expect("second notification originals");
-    first_cleanup.expect("first ordinary cleanup");
-    second_cleanup.expect("second ordinary cleanup");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let first_native = whitebox::root(&shutdown_report);
+    let first_report = Some(first_native.retirement());
+    let first_notifications = first_native.notifications();
+    let NodeWork::Completed((first_address, second, first_shutdown, first_retirement)) = work
+    else {
+        panic!("first actual Work completes")
+    };
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = second;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let second_native = whitebox::root(&shutdown_report);
+    let second_report = Some(second_native.retirement());
+    let second_notifications = second_native.notifications();
+    let NodeWork::Completed((
+        second_address,
+        own,
+        after_retirement,
+        foreign,
+        reply,
+        second_shutdown,
+        second_retirement,
+    )) = work
+    else {
+        panic!("second actual Work completes")
+    };
+    let first_origin = first_native;
+    let second_origin = second_native;
     first_notifications
         .termination
+        .as_ref()
         .expect("first termination publication");
     first_notifications
         .retirement
+        .as_ref()
         .expect("first joined retirement publication");
     second_notifications
         .termination
+        .as_ref()
         .expect("second termination publication");
     second_notifications
         .retirement
+        .as_ref()
         .expect("second joined retirement publication");
     let actual_first = first_origin.address();
     let actual_second = second_origin.address();
-    let _first = completed_actor(first_origin, first_native);
-    let _second = completed_actor(second_origin, second_native);
+    whitebox::assert_clean(first_origin);
+    whitebox::assert_clean(second_origin);
     assert_eq!(first_report, Some(first_retirement));
     assert_eq!(second_report, Some(second_retirement));
     assert_eq!(
@@ -185,7 +191,8 @@ async fn identity_node_owns_the_actual_fresh_runtime() {
         replay_sessions: NonZeroUsize::MIN,
     };
     let configuration = configuration("tls/localhost:0", &EndpointRole::Receiver);
-    let mut node = Application::new(Counter::new().stop_on_shutdown())
+    let mut node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_identity_node(configuration, deployment)
         .await
         .unwrap();
@@ -208,7 +215,8 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
                 .unwrap(),
             replay_sessions: NonZeroUsize::MIN,
         };
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_identity_node(
                 configuration("tls/localhost:0", &EndpointRole::Receiver),
                 deployment,
@@ -240,21 +248,19 @@ async fn typed_node_refuses_legacy_export_before_work_or_native_declaration() {
                 },
             ),
         );
-        let mut node = node.exports(export, async |application| {
-            Ok::<_, Infallible>(application.root().established_recipient())
-        });
+        let mut node = node
+            .exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                Ok::<_, Infallible>(application.root().established_recipient())
+            });
         let invocations = Cell::new(0);
         let outcome = node
-            .run_with(async |_| {
+            .run_with(async |_: &RunningApp<_, _>| {
                 invocations.set(invocations.get() + 1);
             })
             .await
             .unwrap();
         assert_eq!(invocations.get(), 0);
-        assert!(matches!(
-            outcome.into_parts().disposition,
-            WorkOutcome::NotInvoked { .. }
-        ));
+        assert!(matches!(outcome.work, NodeWork::NotInvoked(_)));
         assert_eq!(
             node.identity_startup(),
             Some(&Err(IdentityStartupError::EndpointMode))

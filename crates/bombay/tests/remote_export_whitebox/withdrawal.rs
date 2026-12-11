@@ -10,17 +10,18 @@ use super::protocol::{
     VerificationError, configuration, current_scope, limits, metadata, recorded,
 };
 use super::{
-    Attempt, Command, Event, Export, ExportError, ExportLimits, RefusalRetention, completed_actor,
-    reply, request_originals, submission,
+    Attempt, Command, Event, Export, ExportError, ExportLimits, RefusalRetention, reply,
+    request_originals, submission,
 };
+use crate::App;
 use crate::actors::ActorExt;
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
 use crate::observe;
-use crate::{
-    ActorFailureAssessment, Application, ApplicationParts, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
+use crate::remote::{NodeRun, NodeWork};
+use crate::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use behavior::{EstablishedRecipient, Never, User};
-use bombay::RootRetirement;
+use behavior_actors::StopOnShutdown;
 use core::future::{Future, IntoFuture, poll_fn};
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -293,8 +294,9 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
         )
         .await
         .unwrap();
-        let outcome = Application::new(Counter::new().stop_on_shutdown())
-            .run_with(|application| {
+        let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+            App::new().actor(Counter::new().stop_on_shutdown()),
+            |application: NodeHandle<StopOnShutdown<Counter>>| {
                 let session = &session;
                 async move {
                     let (entered, verifying) = oneshot::channel();
@@ -403,22 +405,21 @@ async fn resumed_withdrawal_keeps_native_success_after_cleanup_panics() {
                     let shutdown = application.shutdown();
                     (observed, extracted, shutdown)
                 }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("the real Application starts"));
-        let ApplicationParts {
-            disposition: work,
-            families: (),
-            ..
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: (observed, extracted, shutdown),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the real Application completes its cleanup"));
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the real Application starts"));
+        let NodeRun {
+            work,
+            shutdown: shutdown_report,
+        } = outcome;
+        let shutdown_report =
+            shutdown_report.expect("the application joins every registered actor");
+        whitebox::assert_clean(whitebox::root(&shutdown_report));
+        let NodeWork::Completed((observed, extracted, shutdown)) = work else {
+            panic!("the real Application completes its cleanup")
+        };
         session.close().await.unwrap();
-        assert!(cleanup.is_ok());
         assert!(shutdown.is_ok());
         assert!(
             matches!(observed, Some(Ok(()))),
@@ -446,8 +447,7 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let session = zenoh::open(configuration("tls/localhost:0", &EndpointRole::Receiver).to_configuration().unwrap())
             .await.expect("the real native Session opens");
-        let outcome = Application::new(Counter::new().stop_on_shutdown())
-            .run_with(|application| {
+        let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(App::new().actor(Counter::new().stop_on_shutdown()), |application: NodeHandle<StopOnShutdown<Counter>>| {
                 let session = &session;
                 async move {
                     let target = application.root().established_recipient();
@@ -596,18 +596,13 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
                     )
                 }
             }).await.unwrap_or_else(|_| panic!("the real Counter Application starts"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: observations,
-            cleanup,
-        } = work.try_into_completed()
-            .unwrap_or_else(|_| panic!("Work and actual Application cleanup complete"));
+        let NodeRun { work, shutdown: shutdown_report } = outcome;
+        let shutdown_report =
+        shutdown_report.expect("the application joins every registered actor");
+        let native = whitebox::root(&shutdown_report);
+        let report = native.retirement();
+        let notifications = native.notifications();
+        let NodeWork::Completed(observations) = work else { panic!("Work and actual Application cleanup complete") };
         let closed = session.close().await;
         let (
             (startup, withdrawal, diagnostics, requests),
@@ -622,14 +617,12 @@ async fn requested_withdrawal_releases_the_pending_query_allocation() {
         assert_eq!((first_value.from, first_value.message), (origin, 1));
         assert_eq!((second_value.from, second_value.message), (origin, 2));
         assert!(first_admission.is_ok() && increment.is_ok() && second_admission.is_ok() && shutdown.is_ok());
-        assert!(cleanup.is_ok() && closed.is_ok());
-        let report = report.expect("the actual root report remains");
+        assert!(closed.is_ok());
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        let RootRetirement { origin: root_origin, retirement: root } = native.expect("the exact native Counter remains");
+        let root_origin = native;
         assert_eq!(root_origin.address(), origin);
-        let _counter = completed_actor(root_origin, root);
-        let notifications = notifications.expect("both real notification results remain");
+        whitebox::assert_clean(root_origin);
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
         assert!(pending.is_pending() && cancelled_wait.is_none());
         assert!(matches!(&observed, Some(Ok(()))) && matches!(&withdrawal, Some(Ok(()))));

@@ -1,12 +1,13 @@
-use bombay::ApplicationScope;
-use bombay::MailAddr;
 use bombay::actors::ActorExt;
 use bombay::behavior::{Never, User};
+use bombay::prelude::StopOnShutdown;
 use bombay::remote::{CallbackClientInputs, Client, ClientLimits, Network, json};
+use bombay::timing::ReceiveTimeout;
+use bombay::{App, MailAddr, RunningApp};
 use futures_util::future::Either;
 use std::time::Duration;
 
-#[path = "../../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../../examples/remote-counter/src/counter.rs"]
 #[expect(
     dead_code,
     reason = "the fixture reuses the actual nominal Counter protocol"
@@ -28,6 +29,8 @@ mod protocol;
 use deployment::{Deployment, Operation, Purpose, Receipt};
 use protocol::{Caller, Journey, Requests, Results};
 
+type Customer = StopOnShutdown<ReceiveTimeout<Caller>>;
+
 async fn configured(
     network: Network,
     configured: &Deployment,
@@ -35,9 +38,11 @@ async fn configured(
     framing: json::Limits,
     wait: Duration,
 ) {
-    let scope = ApplicationScope::new();
-    let requests = scope.external::<Requests>().expect("actual request source");
-    let results = scope
+    let application = App::new();
+    let requests = application
+        .external::<Requests>()
+        .expect("actual request source");
+    let results = application
         .external::<Results>()
         .expect("actual domain result port");
     let caller = Caller {
@@ -45,9 +50,10 @@ async fn configured(
         results: results.recipient(),
         journey: Journey::Increment,
     }
-    .with_receive_timeout(wait, Caller::expire);
-    let node = scope
-        .with_root(caller)
+    .with_receive_timeout(wait, Caller::expire)
+    .stop_on_shutdown();
+    let node = application
+        .actor(caller)
         .open_node(network)
         .await
         .unwrap_or_else(|original| {
@@ -113,10 +119,10 @@ async fn configured(
             },
         },
     );
-    let mut node = node.exports(client, async |application| {
+    let mut node = node.exports::<Customer, _, _, _, _>(client, async |application| {
         Ok::<_, Never>(application.root().established_recipient())
     });
-    let outcome = node.run().await.unwrap_or_else(|original| {
+    let outcome = node.run_with(async |_: &RunningApp<_, _>| ()).await.unwrap_or_else(|original| {
         drop(original);
         panic!("the supplied host executes the actual caller")
     });

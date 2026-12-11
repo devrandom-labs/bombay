@@ -3,8 +3,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use behavior::{EstablishedRecipient, Never, Protocol};
-use behavior_actors::StopOnShutdown;
+use behavior::{EstablishedRecipient, Protocol};
 use core::future::{Future, Pending};
 use core::marker::PhantomData;
 use core::pin::Pin;
@@ -16,16 +15,14 @@ use super::super::identity::IdentityPreflight;
 use crate::ActorRetirementReport;
 use crate::address::MailAddr;
 use crate::entity::durable::{
-    DurableActor, DurableCall, DurableDescriptor, DurableEntity, DurablePort, DurableProtocol,
-    DurableTarget, ReplyOf,
+    DurableCall, DurableDescriptor, DurableEntity, DurablePort, DurableTarget, ReplyOf,
 };
-use crate::entity::{AdmissionFailure, EntityDefinition, NativeEntityHost};
-use crate::interface::{ActorInterface, ApplicationHandle, ExternalActorError};
+use crate::entity::{AdmissionFailure, EntityDefinition};
+use crate::interface::{ActorInterface, ApplicationHandle, ExternalActorError, InstalledFamilies};
 use crate::local::reply::{AwaitedReply, CallError, correlate};
 use crate::ports::identity::{
     AuthorizationPolicy, Identity, IdentityPort, OperationName, VerifiedEvidence,
 };
-use crate::topology::Hosts;
 
 use super::super::RemoteRuntimeId;
 use super::declaration::{
@@ -45,77 +42,27 @@ pub enum DurableExportMismatch {
     Protocol,
 }
 
-/// A descriptor and the application family role through which it must bind.
-pub struct DurableRoute<Role, Position, Port: DurablePort> {
-    role: Role,
-    descriptor: DurableDescriptor<Port>,
-    position: PhantomData<fn() -> Position>,
-}
-
-impl<Role, Position, Port: DurablePort> DurableRoute<Role, Position, Port> {
-    /// Select the family and Entity before the Node starts.
-    pub const fn new(role: Role, descriptor: DurableDescriptor<Port>) -> Self {
-        Self {
-            role,
-            descriptor,
-            position: PhantomData,
-        }
-    }
-
-    pub(crate) const fn role(&self) -> &Role {
-        &self.role
-    }
-
-    pub(crate) const fn descriptor(&self) -> &DurableDescriptor<Port> {
-        &self.descriptor
-    }
-}
-
 /// A protected export that binds its own Entity during Node startup.
 pub struct DurableExport<Inner, Route> {
     export: Inner,
     route: Route,
 }
 
-type Endpoint<Root, Provider, Policy, Codec, Port, Spaces, Project, Build, Encode, EncodingError> =
+type Endpoint<Root, Provider, Policy, Codec, Port, Project, Build, Encode, EncodingError> =
     IdentityExport<
         Root,
         Provider,
         Policy,
         Codec,
-        OperationDeclaration<DurableReply<Port, Spaces, Project, Build, Encode>>,
+        OperationDeclaration<DurableReply<Port, Project, Build, Encode>>,
         DurableEntry<Port, Build>,
         EncodingError,
     >;
 
-impl<
-    Root,
-    Provider,
-    Policy,
-    Codec,
-    Port,
-    Spaces,
-    Project,
-    Build,
-    Encode,
-    EncodingError,
-    Role,
-    Position,
->
+impl<Root, Provider, Policy, Codec, Port, Project, Build, Encode, EncodingError>
     DurableExport<
-        Endpoint<
-            Root,
-            Provider,
-            Policy,
-            Codec,
-            Port,
-            Spaces,
-            Project,
-            Build,
-            Encode,
-            EncodingError,
-        >,
-        DurableRoute<Role, Position, Port>,
+        Endpoint<Root, Provider, Policy, Codec, Port, Project, Build, Encode, EncodingError>,
+        DurableDescriptor<Port>,
     >
 where
     Root: Protocol<Addr = MailAddr>,
@@ -123,14 +70,13 @@ where
     Policy: AuthorizationPolicy,
     Codec: ExportProtocol,
     Port: DurablePort,
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
     Project: Fn(Codec::Input) -> Result<Build, Codec::Input>,
     Build: FnOnce() -> Port::Request,
     Encode: Fn(&VerifiedEvidence, &DurableOutcome<Port>) -> Result<Box<[u8]>, EncodingError>,
 {
     /// Declare an identity export whose operation projects only a durable request.
     ///
-    /// Node startup binds the descriptor through its configured family. The Node's
+    /// Node startup binds the descriptor through the family its application declared. The Node's
     /// root supplies the proof address and generation. Dispatch uses the bound
     /// Entity and a fresh caller identity from the same application.
     ///
@@ -138,19 +84,19 @@ where
     /// Returns the exact configured label that differs from the descriptor.
     pub fn with_durable_target(
         config: IdentityExportConfig,
-        route: DurableRoute<Role, Position, Port>,
-        declaration: OperationDeclaration<DurableReply<Port, Spaces, Project, Build, Encode>>,
+        route: DurableDescriptor<Port>,
+        declaration: OperationDeclaration<DurableReply<Port, Project, Build, Encode>>,
         codec: Codec,
         identity: Identity<Provider, Policy>,
     ) -> Result<Self, DurableExportMismatch> {
-        let scope = route.descriptor.scope();
+        let scope = route.scope();
         if config.actor != scope.actor {
             return Err(DurableExportMismatch::Actor);
         }
         if config.tenant != scope.tenant {
             return Err(DurableExportMismatch::Tenant);
         }
-        if &config.protocol != route.descriptor.protocol() {
+        if &config.protocol != route.protocol() {
             return Err(DurableExportMismatch::Protocol);
         }
         let mut export = IdentityExport::with_identity(config, declaration, codec, identity);
@@ -177,25 +123,26 @@ impl<Inputs, Declarations, Entry, Route> DurableExport<Export<Inputs, Declaratio
     }
 }
 
-pub(crate) trait BindDurable<Families> {
+pub(crate) trait BindDurable {
     type Definition: EntityDefinition;
     type Error: Error + Send + Sync + 'static;
 
+    /// Bind through the family the application declared, or `None` when it declared none.
     fn bind<Root: Protocol, Event>(
         &self,
-        application: &ApplicationHandle<Root, Event, Families>,
-    ) -> Result<DurableTarget<Self::Definition>, Self::Error>;
+        application: &ApplicationHandle<Root, Event, InstalledFamilies>,
+    ) -> Option<Result<DurableTarget<Self::Definition>, Self::Error>>;
 }
 
-impl<Root, Event, Families, Route, Provider, Policy, Codec, Declarations, Native, EncodingError>
-    Exports<Root, Event, Families, ()>
+impl<Root, Event, Route, Provider, Policy, Codec, Declarations, Native, EncodingError>
+    Exports<Root, Event, InstalledFamilies, ()>
     for DurableExport<
         IdentityExport<Root, Provider, Policy, Codec, Declarations, Native, EncodingError>,
         Route,
     >
 where
     Root: Protocol<Addr = MailAddr>,
-    Route: BindDurable<Families>,
+    Route: BindDurable,
     Provider: IdentityPort,
     Policy: AuthorizationPolicy,
     Codec: ExportProtocol,
@@ -207,7 +154,7 @@ where
 
     fn preflight(
         &mut self,
-        application: &ApplicationHandle<Root, Event, Families>,
+        application: &ApplicationHandle<Root, Event, InstalledFamilies>,
         _targets: &(),
         _: &mut Vec<MailAddr>,
         identity: &mut IdentityPreflight<'_>,
@@ -217,11 +164,18 @@ where
             self.export.startup = Some(Err(cause));
         })?;
         self.export.preflight_route(identity, address)?;
-        let target = self.route.bind(application).map_err(|cause| {
-            self.export.startup = Some(Err(ExportError::DurableTarget {
-                cause: Box::new(cause),
-            }));
-        })?;
+        let target = self
+            .route
+            .bind(application)
+            .ok_or(ExportError::UndeclaredDurableFamily)
+            .and_then(|bound| {
+                bound.map_err(|cause| ExportError::DurableTarget {
+                    cause: Box::new(cause),
+                })
+            })
+            .map_err(|refusal| {
+                self.export.startup = Some(Err(refusal));
+            })?;
         Ok(BoundExport {
             bound: Bound {
                 interface: application.interface(ingress),
@@ -265,17 +219,17 @@ impl<Definition: EntityDefinition> Retirement for DurableTarget<Definition> {
 }
 
 /// Projection and reply encoding for an operation on the export's fixed Entity.
-pub struct DurableReply<Port: DurablePort, Spaces, Project, Build, Encode> {
+pub struct DurableReply<Port: DurablePort, Project, Build, Encode> {
     project: Project,
     encode: Encode,
-    target: PhantomData<fn(Build) -> DurableEntity<Port, Spaces>>,
+    target: PhantomData<fn(Build) -> DurableEntity<Port>>,
 }
 
 /// Create a durable operation. The projection can provide the request only.
-pub const fn durable_reply<Port: DurablePort, Spaces, Project, Build, Encode>(
+pub const fn durable_reply<Port: DurablePort, Project, Build, Encode>(
     project: Project,
     encode: Encode,
-) -> DurableReply<Port, Spaces, Project, Build, Encode> {
+) -> DurableReply<Port, Project, Build, Encode> {
     DurableReply {
         project,
         encode,
@@ -283,9 +237,7 @@ pub const fn durable_reply<Port: DurablePort, Spaces, Project, Build, Encode>(
     }
 }
 
-impl<Port: DurablePort, Spaces, Project, Build, Encode>
-    DurableReply<Port, Spaces, Project, Build, Encode>
-{
+impl<Port: DurablePort, Project, Build, Encode> DurableReply<Port, Project, Build, Encode> {
     /// Name this Entity operation and require its Send permission.
     pub fn with_operation(self, name: OperationName) -> OperationDeclaration<Self> {
         OperationDeclaration::sending(self, name)
@@ -333,12 +285,11 @@ where
     }
 }
 
-impl<Input, Root, Port, Spaces, Project, Build, Encode, EncodingError>
-    Commands<Input, VerifiedEvidence, Root> for DurableReply<Port, Spaces, Project, Build, Encode>
+impl<Input, Root, Port, Project, Build, Encode, EncodingError>
+    Commands<Input, VerifiedEvidence, Root> for DurableReply<Port, Project, Build, Encode>
 where
     Root: Protocol<Addr = MailAddr>,
     Port: DurablePort,
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
     Project: Fn(Input) -> Result<Build, Input>,
     Build: FnOnce() -> Port::Request,
     Encode: Fn(&VerifiedEvidence, &DurableOutcome<Port>) -> Result<Box<[u8]>, EncodingError>,
@@ -384,22 +335,17 @@ where
     }
 }
 
-impl<Port, Spaces, Project, Build, Encode>
-    Delivery<DurableEntry<Port, Build>, DurableTarget<DurableEntity<Port, Spaces>>>
-    for DurableReply<Port, Spaces, Project, Build, Encode>
+impl<Port, Project, Build, Encode>
+    Delivery<DurableEntry<Port, Build>, DurableTarget<DurableEntity<Port>>>
+    for DurableReply<Port, Project, Build, Encode>
 where
     Port: DurablePort,
     Build: FnOnce() -> Port::Request,
-    Spaces: Hosts<DurableProtocol<Port>>
-        + NativeEntityHost<StopOnShutdown<DurableActor<Port>>, Never>
-        + Send
-        + Sync
-        + 'static,
 {
     fn prepare_attempt<'native>(
         &'native self,
         native: &'native mut DurableEntry<Port, Build>,
-        target: &'native DurableTarget<DurableEntity<Port, Spaces>>,
+        target: &'native DurableTarget<DurableEntity<Port>>,
         _: impl FnOnce() + 'native,
     ) -> Result<Option<impl FnOnce() + 'native>, ExportError> {
         let Some(&Ok(origin)) = native.origin.as_ref() else {
@@ -430,7 +376,7 @@ where
     fn receive<'native>(
         &'native self,
         native: &'native mut DurableEntry<Port, Build>,
-        _: &'native DurableTarget<DurableEntity<Port, Spaces>>,
+        _: &'native DurableTarget<DurableEntity<Port>>,
         ending: impl Future<Output = ActorRetirementReport> + 'native,
     ) -> Option<impl Future<Output = ()> + 'native> {
         native.dispatch.is_some().then_some(async move {
@@ -443,11 +389,10 @@ where
     }
 }
 
-impl<Port, Spaces, Project, Build, Encode> Reception<DurableEntry<Port, Build>>
-    for DurableReply<Port, Spaces, Project, Build, Encode>
+impl<Port, Project, Build, Encode> Reception<DurableEntry<Port, Build>>
+    for DurableReply<Port, Project, Build, Encode>
 where
     Port: DurablePort,
-    Spaces: Hosts<DurableProtocol<Port>> + Send + Sync + 'static,
 {
     fn drain<'native>(
         &'native self,

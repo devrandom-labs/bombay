@@ -8,10 +8,14 @@ use super::super::super::identity::{
     FORBIDDEN, IdentityDeployment, IdentityPreflight, NodeIdentity,
 };
 use super::{
-    Application, Counter, CounterMessage, CounterValue, EndpointRole, Export, ExportError,
-    ExportLimits, Exports, MailAddr, RefusalRetention, TrySendError, User, configuration, limits,
+    Counter, CounterMessage, CounterValue, EndpointRole, Export, ExportError, ExportLimits,
+    Exports, MailAddr, RefusalRetention, TrySendError, User, configuration, limits,
 };
+use crate::App;
+use crate::MailboxCapacity;
 use crate::actors::ActorExt;
+use crate::application::node::NodeHandle;
+use crate::application::node::whitebox;
 use crate::ports::identity::{
     ActorHost, ActorName, AuthoritySnapshot, AuthorityTime, AuthorizationPolicy,
     AuthorizationRefusal, CallerAuthority, CallerSession, DelegationChain, DelegationDepth,
@@ -23,7 +27,9 @@ use crate::ports::identity::{
     RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
     VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
-use crate::{ApplicationHandle, ApplicationScope, CompletedWork, MailboxCapacity};
+use crate::remote::InstalledFamilies;
+use crate::remote::NodeRun;
+use crate::remote::NodeWork;
 use behavior::{Behavior, EstablishedActor, EstablishedRecipient};
 use behavior_actors::StopOnShutdown;
 use core::future::Future;
@@ -588,7 +594,7 @@ fn check_full_reservation(
 async fn deliver_while_full(
     session: &Session,
     record: &Record,
-    application: &ApplicationHandle<Counter, super::Event>,
+    application: &NodeHandle<StopOnShutdown<Counter>>,
     constructed: &Cell<usize>,
     authority: &Mutex<AuthoritySnapshot>,
     node: &NodeIdentity,
@@ -676,9 +682,7 @@ async fn typed_attempts() {
     let runtime = RuntimeSessionId::try_from(session.zid().to_string().into_boxed_str()).unwrap();
     let session = &session;
     let runtime = &runtime;
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .mailbox_capacity(MailboxCapacity::new(MAILBOX_SLOTS).unwrap())
-        .run_with(|application| async move {
+    let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(App::new().actor(Counter::new().stop_on_shutdown()).mailbox_capacity(MailboxCapacity::new(MAILBOX_SLOTS).unwrap()), async move |application: NodeHandle<StopOnShutdown<Counter>>| {
             let template = request(runtime, application.root().address());
             let scopes = [Action::Increment, Action::Read]
                 .into_iter()
@@ -1114,14 +1118,10 @@ async fn typed_attempts() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Counter Application starts"));
-    let work = outcome.into_parts().disposition;
-    let CompletedWork {
-        output: (),
-        cleanup: joined,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the actual Work returns"));
-    joined.expect("the actual Counter Application cleanup joins");
+    let work = outcome.work;
+    let NodeWork::Completed(()) = work else {
+        panic!("the actual Work returns")
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -1178,19 +1178,24 @@ async fn discharge_keeps_successful_claims_after_issuance_panic() {
         let session = zenoh::open(network.to_configuration().unwrap())
             .await
             .unwrap();
-        let outcome = Application::new(Counter::new().stop_on_shutdown())
-            .run_with(|application| verify_issuance_custody(application, &session))
-            .await
-            .unwrap_or_else(|_| panic!("the actual Counter starts"));
-        let CompletedWork {
-            output: (),
-            cleanup,
+        let outcome = whitebox::run::<StopOnShutdown<Counter>, _, _, _, _, _>(
+            App::new().actor(Counter::new().stop_on_shutdown()),
+            |application: NodeHandle<StopOnShutdown<Counter>>| {
+                verify_issuance_custody(application, &session)
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the actual Counter starts"));
+        let NodeRun {
+            work: NodeWork::Completed(()),
+            shutdown,
         } = outcome
-            .into_parts()
-            .disposition
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the custody check completes"));
-        cleanup.expect("the Counter cleanup joins");
+        else {
+            panic!("the custody check completes")
+        };
+        whitebox::assert_clean(whitebox::root(
+            &shutdown.expect("the Counter cleanup joins"),
+        ));
         session.close().await.unwrap();
     })
     .await
@@ -1202,7 +1207,7 @@ async fn discharge_keeps_successful_claims_after_issuance_panic() {
     reason = "trace one actual native Export through issuance, discharge and consuming handoff"
 )]
 async fn verify_issuance_custody(
-    application: ApplicationHandle<Counter, super::Event>,
+    application: NodeHandle<StopOnShutdown<Counter>>,
     session: &Session,
 ) {
     let runtime = RuntimeSessionId::try_from(session.zid().to_string().into_boxed_str()).unwrap();
@@ -1399,16 +1404,12 @@ async fn shared_replay() {
         .unwrap();
     let runtime = RuntimeSessionId::try_from(session.zid().to_string().into_boxed_str()).unwrap();
 
-    let scope = ApplicationScope::new();
-    let mut children = scope.external::<actors::Exports>().unwrap();
     let session = &session;
     let runtime = &runtime;
-    let outcome = scope
-        .with_topology(
-            actors::Creator::default().stop_on_shutdown(),
-            actors::topology::Topology::new(),
-        )
-        .run_with(|application| async move {
+    let outcome = whitebox::run::<StopOnShutdown<actors::Creator>, _, _, _, _, _>(
+        App::new().actor(actors::Creator::default().stop_on_shutdown()),
+        async move |application: NodeHandle<StopOnShutdown<actors::Creator>>| {
+            let mut children = application.external::<actors::Exports>().unwrap();
             let sent = children
                 .send(&application.root().established_recipient(), children.recipient())
                 .await;
@@ -1499,10 +1500,10 @@ async fn shared_replay() {
                 &mut Vec::new(),
                 &mut IdentityPreflight::new(Some(&node)),
             ).unwrap();
-            <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::declare(&mut exports, session).await.unwrap();
+            <_ as Exports<actors::Creator, RootEvent, InstalledFamilies, (CounterTarget, CounterTarget)>>::declare(&mut exports, session).await.unwrap();
             let (unused, joined) = oneshot::channel();
             {
-                let serving = <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::serve(
+                let serving = <_ as Exports<actors::Creator, RootEvent, InstalledFamilies, (CounterTarget, CounterTarget)>>::serve(
                     &mut exports, controls, RemoteRuntimeId::for_test(runtime.as_str()), joined.shared(),
                 );
                 let mut serving = pin!(serving);
@@ -1516,7 +1517,7 @@ async fn shared_replay() {
                     () = serving.as_mut() => panic!("both exports outlive their exchange"),
                 }
             }
-            <_ as Exports<actors::Creator, RootEvent, (), (CounterTarget, CounterTarget)>>::withdraw(&mut exports).await;
+            <_ as Exports<actors::Creator, RootEvent, InstalledFamilies, (CounterTarget, CounterTarget)>>::withdraw(&mut exports).await;
             drop(unused);
             let (_, _, _, _, diagnostics, mut requests) = exports.1.into_parts();
             assert!(diagnostics.is_empty());
@@ -1538,12 +1539,8 @@ async fn shared_replay() {
         })
         .await
         .unwrap_or_else(|_| panic!("the actual Creator Application starts"));
-    let work = outcome.into_parts().disposition;
-    let CompletedWork {
-        output: (),
-        cleanup: joined,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the actual Work returns"));
-    joined.expect("the actual Creator Application cleanup joins");
+    let work = outcome.work;
+    let NodeWork::Completed(()) = work else {
+        panic!("the actual Work returns")
+    };
 }

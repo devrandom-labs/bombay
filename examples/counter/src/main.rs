@@ -1,50 +1,49 @@
-//! For learning direct Level-1 actor authoring through one stateful counter:
-//! messages, state, typed reply, domain error, and transition remain together.
+//! A counter actor: ordinary methods, called through a typed reference.
 
-use bombay::CompletedApplicationWork;
 use bombay::prelude::*;
 
-mod counter;
-use crate::counter::{Counter, CounterMessage};
+/// A running total.
+#[derive(Debug, Default)]
+struct Counter {
+    value: u64,
+}
+
+#[bombay::actor]
+impl Counter {
+    /// Add `by` to the total and return the new total.
+    fn increment(&mut self, by: u64) -> u64 {
+        self.value += by;
+        self.value
+    }
+
+    /// Read the total.
+    const fn value(&self) -> u64 {
+        self.value
+    }
+}
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let outcome = Application::new(Counter::new().stop_on_shutdown())
-        .run_with(|application| async move {
-            application
-                .sender()
-                .expect("the counter customer is established")
-                .send(CounterMessage::Increment)
-                .await
-                .expect("increment admitted");
-            let value = application
-                .call(CounterMessage::ReadLocal)
-                .await
-                .expect("the counter answers");
-            application.shutdown().expect("shutdown admitted");
-            value
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the counter application starts"));
-    let CompletedApplicationWork {
-        output: value,
-        retirement,
-    } = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the counter work completes"));
-    println!("counter: {value}");
-    // Execution already performed cleanup; these reports are optional inspection.
-    println!(
-        "cleanup: {:?}; notifications: {:?}",
-        retirement.cleanup(),
-        retirement.notifications()
-    );
-    let RootRetirement {
-        origin,
-        retirement: root,
-    } = retirement
-        .retirement()
-        .as_ref()
-        .expect("the original counter retirement remains available");
-    println!("actor {:?}: {:?}", origin.address(), root.completion());
+async fn main() -> Result<(), Box<dyn core::error::Error>> {
+    let app = App::new().actor(Counter::default()).start().await?;
+    let counter: ActorRef<Counter> = app.actor();
+
+    assert_eq!(counter.increment(2).await?, 2);
+    assert_eq!(counter.increment(3).await?, 5);
+    println!("counter value: {}", counter.value().await?);
+
+    app.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Counter;
+
+    #[test]
+    fn the_counter_methods_run_without_a_runtime() {
+        let mut counter = Counter::default();
+        assert_eq!(counter.increment(2), 2);
+        assert_eq!(counter.increment(3), 5);
+        assert_eq!(counter.value(), 5);
+    }
 }

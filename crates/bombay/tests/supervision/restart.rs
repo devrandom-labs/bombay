@@ -1,15 +1,12 @@
-//! Live `Application` witnesses that one stable proxy outlives the restart of
-//! its worker: the recipient issued before the failure reaches the replacement
+//! Live `App` witnesses that one stable proxy outlives the restart of its
+//! worker: the recipient issued before the failure reaches the replacement
 //! (SUP-03), and external termination observers of the proxy and of the
 //! supervisor wait through the restart and report at shutdown (SUP-08).
 
 use core::time::Duration;
 
-use crate::application_support::current_thread_host;
-use crate::supervised_worker::{
-    Ending, Initialization, SupervisedWorker, WorkerCommand, WorkerGeneration, ending,
-};
-use crate::supervisor_application;
+use crate::application_support::{retired, within};
+use crate::supervised_worker::{Initialization, SupervisedWorker, WorkerCommand, WorkerGeneration};
 use crate::templates::{Inbox, admit, assert_drained, exchange, reply};
 use crate::worker::WorkerRole;
 use bombay::actors::ActorExt as _;
@@ -17,7 +14,7 @@ use bombay::behavior::{EstablishedRecipient, InterpretEstablished, MessageProtoc
 use bombay::composition::replies::ExactReplies;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
-use bombay::prelude::{ActorRetirement, Crash, Exit, MailAddr, RootRetirement};
+use bombay::prelude::{Crash, Exit, MailAddr};
 use bombay::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedLifecycle, FixedLifecycleEvent,
     Recovery, RecoveryPolicy, Strategy,
@@ -26,12 +23,10 @@ use bombay::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission,
 };
 use bombay::{
-    ActorNotificationReceipts, ActorRef, ApplicationParts, ApplicationScope, ExternalActor,
-    WorkOutcome, WorkerFactory,
+    ActorEndpoint, ActorFailureAssessment, ActorNotificationReceipts, App, ExternalActor,
+    RetirementAssessment, RunningApp, WorkerFactory,
 };
 use tokio::task::JoinHandle;
-
-const BOUND: Duration = Duration::from_secs(5);
 
 // `StableProxy` adds `StopOnShutdown` to each worker, so the worker is submitted bare.
 type Submission = WorkerSubmission<SupervisedWorker, ImmediateStartup>;
@@ -54,33 +49,11 @@ fn submission(generation: u32) -> Submission {
 struct ProxyEndpoint;
 
 impl InterpretEstablished<SupervisedWorker> for ProxyEndpoint {
-    type Output = ActorRef<SupervisedWorker>;
+    type Output = ActorEndpoint<SupervisedWorker>;
 
-    fn interpret_established(&mut self, endpoint: ActorRef<SupervisedWorker>) -> Self::Output {
+    fn interpret_established(&mut self, endpoint: ActorEndpoint<SupervisedWorker>) -> Self::Output {
         endpoint
     }
-}
-
-async fn capability(
-    capabilities: &mut ExternalActor<Capabilities>,
-    supervisor: &EstablishedRecipient<Management>,
-) -> Proxy {
-    let command = FixedCommand::capability(WorkerRole::Primary, capabilities.recipient());
-    let CapabilityResult::Ready { proxy, .. } = exchange(capabilities, supervisor, command).await
-    else {
-        panic!("the role is ready");
-    };
-    proxy
-}
-
-async fn generation(reads: &mut ExternalActor<Reads>, proxy: &Proxy) -> WorkerGeneration {
-    admit(reads, proxy, WorkerCommand::Read(reads.recipient())).await;
-    // The worker answers, not the root, so `reply` does not apply.
-    reads
-        .receive()
-        .await
-        .expect("the ready worker answers through its proxy")
-        .message
 }
 
 /// Two observers of the proxy and one of the supervisor, all attached before the failure.
@@ -137,27 +110,155 @@ struct Restart {
     /// Reads through `issued`, before the failure and after the restart.
     before: WorkerGeneration,
     after: WorkerGeneration,
+    /// How the first worker ended, as the supervisor published it.
+    failed: Stopped,
     /// The observers before the failure, once the replacement had answered, then after shutdown.
     attached: Observed<Observer>,
     across: Observed<Observer>,
     settled: Observed<Stopped>,
 }
 
-/// One run: what its clients saw, and how the one proxy's workers ended, in construction order.
+/// One run: what its clients saw, and the failure assessment the runtime
+/// joined for the supervisor, its one proxy and both worker constructions.
 struct Witnessed {
     restart: Restart,
-    workers: Vec<Ending>,
+    failures: ActorFailureAssessment,
+}
+
+/// The external clients that address one running supervisor.
+struct Clients {
+    supervisor: EstablishedRecipient<Management>,
+    lifecycle: ExternalActor<Lifecycle>,
+    capabilities: ExternalActor<Capabilities>,
+    reads: ExternalActor<Reads>,
+}
+
+impl Clients {
+    async fn capability(&mut self) -> Proxy {
+        let command = FixedCommand::capability(WorkerRole::Primary, self.capabilities.recipient());
+        let CapabilityResult::Ready { proxy, .. } =
+            exchange(&mut self.capabilities, &self.supervisor, command).await
+        else {
+            panic!("the role is ready");
+        };
+        proxy
+    }
+
+    async fn generation(&mut self, proxy: &Proxy) -> WorkerGeneration {
+        let command = WorkerCommand::Read(self.reads.recipient());
+        admit(&self.reads, proxy, command).await;
+        // The worker answers, not the root, so `reply` does not apply.
+        self.reads
+            .receive()
+            .await
+            .expect("the ready worker answers through its proxy")
+            .message
+    }
+
+    async fn started(&mut self) {
+        let started = reply(&mut self.lifecycle).await;
+        assert!(matches!(
+            started.event(),
+            FixedLifecycleEvent::Started {
+                role: WorkerRole::Primary,
+                ..
+            }
+        ));
+    }
+
+    /// Fail the worker behind `proxy` and yield how the supervisor published
+    /// its end, once the one admitted replacement is running.
+    async fn fail_and_restart(&mut self, proxy: &Proxy) -> Stopped {
+        admit(&self.reads, proxy, WorkerCommand::Fail).await;
+        let stopped = reply(&mut self.lifecycle).await;
+        let FixedLifecycleEvent::WorkerStoppedAfterAdmission {
+            stopped, recovery, ..
+        } = stopped.event()
+        else {
+            panic!("the failed worker enters an admitted recovery");
+        };
+        assert_eq!(recovery.get(), 1);
+        let restarted = reply(&mut self.lifecycle).await;
+        assert!(matches!(
+            restarted.event(),
+            FixedLifecycleEvent::Restarted {
+                role: WorkerRole::Primary,
+                ..
+            }
+        ));
+        stopped.outcome
+    }
+
+    /// Restart `Primary` once under observation, then shut the supervisor down.
+    async fn restart_once(&mut self, root: &ActorEndpoint<Management>) -> Restart {
+        self.started().await;
+        let issued = self.capability().await;
+        let endpoint = issued.clone().interpret(&mut ProxyEndpoint);
+        // Each observer waits in its own task, so each registers its own waker.
+        let observers = Observed {
+            proxy: [
+                tokio::spawn(endpoint.termination()),
+                tokio::spawn(endpoint.termination()),
+            ],
+            supervisor: tokio::spawn(root.termination()),
+        };
+        // The read gives the observer tasks their first poll before the failure.
+        let before = self.generation(&issued).await;
+        let attached = observers.glimpse();
+
+        let failed = self.fail_and_restart(&issued).await;
+        let after = self.generation(&issued).await;
+        let reissued = self.capability().await;
+        let across = observers.glimpse();
+
+        admit(
+            &self.capabilities,
+            &self.supervisor,
+            FixedCommand::shutdown(),
+        )
+        .await;
+        let settled = observers.reports().await;
+        Restart {
+            issued,
+            reissued,
+            before,
+            after,
+            failed,
+            attached,
+            across,
+            settled,
+        }
+    }
+}
+
+/// Retire the application and yield the failure assessment the runtime joined
+/// for the supervisor's whole actor graph.
+async fn subtree_failures(
+    app: RunningApp,
+    root: &ActorEndpoint<Management>,
+) -> ActorFailureAssessment {
+    let report = retired(app).await;
+    let [supervisor] = report.actors() else {
+        panic!("the application launched exactly the supervisor");
+    };
+    assert_eq!(supervisor.address(), root.address());
+    assert!(matches!(
+        supervisor.notifications(),
+        ActorNotificationReceipts {
+            termination: Ok(()),
+            retirement: Ok(()),
+        }
+    ));
+    let retirement = supervisor.retirement();
+    assert_eq!(retirement.retirement(), RetirementAssessment::Established);
+    retirement.failures()
 }
 
 /// Fail the worker of `Primary` once under a supervisor that replaces it, then shut down.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one restart trace keeps the recipient, its observers and the drained graph together"
-)]
-fn restart_behind_one_proxy() -> Witnessed {
-    let scope = ApplicationScope::new();
-    let mut lifecycle = scope.external::<Lifecycle>().expect("a lifecycle client");
-    let mut diagnostics = scope.external::<Inbox<_>>().expect("a diagnostic client");
+async fn restart_behind_one_proxy() -> Witnessed {
+    let app = App::new();
+    let lifecycle = app.external::<Lifecycle>().expect("a lifecycle client");
+    let mut diagnostics = app.external::<Inbox<_>>().expect("a diagnostic client");
     let supervisor = roster::new(
         |_: &WorkerRole| submission(1),
         OrderedRoles::new(WorkerRole::Primary, []).expect("the one-role roster is distinct"),
@@ -179,132 +280,39 @@ fn restart_behind_one_proxy() -> Witnessed {
     .publish_lifecycle(lifecycle.recipient())
     .build()
     .unwrap_or_else(|_| panic!("the declared worker is prepared"));
-    let run = scope
-        .with_topology(
-            supervisor.stop_on_shutdown(),
-            supervisor_application::Topology::new(),
-        )
-        .run_with(|application| async move {
-            let supervisor = application.root().established_recipient();
-            let mut capabilities = application
-                .external::<Capabilities>()
-                .expect("a capability client");
-            let mut reads = application.external::<Reads>().expect("a worker client");
-            let started = reply(&mut lifecycle).await;
-            assert!(matches!(
-                started.event(),
-                FixedLifecycleEvent::Started {
-                    role: WorkerRole::Primary,
-                    ..
-                }
-            ));
-
-            let issued = capability(&mut capabilities, &supervisor).await;
-            let endpoint = issued.clone().interpret(&mut ProxyEndpoint);
-            // Each observer waits in its own task, so each registers its own waker.
-            let observers = Observed {
-                proxy: [
-                    tokio::spawn(endpoint.termination()),
-                    tokio::spawn(endpoint.termination()),
-                ],
-                supervisor: tokio::spawn(application.termination()),
-            };
-            // The read gives the observer tasks their first poll before the failure.
-            let before = generation(&mut reads, &issued).await;
-            let attached = observers.glimpse();
-
-            admit(&reads, &issued, WorkerCommand::Fail).await;
-            let stopped = reply(&mut lifecycle).await;
-            let FixedLifecycleEvent::WorkerStoppedAfterAdmission {
-                stopped, recovery, ..
-            } = stopped.event()
-            else {
-                panic!("the failed worker enters an admitted recovery");
-            };
-            assert_eq!(stopped.outcome, Err(Crash::Failed));
-            assert_eq!(recovery.get(), 1);
-            let restarted = reply(&mut lifecycle).await;
-            assert!(matches!(
-                restarted.event(),
-                FixedLifecycleEvent::Restarted {
-                    role: WorkerRole::Primary,
-                    ..
-                }
-            ));
-
-            let after = generation(&mut reads, &issued).await;
-            let reissued = capability(&mut capabilities, &supervisor).await;
-            let across = observers.glimpse();
-
-            admit(&capabilities, &supervisor, FixedCommand::shutdown()).await;
-            let settled = observers.reports().await;
-            assert_drained(&mut lifecycle).await;
-            assert_drained(&mut diagnostics).await;
-            Restart {
-                issued,
-                reissued,
-                before,
-                after,
-                attached,
-                across,
-                settled,
-            }
-        });
-    // One bound covers the scenario and the cleanup that follows it.
-    let outcome = current_thread_host()
-        .block_on(async { Box::pin(tokio::time::timeout(BOUND, run)).await })
-        .expect("the application and its cleanup finish")
-        .unwrap_or_else(|_| panic!("the application enters the Tokio host"));
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: restart,
-                cleanup: Ok(()),
-            },
-        root: Ok(RootRetirement { retirement, .. }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        ..
-    } = outcome.into_parts()
-    else {
-        panic!("the application completes its work, cleanup and root retirement");
+    let mut app = app.start().await.expect("the application starts");
+    let root = app
+        .launch(supervisor.stop_on_shutdown())
+        .await
+        .expect("the supervisor launches");
+    let mut clients = Clients {
+        supervisor: root.established_recipient(),
+        lifecycle,
+        capabilities: app.external().expect("a capability client"),
+        reads: app.external().expect("a worker client"),
     };
-    assert_eq!(ending(&retirement), Ending::Stopped);
-    let ActorRetirement::Retained { custody, .. } = retirement else {
-        panic!("the supervisor returns its custody");
-    };
-    assert!(custody.child_failures.is_empty());
-    let mut proxies = custody.descendants.into_iter();
-    let proxy = proxies.next().expect("the one role retains its proxy");
-    let second_proxy = proxies.next();
-    assert!(second_proxy.is_none());
-    assert_eq!(ending(&proxy.retirement), Ending::Stopped);
-    let ActorRetirement::Retained { custody, .. } = *proxy.retirement else {
-        panic!("the proxy returns its custody");
-    };
-    let workers = custody
-        .descendants
-        .into_iter()
-        .map(|worker| ending(&worker.retirement))
-        .collect();
-    Witnessed { restart, workers }
+    let restart = clients.restart_once(&root).await;
+    assert_drained(&mut clients.lifecycle).await;
+    assert_drained(&mut diagnostics).await;
+    let failures = subtree_failures(app, &root).await;
+    Witnessed { restart, failures }
 }
 
-#[test]
-fn the_recipient_issued_before_a_failure_reaches_the_replacement() {
-    let Witnessed { restart, workers } = restart_behind_one_proxy();
+#[tokio::test(flavor = "current_thread")]
+async fn the_recipient_issued_before_a_failure_reaches_the_replacement() {
+    // One bound covers the scenario and the retirement that follows it.
+    let Witnessed { restart, failures } = within(restart_behind_one_proxy()).await;
     assert_eq!(restart.before, WorkerGeneration(1));
     assert_eq!(restart.after, WorkerGeneration(2));
     assert_eq!(restart.reissued, restart.issued);
-    assert_eq!(workers, [Ending::Failed, Ending::Stopped]);
+    // The first construction failed and the second stopped at shutdown.
+    assert_eq!(restart.failed, Err(Crash::Failed));
+    assert_eq!(failures, ActorFailureAssessment::FailuresFound);
 }
 
-#[test]
-fn termination_observers_of_the_proxy_and_the_supervisor_outlive_a_restart() {
-    let Witnessed { restart, .. } = restart_behind_one_proxy();
+#[tokio::test(flavor = "current_thread")]
+async fn termination_observers_of_the_proxy_and_the_supervisor_outlive_a_restart() {
+    let Witnessed { restart, .. } = within(restart_behind_one_proxy()).await;
     let waiting = Observed {
         proxy: [Observer::Waiting, Observer::Waiting],
         supervisor: Observer::Waiting,

@@ -1,24 +1,23 @@
 //! Repeated startup refusals and cancellations return to a process resource baseline.
 #![cfg(feature = "remote")]
 
-#[path = "../../../examples/counter/src/counter.rs"]
+#[path = "../../../examples/remote-counter/src/counter.rs"]
 mod counter;
 mod network_support;
 
-use bombay::Application;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Births, ChildChoice,
-    ChildCreationOutcome, ChildHead, ChildOccurrence, ChildRole, CreateChild, CreationEvent,
-    CreationSequence, CreationSettlement, CreationSettlements, Creations, DeclaredChildOccurrence,
-    EstablishedActor, EstablishedDelivery, EstablishedRecipient, InitializationTurn,
-    ItemSettlement, MessageProtocol, Never, Protocol, SettledItem, Step,
+    ChildCreationOutcome, CreateChild, CreationEvent, CreationSequence, CreationSettlement,
+    CreationSettlements, Creations, EstablishedActor, EstablishedDelivery, EstablishedRecipient,
+    InitializationTurn, ItemSettlement, MessageProtocol, Never, Protocol, SettledItem, Step,
 };
 use bombay::prelude::{MailAddr, StopOnShutdown};
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, Network, NetworkLayout,
-    NodeOpenError, NodeParts, NodeStartupRefusal, json, key, submission,
+    NodeOpenError, NodeParts, NodeStartupRefusal, NodeWork, json, key, submission,
 };
+use bombay::{App, RunningApp};
 use communication::TrySendError;
 use core::convert::Infallible;
 use core::time::Duration;
@@ -161,7 +160,7 @@ fn mismatched_key_at(address: SocketAddr) -> Network {
 }
 
 async fn refused_open(configuration: Network) -> NodeStartupRefusal {
-    let application = Application::new(Counter::new().stop_on_shutdown());
+    let application = App::new().actor(Counter::new().stop_on_shutdown());
     let opening = timeout(QUIESCENCE_DEADLINE, application.open_node(configuration))
         .await
         .expect("a refused startup finishes");
@@ -275,7 +274,7 @@ fn client_connecting(peer: &SilentPeer) -> Network {
 async fn cancelled_mid_handshake() -> TcpStream {
     let peer = SilentPeer::bind();
     let configuration = client_connecting(&peer);
-    let application = Application::new(Counter::new().stop_on_shutdown());
+    let application = App::new().actor(Counter::new().stop_on_shutdown());
     let mut opening = Box::pin(application.open_node(configuration));
     let stream = tokio::select! {
         _ = &mut opening => panic!("the opening finished against a silent peer"),
@@ -307,7 +306,7 @@ async fn cancelled_listening_peer() -> (TcpStream, SocketAddr) {
         connect: Some(endpoints(&Holder::Caller, vec![peer.locator()])),
         listen: Some(endpoints(&Holder::Caller, vec![listen.to_string()])),
     });
-    let application = Application::new(Counter::new().stop_on_shutdown());
+    let application = App::new().actor(Counter::new().stop_on_shutdown());
     let mut opening = Box::pin(application.open_node(configuration));
     let stream = tokio::select! {
         _ = &mut opening => panic!("the opening finished before it was dropped"),
@@ -357,17 +356,6 @@ type Published = MessageProtocol<MailAddr, Vec<EstablishedActor<Child>>>;
 struct Pair {
     established: Vec<EstablishedActor<Child>>,
     creations: Vec<ChildCreations>,
-}
-
-struct CounterChild;
-
-impl ChildRole<Pair> for CounterChild {
-    type Child = Child;
-    type Position = ChildHead;
-}
-
-impl ChildOccurrence<Pair> for CounterChild {
-    type Resolution = DeclaredChildOccurrence;
 }
 
 impl Protocol for Pair {
@@ -436,13 +424,6 @@ impl Behavior for Pair {
     }
 }
 
-bombay::topology! {
-    pair_topology {
-        root: Pair { Counter(CounterChild) => counter; }
-        counter {}
-    }
-}
-
 /// No query is ever sent, so every callback only has to refuse.
 fn refuse<Value>() -> io::Result<Value> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -474,17 +455,13 @@ async fn partial_export_rollback() {
         )
     };
     let address = unused_address();
-    let scope = bombay::ApplicationScope::new();
-    let node = scope
-        .with_topology(
-            Pair::default().stop_on_shutdown(),
-            pair_topology::Topology::new(),
-        )
+    let node = App::new()
+        .actor(Pair::default().stop_on_shutdown())
         .open_node(listening_at(address))
         .await
         .unwrap_or_else(|NodeOpenError { cause, .. }| panic!("the exporting Node opens: {cause}"));
     rebind(address).expect_err("the open Node holds its listener");
-    let mut node = node.exports(
+    let mut node = node.exports::<StopOnShutdown<Pair>, _, _, _, _>(
         (
             export("bombay/baseline/declared"),
             export("bombay//refused"),
@@ -507,20 +484,23 @@ async fn partial_export_rollback() {
             Ok::<_, Infallible>((first, second))
         },
     );
-    let outcome = timeout(
+    let run = timeout(
         QUIESCENCE_DEADLINE,
-        node.run_with(|_| async { panic!("a refused declaration must not invoke Work") }),
+        node.run_with(async |_: &RunningApp<_, _>| {
+            panic!("a refused declaration must not invoke Work")
+        }),
     )
     .await
     .expect("the refused Node run joins")
     .unwrap_or_else(|_| panic!("the host accepts execution"));
-    drop(outcome);
+    assert!(matches!(run.work, NodeWork::NotInvoked(_)), "{run:?}");
+    drop(run);
     let NodeParts {
         exports: (declared, refused),
         binding,
         close,
         execution_poll_panic,
-        execution_disposal_panic,
+        execution_disposal_panics,
         withdrawal_poll_panic,
         withdrawal_disposal_panic,
     } = node
@@ -528,7 +508,7 @@ async fn partial_export_rollback() {
         .unwrap_or_else(|_| panic!("the refused Node bound and closed"));
     assert!(matches!(binding, Some(Ok(_))));
     close.expect("the native session closes");
-    assert!(execution_poll_panic.is_none() && execution_disposal_panic.is_none());
+    assert!(execution_poll_panic.is_none() && execution_disposal_panics.is_empty());
     assert!(withdrawal_poll_panic.is_none() && withdrawal_disposal_panic.is_none());
     let (_, _, startup, withdrawal, _, _) = declared.into_parts();
     assert!(matches!(startup, Some(Ok(()))), "{startup:?}");

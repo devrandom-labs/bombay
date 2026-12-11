@@ -1,9 +1,10 @@
 use bombay::actors::ActorExt;
 use bombay::behavior::Never;
 use bombay::remote::{CallbackExportInputs, Export, ExportLimits, Network, json, reply, stop};
-use bombay::{Application, MailAddr};
+use bombay::prelude::StopOnShutdown;
+use bombay::{App, MailAddr, RunningApp};
 
-#[path = "../../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../../examples/remote-counter/src/counter.rs"]
 #[expect(
     dead_code,
     reason = "the fixture reuses actual nominal Counter operations"
@@ -30,7 +31,8 @@ async fn configured(
     counts: ExportLimits,
     framing: json::Limits,
 ) {
-    let node = Application::new(counter::Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(counter::Counter::new().stop_on_shutdown())
         .open_node(network)
         .await
         .unwrap_or_else(|original| {
@@ -79,10 +81,10 @@ async fn configured(
             ),
         ),
     );
-    let mut node = node.exports(export, async |application| {
+    let mut node = node.exports::<StopOnShutdown<counter::Counter>, _, _, _, _>(export, async |application| {
         Ok::<_, Never>(application.root().established_recipient())
     });
-    let outcome = node.run().await.unwrap_or_else(|original| {
+    let outcome = node.run_with(async |_: &RunningApp<_, _>| ()).await.unwrap_or_else(|original| {
         drop(original);
         panic!("the supplied host executes the actual Counter")
     });

@@ -1,22 +1,23 @@
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+//! Native file and environment services run beside the actor on one supplied interpreter.
+mod application_support;
+use application_support::{retired, within};
 use bombay::actors::ActorExt;
 use bombay::behavior::{
-    Actions, BehaviorActed, BehaviorBase, Interpretation, InterpretationProgress,
-    InterpreterRequests, ItemSettlement, NoSends, SettledItem, Step,
+    ActionItem, Actions, BehaviorActed, InterpretItem, InterpreterRequests, ItemSettlement,
+    MessageProtocol, Never,
 };
+use bombay::prelude::{Crash, Exit};
 use bombay::{
-    ActorNotificationReceipts, ActorRetirement, Application, ApplicationParts, CompletedWork,
-    MailAddr, RetainedActor,
+    ActorFailureAssessment, App, InterpreterFactory, MailAddr, RetirementAssessment, ShutdownReport,
 };
-use core::future::pending;
+use core::future::Future;
 use core::pin::pin;
-use core::ptr;
 use core::time::Duration;
 use std::env::VarError;
+use std::fs::File;
 use std::io::{self, Read};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use tokio::sync::{Notify, oneshot};
 
 #[path = "application_services/background.rs"]
@@ -27,16 +28,175 @@ mod requests;
 use requests::{FileAccess, OpenFile, ReadEnvironment, Services};
 
 impl bombay::ExternalRequest for OpenFile {
-    type Interpreter = Services;
+    type Interpreter = Recorded;
 }
 
 impl bombay::ExternalRequest for ReadEnvironment {
-    type Interpreter = Services;
+    type Interpreter = Recorded;
+}
+
+/// One original service result, witnessed where the interpreter settles it.
+/// Paths and names are the addresses of the original request allocations.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    Opened { path: usize, contents: String },
+    OpenRefused { path: usize, reason: io::ErrorKind },
+    Read { name: usize, value: String },
+    ReadRefused { name: usize, reason: VarError },
+}
+
+/// The real services, reporting each settlement they hand back to the actor.
+struct Recorded {
+    services: Services,
+    settled: mpsc::SyncSender<Settled>,
+}
+
+struct Recording(mpsc::SyncSender<Settled>);
+
+impl InterpreterFactory for Recording {
+    type Interpreter = Recorded;
+
+    fn create(&self) -> Recorded {
+        Recorded {
+            services: Services,
+            settled: self.0.clone(),
+        }
+    }
+}
+
+fn allocation(path: &Path) -> usize {
+    path.as_os_str().as_encoded_bytes().as_ptr().addr()
+}
+
+fn contents(mut file: &File) -> String {
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .expect("the acquired file is usable");
+    contents
+}
+
+impl<Event, Route> InterpretItem<OpenFile, Event, Route> for Recorded {
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "the receiving loan captures no event or route lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <OpenFile as ActionItem>::Input<'a>,
+        received: &'a mut Option<<OpenFile as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        OpenFile: 'a,
+    {
+        async move {
+            if received.is_some() {
+                return;
+            }
+            let Some(requested) = input.as_ref().map(|request| allocation(&request.path)) else {
+                return;
+            };
+            <Services as InterpretItem<OpenFile, Event, Route>>::interpret_item(
+                &mut self.services,
+                &mut *input,
+                &mut *received,
+            )
+            .await;
+            let settled = match received.as_ref() {
+                Some(ItemSettlement::Accepted(file)) => Settled::Opened {
+                    path: requested,
+                    contents: contents(file),
+                },
+                Some(ItemSettlement::Rejected { item, reason }) => Settled::OpenRefused {
+                    path: allocation(&item.path),
+                    reason: reason.kind(),
+                },
+                Some(ItemSettlement::Blocked { .. } | ItemSettlement::Corrupt { .. }) | None => {
+                    return;
+                }
+            };
+            self.settled
+                .try_send(settled)
+                .expect("the journey reads every settlement");
+        }
+    }
+}
+
+impl<Event, Route> InterpretItem<ReadEnvironment, Event, Route> for Recorded {
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "the receiving loan captures no event or route lifetime"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <ReadEnvironment as ActionItem>::Input<'a>,
+        received: &'a mut Option<<ReadEnvironment as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        ReadEnvironment: 'a,
+    {
+        async move {
+            if received.is_some() {
+                return;
+            }
+            let Some(requested) = input.as_ref().map(|request| request.name.as_ptr().addr()) else {
+                return;
+            };
+            <Services as InterpretItem<ReadEnvironment, Event, Route>>::interpret_item(
+                &mut self.services,
+                &mut *input,
+                &mut *received,
+            )
+            .await;
+            let settled = match received.as_ref() {
+                Some(ItemSettlement::Accepted(value)) => Settled::Read {
+                    name: requested,
+                    value: value.clone(),
+                },
+                Some(ItemSettlement::Rejected { item, reason }) => Settled::ReadRefused {
+                    name: item.name.as_ptr().addr(),
+                    reason: reason.clone(),
+                },
+                Some(ItemSettlement::Blocked { .. } | ItemSettlement::Corrupt { .. }) | None => {
+                    return;
+                }
+            };
+            self.settled
+                .try_send(settled)
+                .expect("the journey reads every settlement");
+        }
+    }
+}
+
+/// The requests a retired behavior never emitted, by original allocation.
+#[derive(Debug, PartialEq, Eq)]
+struct Unemitted {
+    files: Vec<usize>,
+    settings: Vec<usize>,
 }
 
 struct Documents {
     files: Vec<OpenFile>,
     settings: Vec<ReadEnvironment>,
+    retired_with: mpsc::SyncSender<Unemitted>,
+}
+
+impl Drop for Documents {
+    fn drop(&mut self) {
+        drop(
+            self.retired_with.try_send(Unemitted {
+                files: self
+                    .files
+                    .iter()
+                    .map(|file| allocation(&file.path))
+                    .collect(),
+                settings: self
+                    .settings
+                    .iter()
+                    .map(|setting| setting.name.as_ptr().addr())
+                    .collect(),
+            }),
+        );
+    }
 }
 
 struct DocumentRequest {
@@ -76,36 +236,56 @@ impl Documents {
     }
 }
 
+/// The joined assessments of the only launched actor.
+#[derive(Debug, PartialEq, Eq)]
+struct Assessed {
+    retirement: RetirementAssessment,
+    failures: ActorFailureAssessment,
+}
+
+fn only_actor(report: &ShutdownReport, root: MailAddr) -> Assessed {
+    let [actor] = report.actors() else {
+        panic!("the launched documents actor is the only reported actor");
+    };
+    assert_eq!(actor.address(), root);
+    Assessed {
+        retirement: actor.retirement().retirement(),
+        failures: actor.retirement().failures(),
+    }
+}
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
+}
+
+fn ready(path: PathBuf) -> OpenFile {
+    OpenFile {
+        path,
+        access: FileAccess::Ready,
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native ownership journey checks every independent original result and retirement lane"
-)]
 async fn file_and_environment_services_compose_beside_native_timers() {
-    let rejected_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/missing");
-    let rejected_path_allocation = rejected_path.as_os_str().as_encoded_bytes().as_ptr();
-    let expected_rejected_path = rejected_path.clone();
+    let opened_path = manifest();
+    let opened = allocation(&opened_path);
+    let rejected_path = manifest().join("missing");
+    let rejected = allocation(&rejected_path);
+    let read_name = String::from("CARGO_MANIFEST_DIR");
+    let read = read_name.as_ptr().addr();
     let rejected_name = String::from("=");
-    let rejected_name_allocation = rejected_name.as_ptr();
+    let refused = rejected_name.as_ptr().addr();
+    let (settled, settlements) = mpsc::sync_channel(4);
+    let (retired_with, unemitted) = mpsc::sync_channel(1);
     let documents = Documents {
-        files: vec![
-            OpenFile {
-                path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
-                access: FileAccess::Ready,
-            },
-            OpenFile {
-                path: rejected_path,
-                access: FileAccess::Ready,
-            },
-        ],
+        files: vec![ready(opened_path), ready(rejected_path)],
         settings: vec![
-            ReadEnvironment {
-                name: String::from("CARGO_MANIFEST_DIR"),
-            },
+            ReadEnvironment { name: read_name },
             ReadEnvironment {
                 name: rejected_name,
             },
         ],
+        retired_with,
     };
     let root = documents
         .with_one_shot(Duration::ZERO, |documents| {
@@ -119,579 +299,286 @@ async fn file_and_environment_services_compose_beside_native_timers() {
             actions
         })
         .stop_on_shutdown();
-    let ApplicationParts {
-        disposition: work,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = Application::new(root)
-        .with_interpreter(|| Services)
-        .run_with(|application| async move { application.termination().await })
+    let mut app = App::new().start().await.expect("the application starts");
+    let root = within(app.launch(root.with_interpreter(Recording(settled))))
         .await
-        .unwrap_or_else(|_| panic!("the native host is entered"))
-        .into_parts();
-    let CompletedWork {
-        output: termination,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("both initialization lanes finish before the real timer"));
-    assert_eq!(termination, Ok(bombay::prelude::Exit::Normal));
-    cleanup.expect("application cleanup joins the original actor");
-    let ActorNotificationReceipts {
-        termination,
-        retirement,
-    } = notifications.expect("both independent notification results remain available");
-    termination.expect("termination publication succeeds");
-    retirement.expect("retirement publication succeeds");
-    let RootRetirement { retirement, .. } =
-        native.expect("the complete native retirement remains available");
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                settlements,
-                completion,
-                interpretation,
-                source,
-            },
-    } = retirement
-    else {
-        panic!("the native timer stops the actor after both lanes execute");
-    };
-    assert_eq!(completion, bombay::prelude::Completion::Stopped);
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert_eq!(custody.behavior.base().files.len(), 0);
-    assert_eq!(custody.behavior.base().settings.len(), 0);
-    assert_eq!(custody.control.len(), 0);
-    assert_eq!(custody.user.len(), 0);
-    assert_eq!(custody.descendants.len(), 0);
-    assert_eq!(custody.child_failures.len(), 0);
-    assert_eq!(custody.capability_failures.len(), 0);
-    assert_eq!(custody.additional_failures.len(), 0);
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert_eq!(custody.retirement_failures.len(), 0);
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    assert_eq!(settlements.len(), 2);
-    let mut settlements = settlements.into_iter();
-    let stopped = settlements
-        .next()
-        .expect("the terminal turn precedes older retained turns");
-    assert!(matches!(stopped.become_, Step::Stop(_)));
-    assert_eq!(stopped.creations.len(), 0);
-    assert_eq!(stopped.sends.owned, NoSends);
-    assert_eq!(stopped.sends.inner.owned.len(), 0);
-    let mut files = stopped.sends.inner.inner.files.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Rejected { item, reason })) = files.next()
-    else {
-        panic!("the original rejected path and OS cause survive the stopping turn");
-    };
-    assert!(files.next().is_none());
+        .expect("both initialization lanes finish before the real timer");
+    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let report = retired(app).await;
     assert_eq!(
-        item.path.as_os_str().as_encoded_bytes().as_ptr(),
-        rejected_path_allocation
+        only_actor(&report, root.address()),
+        Assessed {
+            retirement: RetirementAssessment::Established,
+            failures: ActorFailureAssessment::FailuresFound,
+        },
+        "the stopping turn's refused open and refused read are reported"
     );
-    assert_eq!(item.path, expected_rejected_path);
-    assert!(matches!(item.access, FileAccess::Ready));
-    assert_eq!(reason.kind(), io::ErrorKind::NotADirectory);
-    let mut settings = stopped.sends.inner.inner.settings.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Rejected { item, reason })) = settings.next()
-    else {
-        panic!("file rejection cannot suppress the independent environment lane");
-    };
-    assert!(settings.next().is_none());
-    assert_eq!(item.name.as_ptr(), rejected_name_allocation);
-    assert_eq!(item.name, "=");
-    assert_eq!(reason, VarError::NotPresent);
-    let initialized = settlements
-        .next()
-        .expect("the earlier retained initialization stays complete");
-    assert!(matches!(initialized.become_, Step::Continue));
-    assert_eq!(initialized.creations.len(), 0);
-    assert_eq!(initialized.sends.owned, NoSends);
-    assert_eq!(initialized.sends.inner.owned.len(), 0);
-    let mut files = initialized.sends.inner.inner.files.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(mut file))) = files.next() else {
-        panic!("the acquired file survives native interpreter retirement");
-    };
-    assert!(files.next().is_none());
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .expect("the actual retained file is still usable");
-    assert_eq!(contents, include_str!("../Cargo.toml"));
-    let mut settings = initialized.sends.inner.inner.settings.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(value))) = settings.next() else {
-        panic!("the environment receipt survives alongside the actual file");
-    };
-    assert!(settings.next().is_none());
-    assert_eq!(value, env!("CARGO_MANIFEST_DIR"));
+    assert_eq!(
+        settlements.try_iter().collect::<Vec<_>>(),
+        [
+            Settled::Opened {
+                path: opened,
+                contents: String::from(include_str!("../Cargo.toml")),
+            },
+            Settled::Read {
+                name: read,
+                value: String::from(env!("CARGO_MANIFEST_DIR")),
+            },
+            Settled::OpenRefused {
+                path: rejected,
+                reason: io::ErrorKind::NotADirectory,
+            },
+            Settled::ReadRefused {
+                name: refused,
+                reason: VarError::NotPresent,
+            },
+        ],
+        "file rejection cannot suppress the independent environment lane"
+    );
+    assert_eq!(
+        unemitted.try_iter().collect::<Vec<_>>(),
+        [Unemitted {
+            files: vec![],
+            settings: vec![],
+        }]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native ownership journey checks every independent original result and retirement lane"
-)]
-async fn native_interpreter_panic_retains_acquired_file_pending_request_and_both_untouched_suffixes()
- {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let expected_path = path.clone();
-    let waiting_path = path.clone();
-    let waiting_allocation = waiting_path.as_os_str().as_encoded_bytes().as_ptr();
-    let suffix_path = path.clone();
-    let suffix_allocation = suffix_path.as_os_str().as_encoded_bytes().as_ptr();
-    let setting = String::from("CARGO_MANIFEST_DIR");
-    let setting_allocation = setting.as_ptr();
+async fn native_interpreter_panic_settles_only_the_acquired_file_and_attempts_neither_suffix() {
+    let acquired_path = manifest();
+    let acquired = allocation(&acquired_path);
     let entered = Arc::new(Notify::new());
-    let expected_entered = Arc::clone(&entered);
     let (release, permission) = oneshot::channel();
-    let cause = Box::new([59, 61]);
-    let cause_pointer = ptr::from_ref(cause.as_ref()).cast::<()>();
     let request = DocumentRequest {
         files: vec![
+            ready(acquired_path),
             OpenFile {
-                path,
-                access: FileAccess::Ready,
-            },
-            OpenFile {
-                path: waiting_path,
+                path: manifest(),
                 access: FileAccess::Panicking {
                     entered: Arc::clone(&entered),
                     cause: permission,
                 },
             },
-            OpenFile {
-                path: suffix_path,
-                access: FileAccess::Ready,
-            },
-        ],
-        settings: vec![ReadEnvironment { name: setting }],
-    };
-    let ApplicationParts {
-        disposition: work,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = Application::new(Documents {
-        files: vec![],
-        settings: vec![],
-    })
-    .with_interpreter(|| Services)
-    .run_with(|application| async move {
-        let sender = application
-            .sender()
-            .expect("the existing native delivery owner establishes a sender");
-        sender
-            .send(request)
-            .await
-            .unwrap_or_else(|_| panic!("the exact concrete command is admitted"));
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("the real pending file operation is entered");
-        let released = release.send(cause);
-        released.expect("the original pending provider receives the actual cause");
-        let termination = tokio::time::timeout(Duration::from_secs(5), application.termination())
-            .await
-            .expect("the guarded interpreter panic terminates the actor");
-        assert_eq!(termination, Err(bombay::prelude::Crash::Panicked));
-    })
-    .await
-    .unwrap_or_else(|_| panic!("the native host is entered"))
-    .into_parts();
-    let CompletedWork {
-        output: (),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("application work observes the actual host panic"));
-    cleanup.expect("native host panic joins complete retirement");
-    let notifications = notifications.expect("both original notification results remain available");
-    notifications
-        .termination
-        .expect("termination publication succeeds");
-    notifications
-        .retirement
-        .expect("retirement publication succeeds");
-    let RootRetirement { retirement, .. } =
-        native.expect("the failed actor is independently acquired");
-    let RetainedActor { custody, outcome } = retirement
-        .try_into_custody()
-        .unwrap_or_else(|_| panic!("the failed interpreter retains complete original custody"));
-    let RetirementOutcome::HostExecutionPanicked {
-        payload,
-        settlements,
-        interpretation,
-        source,
-    } = outcome
-    else {
-        panic!("the guarded interpreter panic must preserve its complete partial action");
-    };
-    assert_eq!(ptr::from_ref(payload.as_ref()).cast::<()>(), cause_pointer);
-    assert_eq!(settlements.len(), 0);
-    assert!(source.is_none());
-    assert_eq!(custody.behavior.files.len(), 0);
-    assert_eq!(custody.behavior.settings.len(), 0);
-    assert_eq!(custody.control.len(), 0);
-    assert_eq!(custody.user.len(), 0);
-    assert_eq!(custody.descendants.len(), 0);
-    assert_eq!(custody.child_failures.len(), 0);
-    assert_eq!(custody.capability_failures.len(), 0);
-    assert_eq!(custody.additional_failures.len(), 0);
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert_eq!(custody.retirement_failures.len(), 0);
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    let Some(InterpretationProgress::Interpreting(((creations, sends), become_))) = interpretation
-    else {
-        panic!("the exact pending action remains in interpretation custody");
-    };
-    assert!(matches!(become_, Step::Continue));
-    let Some(InterpretationProgress::Completed(Interpretation::Complete(creations))) = creations
-    else {
-        panic!("the original empty creation lane completed before either send lane");
-    };
-    assert_eq!(creations.len(), 0);
-    let Some(InterpretationProgress::Interpreting((files, settings))) = sends else {
-        panic!("both named lanes remain in the original product");
-    };
-    let Some(InterpretationProgress::Original(settings)) = settings else {
-        panic!("the later independent lane is untouched");
-    };
-    assert_eq!(settings.len(), 1);
-    assert_eq!(settings[0].name.as_ptr(), setting_allocation);
-    assert_eq!(settings[0].name, "CARGO_MANIFEST_DIR");
-    let Some(InterpretationProgress::Interpreting(files)) = files else {
-        panic!("the file lane retains its accepted prefix and pending suffix");
-    };
-    assert_eq!(files.len(), 3);
-    let mut files = files.into_iter();
-    let Some(Some(InterpretationProgress::Completed(Interpretation::Complete(
-        ItemSettlement::Accepted(mut file),
-    )))) = files.next()
-    else {
-        panic!("the acquired file survives the native capability's disposal");
-    };
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .expect("the retained original file is usable");
-    assert_eq!(contents, include_str!("../Cargo.toml"));
-    let Some(Some(InterpretationProgress::Interpreting((Some(waiting), None)))) = files.next()
-    else {
-        panic!("the pending request has not been consumed or reconstructed");
-    };
-    assert_eq!(
-        waiting.path.as_os_str().as_encoded_bytes().as_ptr(),
-        waiting_allocation
-    );
-    assert_eq!(waiting.path, expected_path);
-    let FileAccess::Panicking {
-        entered: returned,
-        cause: _,
-    } = &waiting.access
-    else {
-        panic!("the failed pending request keeps its exact provider state");
-    };
-    assert!(Arc::ptr_eq(&expected_entered, returned));
-    let Some(Some(InterpretationProgress::Original(suffix))) = files.next() else {
-        panic!("the later file remains unattempted");
-    };
-    assert_eq!(
-        suffix.path.as_os_str().as_encoded_bytes().as_ptr(),
-        suffix_allocation
-    );
-    assert_eq!(suffix.path, expected_path);
-    assert!(matches!(suffix.access, FileAccess::Ready));
-    let later_file = files.next();
-    assert!(later_file.is_none());
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native ownership journey checks every independent original result and retirement lane"
-)]
-async fn owner_cancellation_waits_for_the_inflight_effect_and_keeps_its_complete_settlement() {
-    let entered = Arc::new(Notify::new());
-    let (release, permission) = oneshot::channel();
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-    let request = DocumentRequest {
-        files: vec![
-            OpenFile {
-                path: path.clone(),
-                access: FileAccess::Ready,
-            },
-            OpenFile {
-                path: path.clone(),
-                access: FileAccess::Waiting {
-                    entered: Arc::clone(&entered),
-                    permission,
-                },
-            },
-            OpenFile {
-                path,
-                access: FileAccess::Ready,
-            },
+            ready(manifest()),
         ],
         settings: vec![ReadEnvironment {
             name: String::from("CARGO_MANIFEST_DIR"),
         }],
     };
-    let (execution, result) = Application::new(Documents {
+    let (settled, settlements) = mpsc::sync_channel(4);
+    let (retired_with, unemitted) = mpsc::sync_channel(1);
+    let mut app = App::new().start().await.expect("the application starts");
+    let documents = Documents {
         files: vec![],
         settings: vec![],
-    })
-    .with_interpreter(|| Services)
-    .execute_with(|application| async move {
-        let sender = application.sender().expect("the ordinary bound sender");
-        sender
-            .send(request)
-            .await
-            .unwrap_or_else(|_| panic!("the original batch is admitted"));
-        pending::<()>().await;
-    })
-    .unwrap_or_else(|_| panic!("the native host is entered"));
-    {
-        let mut execution = pin!(execution);
-        tokio::select! {
-            () = &mut execution => panic!("the held effect cannot complete"),
-            () = entered.notified() => {},
-            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("the file provider must enter"),
+        retired_with,
+    };
+    let root = within(
+        app.launch(
+            documents
+                .stop_on_shutdown()
+                .with_interpreter(Recording(settled)),
+        ),
+    )
+    .await
+    .expect("the documents actor launches");
+    let sender = app
+        .external::<MessageProtocol<MailAddr, Never>>()
+        .expect("the sending actor");
+    sender
+        .try_send(&root.established_recipient(), request)
+        .unwrap_or_else(|_| panic!("the exact concrete command is admitted"));
+    within(entered.notified()).await;
+    release
+        .send(Box::new([59, 61]))
+        .expect("the original pending provider receives the actual cause");
+    assert_eq!(within(root.termination()).await, Err(Crash::Panicked));
+    let report = retired(app).await;
+    assert_eq!(
+        only_actor(&report, root.address()),
+        Assessed {
+            retirement: RetirementAssessment::Established,
+            failures: ActorFailureAssessment::FailuresFound,
         }
-    }
-    let mut result = pin!(result);
-    let premature = tokio::time::timeout(Duration::from_millis(100), &mut result).await;
+    );
+    assert_eq!(
+        settlements.try_iter().collect::<Vec<_>>(),
+        [Settled::Opened {
+            path: acquired,
+            contents: String::from(include_str!("../Cargo.toml")),
+        }],
+        "the panicking request, the later file and the later lane never settle"
+    );
+    assert_eq!(
+        unemitted.try_iter().collect::<Vec<_>>(),
+        [Unemitted {
+            files: vec![],
+            settings: vec![],
+        }]
+    );
+    assert_eq!(
+        Arc::strong_count(&entered),
+        1,
+        "retirement releases the pending request with its provider state"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_waits_for_the_inflight_effect_and_settles_its_complete_batch() {
+    let first_path = manifest();
+    let first = allocation(&first_path);
+    let waiting_path = manifest();
+    let waiting = allocation(&waiting_path);
+    let last_path = manifest();
+    let last = allocation(&last_path);
+    let name = String::from("CARGO_MANIFEST_DIR");
+    let read = name.as_ptr().addr();
+    let entered = Arc::new(Notify::new());
+    let (release, permission) = oneshot::channel();
+    let request = DocumentRequest {
+        files: vec![
+            ready(first_path),
+            OpenFile {
+                path: waiting_path,
+                access: FileAccess::Waiting {
+                    entered: Arc::clone(&entered),
+                    permission,
+                },
+            },
+            ready(last_path),
+        ],
+        settings: vec![ReadEnvironment { name }],
+    };
+    let (settled, settlements) = mpsc::sync_channel(4);
+    let (retired_with, unemitted) = mpsc::sync_channel(1);
+    let mut app = App::new().start().await.expect("the application starts");
+    let documents = Documents {
+        files: vec![],
+        settings: vec![],
+        retired_with,
+    };
+    let root = within(
+        app.launch(
+            documents
+                .stop_on_shutdown()
+                .with_interpreter(Recording(settled)),
+        ),
+    )
+    .await
+    .expect("the documents actor launches");
+    let sender = app
+        .external::<MessageProtocol<MailAddr, Never>>()
+        .expect("the sending actor");
+    sender
+        .try_send(&root.established_recipient(), request)
+        .unwrap_or_else(|_| panic!("the original batch is admitted"));
+    within(entered.notified()).await;
+    let opened = |path| Settled::Opened {
+        path,
+        contents: String::from(include_str!("../Cargo.toml")),
+    };
+    let mut shutdown = pin!(app.shutdown_with_report());
+    let premature = tokio::time::timeout(Duration::from_millis(100), &mut shutdown).await;
     assert!(
         premature.is_err(),
-        "cancellation cannot preempt the in-flight effect"
+        "shutdown cannot preempt the in-flight effect"
     );
     assert!(
         !release.is_closed(),
         "the pending original provider remains owned"
     );
-    let released = release.send(());
-    released.expect("the accepted effect receives its original permission");
-    let ApplicationParts {
-        disposition: work,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = tokio::time::timeout(Duration::from_secs(5), result)
-        .await
-        .expect("cancellation joins after the in-flight batch settles")
-        .into_parts();
-    let bombay::WorkOutcome::Interrupted { cleanup } = work else {
-        panic!("the original application work is interrupted");
+    assert_eq!(settlements.try_iter().collect::<Vec<_>>(), [opened(first)]);
+    release
+        .send(())
+        .expect("the accepted effect receives its original permission");
+    let Ok(report) = within(shutdown).await else {
+        panic!("shutdown joins after the in-flight batch settles");
     };
-    cleanup.expect("the actual cancellation cleanup joins");
-    let notifications = notifications.expect("both independent notifications are retained");
-    notifications
-        .termination
-        .expect("actual termination publication");
-    notifications
-        .retirement
-        .expect("actual retirement publication");
-    let RootRetirement { retirement, .. } =
-        native.expect("the joined actor is independently acquired");
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::OwnerCancelled {
-                settlements,
-                interpretation,
-                source,
+    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    assert_eq!(
+        only_actor(&report, root.address()),
+        Assessed {
+            retirement: RetirementAssessment::Established,
+            failures: ActorFailureAssessment::NoFailuresFound,
+        }
+    );
+    assert_eq!(
+        settlements.try_iter().collect::<Vec<_>>(),
+        [
+            opened(waiting),
+            opened(last),
+            Settled::Read {
+                name: read,
+                value: String::from(env!("CARGO_MANIFEST_DIR")),
             },
-    } = retirement
-    else {
-        panic!("the queued owner request is observed after effect settlement");
-    };
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    assert_eq!(custody.behavior.files.len(), 0);
-    assert_eq!(custody.behavior.settings.len(), 0);
-    assert_eq!(custody.control.len(), 0);
-    assert_eq!(custody.user.len(), 0);
-    assert_eq!(custody.descendants.len(), 0);
-    assert_eq!(custody.child_failures.len(), 0);
-    assert_eq!(custody.capability_failures.len(), 0);
-    assert_eq!(custody.additional_failures.len(), 0);
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert_eq!(custody.retirement_failures.len(), 0);
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    let mut settlements = settlements.into_iter();
-    let batch = settlements
-        .next()
-        .expect("the complete accepted batch precedes cancellation");
-    assert!(settlements.next().is_none());
-    assert_eq!(batch.creations.len(), 0);
-    assert!(matches!(batch.become_, Step::Continue));
-    assert_eq!(batch.sends.files.len(), 3);
-    for file in batch.sends.files {
-        let SettledItem::Attempted(ItemSettlement::Accepted(mut file)) = file else {
-            panic!("each original file effect completes before cancellation");
-        };
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)
-            .expect("the independently retained file is usable");
-        assert_eq!(contents, include_str!("../Cargo.toml"));
-    }
-    let mut settings = batch.sends.settings.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(value))) = settings.next() else {
-        panic!("the independent environment lane completes in the same batch");
-    };
-    assert!(settings.next().is_none());
-    assert_eq!(value, env!("CARGO_MANIFEST_DIR"));
+        ],
+        "each original effect of the admitted batch completes before shutdown is observed"
+    );
+    assert_eq!(
+        unemitted.try_iter().collect::<Vec<_>>(),
+        [Unemitted {
+            files: vec![],
+            settings: vec![],
+        }]
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one native ownership journey checks every independent original result and retirement lane"
-)]
 async fn timer_outside_shutdown_keeps_io_receipts_and_unemitted_requests() {
-    let rejected_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/missing");
-    let rejected_path_allocation = rejected_path.as_os_str().as_encoded_bytes().as_ptr();
-    let expected_rejected_path = rejected_path.clone();
-    let rejected_name = String::from("=");
-    let rejected_name_allocation = rejected_name.as_ptr();
+    let opened_path = manifest();
+    let opened = allocation(&opened_path);
+    let kept_path = manifest().join("missing");
+    let kept_file = allocation(&kept_path);
+    let read_name = String::from("CARGO_MANIFEST_DIR");
+    let read = read_name.as_ptr().addr();
+    let kept_name = String::from("=");
+    let kept_setting = kept_name.as_ptr().addr();
+    let (settled, settlements) = mpsc::sync_channel(4);
+    let (retired_with, unemitted) = mpsc::sync_channel(1);
     let documents = Documents {
-        files: vec![
-            OpenFile {
-                path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
-                access: FileAccess::Ready,
-            },
-            OpenFile {
-                path: rejected_path,
-                access: FileAccess::Ready,
-            },
-        ],
+        files: vec![ready(opened_path), ready(kept_path)],
         settings: vec![
-            ReadEnvironment {
-                name: String::from("CARGO_MANIFEST_DIR"),
-            },
-            ReadEnvironment {
-                name: rejected_name,
-            },
+            ReadEnvironment { name: read_name },
+            ReadEnvironment { name: kept_name },
         ],
+        retired_with,
     };
     let root = documents
         .stop_on_shutdown()
         .with_one_shot(Duration::ZERO, |_| Actions::stop());
-    let ApplicationParts {
-        disposition: work,
-        root_report: _root_report,
-        root: native,
-        notifications,
-        families: (),
-    } = Application::new(root)
-        .with_interpreter(|| Services)
-        .run_with(|application| async move { application.termination().await })
+    let mut app = App::new().start().await.expect("the application starts");
+    let root = within(app.launch(root.with_interpreter(Recording(settled))))
         .await
-        .unwrap_or_else(|_| panic!("the native host is entered"))
-        .into_parts();
-    let CompletedWork {
-        output: termination,
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("both initialization lanes finish before the real timer"));
-    assert_eq!(termination, Ok(bombay::prelude::Exit::Normal));
-    cleanup.expect("application cleanup joins the original actor");
-    let ActorNotificationReceipts {
-        termination,
-        retirement,
-    } = notifications.expect("both independent notification results remain available");
-    termination.expect("termination publication succeeds");
-    retirement.expect("retirement publication succeeds");
-    let RootRetirement { retirement, .. } =
-        native.expect("the complete native retirement remains available");
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                settlements,
-                completion,
-                interpretation,
-                source,
-            },
-    } = retirement
-    else {
-        panic!("the native timer stops the actor after both lanes execute");
-    };
-    assert_eq!(completion, bombay::prelude::Completion::Stopped);
-    assert!(interpretation.is_none());
-    assert!(source.is_none());
-    let documents = custody.behavior.base();
-    assert_eq!(documents.files.len(), 1);
-    assert_eq!(documents.settings.len(), 1);
-    let file = &documents.files[0];
+        .expect("both initialization lanes finish before the real timer");
+    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let report = retired(app).await;
     assert_eq!(
-        file.path.as_os_str().as_encoded_bytes().as_ptr(),
-        rejected_path_allocation
+        only_actor(&report, root.address()),
+        Assessed {
+            retirement: RetirementAssessment::Established,
+            failures: ActorFailureAssessment::NoFailuresFound,
+        }
     );
-    assert_eq!(file.path, expected_rejected_path);
-    assert!(matches!(file.access, FileAccess::Ready));
-    let setting = &documents.settings[0];
-    assert_eq!(setting.name.as_ptr(), rejected_name_allocation);
-    assert_eq!(setting.name, "=");
-    assert_eq!(custody.control.len(), 0);
-    assert_eq!(custody.user.len(), 0);
-    assert_eq!(custody.descendants.len(), 0);
-    assert_eq!(custody.child_failures.len(), 0);
-    assert_eq!(custody.capability_failures.len(), 0);
-    assert_eq!(custody.additional_failures.len(), 0);
-    assert!(custody.received_interpretation.is_none());
-    assert!(custody.received_source.is_none());
-    assert!(custody.source_index.is_none());
-    assert!(custody.acquired_ingress.is_none());
-    assert_eq!(custody.retirement_failures.len(), 0);
-    assert!(custody.terminal_report.is_none());
-    assert!(custody.unread_owner_cancellation.is_none());
-    assert_eq!(settlements.len(), 2);
-    let mut settlements = settlements.into_iter();
-    let stopped = settlements
-        .next()
-        .expect("the terminal turn precedes older retained turns");
-    assert!(matches!(stopped.become_, Step::Stop(_)));
-    assert_eq!(stopped.creations.len(), 0);
-    assert_eq!(stopped.sends.inner.owned, NoSends);
-    assert_eq!(stopped.sends.owned.len(), 0);
-    assert_eq!(stopped.sends.inner.inner.files.len(), 0);
-    assert_eq!(stopped.sends.inner.inner.settings.len(), 0);
-    let initialized = settlements
-        .next()
-        .expect("the earlier retained initialization stays complete");
-    assert!(matches!(initialized.become_, Step::Continue));
-    assert_eq!(initialized.creations.len(), 0);
-    assert_eq!(initialized.sends.inner.owned, NoSends);
-    assert_eq!(initialized.sends.owned.len(), 0);
-    let mut files = initialized.sends.inner.inner.files.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(mut file))) = files.next() else {
-        panic!("the acquired file survives native interpreter retirement");
-    };
-    assert!(files.next().is_none());
-    let mut contents = String::new();
-    file.read_to_string(&mut contents)
-        .expect("the actual retained file is still usable");
-    assert_eq!(contents, include_str!("../Cargo.toml"));
-    let mut settings = initialized.sends.inner.inner.settings.into_iter();
-    let Some(SettledItem::Attempted(ItemSettlement::Accepted(value))) = settings.next() else {
-        panic!("the environment receipt survives alongside the actual file");
-    };
-    assert!(settings.next().is_none());
-    assert_eq!(value, env!("CARGO_MANIFEST_DIR"));
+    assert_eq!(
+        settlements.try_iter().collect::<Vec<_>>(),
+        [
+            Settled::Opened {
+                path: opened,
+                contents: String::from(include_str!("../Cargo.toml")),
+            },
+            Settled::Read {
+                name: read,
+                value: String::from(env!("CARGO_MANIFEST_DIR")),
+            },
+        ]
+    );
+    assert_eq!(
+        unemitted.try_iter().collect::<Vec<_>>(),
+        [Unemitted {
+            files: vec![kept_file],
+            settings: vec![kept_setting],
+        }],
+        "the stopping timer leaves the later requests with the behavior, unemitted"
+    );
 }

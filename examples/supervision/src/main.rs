@@ -1,119 +1,60 @@
-//! Quote a price through one stable recipient before and after its worker fails.
-//! The supervisor owns recovery; Application owns execution and cleanup.
+//! A supervised actor: a method that panics restarts it from its first state.
 
-mod worker;
+use bombay::prelude::*;
 
-use bombay::actors::ActorExt as _;
-use bombay::behavior::{EstablishedRecipient, MessageProtocol};
-use bombay::diagnostic::DiagnosticDisposition;
-use bombay::lifecycle::ActorDrainPolicy;
-use bombay::prelude::MailAddr;
-use bombay::supervisor::roster::{
-    self, FailureReaction, FixedCommand, FixedLifecycle, FixedLifecycleEvent, Recovery,
-    RecoveryPolicy, Strategy,
-};
-use bombay::worker::{
-    ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission,
-};
-use bombay::{ApplicationScope, CompletedApplicationWork, ExternalActor, WorkerFactory};
-use core::time::Duration;
-use worker::{Quotes, Worker, WorkerCommand, WorkerRole};
+/// Adds up deposits and refuses to hold a negative total.
+#[derive(Clone, Debug, Default)]
+struct Ledger {
+    total: i64,
+}
 
-type Lifecycle = MessageProtocol<MailAddr, FixedLifecycle<WorkerRole, Worker, ImmediateStartup>>;
-
-bombay::topology! {
-    supervisor_application {
-        root { Proxy => proxy; }
-        proxy { Worker => worker; }
-        worker {}
+#[bombay::actor]
+impl Ledger {
+    /// Add `amount` to the total and return the new total.
+    ///
+    /// # Panics
+    /// When the total would become negative.
+    fn deposit(&mut self, amount: i64) -> i64 {
+        self.total += amount;
+        assert!(self.total >= 0, "the ledger total went negative");
+        self.total
     }
-}
 
-/// Ask the worker behind `proxy` for its price.
-async fn quote(customer: &mut ExternalActor<Quotes>, proxy: &EstablishedRecipient<Worker>) -> u64 {
-    customer
-        .send(proxy, WorkerCommand::Quote(customer.recipient()))
-        .await
-        .expect("quote admitted");
-    customer.receive().await.expect("worker quote").message
-}
-
-/// Wait for the role's next ready worker and return the proxy in front of it.
-async fn ready(lifecycle: &mut ExternalActor<Lifecycle>) -> EstablishedRecipient<Worker> {
-    loop {
-        let change = lifecycle.receive().await.expect("a lifecycle change");
-        match change.message.event() {
-            FixedLifecycleEvent::Started { proxy, .. }
-            | FixedLifecycleEvent::Restarted { proxy, .. } => return proxy.recipient(),
-            FixedLifecycleEvent::WorkerStoppedAfterAdmission { stopped, .. } => {
-                println!("worker stopped: {:?}", stopped.outcome);
-            }
-            _ => panic!("the role keeps one worker"),
-        }
+    /// Read the total.
+    const fn total(&self) -> i64 {
+        self.total
     }
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let scope = ApplicationScope::new();
-    let mut lifecycle = scope.external::<Lifecycle>().expect("a lifecycle observer");
-    let supervisor = roster::new(
-        |_: &WorkerRole| WorkerSubmission::immediate(Worker { price: 18 }),
-        OrderedRoles::new(WorkerRole::Primary, []).expect("the worker role is unique"),
-        roster::Config {
-            startup: StartupLimit::new(1).expect("one worker has positive capacity"),
-            recovery: Recovery::permanent(
-                // The replacement quotes another price, so the output names which worker answered.
-                WorkerFactory::new(|_: &WorkerRole| {
-                    WorkerSubmission::immediate(Worker { price: 21 })
-                }),
-                RecoveryPolicy {
-                    strategy: Strategy::OneForOne,
-                    limit: RestartLimit::new(1, Duration::from_secs(30)),
-                    delay: RestartRelease::immediate(),
-                },
-            ),
-            failure: FailureReaction::StopSupervisor,
-            shutdown: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::terminate(),
-        },
-    )
-    .publish_lifecycle(lifecycle.recipient())
-    .build()
-    .unwrap_or_else(|_| panic!("the worker is prepared"));
+async fn main() -> Result<(), Box<dyn core::error::Error>> {
+    let app = App::new()
+        .actor(Ledger::default().supervise())
+        .start()
+        .await?;
+    let ledger: ActorRef<Ledger> = app.actor();
 
-    let outcome = scope
-        .with_topology(
-            supervisor.stop_on_shutdown(),
-            supervisor_application::Topology::new(),
-        )
-        .run_with(move |application| async move {
-            let proxy = ready(&mut lifecycle).await;
-            let mut customer = application.external::<Quotes>().expect("a customer");
-            let first = quote(&mut customer, &proxy).await;
-            println!("quote before the failure: {first}");
+    assert_eq!(ledger.deposit(5).await?, 5);
+    let failed = ledger.deposit(-10).await;
+    println!("failed deposit: {failed:?}");
+    assert!(matches!(failed, Err(LocalCallError::Unanswered)));
 
-            customer
-                .send(&proxy, WorkerCommand::Fail)
-                .await
-                .expect("worker failure admitted");
-            let replacement = ready(&mut lifecycle).await;
-            // One proxy fronts every worker of the role, so the first recipient still serves.
-            assert_eq!(replacement, proxy);
-            let second = quote(&mut customer, &proxy).await;
-            println!("quote after the restart: {second}");
-            let supervisor = application.root().established_recipient();
-            customer
-                .send(&supervisor, FixedCommand::shutdown())
-                .await
-                .expect("supervisor shutdown admitted");
-        })
-        .await
-        .unwrap_or_else(|_| panic!("the supervisor application starts"));
-    let CompletedApplicationWork { retirement, .. } = outcome
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the supervision work completes"));
-    // Execution already performed cleanup; this report is optional inspection.
-    let report = retirement.root_report().expect("supervisor report");
-    println!("actor retirement: {report:?}");
+    // The supervisor restarts the ledger from its registered state. A call
+    // that arrives before the replacement is ready is unanswered too, and an
+    // unanswered call may or may not have run: retry only the read, which
+    // is safe to repeat, until the replacement answers.
+    let restarted = loop {
+        if let Ok(total) = ledger.total().await {
+            break total;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(restarted, 0);
+    assert_eq!(ledger.deposit(1).await?, 1);
+    println!("total after restart: {restarted}");
+
+    // The report keeps the recovered failure visible.
+    let report = app.shutdown_with_report().await?;
+    println!("shutdown: {:?}", report.assessment());
+    Ok(())
 }

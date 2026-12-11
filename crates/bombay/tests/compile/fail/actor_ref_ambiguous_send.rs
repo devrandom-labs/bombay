@@ -1,6 +1,6 @@
 use bombay::prelude::*;
 
-fn admit<P>(actor: &ActorRef<P>, from: P::Addr, message: P::Msg)
+fn admit<P>(actor: &ActorEndpoint<P>, from: P::Addr, message: P::Msg)
 where
     P: Protocol,
 {

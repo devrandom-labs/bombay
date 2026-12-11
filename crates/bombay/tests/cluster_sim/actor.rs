@@ -1,5 +1,6 @@
-use std::future::{Future, pending};
+use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use behavior::{
@@ -7,18 +8,23 @@ use behavior::{
     EstablishedRecipient, EventLayer, InterpreterRequests, MessageProtocol, Never, NoBirths,
     OwnedItem, SendLayer, User,
 };
-use communication::TrySendError;
+use communication::{Config, TrySendError};
 use serde::{Deserialize, Serialize};
 use timers::Expired;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::actors::external::{AsyncRequest, Outcome};
+use crate::address::ApplicationAddresses;
+use crate::capabilities::children::NoChildBindings;
+use crate::capabilities::interpreters::{NativeConstruction, Runtime as NativeRuntime};
+use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs};
+use crate::interface::ActorInterface;
+use crate::launch::{OwnedActor, spawn_owned_with};
 use crate::ports::identity::CallerSession;
 use crate::testing::{CapabilityHost, PendingCapability, capability_host};
-use crate::{ApplicationScope, ApplicationSender, ExternalActor, MailAddr, MailboxCapacity};
+use crate::{ActorSpace, ApplicationSender, ExternalActor, MailAddr, MailboxCapacity};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -111,7 +117,7 @@ impl Behavior for Counter {
 
 pub(super) struct Native {
     runtime: Runtime,
-    _application: JoinHandle<()>,
+    _counter: OwnedActor<Counter, ()>,
     sender: ApplicationSender<EstablishedRecipient<Commands>>,
     replies: ExternalActor<Replies>,
     expirations: ExternalActor<Replies>,
@@ -123,38 +129,61 @@ impl Native {
     pub(super) fn start(ledger: Vec<Effect>) -> Result<Self, io::Error> {
         let runtime = Builder::new_current_thread().enable_time().build()?;
         let mailbox = MailboxCapacity::new(2).expect("two native mailbox slots");
-        let scope = ApplicationScope::new().mailbox_capacity(mailbox);
-        let replies = scope.external::<Replies>().expect("root reply recipient");
-        let expirations = scope.external::<Replies>().expect("timer reply recipient");
+        let allocations = ApplicationAddresses::new();
+        let replies = ExternalActor::<Replies>::establish(&allocations, mailbox)
+            .expect("root reply recipient");
+        let expirations = ExternalActor::<Replies>::establish(&allocations, mailbox)
+            .expect("timer reply recipient");
         let CapabilityHost {
             sender: capability,
             requests,
         } = capability_host(mailbox);
-        let application = scope
-            .with_root(Counter {
-                replies: replies.recipient(),
-                expirations: expirations.recipient(),
-                ledger,
-            })
-            .with_interpreter(move || capability.clone());
-        let (ready, opened) = oneshot::channel();
-        let application = runtime.spawn(async move {
-            let outcome = application
-                .run_with(|app| async move {
-                    let root = app.root().address();
-                    let sender = app.sender().expect("native counter sender");
-                    ready
-                        .send((root, sender))
-                        .unwrap_or_else(|_| panic!("fixture boot receiver alive"));
-                    pending::<()>().await;
-                })
-                .await;
-            drop(outcome);
-        });
-        let (root, sender) = wait(&runtime, opened).expect("native application started");
+        let space = ActorSpace::<Commands>::new();
+        let host = Arc::new((
+            space.clone(),
+            NativeRuntime::with_interpreter(move || capability.clone()),
+        ));
+        let root = MailAddr::APPLICATION_ROOT;
+        let counter = Counter {
+            replies: replies.recipient(),
+            expirations: expirations.recipient(),
+            ledger,
+        };
+        let actor_allocations = allocations.clone();
+        let launched = wait(
+            &runtime,
+            spawn_owned_with(
+                space,
+                Config::new(mailbox.get()),
+                root,
+                counter,
+                move |control, terminal_reports, timers, observations| {
+                    ActionInterpreter::new(NativeRuntime::<_>::capabilities::<Counter, _, _>(
+                        ApplicationCapabilityInputs {
+                            address: root,
+                            actor_spaces: host,
+                            allocations: actor_allocations,
+                            mailbox_capacity: mailbox,
+                            control,
+                            timers,
+                            observations,
+                            terminal_reports,
+                        },
+                        NoChildBindings,
+                    ))
+                },
+            ),
+        );
+        let Ok(mut counter) = launched else {
+            panic!("native application started");
+        };
+        counter.acknowledge_binding();
+        let sender = ActorInterface::new((), allocations, mailbox)
+            .sender_to(counter.actor.established_recipient())
+            .unwrap_or_else(|_| panic!("native counter sender"));
         Ok(Self {
             runtime,
-            _application: application,
+            _counter: counter,
             sender,
             replies,
             expirations,

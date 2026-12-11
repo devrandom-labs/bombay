@@ -1,9 +1,5 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
-use crate::NativeHost;
-use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction};
-
-use crate::terminal::RetirementSchema;
 use core::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -23,20 +19,18 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 #[cfg(feature = "durable")]
 use tokio::task::JoinHandle;
 
+use crate::ActorRetirementReport;
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::ActionInterpreter;
-use crate::capabilities::NoParent;
-use crate::capabilities::children::StructuralOrigins;
 use crate::capabilities::children::{
     ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
 };
+use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction, NativeHost};
+use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
 use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
 use crate::local::endpoint::{ActorRef, request_actor_shutdown};
 use crate::local::mailbox::MailboxCapacity;
-use crate::local::settlement::ActionSettlementOf;
-use crate::local::settlement::CommitActions;
-use crate::topology::Hosts;
-use crate::{ActorRetirement, ActorRetirementReport};
+use crate::local::settlement::{ActionSettlementOf, CommitActions};
+use crate::topology::{AppSpaces, Hosts};
 
 #[cfg(feature = "durable")]
 use super::HydrationTiming;
@@ -48,19 +42,8 @@ use super::{
     RetirementMode,
 };
 
-type NativeEntityCapabilities<B, N, Terminal> = NativeCapabilities<
-    B,
-    Arc<N>,
-    NoParent,
-    ChildBindings<B, Terminal, StructuralOrigins<<B as BehaviorBase>::Base>>,
-    StructuralOrigins<<B as BehaviorBase>::Base>,
->;
-type NativeEntityInterpreter<B, N, Terminal> =
-    ActionInterpreter<NativeEntityCapabilities<B, N, Terminal>>;
-type Descendants<Terminal> = (Vec<Terminal>, Vec<<Terminal as RetirementSchema>::Failure>);
-type NativeEntityActor<B, Terminal> = OwnedActor<B, Descendants<Terminal>>;
-type NativeLaunch<B, Terminal> =
-    Result<NativeEntityActor<B, Terminal>, SpawnError<B, Descendants<Terminal>>>;
+type NativeEntityActor<B> = OwnedActor<B, ()>;
+type NativeLaunch<B> = Result<NativeEntityActor<B>, SpawnError<B, ()>>;
 
 pub(crate) struct EntityLaunch<B> {
     address: MailAddr,
@@ -71,22 +54,21 @@ pub(crate) struct EntityLaunch<B> {
     work: Option<WorkLaunch>,
 }
 
+/// A behavior stack the application runtime can launch as one Entity incarnation.
 #[diagnostic::on_unimplemented(
-    message = "the application host product cannot execute Entity behavior `{B}`",
-    label = "missing a required actor host or typed effect interpreter"
+    message = "the application runtime cannot execute Entity behavior `{Self}`",
+    label = "missing a typed effect interpreter or a `Send + 'static` bound"
 )]
-pub(crate) trait NativeEntityHost<B, Terminal>: Send + Sync + Sized
-where
-    B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + BehaviorBase,
-    Terminal: RetirementSchema,
+pub(crate) trait NativeEntity:
+    BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Sized
 {
     fn launch_entity(
-        self: Arc<Self>,
-        launch: EntityLaunch<B>,
-    ) -> impl Future<Output = NativeLaunch<B, Terminal>> + Send;
+        spaces: Arc<AppSpaces>,
+        launch: EntityLaunch<Self>,
+    ) -> impl Future<Output = NativeLaunch<Self>> + Send;
 }
 
-impl<B, N, Terminal> NativeEntityHost<B, Terminal> for N
+impl<B> NativeEntity for B
 where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>
         + BehaviorBase
@@ -98,23 +80,14 @@ where
     B::Event: InjectEvent<ShutdownRequested, Here> + Send + 'static,
     B::Sends: Send + 'static,
     BehaviorMessage<B>: Send + 'static,
-    <B::Birth as BirthMode>::Child: ChildOccurrenceProduct<
-            RuntimeChildBindings<Terminal, StructuralOrigins<<B as BehaviorBase>::Base>>,
-        > + Send
-        + 'static,
-    N: Hosts<B::Protocol> + NativeHost + Send + Sync + 'static,
-    N::Runtime: NativeConstruction,
-    ChildBindings<B, Terminal, StructuralOrigins<<B as BehaviorBase>::Base>>: ChildBindingsIn<B, Arc<N>>
-        + RetireChildTasks<Root = Terminal, Failures = Vec<Terminal::Failure>>
-        + Send
-        + 'static,
-    NativeEntityInterpreter<B, N, Terminal>:
-        CommitActions<B, Retired = (Vec<Terminal>, Vec<Terminal::Failure>)> + Send + 'static,
+    <B::Birth as BirthMode>::Child: ChildOccurrenceProduct<RuntimeChildBindings> + Send + 'static,
+    ChildBindings<B>: ChildBindingsIn<B, AppSpaces> + RetireChildTasks + Send + 'static,
+    ActionInterpreter<NativeCapabilities<B, AppSpaces, NoParent, ChildBindings<B>>>:
+        CommitActions<B, Retired = ()> + Send + 'static,
     ActionSettlementOf<B>: ClassifySettlement + Send + 'static,
-    Terminal: RetirementSchema + Send + 'static,
-    Terminal::Failure: Send + 'static,
+    AppSpaces: Hosts<B::Protocol>,
 {
-    async fn launch_entity(self: Arc<Self>, launch: EntityLaunch<B>) -> NativeLaunch<B, Terminal> {
+    async fn launch_entity(spaces: Arc<AppSpaces>, launch: EntityLaunch<B>) -> NativeLaunch<B> {
         let EntityLaunch {
             address,
             allocations,
@@ -128,33 +101,33 @@ where
             Some(launch) => (Some(launch.work), Some(launch.cancellation)),
             None => (None, None),
         };
-        let addresses = <N as Hosts<B::Protocol>>::space(&self).clone();
         let actor = spawn_owned_entity_with(
-            addresses,
+            Hosts::<B::Protocol>::space(spaces.as_ref()),
             Config::new(mailbox_capacity.get()),
             address,
             behavior,
             #[cfg(feature = "remote")]
             Some(allocations.downgrade()),
             move |control, terminal_reports, timers, observations| {
-                let bindings = ChildBindings::<
-                    B,
-                    Terminal,
-                    StructuralOrigins<<B as BehaviorBase>::Base>,
-                >::new_in(&self);
-                let capabilities = <N::Runtime as NativeConstruction>::capabilities(
-                    crate::capabilities::ApplicationCapabilityInputs {
-                        address,
-                        actor_spaces: Arc::new(self),
-                        allocations,
-                        mailbox_capacity,
-                        control,
-                        timers,
-                        observations,
-                        terminal_reports,
-                    },
-                    bindings,
-                );
+                let bindings = ChildBindings::<B>::new_in(spaces.as_ref());
+                let capabilities =
+                    <<AppSpaces as NativeHost>::Runtime as NativeConstruction>::capabilities::<
+                        B,
+                        AppSpaces,
+                        ChildBindings<B>,
+                    >(
+                        ApplicationCapabilityInputs {
+                            address,
+                            actor_spaces: spaces,
+                            allocations,
+                            mailbox_capacity,
+                            control,
+                            timers,
+                            observations,
+                            terminal_reports,
+                        },
+                        bindings,
+                    );
                 #[cfg(feature = "durable")]
                 let capabilities = capabilities.with_entity_work(work);
                 ActionInterpreter::new(capabilities)
@@ -285,7 +258,7 @@ pub(crate) struct NativeEntityLease<D>
 where
     D: EntityDefinition,
 {
-    actor: NativeEntityActor<D::Behavior, D::Terminal>,
+    actor: NativeEntityActor<D::Behavior>,
     resident: OwnedSemaphorePermit,
 }
 
@@ -294,7 +267,7 @@ where
     D: EntityDefinition,
 {
     definition: Arc<D>,
-    actors: Arc<D::Hosts>,
+    actors: Arc<AppSpaces>,
     allocations: ApplicationAddresses,
     hydrations: Arc<Semaphore>,
     residents: Arc<Semaphore>,
@@ -331,7 +304,7 @@ where
 
 pub(crate) fn bombay_entity_runtime<D>(
     definition: Arc<D>,
-    actors: Arc<D::Hosts>,
+    actors: Arc<AppSpaces>,
     allocations: ApplicationAddresses,
     capacity: EntityCapacity,
     metrics: Arc<EntityMetricState>,
@@ -373,7 +346,6 @@ type NativeFamily<D> = Runtime<
 impl<D> BombayEntityRuntime<D>
 where
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
     #[cfg(feature = "durable")]
     pub(super) fn with_identity(mut self, identity: Option<Arc<HostIdentity>>) -> Self {
@@ -429,12 +401,11 @@ where
 impl<D> LocalEntityRuntime<D::Id, BehaviorMessage<D::Behavior>> for BombayEntityRuntime<D>
 where
     D: EntityDefinition,
-    D::Hosts: NativeEntityHost<D::Behavior, D::Terminal>,
 {
     type Origin = MailAddr;
     type Endpoint = ActorRef<<D::Behavior as Behavior>::Protocol>;
     type Lease = NativeEntityLease<D>;
-    type ActivationError = EntityActivationError<D::HydrationError, D::Behavior, D::Terminal>;
+    type ActivationError = EntityActivationError<D::HydrationError, D::Behavior>;
     type Task = tokio::task::JoinHandle<()>;
     type TaskFailure = tokio::task::JoinError;
     type RetirementFailure = EntityRetirementFailure;
@@ -497,20 +468,22 @@ where
                 ));
             }
         };
-        let mut actor = Arc::clone(&self.actors)
-            .launch_entity(EntityLaunch {
+        let mut actor = <D::Behavior as NativeEntity>::launch_entity(
+            Arc::clone(&self.actors),
+            EntityLaunch {
                 address,
                 allocations: self.allocations.clone(),
                 behavior,
                 mailbox_capacity: self.mailbox_capacity,
                 #[cfg(feature = "durable")]
                 work,
-            })
-            .await
-            .map_err(|failure| {
-                self.metrics.launch_failed();
-                EntityActivationError::from_launch(failure)
-            })?;
+            },
+        )
+        .await
+        .map_err(|failure| {
+            self.metrics.launch_failed();
+            EntityActivationError::from_launch(failure)
+        })?;
         actor.acknowledge_binding();
         self.metrics.activation_succeeded();
         Ok(Activated {
@@ -580,19 +553,16 @@ where
         let (joined, termination_notification) = lease.actor.task.retire().await;
         let retirement_report =
             ActorRetirementReport::from_joined(&joined, &termination_notification);
-        let joined = joined.map(ActorRetirement::from_local);
-        // Only the final notification consumes the joined actor result. The
-        // original key and resident permit remain owned outside that user call.
+        // The retained actor state is destroyed beside the final notification,
+        // so a panicking user destructor is caught with it. The original key
+        // and resident permit remain owned outside that user call.
 
         let failure = match joined {
-            Ok(joined) => {
+            Ok(outcome) => {
                 let retired = catch_unwind(AssertUnwindSafe(|| {
-                    self.definition.retired(
-                        entity_id,
-                        activation_id,
-                        Ok(joined),
-                        retirement_report,
-                    );
+                    drop(outcome);
+                    self.definition
+                        .retired(entity_id, activation_id, Ok(()), retirement_report);
                 }))
                 .err();
                 match (shutdown_request, forced, retired) {
@@ -650,18 +620,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::ActorCustody;
-    use crate::RetirementOutcome;
-
     use super::*;
+    use crate::ActorExecutionOutcome;
+    use crate::local::environment::{LocalResidual, RetirementResources};
+    use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
     use crate::termination::Termination;
     use crate::{ActorFailureAssessment, RetirementAssessment, RetirementNotificationError};
     use behavior::{
-        Actions, ActiveTurn, AllocationRejection, BehaviorActed, NoBirths, NoSends, Step, User,
-        UserEvent,
+        Actions, ActiveTurn, AllocationRejection, BehaviorActed, NoBirths, NoSends, User, UserEvent,
     };
     use behavior_actors::{Crash, Exit, StopOnShutdown};
     use bombay_engine::Completion;
+    use communication::Drained;
+    use core::mem;
     use core::num::{NonZeroU64, NonZeroUsize};
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -672,19 +643,28 @@ mod tests {
     use std::task::Wake;
     use tokio::runtime::Builder;
     use tokio::sync::oneshot;
-    use tokio::task::spawn_blocking;
+    use tokio::task::{JoinError, spawn_blocking};
 
     use crate::actors::ActorExt;
     use crate::entity::family::assert_activation_metrics;
-    use crate::entity::{
-        AdmissionFailure, DrainFailure, DrainStage, EntityMetrics, EntityRetirement,
-    };
+    use crate::entity::{AdmissionFailure, DrainFailure, DrainStage, EntityMetrics};
     use crate::interface::ExternalActor;
-    use crate::local::endpoint::ActorSpace;
+
+    type Deliveries = Vec<User<MailAddr, Vec<u64>>>;
 
     #[derive(Default)]
     struct DeliveryLedger {
-        received: Vec<User<MailAddr, Vec<u64>>>,
+        received: Deliveries,
+        destroyed: Option<oneshot::Sender<Deliveries>>,
+    }
+
+    impl Drop for DeliveryLedger {
+        fn drop(&mut self) {
+            if let Some(destroyed) = self.destroyed.take() {
+                let published = destroyed.send(mem::take(&mut self.received));
+                assert!(published.is_ok());
+            }
+        }
     }
 
     #[crate::actor]
@@ -700,17 +680,18 @@ mod tests {
         let addresses = ApplicationAddresses::new();
         let origin = MailAddr(97);
         let address = addresses.allocate().expect("fresh Entity address");
-        let hosts = Arc::new(ActorSpace::<DeliveryLedger>::new());
-        let original = hosts
-            .launch_entity(EntityLaunch {
+        let original = <StopOnShutdown<DeliveryLedger> as NativeEntity>::launch_entity(
+            Arc::new(AppSpaces::default()),
+            EntityLaunch {
                 address,
                 allocations: addresses,
                 behavior: DeliveryLedger::default().stop_on_shutdown(),
                 mailbox_capacity: MailboxCapacity::new(2).expect("two native Entity slots"),
                 #[cfg(feature = "durable")]
                 work: None,
-            })
-            .await;
+            },
+        )
+        .await;
         let Ok(mut original) = original else {
             panic!("the actual Entity host commits its original actor");
         };
@@ -731,19 +712,27 @@ mod tests {
         assert!(ptr::eq(identity, values.as_ptr()));
         let (joined, notification) = original.task.retire().await;
         assert!(notification.is_ok());
-        let joined = joined.expect("the original native task returns complete custody");
-        let retirement: ActorRetirement<StopOnShutdown<DeliveryLedger>, Never, Vec<Never>> =
-            ActorRetirement::from_local(joined);
-        let custody = retirement
-            .custody()
-            .expect("the original Entity state remains owned");
-        let accepted: Vec<_> = custody
-            .behavior
-            .base()
-            .received
-            .iter()
-            .chain(custody.user.iter())
-            .collect();
+        let Ok(ActorExecutionOutcome::Completed {
+            behavior,
+            residual:
+                LocalResidual::Retired {
+                    resources:
+                        RetirementResources {
+                            ingress: Drained { user, .. },
+                            descendant_report,
+                            capability_failures,
+                            retirement_failures,
+                            ..
+                        },
+                    ..
+                },
+            additional_failures,
+            ..
+        }) = joined
+        else {
+            panic!("the original native task returns complete custody");
+        };
+        let accepted: Vec<_> = behavior.base().received.iter().chain(user.iter()).collect();
         assert_eq!(accepted.len(), identities.len());
         for (index, (delivery, identity)) in accepted.iter().zip(identities).enumerate() {
             assert_eq!(delivery.from, origin);
@@ -753,30 +742,32 @@ mod tests {
                 [u64::try_from(index).expect("two inputs fit")]
             );
         }
-        assert_eq!(custody.descendants.len(), 0);
-        assert_eq!(custody.child_failures.len(), 0);
-        assert!(custody.capability_failures.is_empty());
-        assert!(custody.additional_failures.is_empty());
-        assert!(custody.retirement_failures.is_empty());
+        assert_eq!(
+            descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            )
+        );
+        assert!(capability_failures.is_empty());
+        assert!(additional_failures.is_empty());
+        assert!(retirement_failures.is_empty());
         assert!(ptr::eq(values.as_ptr(), identity));
     }
 
     struct LedgerDefinition {
         #[expect(
             clippy::type_complexity,
-            reason = "The runtime owner retains one whole native actor retirement without an extra wrapper."
+            reason = "The runtime owner retains the original join result and its assessment without an extra wrapper."
         )]
-        retired: Mutex<
-            Option<oneshot::Sender<(EntityRetirement<LedgerDefinition>, ActorRetirementReport)>>,
-        >,
+        retired: Mutex<Option<oneshot::Sender<(Result<(), JoinError>, ActorRetirementReport)>>>,
+        destroyed: Mutex<Option<oneshot::Sender<Deliveries>>>,
     }
 
     impl EntityDefinition for LedgerDefinition {
         type Id = u64;
         type Behavior = StopOnShutdown<DeliveryLedger>;
-        type Hosts = ActorSpace<DeliveryLedger>;
         type HydrationError = Never;
-        type Terminal = Never;
 
         #[expect(
             clippy::unused_async_trait_impl,
@@ -784,14 +775,20 @@ mod tests {
         )]
         async fn hydrate(&self, id: EntityId<u64>) -> Result<Self::Behavior, Never> {
             assert_eq!(id.into_inner(), 73);
-            Ok(DeliveryLedger::default().stop_on_shutdown())
+            let destroyed = self.destroyed.lock().expect("destruction custody").take();
+            assert!(destroyed.is_some(), "one native hydration");
+            Ok(DeliveryLedger {
+                received: Vec::new(),
+                destroyed,
+            }
+            .stop_on_shutdown())
         }
 
         fn activation_failed(
             &self,
             _: EntityId<u64>,
             _: ActivationId,
-            _: EntityActivationError<Never, Self::Behavior, Never>,
+            _: EntityActivationError<Never, Self::Behavior>,
         ) {
             panic!("the native ledger activation must succeed")
         }
@@ -808,7 +805,7 @@ mod tests {
             &self,
             id: &EntityId<u64>,
             activation: ActivationId,
-            retirement: EntityRetirement<Self>,
+            joined: Result<(), JoinError>,
             retirement_report: ActorRetirementReport,
         ) {
             assert_eq!((*id).into_inner(), 73);
@@ -819,7 +816,7 @@ mod tests {
                 .expect("retirement custody")
                 .take()
                 .expect("one native retirement");
-            let published = sender.send((retirement, retirement_report));
+            let published = sender.send((joined, retirement_report));
             assert!(published.is_ok());
         }
     }
@@ -843,11 +840,14 @@ mod tests {
         reason = "keep the complete test scenario and its assertions together"
     )]
     async fn native_entity_retirement_trace(notification_fault: Option<Arc<Vec<u64>>>) {
-        let hosts = Arc::new(ActorSpace::<DeliveryLedger>::new());
-        let native_hosts = Arc::clone(&hosts);
+        let hosts = Arc::new(AppSpaces::default());
+        let native_space = Hosts::<DeliveryLedger>::space(&hosts);
+        let direct_space = hosts.of::<DeliveryLedger>();
         let (retired_sender, retired_receiver) = oneshot::channel();
+        let (destroyed_sender, destroyed_receiver) = oneshot::channel();
         let definition = Arc::new(LedgerDefinition {
             retired: Mutex::new(Some(retired_sender)),
+            destroyed: Mutex::new(Some(destroyed_sender)),
         });
         let metrics = Arc::new(EntityMetricState::default());
         let runtime = bombay_entity_runtime(
@@ -871,13 +871,11 @@ mod tests {
         let committed = runtime.fence(endpoint.clone()).await;
         assert!(committed.is_ok());
         let address = endpoint.address();
-        let native_endpoint = native_hosts
-            .space()
+        let native_endpoint = native_space
             .resolve(&address)
             .map(|actor| actor.as_ref().clone())
             .expect("native endpoint");
-        let direct_endpoint = hosts
-            .space()
+        let direct_endpoint = direct_space
             .resolve(&address)
             .expect("direct native endpoint")
             .as_ref()
@@ -934,9 +932,9 @@ mod tests {
         assert_eq!(notified, Ok(Exit::Normal));
         assert_eq!(runtime.residents.available_permits(), 1);
         assert_eq!(runtime.hydrations.available_permits(), 1);
-        let (retirement, retirement_report) = retired_receiver
+        let (joined, retirement_report) = retired_receiver
             .await
-            .expect("whole native retirement and its assessment");
+            .expect("original native join result and its assessment");
         assert_eq!(
             retirement_report.retirement(),
             RetirementAssessment::Established
@@ -946,68 +944,22 @@ mod tests {
             None => ActorFailureAssessment::NoFailuresFound,
         };
         assert_eq!(retirement_report.failures(), expected_failures);
-        let Ok(ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    received_interpretation,
-                    received_source,
-                    source_index,
-                    acquired_ingress,
-                    terminal_report,
-                    retirement_failures,
-                    additional_failures,
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                },
-            outcome:
-                RetirementOutcome::Completed {
-                    settlements,
-                    completion,
-                    interpretation,
-                    source,
-                },
-        }) = retirement
-        else {
-            panic!("native shutdown must preserve completed state")
-        };
-        assert!(interpretation.is_none());
-        assert!(source.is_none());
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
-        assert!(terminal_report.is_none());
-        assert!(retirement_failures.is_empty());
-        assert!(additional_failures.is_empty());
-        assert_eq!(child_failures.as_slice(), []);
-        assert!(capability_failures.is_empty());
-        assert!(unread_owner_cancellation.is_none());
-        assert_eq!(completion, Completion::Stopped);
-        assert_eq!(control.len(), 0);
-        assert_eq!(user, []);
-        assert_eq!(descendants, []);
-        assert_eq!(settlements.len(), 1);
-        for settlement in settlements {
-            assert!(settlement.creations.is_empty());
-            assert!(matches!(settlement.sends.owned, NoSends));
-            assert!(matches!(settlement.sends.inner, NoSends));
-            assert!(matches!(settlement.become_, Step::Stop(_)));
-        }
+        assert!(
+            matches!(joined, Ok(())),
+            "native shutdown must join its completed actor task"
+        );
         let stopped = endpoint.termination().await;
         assert_eq!(stopped, Ok(Exit::Normal));
-        let ledger = behavior.base();
-        assert_eq!(ledger.received.len(), 2);
-        assert_eq!(ledger.received[0], User::new(from, vec![101, 103]));
-        assert_eq!(ledger.received[0].message.as_ptr(), native_allocation);
-        assert_eq!(ledger.received[1], User::new(from, vec![107, 109]));
-        assert_eq!(ledger.received[1].message.as_ptr(), direct_allocation);
-        let absent_native = native_hosts.space().resolve(&address);
-        let absent_direct = hosts.space().resolve(&address);
+        let received = destroyed_receiver
+            .await
+            .expect("the runtime destroys the retained ledger before its notification");
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0], User::new(from, vec![101, 103]));
+        assert_eq!(received[0].message.as_ptr(), native_allocation);
+        assert_eq!(received[1], User::new(from, vec![107, 109]));
+        assert_eq!(received[1].message.as_ptr(), direct_allocation);
+        let absent_native = native_space.resolve(&address);
+        let absent_direct = direct_space.resolve(&address);
         assert!(absent_native.is_none());
         assert!(absent_direct.is_none());
         assert_eq!(endpoint, native_endpoint);
@@ -1053,10 +1005,12 @@ mod tests {
         let mut previous = None;
         for (values, expected) in [(vec![131, 137], [131, 137]), (vec![149, 151], [149, 151])] {
             let allocation = values.as_ptr();
-            let hosts = Arc::new(ActorSpace::<DeliveryLedger>::new());
+            let hosts = Arc::new(AppSpaces::default());
             let (retired_sender, retired_receiver) = oneshot::channel();
+            let (destroyed_sender, destroyed_receiver) = oneshot::channel();
             let definition = Arc::new(LedgerDefinition {
                 retired: Mutex::new(Some(retired_sender)),
+                destroyed: Mutex::new(Some(destroyed_sender)),
             });
             let runtime = bombay_entity_runtime(
                 definition,
@@ -1096,9 +1050,9 @@ mod tests {
                     RetirementMode::Graceful,
                 )
                 .await;
-            let (retirement, retirement_report) = retired_receiver
+            let (joined, retirement_report) = retired_receiver
                 .await
-                .expect("original native retirement and report");
+                .expect("original native join result and report");
             assert!(retired.is_ok());
             assert_eq!(
                 retirement_report.retirement(),
@@ -1108,23 +1062,20 @@ mod tests {
                 retirement_report.failures(),
                 ActorFailureAssessment::NoFailuresFound
             );
-            let retirement = retirement.expect("actual joined actor");
-            assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-            let custody = retirement.custody().expect("whole native custody");
-            let ledger = custody.behavior.base();
-            assert_eq!(ledger.received.len(), 1);
-            assert_eq!(ledger.received[0].from, standard.address());
-            assert_eq!(ledger.received[0].message, expected);
-            assert_eq!(ledger.received[0].message.as_ptr(), allocation);
-            assert_eq!(custody.descendants, []);
-            assert_eq!(custody.child_failures, []);
-            assert_eq!(custody.control.len(), 0);
-            assert_eq!(custody.user.len(), 0);
-            assert_eq!(custody.retirement_failures.len(), 0);
-            assert_eq!(custody.additional_failures.len(), 0);
-            assert_eq!(custody.capability_failures.len(), 0);
-            let absent = hosts.space().resolve(&endpoint.address());
-            assert!(absent.is_none());
+            joined.expect("actual joined actor");
+            let received = destroyed_receiver
+                .await
+                .expect("the runtime destroys the retained ledger before its notification");
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].from, standard.address());
+            assert_eq!(received[0].message, expected);
+            assert_eq!(received[0].message.as_ptr(), allocation);
+            assert!(
+                hosts
+                    .of::<DeliveryLedger>()
+                    .resolve(&endpoint.address())
+                    .is_none()
+            );
             previous = Some(endpoint);
         }
     }
@@ -1208,13 +1159,13 @@ mod tests {
         >,
         #[expect(
             clippy::type_complexity,
-            reason = "The retired notification owns the original identity and complete actor retirement or raw task failure."
+            reason = "The retired notification owns the original identity, the original join result and its assessment."
         )]
         retirement: Mutex<
             Option<(
                 EntityId<u64>,
                 ActivationId,
-                EntityRetirement<ShutdownConversionDefinition>,
+                Result<(), JoinError>,
                 ActorRetirementReport,
             )>,
         >,
@@ -1223,9 +1174,7 @@ mod tests {
     impl EntityDefinition for ShutdownConversionDefinition {
         type Id = u64;
         type Behavior = ShutdownConversionActor;
-        type Hosts = ActorSpace<ShutdownConversionActor>;
         type HydrationError = Never;
-        type Terminal = Never;
         fn hydrate(
             &self,
             _: EntityId<u64>,
@@ -1237,7 +1186,7 @@ mod tests {
             &self,
             _: EntityId<u64>,
             _: ActivationId,
-            _: EntityActivationError<Never, Self::Behavior, Never>,
+            _: EntityActivationError<Never, Self::Behavior>,
         ) {
             panic!("the real native activation must succeed");
         }
@@ -1270,14 +1219,14 @@ mod tests {
             &self,
             id: &EntityId<u64>,
             activation: ActivationId,
-            retirement: EntityRetirement<Self>,
+            joined: Result<(), JoinError>,
             retirement_report: ActorRetirementReport,
         ) {
             let prior = self
                 .retirement
                 .lock()
                 .expect("outside application callback owner")
-                .replace((*id, activation, retirement, retirement_report));
+                .replace((*id, activation, joined, retirement_report));
             assert!(prior.is_none());
             let fault = self
                 .retirement_fault
@@ -1301,9 +1250,10 @@ mod tests {
         let allocation = inputs.as_ptr();
         let addresses = ApplicationAddresses::new();
         let address = addresses.allocate().expect("real original actor address");
-        let spaces = Arc::new(ActorSpace::<ShutdownConversionActor>::new());
-        let original = Arc::clone(&spaces)
-            .launch_entity(EntityLaunch {
+        let spaces = Arc::new(AppSpaces::default());
+        let original = <ShutdownConversionActor as NativeEntity>::launch_entity(
+            Arc::clone(&spaces),
+            EntityLaunch {
                 address,
                 allocations: addresses.clone(),
                 behavior: ShutdownConversionActor {
@@ -1312,8 +1262,9 @@ mod tests {
                 mailbox_capacity: MailboxCapacity::default(),
                 #[cfg(feature = "durable")]
                 work: None,
-            })
-            .await;
+            },
+        )
+        .await;
         let Ok(mut original) = original else {
             panic!("real original actor is privately committed")
         };
@@ -1334,33 +1285,35 @@ mod tests {
             original_report.failures(),
             ActorFailureAssessment::NoFailuresFound
         );
-        let original =
-            original.map(ActorRetirement::<ShutdownConversionActor, Never, Vec<Never>>::from_local);
         assert!(termination_notification.is_ok());
-        let Ok(ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    behavior,
-                    control,
-                    user,
-                    descendants,
-                    child_failures,
-                    capability_failures,
-                    unread_owner_cancellation,
-                    additional_failures,
+        let Ok(ActorExecutionOutcome::Completed {
+            behavior,
+            residual:
+                LocalResidual::Retired {
+                    interpretation,
+                    source,
+                    settlements,
                     received_interpretation,
                     received_source,
                     source_index,
                     acquired_ingress,
-                    retirement_failures,
-                    terminal_report,
+                    resources:
+                        RetirementResources {
+                            ingress: Drained { control, user },
+                            descendants: (),
+                            descendant_report,
+                            capability_failures,
+                            terminal_report,
+                            retirement_failures,
+                            unread_owner_cancellation,
+                            ..
+                        },
                 },
-            outcome:
-                RetirementOutcome::OwnerCancelled {
-                    settlements,
-                    interpretation,
-                    source,
-                },
+            additional_failures,
+            completion:
+                Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                    OwnerCancellation,
+                )),
         }) = original
         else {
             panic!("the surviving original affine owner joins its exact actor")
@@ -1377,14 +1330,16 @@ mod tests {
         assert!(rejected_conversion.is_err());
         assert_eq!(behavior.entries.as_ptr(), allocation);
         assert_eq!(behavior.entries.as_slice(), [17, 43]);
-        assert!(
-            settlements.is_empty()
-                && control.is_empty()
-                && user.is_empty()
-                && descendants.is_empty()
+        assert!(settlements.is_empty() && control.is_empty() && user.is_empty());
+        assert_eq!(
+            descendant_report,
+            ActorRetirementReport::new(
+                RetirementAssessment::Established,
+                ActorFailureAssessment::NoFailuresFound,
+            )
         );
-        assert_eq!(child_failures.as_slice(), []);
         assert!(capability_failures.is_empty() && unread_owner_cancellation.is_none());
+        drop(behavior);
 
         let notification_values = Arc::new(vec![67_u64, 71]);
         let notification_owner = Arc::downgrade(&notification_values);
@@ -1397,7 +1352,7 @@ mod tests {
         }));
         let definition = Arc::new(ShutdownConversionDefinition {
             retirement_fault: Mutex::new(Some(retirement_fault)),
-            entries: inputs,
+            entries: Arc::clone(&inputs),
             endpoint: Mutex::new(None),
             forced: Mutex::new(Vec::new()),
             retirement: Mutex::new(None),
@@ -1448,38 +1403,8 @@ mod tests {
             .expect("callback follows exact actor join")
             .take();
         // Every lease/actor operation is settled before the final failure oracle.
-        let Some((
-            returned_id,
-            returned_activation,
-            Ok(ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        behavior,
-                        control,
-                        user,
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        unread_owner_cancellation,
-                        additional_failures,
-                        received_interpretation,
-                        received_source,
-                        source_index,
-                        acquired_ingress,
-                        retirement_failures,
-                        terminal_report,
-                    },
-                outcome:
-                    RetirementOutcome::OwnerCancelled {
-                        settlements,
-                        interpretation,
-                        source,
-                    },
-            }),
-            retirement_report,
-        )) = acquired
-        else {
-            panic!("actual native callback receives its complete result")
+        let Some((returned_id, returned_activation, Ok(()), retirement_report)) = acquired else {
+            panic!("actual native callback receives its original join result")
         };
         assert_eq!(
             retirement_report.retirement(),
@@ -1489,27 +1414,13 @@ mod tests {
             retirement_report.failures(),
             ActorFailureAssessment::FailuresFound
         );
-        assert!(interpretation.is_none());
-        assert!(source.is_none());
-        assert!(additional_failures.is_empty());
-        assert!(received_interpretation.is_none());
-        assert!(received_source.is_none());
-        assert!(source_index.is_none());
-        assert!(acquired_ingress.is_none());
-        assert!(retirement_failures.is_empty());
-        assert!(terminal_report.is_none());
         assert_eq!(returned_id, id);
         assert_eq!(returned_activation, activation);
-        assert_eq!(behavior.entries.as_ptr(), allocation);
-        assert_eq!(behavior.entries.as_slice(), [17, 43]);
-        assert!(
-            settlements.is_empty()
-                && control.is_empty()
-                && user.is_empty()
-                && descendants.is_empty()
+        assert_eq!(
+            Arc::strong_count(&inputs),
+            2,
+            "only the test and its definition still own the entries of the destroyed actor"
         );
-        assert_eq!(child_failures.as_slice(), []);
-        assert!(capability_failures.is_empty() && unread_owner_cancellation.is_none());
         assert_eq!(runtime.residents.available_permits(), 1);
         assert_eq!(runtime.hydrations.available_permits(), 1);
         assert_eq!(
@@ -1575,7 +1486,7 @@ mod tests {
             forced: Mutex::new(Vec::new()),
             retirement: Mutex::new(None),
         });
-        let spaces = Arc::new(ActorSpace::<ShutdownConversionActor>::new());
+        let spaces = Arc::new(AppSpaces::default());
         let allocations = ApplicationAddresses::from_next(u64::MAX);
         let metrics = Arc::new(EntityMetricState::default());
         let runtime = bombay_entity_runtime(
@@ -1604,7 +1515,12 @@ mod tests {
             assert_eq!(runtime.residents.available_permits(), 1);
             assert_eq!(runtime.hydrations.available_permits(), 1);
         }
-        assert!(spaces.space().resolve(&MailAddr(u64::MAX)).is_none());
+        assert!(
+            spaces
+                .of::<ShutdownConversionActor>()
+                .resolve(&MailAddr(u64::MAX))
+                .is_none()
+        );
         let still_exhausted = allocations.allocate();
         assert_eq!(still_exhausted, Err(AllocationRejection::Exhausted));
         assert_activation_metrics(
@@ -1631,9 +1547,7 @@ mod tests {
     impl EntityDefinition for JoinDefinition {
         type Id = u64;
         type Behavior = StopOnShutdown<JoinedActor>;
-        type Hosts = ActorSpace<JoinedActor>;
         type HydrationError = Never;
-        type Terminal = Never;
 
         #[expect(
             clippy::unused_async_trait_impl,
@@ -1650,7 +1564,7 @@ mod tests {
             &self,
             _: EntityId<Self::Id>,
             _: ActivationId,
-            _: EntityActivationError<Self::HydrationError, Self::Behavior, Self::Terminal>,
+            _: EntityActivationError<Self::HydrationError, Self::Behavior>,
         ) {
             unreachable!("the join regression never activates an entity")
         }
@@ -1671,7 +1585,7 @@ mod tests {
             &self,
             _: &EntityId<Self::Id>,
             _: ActivationId,
-            _: EntityRetirement<Self>,
+            _: Result<(), JoinError>,
             _: ActorRetirementReport,
         ) {
             unreachable!("the join regression never retires an entity")
@@ -1707,7 +1621,7 @@ mod tests {
         let selected = executor.id();
         let native_runtime = bombay_entity_runtime(
             Arc::new(JoinDefinition),
-            Arc::new(ActorSpace::<JoinedActor>::new()),
+            Arc::new(AppSpaces::default()),
             ApplicationAddresses::new(),
             EntityCapacity::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
                 .expect("valid entity capacity"),

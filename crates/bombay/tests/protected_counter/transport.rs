@@ -1,6 +1,4 @@
 use super::*;
-use bombay::ActorInterface;
-use bombay::RetirementOutcome;
 use bombay::remote::{IngressError, try_retain};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -283,7 +281,7 @@ async fn counter_native_applications<R>(
                           sibling: EstablishedRecipient<Counter>,
                           sibling_origin: MailAddr,
                           sibling_stop: &CounterStopAuthority,
-                          interface: ActorInterface<()>,
+                          interface: ApplicationPorts,
                           sibling_requests: ExternalActor<CounterRequests>,
                           mut sibling_values: ExternalActor<CounterValue>,
                           mut requests: ExternalActor<CounterRequests>| {
@@ -315,7 +313,9 @@ async fn counter_native_applications<R>(
                 .expect("finite authorization");
                 authorization.processing = Some(processing.recipient());
                 authorization.stop = Some(match original_stop {
-                    CounterStopAuthority::Root(root) => CounterStopAuthority::Root(root.clone()),
+                    CounterStopAuthority::Application(application) => {
+                        CounterStopAuthority::Application(Rc::clone(application))
+                    }
                     CounterStopAuthority::Child(child) => {
                         CounterStopAuthority::Child(child.clone())
                     }
@@ -376,7 +376,6 @@ async fn counter_native_applications<R>(
         let mut acknowledgements = Vec::new();
         let mut requester_terminations = Vec::new();
         let mut requester_receipts = Vec::new();
-        let mut local_requester_native = None;
         let mut local_receipts = None;
         let mut processing_reply = None;
         let mut processing_challenges = Vec::new();
@@ -392,9 +391,7 @@ async fn counter_native_applications<R>(
         let requester_service = requests.recipient();
         let requester_counter = target.clone();
         let requester_reads = values.recipient();
-        let execute_requester = || {
-            let (publication, ports) = oneshot::channel();
-            let (permitted, permission) = oneshot::channel();
+        let host_requester = async || {
             let requester = CounterRequester {
                 service: requester_service.clone(),
                 counter: requester_counter.clone(),
@@ -403,24 +400,7 @@ async fn counter_native_applications<R>(
             };
             let checked = authority.check_host();
             checked.expect("actual local Requester capture host");
-            let (execution, receiving) = Application::new(requester.stop_on_shutdown())
-                .execute_with(|application| async move {
-                    let publication = publication.send((
-                        application.lifecycle(),
-                        application.root().established_recipient(),
-                        application
-                            .interface(())
-                            .external::<CounterRequests>()
-                            .expect("requester sender"),
-                    ));
-                    let permission = permission.await;
-                    (publication, permission)
-                })
-                .unwrap_or_else(|original| {
-                    drop(original);
-                    panic!("existing requester");
-                });
-            (execution, receiving, ports, permitted)
+            HostedRoot::requester(requester).await
         };
         if role == RemoteCounterRole::Caller {
             let querier = session
@@ -439,15 +419,14 @@ async fn counter_native_applications<R>(
             }
             for (ordinal, sequence) in [0usize, 0, 1, 2, 3, 3].into_iter().enumerate() {
                 let scope = records[sequence].scope;
-                let (
-                    requester_execution,
-                    requester_receiving,
-                    requester_ports,
-                    requester_permitted,
-                ) = execute_requester();
-                let request = async {
-                    let (requester_lifecycle, requester, requester_sender) =
-                        requester_ports.await.expect("actual requester publication");
+                let hosted_requester = host_requester().await;
+                let requester = hosted_requester.root().established_recipient();
+                let requester_sender = hosted_requester
+                    .external::<CounterRequests>()
+                    .expect("requester sender");
+                // Each protected meaning this requester itself acknowledged consuming.
+                let mut protected_consumed = Vec::new();
+                {
                     let begun = requester_sender
                         .send(
                             &requester,
@@ -488,12 +467,12 @@ async fn counter_native_applications<R>(
                     invocations.push(issued);
                     if ordinal == 0 {
                         pending = Some(replies.recv().now_or_never());
-                        let (local_execution, local_receiving, local_ports, local_permitted) =
-                            execute_requester();
-                        let local_exchange = async {
-                            let (local_lifecycle, local_requester, local_sender) = local_ports
-                                .await
-                                .expect("actual independent local requester");
+                        let local_hosted = host_requester().await;
+                        let local_requester = local_hosted.root().established_recipient();
+                        let local_sender = local_hosted
+                            .external::<CounterRequests>()
+                            .expect("independent local requester sender");
+                        {
                             let first = requests.send(&target, CounterMessage::Increment).await;
                             let second = requests.send(&target, CounterMessage::Increment).await;
                             let begun = local_sender
@@ -559,9 +538,10 @@ async fn counter_native_applications<R>(
                             } else {
                                 None
                             };
-                            let stopped = local_lifecycle.shutdown();
-                            let permitted = local_permitted.send(());
-                            (
+                            local_hosted.request_stop();
+                            // The local requester's own joined application row.
+                            local_hosted.completed().await;
+                            local_receipts = Some((
                                 first,
                                 second,
                                 begun,
@@ -571,17 +551,11 @@ async fn counter_native_applications<R>(
                                 read,
                                 observed,
                                 acknowledged,
-                                stopped,
-                                permitted,
-                            )
-                        };
-                        let (local_execution, local_exchange) =
-                            tokio::join!(local_execution, local_exchange);
-                        local_requester_native = Some(local_receiving.await.into_parts());
-                        local_receipts = Some((local_execution, local_exchange));
+                            ));
+                        }
 
                         if matches!(&pending, Some(None))
-                            && local_receipts.as_ref().is_some_and(|((), receipts)| {
+                            && local_receipts.as_ref().is_some_and(|receipts| {
                                 receipts.6.as_ref().is_some_and(|read| read.message == 2)
                             })
                         {
@@ -682,7 +656,7 @@ async fn counter_native_applications<R>(
                                 tokio::select! {
                                     biased;
                                     received = requests.receive() => Some(received),
-                                    ended = requester_lifecycle.termination() => { requester_terminations.push(ended); None }
+                                    ended = hosted_requester.root().termination() => { requester_terminations.push(ended); None }
                                 }
                             } else {
                                 None
@@ -694,23 +668,42 @@ async fn counter_native_applications<R>(
                             {
                                 counter_control("SEND_ONLY_REFUSED");
                             }
+                            if let Some(Some(received)) = &acknowledged
+                                && matches!(received.message, CounterServiceInput::ProtectedConsumed { correlation, purpose }
+                                    if correlation == ordinal as u64 && purpose == fact.purpose())
+                            {
+                                protected_consumed.push(fact);
+                            }
                             acknowledgements.push(acknowledged);
                         }
                     }
                     if ordinal == 3 {
                         counter_control("STOP_REFUSAL_SETTLED");
                     }
-                    let stopped = requester_lifecycle.shutdown();
-                    let released = requester_permitted.send(());
-                    (begun, triggered, stopped, released)
-                };
-                let ((), request) = tokio::join!(requester_execution, request);
-                let native = requester_receiving.await.into_parts();
-                requester_receipts.push((ordinal, sequence, native, request));
+                    hosted_requester.request_stop();
+                    // Each requester's own joined application row.
+                    hosted_requester.completed().await;
+                    requester_receipts.push((
+                        ordinal,
+                        sequence,
+                        protected_consumed,
+                        begun,
+                        triggered,
+                    ));
+                }
             }
             invocations.push(querier.undeclare().await);
         } else {
             counter_control("READY");
+            // A root's application establishes ports only while it runs, so every
+            // request-specific Read port exists before a protected Stop can join it.
+            let mut request_ports = [(); 6]
+                .map(|()| {
+                    interface
+                        .external::<CounterValue>()
+                        .expect("request-specific Read port")
+                })
+                .into_iter();
             for ordinal in 0..6 {
                 if ordinal == 4 {
                     let release = counter_release();
@@ -737,9 +730,9 @@ async fn counter_native_applications<R>(
                         .attachment()
                         .and_then(|proof| counter_native_record(payload, proof))
                 });
-                let mut request_values = interface
-                    .external::<CounterValue>()
-                    .expect("request-specific Read port");
+                let mut request_values = request_ports
+                    .next()
+                    .expect("one Read port per native request");
                 let mut read_reply = None;
                 match copied {
                     Some(Ok(original)) => {
@@ -1039,7 +1032,6 @@ async fn counter_native_applications<R>(
             reply_authorities,
             requester_terminations,
             requester_receipts,
-            local_requester_native,
             local_receipts,
             processing_reply,
             processing_challenges,
@@ -1066,281 +1058,132 @@ async fn counter_native_applications<R>(
     };
     let service = match role {
         RemoteCounterRole::ChildRecipient => {
-            let (published, ports) = oneshot::channel();
-            let (permit, permission) = oneshot::channel();
             let checked = authority.check_host();
             checked.expect("actual parent capture host");
-            let (execution, receiving) = Application::with_topology(
-                CounterParent::default().stop_on_shutdown(),
-                counter_children_application::Topology::new(),
-            )
-            .execute_with(|application| async move {
-                let interface = application.interface(());
-                let publication = published.send((
-                    application.lifecycle(),
-                    application.root().established_recipient(),
-                    interface.clone(),
-                    interface.external::<CounterExports>().unwrap(),
-                    interface.external::<CounterRequests>().unwrap(),
-                ));
-                let permission = permission.await;
-                (publication, permission)
-            })
-            .unwrap_or_else(|original| {
+            let mut running = App::new().start().await.unwrap_or_else(|original| {
                 drop(original);
                 panic!("actual parent construction");
             });
-            let work = async {
-                let (lifecycle, parent, interface, mut exports, requests) =
-                    ports.await.expect("actual parent publication");
-                let exported = exports.send(&parent, exports.recipient()).await;
-                let children = exports.receive().await;
-                let CounterChildren { target, sibling } =
-                    &children.as_ref().expect("real child export").message;
-                let mut target_export = CounterStopExport::default();
-                let mut sibling_export = CounterStopExport::default();
-                target.clone().interpret_actor(&mut target_export);
-                sibling.clone().interpret_actor(&mut sibling_export);
-                let target_origin = target.recipient().interpret(&mut target_export);
-                let sibling_origin = sibling.recipient().interpret(&mut sibling_export);
-                let installed = target_export.installed.expect("real target installation");
-                let sibling_installed =
-                    sibling_export.installed.expect("real sibling installation");
-                let target = target.recipient();
-                let sibling = sibling.recipient();
-                let stop = CounterStopAuthority::Child(installed);
-                let sibling_stop = CounterStopAuthority::Child(sibling_installed);
-                let (binding, deadline) =
-                    authority.issue().expect("actual captured child assignment");
-                counter_control(&format!(
-                    "BOUND {} {}",
-                    binding.runtime_generation, binding.actor_generation
-                ));
-                let records = counter_native_records(
-                    binding,
-                    authority.grant_issuer,
-                    authority.authority_generation,
-                    profile,
-                );
-                let sibling_requests = interface.external::<CounterRequests>().unwrap();
-                let sibling_values = interface.external::<CounterValue>().unwrap();
-                let service = exchange(
-                    authority,
-                    binding,
-                    deadline,
-                    records,
-                    target,
-                    target_origin,
-                    &stop,
-                    sibling,
-                    sibling_origin,
-                    &sibling_stop,
-                    interface,
-                    sibling_requests,
-                    sibling_values,
-                    requests,
-                )
-                .await;
-                let child_retirements = tokio::join!(stop.retirement(), sibling_stop.retirement());
-                let stopped = lifecycle.shutdown();
-                let released = permit.send(());
-                (
-                    service,
-                    exported,
-                    children,
-                    stopped,
-                    released,
-                    exports,
-                    child_retirements,
-                )
-            };
-            let ((), work) = tokio::join!(execution, work);
-            let native = receiving.await.into_parts();
-            let (service, exported, children, stopped, released, exports, child_retirements) = work;
-            let ApplicationParts {
-                disposition:
-                    WorkOutcome::Completed {
-                        output: (publication, permission),
-                        cleanup: Ok(()),
-                    },
-                root_report: _root_report,
-                root: Ok(RootRetirement { origin, retirement }),
-                notifications:
-                    Ok(ActorNotificationReceipts {
-                        termination: Ok(()),
-                        retirement: Ok(()),
-                    }),
-                families: (),
-            } = native
-            else {
-                panic!("all original parent Work/native/two-notification products");
-            };
-            let ActorRetirement::Retained {
-                custody:
-                    ActorCustody {
-                        descendants,
-                        child_failures,
-                        capability_failures,
-                        retirement_failures,
-                        ..
-                    },
-                outcome: RetirementOutcome::Completed { completion, .. },
-            } = &retirement
-            else {
-                panic!("original parent retirement");
-            };
-            assert!(
-                publication.is_ok()
-                    && permission.is_ok()
-                    && exported.is_ok()
-                    && children.is_some()
-                    && stopped.is_ok()
-                    && released.is_ok()
+            let root = running
+                .launch(CounterParent::default().stop_on_shutdown())
+                .await
+                .unwrap_or_else(|_| panic!("the application launches its Counter parent"));
+            let hosted = HostedRoot::around(running, root);
+            let parent = hosted.root().established_recipient();
+            let mut exports = hosted.external::<CounterExports>().unwrap();
+            let requests = hosted.external::<CounterRequests>().unwrap();
+            let exported = exports.send(&parent, exports.recipient()).await;
+            let children = exports.receive().await;
+            let CounterChildren { target, sibling } =
+                &children.as_ref().expect("real child export").message;
+            let mut target_export = CounterStopExport::default();
+            let mut sibling_export = CounterStopExport::default();
+            target.clone().interpret_actor(&mut target_export);
+            sibling.clone().interpret_actor(&mut sibling_export);
+            let target_origin = target.recipient().interpret(&mut target_export);
+            let sibling_origin = sibling.recipient().interpret(&mut sibling_export);
+            let installed = target_export.installed.expect("real target installation");
+            let sibling_installed = sibling_export.installed.expect("real sibling installation");
+            let target = target.recipient();
+            let sibling = sibling.recipient();
+            let stop = CounterStopAuthority::Child(installed);
+            let sibling_stop = CounterStopAuthority::Child(sibling_installed);
+            let (binding, deadline) = authority.issue().expect("actual captured child assignment");
+            counter_control(&format!(
+                "BOUND {} {}",
+                binding.runtime_generation, binding.actor_generation
+            ));
+            let records = counter_native_records(
+                binding,
+                authority.grant_issuer,
+                authority.authority_generation,
+                profile,
             );
-            assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-            assert_eq!(*completion, Completion::Stopped);
-            assert!(
-                child_failures.is_empty()
-                    && capability_failures.is_empty()
-                    && retirement_failures.is_empty()
-            );
-            assert_eq!(descendants.len(), 2);
-            for child in descendants {
-                let terminal = child.retirement.as_ref();
-                let ActorRetirement::Retained {
-                    custody:
-                        ActorCustody {
-                            capability_failures,
-                            retirement_failures,
-                            ..
-                        },
-                    outcome: RetirementOutcome::Completed { completion, .. },
-                } = terminal
-                else {
-                    panic!("child complete retirement");
-                };
-                assert_eq!(*completion, Completion::Stopped);
-                assert!(capability_failures.is_empty() && retirement_failures.is_empty());
+            let sibling_requests = hosted.external::<CounterRequests>().unwrap();
+            let sibling_values = hosted.external::<CounterValue>().unwrap();
+            let service = exchange(
+                authority,
+                binding,
+                deadline,
+                records,
+                target,
+                target_origin,
+                &stop,
+                sibling,
+                sibling_origin,
+                &sibling_stop,
+                hosted.ports(),
+                sibling_requests,
+                sibling_values,
+                requests,
+            )
+            .await;
+            let child_retirements = tokio::join!(stop.retirement(), sibling_stop.retirement());
+            hosted.request_stop();
+            // The parent's own joined application row; each stopped child's
+            // receipt is its installed retirement report.
+            hosted.completed().await;
+            assert!(exported.is_ok() && children.is_some());
+            for child in [child_retirements.0, child_retirements.1] {
+                assert_eq!(child.retirement(), RetirementAssessment::Established);
+                assert_eq!(child.failures(), ActorFailureAssessment::NoFailuresFound);
             }
-            assert_eq!(
-                child_retirements.0.retirement(),
-                RetirementAssessment::Established
-            );
-            assert_eq!(
-                child_retirements.1.retirement(),
-                RetirementAssessment::Established
-            );
-            drop((retirement, children, exports));
+            drop((children, exports));
             service
         }
         RemoteCounterRole::Recipient | RemoteCounterRole::Caller => {
-            let execute_counter = || {
-                let (published, ports) = oneshot::channel();
-                let (permit, permission) = oneshot::channel();
-                let checked = authority.check_host();
-                checked.expect("actual local Counter capture host");
-                let (execution, receiving) = Application::new(Counter::new().stop_on_shutdown())
-                    .execute_with(|application| async move {
-                        let interface = application.interface(());
-                        let publication = published.send((
-                            application.lifecycle(),
-                            application.root().address(),
-                            application.root().established_recipient(),
-                            interface.clone(),
-                            interface.external::<CounterRequests>().unwrap(),
-                        ));
-                        let permission = permission.await;
-                        (publication, permission)
-                    })
-                    .unwrap_or_else(|original| {
-                        drop(original);
-                        panic!("actual entered Counter Application");
-                    });
-                (execution, receiving, ports, permit)
+            let checked = authority.check_host();
+            checked.expect("actual local Counter capture host");
+            let hosted = HostedRoot::counter().await;
+            let sibling_hosted = HostedRoot::counter().await;
+            let target_origin = hosted.root().address();
+            let target = hosted.root().established_recipient();
+            let requests = hosted.external::<CounterRequests>().unwrap();
+            let sibling_origin = sibling_hosted.root().address();
+            let sibling = sibling_hosted.root().established_recipient();
+            let sibling_requests = sibling_hosted.external::<CounterRequests>().unwrap();
+            // Each exact root has a separate address space; keep its real sibling ports.
+            let sibling_values = sibling_hosted.external::<CounterValue>().unwrap();
+            let (binding, deadline) = match role {
+                RemoteCounterRole::Recipient => {
+                    let issued = authority.issue().expect("actual captured root assignment");
+                    counter_control(&format!(
+                        "BOUND {} {}",
+                        issued.0.runtime_generation, issued.0.actor_generation
+                    ));
+                    issued
+                }
+                RemoteCounterRole::Caller => configured.expect("trusted remote projection"),
+                _ => unreachable!("root composition roles"),
             };
-            let (execution, receiving, ports, permit) = execute_counter();
-            let (sibling_execution, sibling_receiving, sibling_ports, sibling_permit) =
-                execute_counter();
-            let work = async {
-                let (actual, actual_sibling) = tokio::join!(ports, sibling_ports);
-                let (lifecycle, target_origin, target, interface, requests) =
-                    actual.expect("root publication");
-                let (
-                    sibling_lifecycle,
-                    sibling_origin,
-                    sibling,
-                    sibling_interface,
-                    sibling_requests,
-                ) = actual_sibling.expect("sibling publication");
-                // Each exact root has a separate address space; keep its real sibling ports.
-                let sibling_values = sibling_interface.external::<CounterValue>().unwrap();
-                let (binding, deadline) = match role {
-                    RemoteCounterRole::Recipient => {
-                        let issued = authority.issue().expect("actual captured root assignment");
-                        counter_control(&format!(
-                            "BOUND {} {}",
-                            issued.0.runtime_generation, issued.0.actor_generation
-                        ));
-                        issued
-                    }
-                    RemoteCounterRole::Caller => configured.expect("trusted remote projection"),
-                    _ => unreachable!("root composition roles"),
-                };
-                let records = counter_native_records(
-                    binding,
-                    authority.grant_issuer,
-                    authority.authority_generation,
-                    profile,
-                );
-                let stop = CounterStopAuthority::Root(lifecycle);
-                let sibling_stop = CounterStopAuthority::Root(sibling_lifecycle);
-                let service = exchange(
-                    authority,
-                    binding,
-                    deadline,
-                    records,
-                    target,
-                    target_origin,
-                    &stop,
-                    sibling,
-                    sibling_origin,
-                    &sibling_stop,
-                    interface,
-                    sibling_requests,
-                    sibling_values,
-                    requests,
-                )
-                .await;
-                let released = permit.send(());
-                let sibling_released = sibling_permit.send(());
-                (service, released, sibling_released)
-            };
-            let ((), (), work) = tokio::join!(execution, sibling_execution, work);
-            let (native, sibling_native) = tokio::join!(receiving, sibling_receiving);
-            let (service, released, sibling_released) = work;
-            for actual in [native, sibling_native] {
-                let ApplicationParts {
-                    disposition:
-                        WorkOutcome::Completed {
-                            output: (publication, permission),
-                            cleanup: Ok(()),
-                        },
-                    root_report: _root_report,
-                    root: Ok(RootRetirement { origin, retirement }),
-                    notifications:
-                        Ok(ActorNotificationReceipts {
-                            termination: Ok(()),
-                            retirement: Ok(()),
-                        }),
-                    families: (),
-                } = actual.into_parts()
-                else {
-                    panic!("all original root Work/native/two-notification products");
-                };
-                let _retired = completed_actor(origin, retirement);
-                assert!(publication.is_ok() && permission.is_ok());
-            }
-            assert!(released.is_ok() && sibling_released.is_ok());
+            let records = counter_native_records(
+                binding,
+                authority.grant_issuer,
+                authority.authority_generation,
+                profile,
+            );
+            let stop = CounterStopAuthority::Application(Rc::clone(&hosted));
+            let sibling_stop = CounterStopAuthority::Application(Rc::clone(&sibling_hosted));
+            let service = exchange(
+                authority,
+                binding,
+                deadline,
+                records,
+                target,
+                target_origin,
+                &stop,
+                sibling,
+                sibling_origin,
+                &sibling_stop,
+                hosted.ports(),
+                sibling_requests,
+                sibling_values,
+                requests,
+            )
+            .await;
+            // The exchange's cleanup requested both stops; each application's own joined row.
+            hosted.completed().await;
+            sibling_hosted.completed().await;
             service
         }
         RemoteCounterRole::Router => unreachable!("router owns no Application"),
@@ -1367,7 +1210,6 @@ async fn counter_native_applications<R>(
         reply_authorities,
         requester_terminations,
         requester_receipts,
-        local_requester_native,
         local_receipts,
         processing_reply,
         processing_challenges,
@@ -1392,52 +1234,14 @@ async fn counter_native_applications<R>(
         reply_dispositions,
     ) = service;
     counter_control("NATIVE_ACQUIRED");
-    let mut retired_requesters = Vec::new();
-    for (ordinal, sequence, native, original) in requester_receipts {
-        let ApplicationParts {
-            disposition:
-                WorkOutcome::Completed {
-                    output: (publication, permission),
-                    cleanup: Ok(()),
-                },
-            root_report: _root_report,
-            root: Ok(RootRetirement { origin, retirement }),
-            notifications:
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-            families: (),
-        } = native
-        else {
-            panic!("all original Requester Work/native/two-notification products");
-        };
-        let requester = completed_actor(origin, retirement).into_inner();
-        retired_requesters.push((
-            ordinal,
-            sequence,
-            requester,
-            publication,
-            permission,
-            original,
-        ));
-    }
     let grant_expectation = match env::var("BOMBAY_COUNTER_GRANT_EXPECTATION").as_deref() {
         Ok("accepted") => CounterProtectedMeaning::StopAccepted,
         Ok("refused") => CounterProtectedMeaning::Refused(CounterRefusal::Grant),
         _ => panic!("explicit trusted campaign expectation"),
     };
-    for (ordinal, sequence, requester, _, _, _) in &retired_requesters {
-        let CounterRequesterState::Protected {
-            correlation,
-            scope,
-            receipts,
-        } = &requester.state
-        else {
-            panic!("actual typed Requester");
-        };
-        assert_eq!(*correlation, *ordinal as u64);
-        assert_eq!(*scope, records[*sequence].scope);
+    // Each requester's receipts are the protected meanings it acknowledged
+    // consuming under its own correlation and purpose.
+    for (ordinal, sequence, receipts, _, _) in &requester_receipts {
         let mut expected = match sequence {
             0 => vec![
                 CounterProtectedMeaning::IncrementAdmitted,
@@ -1533,7 +1337,7 @@ async fn counter_native_applications<R>(
         assert_eq!(verified.len(), expected);
         assert_eq!(completions.len(), expected);
         assert_eq!(acknowledgements.len(), expected);
-        assert_eq!(retired_requesters.len(), 6);
+        assert_eq!(requester_receipts.len(), 6);
     } else {
         let processing_reply = processing_reply.expect("actual processing receipt");
         assert_eq!(processing_reply.from, target_origin);
@@ -1594,7 +1398,11 @@ async fn counter_native_applications<R>(
         assert_eq!(read_ports.len(), 6);
         if grant_expectation == CounterProtectedMeaning::StopAccepted {
             assert!(matches!(stop_grant.as_ref(), Some((line, Ok(_))) if line == "grant-stop\n"));
-            assert_eq!(stopped, Err(ShutdownRejection::AlreadyStopped));
+            // A root Counter stops only with its application, already joined by the
+            // protected Stop above; an installed child keeps its exact rejection.
+            if role == RemoteCounterRole::ChildRecipient {
+                assert_eq!(stopped, Err(ShutdownRejection::AlreadyStopped));
+            }
             assert_eq!(authorization.retained.len(), 3);
             assert!(
                 matches!(
@@ -1627,16 +1435,8 @@ async fn counter_native_applications<R>(
         }
         assert!(emissions.iter().all(Result::is_ok));
     }
-    for (_, _, _, publication, permission, (begun, triggered, stopped, released)) in
-        &retired_requesters
-    {
-        assert!(
-            publication.is_ok()
-                && permission.is_ok()
-                && begun.is_ok()
-                && stopped.is_ok()
-                && released.is_ok()
-        );
+    for (_, _, _, begun, triggered) in &requester_receipts {
+        assert!(begun.is_ok());
         assert!(matches!(
             triggered.as_ref().map(|r| &r.message),
             Some(CounterServiceInput::Verify(_))
@@ -1667,61 +1467,24 @@ async fn counter_native_applications<R>(
         assert!(failure.protected_read.is_err() || failure.proof_read.is_err());
         assert!(failure.protected.len() <= 8192 && failure.proof.len() <= 64);
     }
-    if let Some(local) = local_requester_native {
-        let ApplicationParts {
-            disposition:
-                WorkOutcome::Completed {
-                    output: (publication, permission),
-                    cleanup: Ok(()),
-                },
-            root_report: _root_report,
-            root: Ok(RootRetirement { origin, retirement }),
-            notifications:
-                Ok(ActorNotificationReceipts {
-                    termination: Ok(()),
-                    retirement: Ok(()),
-                }),
-            families: (),
-        } = local
-        else {
-            panic!("independent local requester native and notifications")
-        };
-        let local = completed_actor(origin, retirement).into_inner();
-        let CounterRequesterState::Complete {
-            observation: Some(2),
-            ..
-        } = local.state
-        else {
-            panic!("actual local Actions Read2")
-        };
-        assert!(publication.is_ok() && permission.is_ok());
-        let Some((
-            (),
-            (
-                first,
-                second,
-                begun,
-                trigger,
-                completed,
-                consumed,
-                read,
-                observed,
-                acknowledged,
-                stopped,
-                permitted,
-            ),
-        )) = local_receipts
-        else {
-            panic!("all actual local requester receipts")
-        };
+    if let Some((
+        first,
+        second,
+        begun,
+        trigger,
+        completed,
+        consumed,
+        read,
+        observed,
+        acknowledged,
+    )) = local_receipts
+    {
         assert!(
             first.is_ok()
                 && second.is_ok()
                 && begun.is_ok()
                 && completed.as_ref().is_some_and(Result::is_ok)
                 && observed.as_ref().is_some_and(Result::is_ok)
-                && stopped.is_ok()
-                && permitted.is_ok()
         );
         let read = read.expect("native local Read2");
         assert_eq!(read.message, 2);
@@ -1769,9 +1532,7 @@ fn counter_native_records(
     records
 }
 
-use super::stop_admission::{
-    CounterChildren, CounterExports, CounterParent, CounterStopExport, counter_children_application,
-};
+use super::stop_admission::{CounterChildren, CounterExports, CounterParent, CounterStopExport};
 use core::pin::pin;
 
 #[test]
@@ -1819,33 +1580,22 @@ fn counter_child_stop<R>(
             permitted_operations: &[CounterOperation::Increment, CounterOperation::Read],
             next: Some(0),
         };
-        let (published, ports) = oneshot::channel();
-        let (permit, permission) = oneshot::channel();
         let checked = authority.check_host();
         checked.expect("actual parent Application capture host");
-        let (execution, receiving) = Application::with_topology(
-            CounterParent::default().stop_on_shutdown(),
-            counter_children_application::Topology::new(),
-        )
-        .execute_with(|application| async move {
-            let interface = application.interface(());
-            let publication = published.send((
-                application.lifecycle(),
-                application.root().established_recipient(),
-                interface.external::<CounterExports>().unwrap(),
-                interface.external::<CounterRequests>().unwrap(),
-                interface.external::<CounterValue>().unwrap(),
-            ));
-            let continued = permission.await;
-            (publication, continued)
-        })
-        .unwrap_or_else(|original| {
+        let mut running = App::new().start().await.unwrap_or_else(|original| {
             drop(original);
             panic!("actual parent construction");
         });
+        let root = running
+            .launch(CounterParent::default().stop_on_shutdown())
+            .await
+            .unwrap_or_else(|_| panic!("the application launches its Counter parent"));
+        let hosted = HostedRoot::around(running, root);
         let service = async {
-            let (parent_lifecycle, parent, mut exports, requests, mut values) =
-                ports.await.unwrap();
+            let parent = hosted.root().established_recipient();
+            let mut exports = hosted.external::<CounterExports>().unwrap();
+            let requests = hosted.external::<CounterRequests>().unwrap();
+            let mut values = hosted.external::<CounterValue>().unwrap();
             let exported = exports.send(&parent, exports.recipient()).await;
             let children = exports.receive().await;
             let CounterChildren { target, sibling } = &children.as_ref().unwrap().message;
@@ -1947,8 +1697,7 @@ fn counter_child_stop<R>(
             let remaining_target_stop = installed.request_shutdown(Ingress::<_, Here>::new());
             let remaining_sibling_stop =
                 sibling_installed.request_shutdown(Ingress::<_, Here>::new());
-            let parent_stop = parent_lifecycle.shutdown();
-            let released = permit.send(());
+            let sibling_report = sibling_installed.retirement().await;
             (
                 exported,
                 children,
@@ -1967,19 +1716,20 @@ fn counter_child_stop<R>(
                 sibling_reply,
                 remaining_target_stop,
                 remaining_sibling_stop,
-                parent_stop,
-                released,
+                sibling_report,
                 requests,
                 exports,
                 values,
             )
         };
-        let (execution, observations) =
-            tokio::join!(AssertUnwindSafe(execution).catch_unwind(), service);
-        let native = receiving.await.into_parts();
-        (execution, native, observations)
+        let observations = service.await;
+        hosted.request_stop();
+        // The parent's own joined application row; each child's receipt is its
+        // installed retirement report.
+        hosted.completed().await;
+        observations
     });
-    let (execution, native, observations) = acquired;
+    let observations = acquired;
     let (
         exported,
         children,
@@ -1998,35 +1748,11 @@ fn counter_child_stop<R>(
         sibling_reply,
         remaining_target_stop,
         remaining_sibling_stop,
-        parent_stop,
-        released,
+        sibling_report,
         requests,
         exports,
         values,
     ) = observations;
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (publication, continued),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                origin,
-                retirement: parent_terminal,
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = native
-    else {
-        panic!("all original parent Work/native/two-notification products");
-    };
-    assert!(execution.is_ok() && publication.is_ok() && continued.is_ok());
     assert_eq!(
         original_target_report,
         Some(report),
@@ -2066,51 +1792,14 @@ fn counter_child_stop<R>(
         Err(ShutdownRejection::AlreadyStopped)
     );
     assert_eq!(remaining_sibling_stop, Ok(()));
-    assert_eq!(parent_stop, Ok(()));
-    assert!(released.is_ok());
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                descendants,
-                child_failures,
-                capability_failures,
-                retirement_failures,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = &parent_terminal
-    else {
-        panic!("original completed creator outcome");
-    };
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert!(
-        child_failures.is_empty()
-            && capability_failures.is_empty()
-            && retirement_failures.is_empty()
+    assert_eq!(
+        sibling_report.retirement(),
+        RetirementAssessment::Established
     );
-    assert_eq!(*completion, Completion::Stopped);
-    let mut addresses = Vec::new();
-    for child in descendants {
-        let counter_children_application::RootRetirements { origin, retirement } = child;
-        let terminal = retirement.as_ref();
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    capability_failures,
-                    retirement_failures,
-                    ..
-                },
-            outcome: RetirementOutcome::Completed { completion, .. },
-        } = terminal
-        else {
-            panic!("original completed child");
-        };
-        assert_eq!(*completion, Completion::Stopped);
-        assert!(capability_failures.is_empty() && retirement_failures.is_empty());
-        addresses.push(origin.address());
-    }
-    assert_eq!(addresses.len(), 2);
-    assert!(addresses.contains(&target_before.from) && addresses.contains(&sibling_reply.from));
+    assert_eq!(
+        sibling_report.failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
     for (original, pointers) in &originals {
         let original = original.as_ref().unwrap();
         assert_eq!(
@@ -2121,15 +1810,7 @@ fn counter_child_stop<R>(
             *pointers
         );
     }
-    drop((
-        authorization,
-        issued,
-        parent_terminal,
-        originals,
-        requests,
-        exports,
-        values,
-    ));
+    drop((authorization, issued, originals, requests, exports, values));
 }
 
 #[test]
@@ -2204,27 +1885,12 @@ fn counter_query_count<R>(
             )
             .expect("finite registered native request")
         });
-        let (published, ports) = oneshot::channel();
-        let (permitted, permission) = oneshot::channel();
-        let (execution, receiving) = Application::new(Counter::new().stop_on_shutdown())
-            .execute_with(|application| async move {
-                let interface = application.interface(());
-                let publication = published.send((
-                    application.lifecycle(),
-                    application.root().established_recipient(),
-                    application.root().address(),
-                    interface.external::<CounterRequests>().unwrap(),
-                    interface.external::<CounterValue>().unwrap(),
-                ));
-                let permission = permission.await;
-                (publication, permission)
-            })
-            .unwrap_or_else(|original| {
-                drop(original);
-                panic!("actual Counter Application construction");
-            });
+        let hosted = HostedRoot::counter().await;
         let service = async {
-            let (lifecycle, target, target_origin, requests, mut values) = ports.await.unwrap();
+            let target = hosted.root().established_recipient();
+            let target_origin = hosted.root().address();
+            let requests = hosted.external::<CounterRequests>().unwrap();
+            let mut values = hosted.external::<CounterValue>().unwrap();
             let mut authorization = CounterAuthorization::new(
                 StartupMode::ExplicitTest,
                 Some((binding, deadline, target.clone())),
@@ -2477,8 +2143,6 @@ fn counter_query_count<R>(
                     Err(_) => None,
                 });
             }
-            let stopped = lifecycle.shutdown();
-            let permission = permitted.send(());
             (
                 authorization,
                 configured,
@@ -2494,7 +2158,7 @@ fn counter_query_count<R>(
                 received_replies,
                 read,
                 value,
-                (undeclared, closed, stopped, permission),
+                (undeclared, closed),
                 third_receiving,
                 (remaining_records, drained),
                 dispositions,
@@ -2503,12 +2167,13 @@ fn counter_query_count<R>(
                 values,
             )
         };
-        let (execution, observations) =
-            tokio::join!(AssertUnwindSafe(execution).catch_unwind(), service);
-        let native = receiving.await.into_parts();
-        (issued, execution, native, observations)
+        let observations = service.await;
+        hosted.request_stop();
+        // The Counter's own joined application row.
+        hosted.completed().await;
+        (issued, observations)
     });
-    let (issued, execution, native, observations) = acquired;
+    let (issued, observations) = acquired;
     let (
         authorization,
         configured,
@@ -2524,7 +2189,7 @@ fn counter_query_count<R>(
         received_replies,
         read,
         value,
-        (undeclared, closed, stopped, permission),
+        (undeclared, closed),
         third_receiving,
         (remaining_records, drained),
         dispositions,
@@ -2532,27 +2197,7 @@ fn counter_query_count<R>(
         _requests,
         _values,
     ) = observations;
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: (publication, continued),
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root: Ok(RootRetirement { origin, retirement }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = native
-    else {
-        panic!("all original Counter Work/native/two-notification products");
-    };
-    let _retired_counter = completed_actor(origin, retirement);
-    assert!(execution.is_ok() && publication.is_ok() && continued.is_ok());
-    assert!(undeclared.is_ok() && closed.is_ok() && stopped.is_ok() && permission.is_ok());
+    assert!(undeclared.is_ok() && closed.is_ok());
     assert_eq!(
         counts[0], 2,
         "accepted Query count includes provider-held and queued originals"

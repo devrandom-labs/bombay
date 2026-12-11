@@ -5,22 +5,18 @@
 )]
 
 use super::super::super::counter::{Counter, CounterMessage, CounterValue};
-use super::super::assert_retirement;
 use super::{peer, protocol, same_counter, wire};
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+use bombay::RunningApp;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
-use bombay::prelude::Application;
+use bombay::prelude::{App, StopOnShutdown};
 use bombay::remote::ReplyOriginal;
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals,
     NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
 };
-use bombay::{
-    ActorFailureAssessment, ActorRetirement, ApplicationParts, CompletedWork, MailAddr,
-    RetirementAssessment,
-};
+use bombay::remote::{NodeRun, NodeWork};
+use bombay::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use futures_util::future::Either;
 use protocol::{
     Binding, EndpointRole, ProtectedMessage, ProviderProfile, configuration, limits,
@@ -84,7 +80,8 @@ async fn isolated_deployments() {
                          begin: oneshot::Receiver<()>| {
         let mut network = configuration("tls/localhost:0", &EndpointRole::Receiver);
         network.max_retained_queries = NonZeroUsize::new(2).unwrap();
-        let node = Application::new(Counter::new().stop_on_shutdown())
+        let node = App::new()
+            .actor(Counter::new().stop_on_shutdown())
             .open_node(network)
             .await
             .unwrap_or_else(|_| panic!("the actual configured Counter Node opens"));
@@ -164,78 +161,85 @@ async fn isolated_deployments() {
             reply(wire::increment, wire::processed),
         );
         let (published, configured) = oneshot::channel();
-        let mut node = node.exports(export, async |application| {
-            let target = application.root().established_recipient();
-            let actor = application
-                .actor_address(&target)
-                .expect("the actual Counter is certified");
-            let registered = RefCell::new(Vec::new());
-            let mut requests = Vec::new();
-            for (trusted, sequence) in [(local, 701), (foreign, 702)] {
-                let mut claims = wire::claims(
-                    ProviderProfile::Recorded,
-                    "counter",
-                    &caller,
-                    &runtime,
-                    actor,
-                    sequence,
-                );
-                claims.deployment = trusted.deployment.into();
-                requests.push(wire::register(
-                    claims,
-                    CounterInput::Increment(sequence),
-                    &registered,
-                ));
-            }
-            for (trusted, original) in [local, foreign].into_iter().zip(registered.into_inner()) {
-                catalog.borrow_mut().push((trusted, original));
-            }
-            let published = published.send((actor, requests));
-            published.unwrap_or_else(|_| panic!("the ordinary Work awaits both registered inputs"));
-            Ok::<_, Infallible>(target)
-        });
-        let outcome = node
-            .run_with(|application| {
-                let peer = &peer;
-                async move {
-                    let (actor, requests) = configured
-                        .await
-                        .expect("actual binding supplies the requests");
-                    peer.wait_for(COUNTER).await;
-                    let ready = ready.send(());
-                    let begin = begin.await;
-                    let mut replies = Vec::new();
-                    let mut endings = Vec::new();
-                    let mut refusals = Vec::new();
-                    for original in &requests {
-                        let (mut receiving, refusal) = peer.query(COUNTER, original).await;
-                        let mut acquired = Vec::new();
-                        let ending = loop {
-                            match receiving.recv().await {
-                                Some(original) => acquired.push(original),
-                                ending @ None => break ending,
-                            }
-                        };
-                        replies.push(acquired);
-                        endings.push(ending);
-                        refusals.push(refusal);
-                    }
-                    let mut local = application
-                        .client::<CounterValue>()
-                        .unwrap_or_else(|_| panic!("the independent FIFO client allocates"));
-                    let admitted = local.send(CounterMessage::Read(local.recipient())).await;
-                    let value = local.receive().await;
-                    local.close_admission();
-                    let mut tail = Vec::new();
-                    while let Some(original) = local.receive().await {
-                        tail.push(original);
-                    }
-                    let shutdown = application.shutdown();
-                    (
-                        actor, requests, replies, endings, refusals, ready, begin, admitted, value,
-                        tail, shutdown, local,
-                    )
+        let root_handle = RefCell::new(None);
+        let work_handle = &root_handle;
+        let mut node =
+            node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+                *root_handle.borrow_mut() = Some(application.clone());
+                let target = application.root().established_recipient();
+                let actor = application
+                    .actor_address(&target)
+                    .expect("the actual Counter is certified");
+                let registered = RefCell::new(Vec::new());
+                let mut requests = Vec::new();
+                for (trusted, sequence) in [(local, 701), (foreign, 702)] {
+                    let mut claims = wire::claims(
+                        ProviderProfile::Recorded,
+                        "counter",
+                        &caller,
+                        &runtime,
+                        actor,
+                        sequence,
+                    );
+                    claims.deployment = trusted.deployment.into();
+                    requests.push(wire::register(
+                        claims,
+                        CounterInput::Increment(sequence),
+                        &registered,
+                    ));
                 }
+                for (trusted, original) in [local, foreign].into_iter().zip(registered.into_inner())
+                {
+                    catalog.borrow_mut().push((trusted, original));
+                }
+                let published = published.send((actor, requests));
+                published
+                    .unwrap_or_else(|_| panic!("the ordinary Work awaits both registered inputs"));
+                Ok::<_, Infallible>(target)
+            });
+        let outcome = node
+            .run_with(async |_: &RunningApp<_, _>| {
+                let application = work_handle
+                    .borrow_mut()
+                    .take()
+                    .expect("the actual binding retains the root handle before Work");
+                let (actor, requests) = configured
+                    .await
+                    .expect("actual binding supplies the requests");
+                peer.wait_for(COUNTER).await;
+                let ready = ready.send(());
+                let begin = begin.await;
+                let mut replies = Vec::new();
+                let mut endings = Vec::new();
+                let mut refusals = Vec::new();
+                for original in &requests {
+                    let (mut receiving, refusal) = peer.query(COUNTER, original).await;
+                    let mut acquired = Vec::new();
+                    let ending = loop {
+                        match receiving.recv().await {
+                            Some(original) => acquired.push(original),
+                            ending @ None => break ending,
+                        }
+                    };
+                    replies.push(acquired);
+                    endings.push(ending);
+                    refusals.push(refusal);
+                }
+                let mut local = application
+                    .client::<CounterValue>()
+                    .unwrap_or_else(|_| panic!("the independent FIFO client allocates"));
+                let admitted = local.send(CounterMessage::Read(local.recipient())).await;
+                let value = local.receive().await;
+                local.close_admission();
+                let mut tail = Vec::new();
+                while let Some(original) = local.receive().await {
+                    tail.push(original);
+                }
+                let shutdown = application.shutdown();
+                (
+                    actor, requests, replies, endings, refusals, ready, begin, admitted, value,
+                    tail, shutdown, local,
+                )
             })
             .await
             .unwrap_or_else(|_| panic!("the actual deployment execution is issued"));
@@ -244,25 +248,19 @@ async fn isolated_deployments() {
             binding: bound,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node
             .into_parts()
             .unwrap_or_else(|_| panic!("every native Node result remains retained"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output: exchange,
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the completed ordinary Work remains owned"));
+        let NodeRun {
+            work,
+            shutdown: cleanup,
+        } = outcome;
+        let NodeWork::Completed(exchange) = work else {
+            panic!("the completed ordinary Work remains owned");
+        };
         // Drop captured verifier/policy inputs here; no local catalog loan escapes.
         let (policies, declarations, startup, withdrawal, diagnostics, rows) = export.into_parts();
         drop((policies, declarations));
@@ -285,9 +283,6 @@ async fn isolated_deployments() {
             (decoded.get(), authenticated.get()),
             exchange,
             cleanup,
-            report,
-            native,
-            notifications,
             bound,
             closed,
             (polling, disposal, withdrawal_polling, withdrawal_disposal),
@@ -353,9 +348,6 @@ async fn isolated_deployments() {
         counts,
         exchange,
         cleanup,
-        report,
-        native,
-        notifications,
         bound,
         closed,
         panics,
@@ -380,25 +372,28 @@ async fn isolated_deployments() {
             shutdown,
             _local,
         ) = exchange;
-        cleanup.expect("the actual Application cleanup joins");
+        let shutdown_report = cleanup.expect("the actual Application cleanup joins");
+        let [root_actor] = shutdown_report.actors() else {
+            panic!("exactly the registered root retires with the application");
+        };
+        let report = root_actor.retirement();
+        let notifications = root_actor.notifications();
         closed.expect("the actual receiving Node Session closes");
         peer.closed
             .as_ref()
             .expect("the directed peer closes independently");
-        let report = report.expect("the joined original report remains");
-        let RootRetirement {
-            origin,
-            retirement: native,
-        } = native.expect("the complete original Counter remains");
-        let notifications = notifications.expect("both original notifications remain");
-        notifications.termination.expect("termination is published");
+        notifications
+            .termination
+            .as_ref()
+            .expect("termination is published");
         notifications
             .retirement
+            .as_ref()
             .expect("joined retirement is published");
-        assert_retirement(&native);
+        protocol::assert_retired(&shutdown_report);
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
-        assert_eq!(origin.address(), actor);
+        assert_eq!(root_actor.address(), actor);
         assert_ne!(runtime, caller);
         assert!(
             matches!(bound, Some(Ok(_)))
@@ -406,7 +401,7 @@ async fn isolated_deployments() {
                 && matches!(withdrawal, Some(Ok(())))
         );
         assert!(
-            panics.0.is_none() && panics.1.is_none() && panics.2.is_none() && panics.3.is_none()
+            panics.0.is_none() && panics.1.is_empty() && panics.2.is_none() && panics.3.is_none()
         );
         assert!(diagnostics.is_empty() && ready.is_ok() && begin.is_ok());
         assert!(admitted.is_ok() && shutdown.is_ok() && tail.is_empty());
@@ -586,7 +581,8 @@ async fn isolated_deployments() {
 )]
 async fn overlapping_counters() {
     let address = "tls/localhost:0".to_owned();
-    let assigned = Application::new(Counter::new().stop_on_shutdown())
+    let assigned = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|NodeOpenError { cause, .. }| {
@@ -596,7 +592,8 @@ async fn overlapping_counters() {
             )
         });
     let other_address = "tls/localhost:0".to_owned();
-    let other = Application::new(Counter::new().stop_on_shutdown())
+    let other = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration(&other_address, &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|NodeOpenError { cause, .. }| {
@@ -804,55 +801,67 @@ async fn overlapping_counters() {
     );
     let (configured, inputs) = oneshot::channel();
     let (other_bound, other_binding) = oneshot::channel();
-    let mut assigned = assigned.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let actor = application
-            .actor_address(&target)
-            .expect("actual assigned Counter");
-        let increment = wire::register(
-            wire::claims(
-                ProviderProfile::Recorded,
-                "counter",
-                &caller_runtime,
-                &assigned_runtime,
-                actor,
-                431,
-            ),
-            CounterInput::Increment(431),
-            &requests,
-        );
-        let read = wire::register(
-            wire::claims(
-                ProviderProfile::Recorded,
-                "counter",
-                &caller_runtime,
-                &assigned_runtime,
-                actor,
-                432,
-            ),
-            CounterInput::Read,
-            &requests,
-        );
-        let publication = configured.send((actor, [increment, read]));
-        publication.unwrap_or_else(|_| panic!("peer retains the actual configured originals"));
-        Ok::<_, Infallible>(target)
-    });
-    let mut other = other.exports(other_export, async |application| {
-        let target = application.root().established_recipient();
-        let actor = application
-            .actor_address(&target)
-            .expect("actual other Counter");
-        let publication = other_bound.send(actor);
-        publication.expect("peer retains the independently certified other actor");
-        Ok::<_, Infallible>(target)
-    });
+    let assigned_handle = RefCell::new(None);
+    let assigned_work_handle = &assigned_handle;
+    let other_handle = RefCell::new(None);
+    let other_work_handle = &other_handle;
+    let mut assigned =
+        assigned.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            *assigned_handle.borrow_mut() = Some(application.clone());
+            let target = application.root().established_recipient();
+            let actor = application
+                .actor_address(&target)
+                .expect("actual assigned Counter");
+            let increment = wire::register(
+                wire::claims(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    &caller_runtime,
+                    &assigned_runtime,
+                    actor,
+                    431,
+                ),
+                CounterInput::Increment(431),
+                &requests,
+            );
+            let read = wire::register(
+                wire::claims(
+                    ProviderProfile::Recorded,
+                    "counter",
+                    &caller_runtime,
+                    &assigned_runtime,
+                    actor,
+                    432,
+                ),
+                CounterInput::Read,
+                &requests,
+            );
+            let publication = configured.send((actor, [increment, read]));
+            publication.unwrap_or_else(|_| panic!("peer retains the actual configured originals"));
+            Ok::<_, Infallible>(target)
+        });
+    let mut other =
+        other.exports::<StopOnShutdown<Counter>, _, _, _, _>(other_export, async |application| {
+            *other_handle.borrow_mut() = Some(application.clone());
+            let target = application.root().established_recipient();
+            let actor = application
+                .actor_address(&target)
+                .expect("actual other Counter");
+            let publication = other_bound.send(actor);
+            publication.expect("peer retains the independently certified other actor");
+            Ok::<_, Infallible>(target)
+        });
     let (finished, finish) = oneshot::channel();
     let (other_finished, other_finish) = oneshot::channel();
     let (closed, closing) = oneshot::channel();
     let (other_closed, other_closing) = oneshot::channel();
     let execution = async {
         let outcome = assigned
-            .run_with(|application| async move {
+            .run_with(async move |_: &RunningApp<_, _>| {
+                let application = assigned_work_handle
+                    .borrow_mut()
+                    .take()
+                    .expect("the actual binding retains the assigned root handle before Work");
                 let finished = finish.await;
                 let mut local = application.client::<CounterValue>().unwrap();
                 let admitted = local.send(CounterMessage::Read(local.recipient())).await;
@@ -871,7 +880,11 @@ async fn overlapping_counters() {
     };
     let other_execution = async {
         let outcome = other
-            .run_with(|application| async move {
+            .run_with(async move |_: &RunningApp<_, _>| {
+                let application = other_work_handle
+                    .borrow_mut()
+                    .take()
+                    .expect("the actual binding retains the other root handle before Work");
                 let finished = other_finish.await;
                 let mut local = application.client::<CounterValue>().unwrap();
                 let admitted = local.send(CounterMessage::Read(local.recipient())).await;
@@ -944,7 +957,7 @@ async fn overlapping_counters() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = assigned
@@ -955,51 +968,34 @@ async fn overlapping_counters() {
         binding: other_bound,
         close: other_closed,
         execution_poll_panic: other_polling,
-        execution_disposal_panic: other_disposal,
+        execution_disposal_panics: other_disposal,
         withdrawal_poll_panic: other_withdrawal_polling,
         withdrawal_disposal_panic: other_withdrawal_disposal,
     } = other
         .into_parts()
         .unwrap_or_else(|_| panic!("the other Node finalizes independently"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications: notes,
-        families: (),
-    } = outcome.into_parts();
-    let ApplicationParts {
-        disposition: other_work,
-        root_report: other_report,
-        root: other_native,
-        notifications: other_notes,
-        families: (),
-    } = other_outcome.into_parts();
-    let CompletedWork {
-        output: (finished, admitted, value, tail, shutdown, _local),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("assigned Work retained its independent FIFO Read"));
-    let CompletedWork {
-        output:
-            (other_finished, other_admitted, other_value, other_tail, other_shutdown, _other_local),
-        cleanup: other_cleanup,
-    } = other_work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("other Work retained its independent FIFO Read"));
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the actual assigned native root remains");
-    let RootRetirement {
-        origin: other_origin,
-        retirement: other_native,
-    } = other_native.expect("the actual other native root remains");
-    let report = report.expect("the independent assigned report remains");
-    let other_report = other_report.expect("the independent other report remains");
-    let notes = notes.expect("both assigned notifications remain");
-    let other_notes = other_notes.expect("both other notifications remain");
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let NodeRun {
+        work: other_work,
+        shutdown: other_cleanup,
+    } = other_outcome;
+    let NodeWork::Completed((finished, admitted, value, tail, shutdown, _local)) = work else {
+        panic!("assigned Work retained its independent FIFO Read");
+    };
+    let NodeWork::Completed((
+        other_finished,
+        other_admitted,
+        other_value,
+        other_tail,
+        other_shutdown,
+        _other_local,
+    )) = other_work
+    else {
+        panic!("other Work retained its independent FIFO Read");
+    };
     let (_inputs, _declarations, startup, withdrawal, ingress, rows) = export.into_parts();
     let (
         _other_inputs,
@@ -1027,8 +1023,18 @@ async fn overlapping_counters() {
     ) = exchange;
     // Complete both independent native owner chains and the peer close BEFORE
     // the first ownership oracle. Preserve the original results, never labels.
-    cleanup.expect("actual assigned cleanup joins");
-    other_cleanup.expect("actual other cleanup joins");
+    let shutdown_report = cleanup.expect("actual assigned cleanup joins");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered assigned root retires with its application");
+    };
+    let report = root_actor.retirement();
+    let notes = root_actor.notifications();
+    let other_shutdown_report = other_cleanup.expect("actual other cleanup joins");
+    let [other_root_actor] = other_shutdown_report.actors() else {
+        panic!("exactly the registered other root retires with its application");
+    };
+    let other_report = other_root_actor.retirement();
+    let other_notes = other_root_actor.notifications();
     closed.expect("assigned Session close succeeds");
     other_closed.expect("other Session close succeeds");
     peer.closed
@@ -1043,9 +1049,13 @@ async fn overlapping_counters() {
         .1
         .expect("actual other close publication");
     for notes in [notes, other_notes] {
-        notes.termination.expect("actual termination publication");
+        notes
+            .termination
+            .as_ref()
+            .expect("actual termination publication");
         notes
             .retirement
+            .as_ref()
             .expect("actual joined retirement publication");
     }
     let expected_other = Some(User::new(other_actor, 0));
@@ -1055,47 +1065,22 @@ async fn overlapping_counters() {
     );
     let expected = Some(User::new(actor, 1));
     assert_eq!(value, expected);
-    assert_retirement(&native);
-    assert_retirement(&other_native);
-    for original in [&native, &other_native] {
-        let ActorRetirement::Retained {
-            custody,
-            outcome:
-                RetirementOutcome::Completed {
-                    interpretation,
-                    source,
-                    ..
-                },
-        } = original
-        else {
-            panic!("both original native roots completed their typed shutdown");
-        };
-        assert!(interpretation.is_none() && source.is_none());
-        assert!(
-            custody.control.is_empty() && custody.user.is_empty() && custody.descendants.is_empty()
-        );
-        assert!(custody.unread_owner_cancellation.is_none());
-        assert!(custody.received_interpretation.is_none() && custody.received_source.is_none());
-        assert!(
-            custody.source_index.is_none()
-                && custody.acquired_ingress.is_none()
-                && custody.terminal_report.is_none()
-        );
-    }
+    protocol::assert_retired(&shutdown_report);
+    protocol::assert_retired(&other_shutdown_report);
     for report in [report, other_report] {
         assert_eq!(report.retirement(), RetirementAssessment::Established);
         assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     }
-    assert_eq!(origin.address(), actor);
-    assert_eq!(other_origin.address(), other_actor);
+    assert_eq!(root_actor.address(), actor);
+    assert_eq!(other_root_actor.address(), other_actor);
     assert_ne!(assigned_runtime, other_runtime);
     assert_ne!(caller_runtime, assigned_runtime);
     assert_ne!(caller_runtime, other_runtime);
     assert!(
         polling.is_none()
-            && disposal.is_none()
+            && disposal.is_empty()
             && other_polling.is_none()
-            && other_disposal.is_none()
+            && other_disposal.is_empty()
     );
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(other_withdrawal_polling.is_none() && other_withdrawal_disposal.is_none());

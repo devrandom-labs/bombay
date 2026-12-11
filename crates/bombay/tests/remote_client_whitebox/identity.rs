@@ -14,6 +14,7 @@ use super::{
 };
 use crate::actors::ActorExt;
 use crate::address::ApplicationAddresses;
+use crate::application::node::whitebox;
 use crate::interface::ExternalActor;
 use crate::local::endpoint::ExtractLocalEndpoint;
 use crate::local::mailbox::MailboxCapacity;
@@ -29,9 +30,10 @@ use crate::ports::identity::{
     VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
     VerifiedEvidence,
 };
-use crate::remote::NodeParts;
-use crate::{ApplicationScope, MailAddr, WorkOutcome};
+use crate::remote::{NodeParts, NodeWork};
+use crate::{App, MailAddr, RunningApp};
 use behavior::{Actions, BehaviorActed, EstablishedRecipient, MessageProtocol, Never, User};
+use behavior_actors::StopOnShutdown;
 use communication::TrySendError;
 use futures_util::FutureExt;
 use futures_util::future::Either;
@@ -786,8 +788,8 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
     timeout(Duration::from_secs(10), async {
         for expected in [Err(IdentityStartupError::Runtime), Ok(())] {
             let fixture = Fixture::new();
-            let scope = ApplicationScope::new();
-            let other = ApplicationScope::new();
+            let scope = App::new();
+            let other = App::new();
             let local = scope.external::<Requests>().expect("local source");
             let foreign = other.external::<Requests>().expect("foreign source");
             assert_eq!(local.address(), foreign.address());
@@ -795,7 +797,7 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
             let sibling = scope.external::<Requests>().expect("second local source");
 
             let node = scope
-                .with_root(ReturnActor.stop_on_shutdown())
+                .actor(ReturnActor.stop_on_shutdown())
                 .open_identity_node(
                     network_support::network::configuration(
                         "tls/localhost:0",
@@ -836,15 +838,20 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
                 ExportCodec(fixture.binding(runtime.clone())),
                 fixture.identity(runtime.clone()),
             );
-            let mut node = node.exports(((first, second), export), async |application| {
-                let target = application.root().established_recipient();
-                Ok::<_, Infallible>(((target.clone(), target.clone()), target))
-            });
+            let mut node = node.exports::<StopOnShutdown<ReturnActor>, _, _, _, _>(
+                ((first, second), export),
+                async |application| {
+                    let target = application.root().established_recipient();
+                    Ok::<_, Infallible>(((target.clone(), target.clone()), target))
+                },
+            );
             let work = Cell::new(0);
             let outcome = node
-                .run_with(async |application| {
+                .run_with(async |running: &RunningApp<_, _>| {
                     work.set(work.get() + 1);
-                    application.shutdown().expect("the running root shuts down");
+                    whitebox::handle::<StopOnShutdown<ReturnActor>, _, _, _>(running)
+                        .shutdown()
+                        .expect("the running root shuts down");
                 })
                 .await
                 .expect("the Node retains joined startup and Work");
@@ -860,10 +867,7 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
             if expected.is_ok() {
                 assert_eq!(work.get(), 1);
                 assert!(matches!(declaration, Some(Ok(()))));
-                assert!(matches!(
-                    outcome.into_parts().disposition,
-                    WorkOutcome::Completed { .. }
-                ));
+                assert!(matches!(outcome.work, NodeWork::Completed(())));
                 for client in [&first, &second] {
                     assert!(matches!(&client.startup, Some(Ok(()))));
                     assert!(matches!(&client.listener_creation, Some(Ok(()))));
@@ -876,10 +880,7 @@ async fn identity_node_checks_client_ownership_and_shares_the_local_sequence() {
             } else {
                 assert_eq!(work.get(), 0);
                 assert!(declaration.is_none());
-                assert!(matches!(
-                    outcome.into_parts().disposition,
-                    WorkOutcome::NotInvoked { .. }
-                ));
+                assert!(matches!(outcome.work, NodeWork::NotInvoked(_)));
                 for client in [&first, &second] {
                     assert!(client.startup.is_none());
                     assert!(client.listener_creation.is_none());

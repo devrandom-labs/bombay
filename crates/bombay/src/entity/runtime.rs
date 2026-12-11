@@ -1483,12 +1483,11 @@ mod tests {
     use crate::entity::bombay::{BombayEntityRuntime, bombay_entity_runtime};
     use crate::entity::family::EntityMetricState;
     use crate::entity::{
-        ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityActivationError,
-        EntityCapacity, EntityDefinition, EntityId, EntityRetirement, EntityShutdown,
+        ActivationId, DirectoryConfig, EntityCapacity, EntityDefinition, EntityId, EntityShutdown,
         RetirementMode,
     };
     use crate::interface::ActorInterface;
-    use crate::local::endpoint::ActorSpace;
+    use crate::topology::AppSpaces;
     use behavior::{Actions, BehaviorActed, MessageProtocol, Never};
     use behavior_actors::StopOnShutdown;
     use core::future::{Future, poll_fn};
@@ -1499,6 +1498,7 @@ mod tests {
     use std::ptr;
     use std::sync::{Arc, Mutex, PoisonError};
     use tokio::runtime::Handle;
+    use tokio::task::JoinError;
 
     struct Balance {
         value: u64,
@@ -1512,33 +1512,15 @@ mod tests {
         }
     }
 
-    type BalanceStartupError = EntityActivationError<Never, StopOnShutdown<Balance>, Never>;
-
     #[derive(Default)]
     struct Balances {
-        startup: Mutex<Vec<(EntityId<u64>, ActivationId, BalanceStartupError)>>,
-        admission: Mutex<Vec<(EntityId<u64>, AdmissionFailure<u64>)>>,
-        forced: Mutex<Vec<(EntityId<u64>, ActivationId, DrainFailure)>>,
-        #[expect(
-            clippy::type_complexity,
-            reason = "the native test retains identity, exact incarnation, original retirement and independent assessment"
-        )]
-        retired: Mutex<
-            Vec<(
-                EntityId<u64>,
-                ActivationId,
-                EntityRetirement<Balances>,
-                ActorRetirementReport,
-            )>,
-        >,
+        retired: Mutex<Vec<Result<(), JoinError>>>,
     }
 
     impl EntityDefinition for Balances {
         type Id = u64;
         type Behavior = StopOnShutdown<Balance>;
-        type Hosts = ActorSpace<Balance>;
         type HydrationError = Never;
-        type Terminal = Never;
 
         #[expect(
             clippy::unused_async_trait_impl,
@@ -1548,48 +1530,17 @@ mod tests {
             Ok(Balance { value: 0 }.stop_on_shutdown())
         }
 
-        fn activation_failed(
-            &self,
-            id: EntityId<u64>,
-            activation: ActivationId,
-            failure: BalanceStartupError,
-        ) {
-            self.startup
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((id, activation, failure));
-        }
-
-        fn admission_refused(&self, id: EntityId<u64>, failure: AdmissionFailure<u64>) {
-            self.admission
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((id, failure));
-        }
-
-        fn forced_retirement(
-            &self,
-            id: &EntityId<u64>,
-            activation: ActivationId,
-            failure: DrainFailure,
-        ) {
-            self.forced
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((*id, activation, failure));
-        }
-
         fn retired(
             &self,
-            id: &EntityId<u64>,
-            activation: ActivationId,
-            retirement: EntityRetirement<Balances>,
-            report: ActorRetirementReport,
+            _id: &EntityId<u64>,
+            _activation: ActivationId,
+            joined: Result<(), JoinError>,
+            _report: ActorRetirementReport,
         ) {
             self.retired
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((*id, activation, retirement, report));
+                .push(joined);
         }
     }
 
@@ -1678,7 +1629,7 @@ mod tests {
         let allocation = ptr::from_ref(cause.as_ref()).cast::<()>();
         let native = bombay_entity_runtime(
             Arc::clone(&records),
-            Arc::new(ActorSpace::new()),
+            Arc::new(AppSpaces::default()),
             addresses,
             EntityCapacity::new(
                 NonZeroUsize::new(1).expect("one"),
@@ -1741,6 +1692,6 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         assert_eq!(records.len(), 1);
-        assert!(records[0].2.is_ok());
+        assert!(records[0].is_ok());
     }
 }

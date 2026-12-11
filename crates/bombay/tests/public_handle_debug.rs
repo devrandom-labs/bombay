@@ -4,8 +4,8 @@ use bombay::behavior::{
     ActiveTurn, Behavior, BehaviorActed, MessageProtocol, Never, NoBirths, User,
 };
 use bombay::{
-    ActorInterface, ActorRef, Application, ApplicationHandle, ApplicationLifecycle, ExternalActor,
-    InstalledActor, MailAddr,
+    ActorEndpoint, ActorInterface, ActorRef, App, ApplicationHandle, ApplicationLifecycle,
+    ExternalActor, InstalledActor, LocalClient, MailAddr, RunningApp, ShutdownReport, StopHandle,
 };
 
 type PublicProtocol = MessageProtocol<MailAddr, ()>;
@@ -25,15 +25,32 @@ impl Behavior for InstalledBehavior {
     }
 }
 
+struct Registered {
+    ready: u8,
+}
+
+#[bombay::actor]
+impl Registered {
+    const fn ready(&self) -> u8 {
+        self.ready
+    }
+}
+
 fn exposes_debug<Capability: Debug>() {}
 
 #[test]
 fn ordinary_public_handles_have_debug_without_exposing_private_capabilities() {
-    exposes_debug::<ActorRef<PublicProtocol>>();
+    exposes_debug::<ActorEndpoint<PublicProtocol>>();
     exposes_debug::<InstalledActor<InstalledBehavior>>();
     exposes_debug::<ActorInterface<()>>();
     exposes_debug::<ExternalActor<PublicProtocol>>();
     exposes_debug::<ApplicationHandle<PublicProtocol, ()>>();
     exposes_debug::<ApplicationLifecycle<PublicProtocol, ()>>();
-    exposes_debug::<Application<(), ()>>();
+    exposes_debug::<App>();
+    exposes_debug::<RunningApp>();
+    exposes_debug::<StopHandle>();
+    exposes_debug::<ShutdownReport>();
+    exposes_debug::<ActorRef<Registered>>();
+    exposes_debug::<LocalClient<Registered>>();
+    assert_eq!(Registered { ready: 1 }.ready(), 1);
 }

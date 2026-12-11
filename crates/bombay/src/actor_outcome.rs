@@ -12,6 +12,10 @@ use bombay_engine::{Completion, DriverError, DriverRetirement, SettlementFailure
 /// native payloads and outside owners. Uncaught execution panic and cancellation
 /// remain guard classifications; they do not claim that cleanup joined.
 /// Caught initialization retains the original native payload through retirement.
+#[allow(
+    dead_code,
+    reason = "the task owner destroys retained actor custody after assessing it; in-crate kernel tests inspect every field"
+)]
 #[derive(Debug)]
 pub enum ActorExecutionOutcome<B, R, BehaviorError, ActivationError, Request = Never> {
     /// The Driver returned successfully for the stated reason.

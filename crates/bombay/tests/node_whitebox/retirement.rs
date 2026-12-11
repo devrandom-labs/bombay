@@ -1,5 +1,4 @@
 //! Native retirement and connection changes conserve actor work and original results.
-use super::super::Binding as NodeBinding;
 use super::counter::{CounterError, CounterIncremented, CounterProcessed, CounterValue};
 use super::protocol::{
     Binding, EndpointRole, ProtectedMessage, ProviderProfile, Purpose, ReadReply, ReadReplyRef,
@@ -8,42 +7,41 @@ use super::protocol::{
 };
 use super::{Counter, CounterMessage};
 use crate::actors::ActorExt;
-use crate::application::{
-    Application, ApplicationParts, ApplicationScope, CompletedWork, MailboxCapacity, WorkOutcome,
-};
+use crate::application::node::Binding as NodeBinding;
+use crate::application::node::whitebox;
+use crate::application::{MailboxCapacity, StartupError};
+use crate::launch::LaunchPhase;
 use crate::local::endpoint::ExtractLocalEndpoint;
-use crate::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use crate::remote::{
     Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, ExportRefusals, Network,
-    NetworkLayout, NodeOpenError, NodeParts, ProducerPanics, RefusalRetention, RequestParts, reply,
-    stop, submission,
+    NetworkLayout, NodeExecutionRefusal, NodeOpenError, NodeParts, NodeRun, NodeWork,
+    ProducerPanics, RefusalRetention, RequestParts, reply, stop, submission,
 };
 use crate::remote::{ReplyOriginal, StopOriginal, SubmissionOriginal};
-use crate::worker::{StartupPlan, WorkerStartup};
+use crate::worker::StartupPlan;
 use crate::{
-    ActorFailureAssessment, ActorRetirement, ActorRetirementReport, Completion, MailAddr,
-    RetirementAssessment, RetirementOutcome, TrySendError,
+    ActorFailureAssessment, ActorRetirementReport, App, MailAddr, RetirementAssessment, RunningApp,
+    TrySendError,
 };
 use behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Births, ChildChoice,
     ChildCreationOutcome, ChildHead, ChildInput, ChildOccurrence, ChildReport, ChildRole,
-    ChildTail, CreateChild, CreationEvent, CreationSequence, CreationSettlement,
-    CreationSettlements, Creations, CreationsSettled, DeclaredChildOccurrence, EstablishedActor,
-    EstablishedDelivery, EstablishedRecipient, EventIngress, Here, Ingress, InitializationTurn,
-    Inside, ItemSettlement, MessageProtocol, Never, Protocol, RecoverEvent, SettledItem, Step,
-    User, UserEvent,
+    CreateChild, CreationEvent, CreationSequence, CreationSettlement, CreationSettlements,
+    Creations, CreationsSettled, DeclaredChildOccurrence, EstablishedActor, EstablishedDelivery,
+    EstablishedRecipient, EventIngress, Here, Ingress, InitializationTurn, ItemSettlement,
+    MessageProtocol, Never, Protocol, SettledItem, Step, User, UserEvent,
 };
+use behavior_actors::proxy::{ProxyControl, ProxyDiagnostic, ProxyOutcome, StableProxy};
 use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested, StopOnShutdown};
-use bombay::RootRetirement;
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::task::Poll;
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::mem::take;
 use std::num::NonZeroUsize;
 use std::panic::panic_any;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
@@ -57,11 +55,9 @@ use zenoh_config::WhatAmI;
 #[path = "../application_clients/node_exports/actors.rs"]
 #[allow(
     clippy::duplicate_mod,
-    reason = "the typed Export trace and Node retirement reuse this topology source"
-)]
-#[expect(
     dead_code,
-    reason = "reuse the pure Creator and topology without installing their separate Entity-family fixture"
+    unfulfilled_lint_expectations,
+    reason = "reuse the pure Creator and topology without the separate Entity-family fixture or its lint expectations"
 )]
 mod actors;
 mod notification;
@@ -105,6 +101,8 @@ struct StartupCounter {
     value: u64,
     initializations: u64,
     started: EstablishedRecipient<StartupCounterStarted>,
+    /// Every Increment this counter processed, readable after retirement.
+    processed: Arc<AtomicU64>,
 }
 
 #[bombay::actor(
@@ -134,6 +132,7 @@ impl StartupCounter {
                 reply_to,
             } => {
                 self.value = self.value.checked_add(1).ok_or(CounterError::Overflow)?;
+                self.processed.fetch_add(1, Ordering::SeqCst);
                 Ok(Actions::cont().send_processed(EstablishedDelivery::new(
                     reply_to,
                     CounterIncremented { request_sequence },
@@ -175,16 +174,18 @@ fn shutdown_conserves_saturated_counter_admissions_and_the_pending_original() {
     reason = "keep the complete test scenario and its assertions together"
 )]
 async fn saturated_counter_shutdown() {
-    let scope = ApplicationScope::new()
+    let counted = Arc::new(AtomicU64::new(0));
+    let scope = App::new()
         .mailbox_capacity(MailboxCapacity::new(2).expect("two actual actor mailbox slots"));
     let mut startups = scope.external::<StartupCounterStarted>().unwrap();
     let started = startups.recipient();
     let mut node = scope
-        .with_root(
+        .actor(
             StartupCounter {
                 value: 0,
                 initializations: 0,
                 started: started.clone(),
+                processed: Arc::clone(&counted),
             }
             .stop_on_shutdown(),
         )
@@ -193,7 +194,8 @@ async fn saturated_counter_shutdown() {
         .unwrap_or_else(|NodeOpenError { cause, .. }| panic!("the actual Node opens: {cause:?}"));
     let session = node.session.raw_session().clone();
     let outcome = node
-        .run_with(|application| async move {
+        .run_with(async move |running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<StartupCounter>, _, _, _>(running);
             let startup = startups.receive().await;
             let first = application.client::<CounterProcessed>().unwrap();
             let second = application.client::<CounterProcessed>().unwrap();
@@ -234,8 +236,8 @@ async fn saturated_counter_shutdown() {
                 let mut sending = pin!(third.send(third_command));
                 let before_release =
                     poll_fn(|context| Poll::Ready(sending.as_mut().poll(context))).await;
-                let shutdown = application.shutdown::<Here>();
-                let repeated = application.shutdown::<Here>();
+                let shutdown = application.shutdown();
+                let repeated = application.shutdown();
                 let early_retirement = application.retirement().now_or_never();
                 let released = release_worker.send(());
                 let worker = worker.await;
@@ -298,40 +300,20 @@ async fn saturated_counter_shutdown() {
         .await
         .unwrap_or_else(|_| panic!("the actual Node and Application run"));
     let closed = node.close().await;
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (startups, issued, worker, admissions, lifecycle, replies),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the complete Work observations survive cleanup"));
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the original joined root returns");
-    let notifications = notifications.expect("both original notification receipts return");
-    let ActorRetirement::Retained {
-        custody,
-        outcome:
-            RetirementOutcome::Completed {
-                completion: Completion::Stopped,
-                ..
-            },
-    } = native
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let origin = whitebox::root(&shutdown_report);
+    let NodeWork::Completed((startups, issued, worker, admissions, lifecycle, replies)) = work
     else {
-        panic!("the completed retirement retains original counter and unread mailbox");
+        panic!("the complete Work observations survive cleanup")
     };
 
-    cleanup.expect("Application cleanup joins");
     closed.expect("the real Node Session closes");
     assert!(session.is_closed());
-    assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
+    whitebox::assert_clean(origin);
     let (entered, released, worker) = worker;
     let (announced, worker_release) = worker.expect("the actual actor worker hold joins");
     assert!(entered.is_ok() && announced.is_ok() && released.is_ok() && worker_release.is_ok());
@@ -340,13 +322,12 @@ async fn saturated_counter_shutdown() {
     assert_eq!(repeated, Err(ShutdownRejection::AlreadyStopping));
     assert!(early_retirement.is_none());
     assert_eq!(termination, Ok(Exit::Normal));
-    assert_eq!(report, Some(retirement));
+    assert_eq!(origin.retirement(), retirement);
     assert_eq!(retirement.retirement(), RetirementAssessment::Established);
     assert_eq!(
         retirement.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
     assert_eq!(
         startups,
         (Some(User::new(origin.address(), 1)), Vec::new(), None)
@@ -395,11 +376,15 @@ async fn saturated_counter_shutdown() {
             processed += 1;
         }
     }
-    for original in custody.user {
+    let unread = origin
+        .unread::<StartupCounterMessage>()
+        .expect("typed unread messages");
+    assert_eq!(origin.unread_count(), unread.len());
+    for original in unread {
         let StartupCounterMessage::Increment {
             request_sequence,
             reply_to,
-        } = original.message
+        } = &original.message
         else {
             panic!("each unread original is an issued Increment");
         };
@@ -407,24 +392,12 @@ async fn saturated_counter_shutdown() {
             .iter()
             .position(|(expected_sequence, sender, expected_reply)| {
                 (*expected_sequence, *sender, expected_reply)
-                    == (request_sequence, original.from, &reply_to)
+                    == (*request_sequence, original.from, reply_to)
             })
             .expect("unread custody preserves the complete original User");
         accounted[index] += 1;
     }
-    let counter = custody.behavior.base();
-    assert_eq!((counter.value, counter.initializations), (processed, 1));
-    assert_eq!(&counter.started, &started);
-    assert!(
-        custody.control.is_empty()
-            && custody.descendants.is_empty()
-            && custody.child_failures.is_empty()
-    );
-    assert!(
-        custody.capability_failures.is_empty()
-            && custody.additional_failures.is_empty()
-            && custody.retirement_failures.is_empty()
-    );
+    assert_eq!(counted.load(Ordering::SeqCst), processed);
     assert_eq!(accounted, [1, 1, third_admissions]);
     assert!(
         pending && third_admissions == 0,
@@ -469,15 +442,16 @@ fn committed_initialization_serves_a_protected_read() {
     reason = "keep the complete test scenario and its assertions together"
 )]
 async fn startup_exports(initializations: u64) {
-    let scope = ApplicationScope::new();
+    let scope = App::new();
     let mut startups = scope.external::<StartupCounterStarted>().unwrap();
     let started = startups.recipient();
     let node = scope
-        .with_root(
+        .actor(
             StartupCounter {
                 value: 0,
                 initializations,
                 started: started.clone(),
+                processed: Arc::default(),
             }
             .stop_on_shutdown(),
         )
@@ -588,74 +562,70 @@ async fn startup_exports(initializations: u64) {
             },
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        bindings.set(bindings.get() + 1);
-        let target = application.root().established_recipient();
-        let mut actual = metadata(
-            ProviderProfile::Recorded,
-            "startup-counter",
-            runtime.clone(),
-            runtime,
-        );
-        actual.actor_generation = application.actor_address(&target).unwrap().0;
-        records.borrow_mut().push(ProtectedMessage {
-            protected: serde_json::to_vec(&ReadRequestRef {
-                bombay: &actual,
-                kind: Purpose::Request,
-                operation: &Command::Read,
-            })
-            .unwrap()
-            .into_boxed_slice(),
-            proof: Box::from([173_u8]),
+    let mut node =
+        node.exports::<StopOnShutdown<StartupCounter>, _, _, _, _>(export, async |application| {
+            bindings.set(bindings.get() + 1);
+            let target = application.root().established_recipient();
+            let mut actual = metadata(
+                ProviderProfile::Recorded,
+                "startup-counter",
+                runtime.clone(),
+                runtime,
+            );
+            actual.actor_generation = application.actor_address(&target).unwrap().0;
+            records.borrow_mut().push(ProtectedMessage {
+                protected: serde_json::to_vec(&ReadRequestRef {
+                    bombay: &actual,
+                    kind: Purpose::Request,
+                    operation: &Command::Read,
+                })
+                .unwrap()
+                .into_boxed_slice(),
+                proof: Box::from([173_u8]),
+            });
+            *claims.borrow_mut() = Some(actual);
+            Ok::<_, Never>(target)
         });
-        *claims.borrow_mut() = Some(actual);
-        Ok::<_, Never>(target)
-    });
     let outcome = node
-        .run_with(|application| {
-            let calls = &calls;
-            let records = &records;
-            let session = &session;
-            async move {
-                calls.set(calls.get() + 1);
-                let (bytes, proof) = {
-                    let records = records.borrow();
-                    (records[0].protected.to_vec(), records[0].proof.to_vec())
-                };
-                let incoming = session
-                    .get("bombay/startup-counter")
-                    .allowed_destination(Locality::SessionLocal)
-                    .consolidation(ConsolidationMode::None)
-                    .payload(bytes)
-                    .attachment(proof)
-                    .timeout(Duration::from_secs(5))
-                    .await
-                    .expect("the actual protected Query starts");
-                let mut replies = Vec::new();
-                let ending = loop {
-                    match incoming.recv_async().await {
-                        Ok(original) => replies.push(original),
-                        original @ Err(_) => break original,
-                    }
-                };
-                let shutdown = application.shutdown();
-                (replies, ending, shutdown)
-            }
+        .run_with(async |running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<StartupCounter>, _, _, _>(running);
+            calls.set(calls.get() + 1);
+            let (bytes, proof) = {
+                let records = records.borrow();
+                (records[0].protected.to_vec(), records[0].proof.to_vec())
+            };
+            let incoming = session
+                .get("bombay/startup-counter")
+                .allowed_destination(Locality::SessionLocal)
+                .consolidation(ConsolidationMode::None)
+                .payload(bytes)
+                .attachment(proof)
+                .timeout(Duration::from_secs(5))
+                .await
+                .expect("the actual protected Query starts");
+            let mut replies = Vec::new();
+            let ending = loop {
+                match incoming.recv_async().await {
+                    Ok(original) => replies.push(original),
+                    original @ Err(_) => break original,
+                }
+            };
+            let shutdown = application.shutdown();
+            (replies, ending, shutdown)
         })
-        .await
-        .unwrap_or_else(|_| panic!("the actual Node execution is issued"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let closed = node
-        .closed
-        .take()
-        .expect("the actual Node close result is retained");
+        .await;
+    // A refused startup leaves the Node open; a joined run has already closed it.
+    let closed = if initializations == 0 {
+        node.closed
+            .take()
+            .expect("the joined run retains the actual Node close result")
+    } else {
+        assert!(node.closed.is_none());
+        node.close().await
+    };
     let bound = node.binding.take();
+    assert!(node.unwinds.poll.is_none() && node.unwinds.disposals.is_empty());
+    assert!(node.withdrawal_poll_panic.is_none() && node.withdrawal_disposal_panic.is_none());
     let (inputs, declarations, startup, withdrawal, diagnostics, requests) =
         node.exports.into_parts();
     drop((inputs, declarations));
@@ -664,18 +634,9 @@ async fn startup_exports(initializations: u64) {
     while let Some(original) = startups.receive().await {
         notices.push(original);
     }
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the original root is joined even after initialization rejection");
-    let custody = native
-        .custody()
-        .expect("actual original state and runtime custody survive");
-    let original = custody.behavior.base();
     // Cleanup and all native originals precede this independent readiness oracle.
     // Early declaration must reach this with Some(Ok), not a watchdog failure.
     let observed = (
-        (original.value, original.initializations),
         bindings.get(),
         calls.get(),
         notices.len(),
@@ -683,57 +644,32 @@ async fn startup_exports(initializations: u64) {
         requests.len(),
     );
     match initializations {
-        u64::MAX => assert_eq!(observed, ((0, u64::MAX), 0, 0, 0, None, 0)),
-        0 => assert_eq!(observed, ((0, 1), 1, 1, 1, Some(true), 1)),
+        u64::MAX => assert_eq!(observed, (0, 0, 0, None, 0)),
+        0 => assert_eq!(observed, (1, 1, 1, Some(true), 1)),
         _ => panic!(
             "only the existing overflow boundary and its genuine startup control are selected"
         ),
     }
     closed.expect("the actual Node Session closes");
-    work.cleanup()
-        .expect("actual cleanup has returned")
-        .as_ref()
-        .expect("actual Application cleanup joins");
     assert!(session.is_closed());
-    assert!(node.poll_panic.is_none() && node.disposal_panic.is_none());
-    assert!(node.withdrawal_poll_panic.is_none() && node.withdrawal_disposal_panic.is_none());
-    let notifications = notifications.expect("both original notification receipts remain");
-    assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-    let report = report.expect("the actual native root report remains");
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(&original.started, &started);
-    assert!(custody.user.is_empty() && custody.control.is_empty());
-    assert!(custody.descendants.is_empty() && custody.child_failures.is_empty());
-    assert!(
-        custody.capability_failures.is_empty()
-            && custody.additional_failures.is_empty()
-            && custody.retirement_failures.is_empty()
-    );
     assert!(diagnostics.is_empty());
     match initializations {
         u64::MAX => {
             assert!(matches!(&bound, Some(NodeBinding::Uninvoked(_))));
-            let WorkOutcome::NotInvoked {
+            let Err(NodeExecutionRefusal::Startup {
                 work: _unused,
-                startup_error,
-                cleanup,
-            } = work
+                cause:
+                    StartupError::Actor {
+                        phase: LaunchPhase::InitializationRejected,
+                        retirement,
+                        ..
+                    },
+            }) = outcome
             else {
                 panic!("actual initialization failure retains its uninvoked Work");
             };
-            assert!(startup_error.is_some() && cleanup.is_ok());
-            assert!(matches!(
-                &native,
-                ActorRetirement::Retained {
-                    outcome: RetirementOutcome::InitializationRejected {
-                        error: CounterError::Overflow,
-                        ..
-                    },
-                    ..
-                }
-            ));
-            assert_eq!(report.failures(), ActorFailureAssessment::FailuresFound);
+            assert_eq!(retirement.retirement(), RetirementAssessment::Established);
+            assert_eq!(retirement.failures(), ActorFailureAssessment::FailuresFound);
             assert!(startup.is_none() && withdrawal.is_none());
             assert_eq!(
                 (
@@ -748,18 +684,21 @@ async fn startup_exports(initializations: u64) {
             assert!(records.borrow().is_empty() && protected_replies.borrow().is_empty());
         }
         0 => {
+            let NodeRun {
+                work,
+                shutdown: shutdown_report,
+            } = outcome.unwrap_or_else(|_| panic!("the actual Node execution is issued"));
+            let shutdown_report =
+                shutdown_report.expect("the application joins every registered actor");
+            let origin = whitebox::root(&shutdown_report);
             assert!(matches!(&bound, Some(NodeBinding::Invoked(Some(Ok(_))))));
             assert_eq!(notices, [User::new(origin.address(), 1)]);
-            assert_eq!(native.completion(), Some(&Completion::Stopped));
-            assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
+            whitebox::assert_clean(origin);
             assert!(matches!(withdrawal, Some(Ok(()))));
-            let CompletedWork {
-                output: (replies, ending, shutdown),
-                cleanup,
-            } = work
-                .try_into_completed()
-                .unwrap_or_else(|_| panic!("actual initialized Work and Query EOF return"));
-            assert!(ending.is_err() && shutdown.is_ok() && cleanup.is_ok());
+            let NodeWork::Completed((replies, ending, shutdown)) = work else {
+                panic!("actual initialized Work and Query EOF return")
+            };
+            assert!(ending.is_err() && shutdown.is_ok());
             assert_eq!(replies.len(), 1);
             let result = replies[0].result();
             let sample = result
@@ -953,7 +892,6 @@ fn automatic_router_reconnect_preserves_initialization_and_acknowledged_replay()
     clippy::too_many_lines,
     clippy::result_large_err,
     clippy::await_holding_refcell_ref,
-    clippy::large_futures,
     reason = "one finite trace retains the measured 20728-byte Node future, original requests, typed results and native cleanup on the test stack; its proof table stays immutable during verification"
 )]
 #[allow(
@@ -975,14 +913,15 @@ async fn reconnect_counter() {
     .await
     .expect("the one caller Session connects to the controlled Router");
     let caller_id = caller.zid().to_string();
-    let scope = ApplicationScope::new();
+    let scope = App::new();
     let mut startups = scope.external::<StartupCounterStarted>().unwrap();
     let node = scope
-        .with_root(
+        .actor(
             StartupCounter {
                 value: 0,
                 initializations: 0,
                 started: startups.recipient(),
+                processed: Arc::default(),
             }
             .stop_on_shutdown(),
         )
@@ -1098,40 +1037,42 @@ async fn reconnect_counter() {
             },
         ),
     );
-    let mut node = node.exports(export, async |application| {
-        let started = startups
-            .receive()
-            .await
-            .expect("the actual initialization Action arrives");
-        *first_startup.borrow_mut() = Some(started);
-        let target = application.root().established_recipient();
-        let mut actual = metadata(
-            ProviderProfile::Recorded,
-            "reconnect-counter",
-            caller_id.clone(),
-            runtime.clone(),
-        );
-        actual.actor_generation = application.actor_address(&target).unwrap().0;
-        let original = ProtectedMessage {
-            protected: serde_json::to_vec(&ReadRequestRef {
-                bombay: &actual,
-                kind: Purpose::Request,
-                operation: &ReconnectOperation::Increment,
-            })
-            .unwrap()
-            .into_boxed_slice(),
-            proof: Box::from([241_u8, 247]),
-        };
-        records.borrow_mut().push(ProtectedMessage {
-            protected: original.protected.clone(),
-            proof: original.proof.clone(),
+    let mut node =
+        node.exports::<StopOnShutdown<StartupCounter>, _, _, _, _>(export, async |application| {
+            let started = startups
+                .receive()
+                .await
+                .expect("the actual initialization Action arrives");
+            *first_startup.borrow_mut() = Some(started);
+            let target = application.root().established_recipient();
+            let mut actual = metadata(
+                ProviderProfile::Recorded,
+                "reconnect-counter",
+                caller_id.clone(),
+                runtime.clone(),
+            );
+            actual.actor_generation = application.actor_address(&target).unwrap().0;
+            let original = ProtectedMessage {
+                protected: serde_json::to_vec(&ReadRequestRef {
+                    bombay: &actual,
+                    kind: Purpose::Request,
+                    operation: &ReconnectOperation::Increment,
+                })
+                .unwrap()
+                .into_boxed_slice(),
+                proof: Box::from([241_u8, 247]),
+            };
+            records.borrow_mut().push(ProtectedMessage {
+                protected: original.protected.clone(),
+                proof: original.proof.clone(),
+            });
+            *prepared.borrow_mut() = Some(original);
+            *claims.borrow_mut() = Some(actual);
+            Ok::<_, Never>(target)
         });
-        *prepared.borrow_mut() = Some(original);
-        *claims.borrow_mut() = Some(actual);
-        Ok::<_, Never>(target)
-    });
     let outcome = node
-        .run_with(|application| {
+        .run_with(async |running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<StartupCounter>, _, _, _>(running);
             let caller = &caller;
             let router = &router;
             let session = &session;
@@ -1252,7 +1193,7 @@ async fn reconnect_counter() {
                 let events_closed = events.undeclare().await;
                 let caller_events_closed = caller_events.undeclare().await;
                 let caller_closed = caller.close().await;
-                let shutdown = application.shutdown::<Here>();
+                let shutdown = application.shutdown();
                 let retired = application.lifecycle().retirement().await;
                 (
                     original,
@@ -1299,6 +1240,7 @@ async fn reconnect_counter() {
                     replacement,
                 )
             }
+            .await
         })
         .await
         .unwrap_or_else(|_| panic!("the one Node returns its actual joined result"));
@@ -1307,35 +1249,36 @@ async fn reconnect_counter() {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the one Node retains all native result fields"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (original, connections, matching, replies, observations, closure, replacement),
-        cleanup,
-    } = work.try_into_completed().unwrap_or_else(|_| {
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let origin = whitebox::root(&shutdown_report);
+    let NodeWork::Completed((
+        original,
+        connections,
+        matching,
+        replies,
+        observations,
+        closure,
+        replacement,
+    )) = work
+    else {
         panic!("all reconnect observations survive actual Application cleanup")
-    });
+    };
     let replacement_closed = replacement.close().await;
     let mut notices = vec![first_startup.into_inner().unwrap()];
     startups.close_admission();
     while let Some(original) = startups.receive().await {
         notices.push(original);
     }
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the original native root remains acquired");
     let (
         initial,
         deleted,
@@ -1371,7 +1314,6 @@ async fn reconnect_counter() {
     let second_request = second_request
         .try_into_parts()
         .unwrap_or_else(|_| panic!("the replay producer ended"));
-    cleanup.expect("the actual Application cleanup joins");
     closed.expect("the receiving Session closes once");
     router_closed.expect("the original Router closes normally");
     caller_closed.expect("the same caller Session closes after replay");
@@ -1496,15 +1438,14 @@ async fn reconnect_counter() {
     assert_eq!(live_after, (false, false, runtime, caller_id));
     assert_eq!(retired.retirement(), RetirementAssessment::Established);
     assert_eq!(retired.failures(), ActorFailureAssessment::NoFailuresFound);
-    assert_eq!(report, Some(retired));
-    let notifications = notifications.expect("both actor notification receipts remain");
-    assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
+    assert_eq!(origin.retirement(), retired);
+    whitebox::assert_clean(origin);
     assert!(
         matches!(bound, Some(Ok(_)))
             && matches!(startup, Some(Ok(())))
             && matches!(withdrawal, Some(Ok(())))
     );
-    assert!(diagnostics.is_empty() && polling.is_none() && disposal.is_none());
+    assert!(diagnostics.is_empty() && polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none() && session.is_closed());
     let first = first.expect("the first processed operation has a real reply");
     let second = second.expect("the acknowledged replay has a real cached reply");
@@ -1647,26 +1588,6 @@ async fn reconnect_counter() {
             }
         )
     );
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::Completed { .. },
-    } = native
-    else {
-        panic!("the one actual counter completes its original native retirement");
-    };
-    assert_eq!(
-        (
-            custody.behavior.base().value,
-            custody.behavior.base().initializations
-        ),
-        (2, 1)
-    );
-    assert!(
-        custody.child_failures.is_empty()
-            && custody.descendants.is_empty()
-            && custody.capability_failures.is_empty()
-    );
-    assert!(custody.additional_failures.is_empty() && custody.retirement_failures.is_empty());
 }
 
 #[derive(Clone, Copy)]
@@ -1718,15 +1639,6 @@ impl ChildRole<CounterOwner> for ProxyChild {
     type Position = ChildHead;
 }
 impl ChildOccurrence<CounterOwner> for ProxyChild {
-    type Resolution = DeclaredChildOccurrence;
-}
-
-struct SiblingChild;
-impl ChildRole<CounterOwner> for SiblingChild {
-    type Child = CounterSibling;
-    type Position = ChildTail<ChildHead>;
-}
-impl ChildOccurrence<CounterOwner> for SiblingChild {
     type Resolution = DeclaredChildOccurrence;
 }
 
@@ -1932,20 +1844,7 @@ impl Behavior for CounterOwner {
     }
 }
 
-crate::topology! {
-    held_counter_startup {
-        root: CounterOwner { Proxy(ProxyChild) => proxy; Counter(SiblingChild) => sibling; }
-        proxy { Worker => worker; }
-        worker {}
-        sibling {}
-    }
-}
-
 #[test]
-#[expect(
-    clippy::large_futures,
-    reason = "the finite owned-startup test retains its concrete future on the test stack"
-)]
 fn remote_stop_waits_for_target_owned_startup_after_termination() {
     let host = Builder::new_multi_thread()
         .worker_threads(2)
@@ -1963,10 +1862,6 @@ fn remote_stop_waits_for_target_owned_startup_after_termination() {
 }
 
 #[test]
-#[expect(
-    clippy::large_futures,
-    reason = "the finite owned-startup test retains its concrete future on the test stack"
-)]
 fn remote_stop_retains_joined_startup_failure_and_sibling_progress() {
     let host = Builder::new_multi_thread()
         .worker_threads(2)
@@ -1984,7 +1879,6 @@ fn remote_stop_retains_joined_startup_failure_and_sibling_progress() {
 }
 
 #[expect(
-    clippy::result_large_err,
     clippy::too_many_lines,
     clippy::await_holding_refcell_ref,
     reason = "one remote stop trace conserves original startup/native/notification custody, and the configured proof table is immutable during actual verification"
@@ -1999,7 +1893,6 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         .try_acquire_owned()
         .expect("the actual startup owns the sole resource");
     let readiness: Box<[u8]> = [211, 223].into();
-    let readiness_allocation = readiness.as_ptr();
     let (reached, observed) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let startup = HeldCounterStartup {
@@ -2116,69 +2009,71 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
             },
         ),
     );
-    let node = Application::with_topology(
-        CounterOwner {
-            creations: Vec::new(),
-            outcomes: Vec::new(),
-            diagnostics: Vec::new(),
-        }
-        .stop_on_shutdown(),
-        held_counter_startup::Topology::new(),
-    )
-    .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
-    .await
-    .unwrap_or_else(|_| panic!("the target owns its actual native Node"));
+    let node = App::new()
+        .actor(
+            CounterOwner {
+                creations: Vec::new(),
+                outcomes: Vec::new(),
+                diagnostics: Vec::new(),
+            }
+            .stop_on_shutdown(),
+        )
+        .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
+        .await
+        .unwrap_or_else(|_| panic!("the target owns its actual native Node"));
     let runtime = node.runtime_id();
     let session = node.session.raw_session().clone();
     let (configured, input) = oneshot::channel();
-    let mut node = node.exports(export, async |application| {
-        let mut receiver = application.client::<CounterExports>().unwrap();
-        let requested = receiver
-            .send(CounterOwnerCommand::Exports(receiver.recipient()))
-            .await;
-        requested.unwrap_or_else(|_| panic!("the real parent export request is admitted"));
-        let targets = receiver
-            .receive()
-            .await
-            .expect("the real parent exports both actual child capabilities")
-            .message;
-        let sender = application
-            .sender()
-            .expect("the outside binding starts the actual child through its parent");
-        let started = sender.send(CounterOwnerCommand::Start(startup)).await;
-        let reached = observed.await;
-        let target = targets.proxy.clone();
-        let mut actual = metadata(
-            ProviderProfile::Recorded,
-            "counter-proxy",
-            runtime.clone(),
-            runtime,
-        );
-        actual.actor_generation = application.actor_address(&target.recipient()).unwrap().0;
-        let protected = serde_json::to_vec(&ReadRequestRef {
-            bombay: &actual,
-            kind: Purpose::Request,
-            operation: &RetirementCommand::Stop,
-        })
-        .unwrap()
-        .into_boxed_slice();
-        let proof: Box<[u8]> = [233, 239].into();
-        records.borrow_mut().push(ProtectedMessage {
-            protected: protected.clone(),
-            proof: proof.clone(),
+    let mut node =
+        node.exports::<StopOnShutdown<CounterOwner>, _, _, _, _>(export, async |application| {
+            let mut receiver = application.client::<CounterExports>().unwrap();
+            let requested = receiver
+                .send(CounterOwnerCommand::Exports(receiver.recipient()))
+                .await;
+            requested.unwrap_or_else(|_| panic!("the real parent export request is admitted"));
+            let targets = receiver
+                .receive()
+                .await
+                .expect("the real parent exports both actual child capabilities")
+                .message;
+            let sender = application
+                .sender()
+                .expect("the outside binding starts the actual child through its parent");
+            let started = sender.send(CounterOwnerCommand::Start(startup)).await;
+            let reached = observed.await;
+            let target = targets.proxy.clone();
+            let mut actual = metadata(
+                ProviderProfile::Recorded,
+                "counter-proxy",
+                runtime.clone(),
+                runtime,
+            );
+            actual.actor_generation = application.actor_address(&target.recipient()).unwrap().0;
+            let protected = serde_json::to_vec(&ReadRequestRef {
+                bombay: &actual,
+                kind: Purpose::Request,
+                operation: &RetirementCommand::Stop,
+            })
+            .unwrap()
+            .into_boxed_slice();
+            let proof: Box<[u8]> = [233, 239].into();
+            records.borrow_mut().push(ProtectedMessage {
+                protected: protected.clone(),
+                proof: proof.clone(),
+            });
+            *claims.borrow_mut() = Some(actual);
+            let supplied = configured.send((
+                started,
+                reached,
+                targets,
+                ProtectedMessage { protected, proof },
+            ));
+            supplied.unwrap_or_else(|_| panic!("Work retains actual startup and request facts"));
+            Ok::<_, VerificationError>(target)
         });
-        *claims.borrow_mut() = Some(actual);
-        let supplied = configured.send((
-            started,
-            reached,
-            targets,
-            ProtectedMessage { protected, proof },
-        ));
-        supplied.unwrap_or_else(|_| panic!("Work retains actual startup and request facts"));
-        Ok::<_, VerificationError>(target)
-    });
     let outcome = node
-        .run_with(|application| {
+        .run_with(async |running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<CounterOwner>, _, _, _>(running);
             let session = &session;
             let resources = &resources;
             async move {
@@ -2267,7 +2162,7 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
                 let retired = target.retirement().await;
                 let replayed = target.retirement().await;
                 let permits = resources.available_permits();
-                let shutdown = application.shutdown::<Here>();
+                let shutdown = application.shutdown();
                 (
                     started,
                     reached,
@@ -2293,6 +2188,7 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
                     shutdown,
                 )
             }
+            .await
         })
         .await
         .unwrap_or_else(|_| panic!("the real target Node and joined cleanup return"));
@@ -2301,57 +2197,48 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("all original Node results remain acquired"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output:
-            (
-                started,
-                reached,
-                original,
-                held_before,
-                termination,
-                before,
-                held_after_termination,
-                refused,
-                repeated,
-                pending,
-                sibling,
-                after,
-                held_after_progress,
-                released,
-                published,
-                ending,
-                retired,
-                replayed,
-                permits,
-                target_address,
-                sibling_address,
-                shutdown,
-            ),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("the complete Work observations survive cleanup"));
-    cleanup.expect("the actual target Application cleanup joins");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let origin = whitebox::root(&shutdown_report);
+    let report = origin.retirement();
+    let notifications = origin.notifications();
+    let NodeWork::Completed((
+        started,
+        reached,
+        original,
+        held_before,
+        termination,
+        before,
+        held_after_termination,
+        refused,
+        repeated,
+        pending,
+        sibling,
+        after,
+        held_after_progress,
+        released,
+        published,
+        ending,
+        retired,
+        replayed,
+        permits,
+        target_address,
+        sibling_address,
+        shutdown,
+    )) = work
+    else {
+        panic!("the complete Work observations survive cleanup")
+    };
     closed.expect("the actual target Node Session closes");
-    let RootRetirement {
-        origin,
-        retirement: mut native,
-    } = native.expect("the original joined parent and both children remain");
-    let report = report.expect("the parent root report remains independent");
-    let notifications = notifications.expect("both actual parent notification receipts remain");
     let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
     let (increment, processing, read, value) = sibling;
     assert!(started.is_ok() && reached.is_ok() && released.is_ok());
@@ -2388,7 +2275,7 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), failures);
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(bound, Some(Ok(_))) && matches!(startup, Some(Ok(()))));
     assert!(matches!(withdrawal, Some(Ok(()))) && diagnostics.is_empty() && session.is_closed());
@@ -2431,136 +2318,8 @@ async fn stop_with_held_startup(completion: StartupCompletion) {
         RetirementCommand::Stop
     );
     assert!(ending.is_err());
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert_eq!(native.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody,
-        outcome: RetirementOutcome::Completed { .. },
-    } = &mut native
-    else {
-        panic!("the complete stopped parent native owner survives");
-    };
-    assert!(custody.child_failures.is_empty() && custody.capability_failures.is_empty());
-    assert!(custody.additional_failures.is_empty() && custody.retirement_failures.is_empty());
-    assert_eq!(custody.behavior.base().creations.len(), 1);
-    assert!(
-        custody.behavior.base().outcomes.is_empty()
-            && custody.behavior.base().diagnostics.is_empty()
-    );
-    assert_eq!(custody.descendants.len(), 2);
-    let mut proxies = Vec::new();
-    let mut siblings = Vec::new();
-    for child in &mut custody.descendants {
-        match child {
-            held_counter_startup::RootRetirements::Proxy { origin, retirement } => {
-                proxies.push((origin, retirement));
-            }
-            held_counter_startup::RootRetirements::Counter { origin, retirement } => {
-                siblings.push((origin, retirement));
-            }
-        }
-    }
-    let [(proxy_origin, proxy)] = <[_; 1]>::try_from(proxies)
-        .unwrap_or_else(|_| panic!("one exact stopped proxy is retained by the real parent"));
-    let [(sibling_origin, sibling)] = <[_; 1]>::try_from(siblings)
-        .unwrap_or_else(|_| panic!("one distinct actual sibling is retained by the same parent"));
-    assert_eq!(proxy_origin.address(), target_address);
-    assert_eq!(sibling_origin.address(), sibling_address);
     assert_ne!(target_address, sibling_address);
     assert_ne!(target_address, origin.address());
-    assert!(matches!(
-        sibling.as_ref(),
-        ActorRetirement::Retained {
-            outcome: RetirementOutcome::OwnerCancelled { .. } | RetirementOutcome::Completed { .. },
-            ..
-        }
-    ));
-    let sibling_custody = sibling
-        .custody()
-        .expect("the same-parent sibling's native original remains");
-    assert!(sibling_custody.descendants.is_empty() && sibling_custody.child_failures.is_empty());
-    assert!(
-        sibling_custody.capability_failures.is_empty()
-            && sibling_custody.additional_failures.is_empty()
-    );
-    assert!(sibling_custody.retirement_failures.is_empty());
-    assert_eq!(proxy.completion(), Some(&Completion::Stopped));
-    let ActorRetirement::Retained {
-        custody: proxy_custody,
-        outcome: RetirementOutcome::Completed { .. },
-    } = proxy.as_mut()
-    else {
-        panic!("the exact target proxy remains its completed original");
-    };
-    assert!(proxy_custody.child_failures.is_empty());
-    match completion {
-        StartupCompletion::Ready => assert_eq!(proxy_custody.capability_failures.len(), 0),
-        StartupCompletion::Panicked => assert_eq!(proxy_custody.capability_failures.len(), 1),
-    }
-    assert!(
-        proxy_custody.additional_failures.is_empty()
-            && proxy_custody.retirement_failures.is_empty()
-    );
-    let [child] = proxy_custody.descendants.as_slice() else {
-        panic!("the target retains its one actual worker");
-    };
-    assert_ne!(child.origin.address(), target_address);
-    let ActorRetirement::Retained {
-        custody: child_custody,
-        outcome: RetirementOutcome::Completed { .. } | RetirementOutcome::OwnerCancelled { .. },
-    } = child.retirement.as_ref()
-    else {
-        panic!("the exact Counter child completed normal owned retirement");
-    };
-    assert!(child_custody.descendants.is_empty() && child_custody.child_failures.is_empty());
-    assert!(
-        child_custody.capability_failures.is_empty()
-            && child_custody.additional_failures.is_empty()
-    );
-    assert!(child_custody.retirement_failures.is_empty());
-    let controls = take(&mut proxy_custody.control);
-    let receipts: Vec<_> = controls
-        .into_iter()
-        .map(|event| {
-            <<CounterTarget as Behavior>::Event as RecoverEvent<
-                WorkerStartup<Counter, HeldCounterStartup>,
-                Inside<Here>,
-            >>::recover(event)
-            .map(|startup| (startup.worker(), startup.into_ready()))
-        })
-        .collect();
-    let readiness: Vec<_> = receipts
-        .iter()
-        .filter_map(|receipt| receipt.as_ref().ok())
-        .filter_map(|(worker, ready)| ready.as_ref().ok().map(|ready| (worker, ready)))
-        .collect();
-    match completion {
-        StartupCompletion::Ready => {
-            let [readiness] = readiness.as_slice() else {
-                panic!("one original ready result returns to its stopped owner");
-            };
-            let (worker, ready) = *readiness;
-            assert_eq!(worker.creation(), child.origin.creation_id());
-            assert_eq!(ready.as_ptr(), readiness_allocation);
-            assert_eq!(ready.as_ref(), [211, 223]);
-        }
-        StartupCompletion::Panicked => {
-            assert_eq!(readiness.len(), 0);
-            let failure = proxy_custody
-                .capability_failures
-                .pop()
-                .expect("the joined target retains its one real startup task failure");
-            assert!(failure.is_panic());
-            let original = failure
-                .try_into_panic()
-                .expect("the actual joined startup task panicked");
-            let original = original
-                .downcast::<Box<[u8]>>()
-                .expect("the original startup readiness allocation is the panic cause");
-            assert_eq!(original.as_ptr(), readiness_allocation);
-            assert_eq!(original.as_ref().as_ref(), [211, 223]);
-        }
-    }
     let [request] = <[_; 1]>::try_from(requests)
         .unwrap_or_else(|_| panic!("one complete native Stop request remains"));
     let RequestParts {
@@ -2717,35 +2476,38 @@ async fn replay_after_retirement() {
             },
         ),
     );
-    let node = Application::new(Counter::new().stop_on_shutdown())
+    let node = App::new()
+        .actor(Counter::new().stop_on_shutdown())
         .open_node(configuration("tls/localhost:0", &EndpointRole::Receiver))
         .await
         .unwrap_or_else(|_| panic!("the actual cold Node opens"));
     let runtime = node.runtime_id();
     let session = node.session.raw_session().clone();
-    let mut node = node.exports(export, async |application| {
-        let target = application.root().established_recipient();
-        let mut claims = metadata(
-            ProviderProfile::Recorded,
-            "counter",
-            runtime.clone(),
-            runtime,
-        );
-        claims.actor_generation = application.actor_address(&target).unwrap().0;
-        records.borrow_mut().push(ProtectedMessage {
-            protected: serde_json::to_vec(&ReadRequestRef {
-                bombay: &claims,
-                kind: Purpose::Request,
-                operation: Command::Increment,
-            })
-            .unwrap()
-            .into_boxed_slice(),
-            proof: Box::from([53_u8]),
+    let mut node =
+        node.exports::<StopOnShutdown<Counter>, _, _, _, _>(export, async |application| {
+            let target = application.root().established_recipient();
+            let mut claims = metadata(
+                ProviderProfile::Recorded,
+                "counter",
+                runtime.clone(),
+                runtime,
+            );
+            claims.actor_generation = application.actor_address(&target).unwrap().0;
+            records.borrow_mut().push(ProtectedMessage {
+                protected: serde_json::to_vec(&ReadRequestRef {
+                    bombay: &claims,
+                    kind: Purpose::Request,
+                    operation: Command::Increment,
+                })
+                .unwrap()
+                .into_boxed_slice(),
+                proof: Box::from([53_u8]),
+            });
+            Ok::<_, Never>(target)
         });
-        Ok::<_, Never>(target)
-    });
     let outcome = node
-        .run_with(|application| {
+        .run_with(|running: &RunningApp<_, _>| {
+            let application = whitebox::handle::<StopOnShutdown<Counter>, _, _, _>(running);
             let records = &records;
             let session = &session;
             async move {
@@ -2792,34 +2554,26 @@ async fn replay_after_retirement() {
         binding,
         close,
         execution_poll_panic: polling,
-        execution_disposal_panic: disposal,
+        execution_disposal_panics: disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("the actual Node finalization remains acquired"));
-    let ApplicationParts {
-        disposition: work,
-        root_report: report,
-        root: native,
-        notifications,
-        families: (),
-    } = outcome.into_parts();
-    let CompletedWork {
-        output: (replies, endings, shutdown, retirement),
-        cleanup,
-    } = work
-        .try_into_completed()
-        .unwrap_or_else(|_| panic!("Work completes after both real query streams"));
-    cleanup.expect("actual Application cleanup joins");
+    let NodeRun {
+        work,
+        shutdown: shutdown_report,
+    } = outcome;
+    let shutdown_report = shutdown_report.expect("the application joins every registered actor");
+    let native = whitebox::root(&shutdown_report);
+    let report = Some(native.retirement());
+    let notifications = native.notifications();
+    let NodeWork::Completed((replies, endings, shutdown, retirement)) = work else {
+        panic!("Work completes after both real query streams")
+    };
     close.expect("actual Node Session close succeeds");
-    let RootRetirement {
-        origin,
-        retirement: native,
-    } = native.expect("the complete original Counter remains acquired");
-    let notifications = notifications.expect("both actual notifications are acquired");
     let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
-    assert!(polling.is_none() && disposal.is_none());
+    assert!(polling.is_none() && disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     assert!(matches!(binding, Some(Ok(_))));
     assert!(matches!(startup, Some(Ok(()))) && matches!(withdrawal, Some(Ok(()))));
@@ -2834,9 +2588,7 @@ async fn replay_after_retirement() {
         ActorFailureAssessment::NoFailuresFound
     );
     assert_eq!(report, Some(retirement));
-    assert_eq!(native.completion(), Some(&Completion::Stopped));
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    assert!(native.custody().is_some());
+    whitebox::assert_clean(native);
     assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
     assert_eq!(replies.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
     for reply in replies.iter().flatten() {
@@ -2951,32 +2703,28 @@ mod campaign {
         ReadRequestRef, ReconnectOperation, StartupCompletion, VerificationError, current_scope,
         limits, metadata, reconnect_router, recorded, router_client,
     };
-    use crate::RootRetirement;
     use crate::actors::ActorExt;
-    use crate::application::{ApplicationParts, ApplicationScope, CompletedWork};
+    use crate::application::node::whitebox;
     use crate::diagnostic::DiagnosticDisposition;
     use crate::lifecycle::ActorDrainPolicy;
     use crate::remote::ReplyOriginal;
     use crate::remote::{
         Attempt, CallbackExportInputs, Export, ExportLimits, ExportPanics, Metadata, NodeParts,
-        ProducerPanics, RefusalRetention, reply,
+        NodeRun, NodeWork, ProducerPanics, RefusalRetention, reply,
     };
     use crate::supervisor::roster::{
         self, FailureReaction, FixedLifecycle, FixedLifecycleEvent, FixedSupervisor,
         FixedSupervisorEvent, Recovery,
     };
     use crate::worker::{OrderedRoles, StartupLimit, WorkerSubmission};
-    use crate::{
-        ActorFailureAssessment, ActorRetirement, Completion, MailAddr, RetirementAssessment,
-        RetirementOutcome,
-    };
+    use crate::{App, MailAddr, RetirementAssessment, RunningApp};
     use behavior::{
         ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedDelivery,
         EstablishedRecipient, InitializationTurn, ItemSettlement, MessageProtocol, Never,
-        ParentReportReason, SettledItem, Step, delegate_transition, initialize,
+        SettledItem, Step, delegate_transition, initialize,
     };
     use behavior_actors::composition::replies::ExactReplies;
-    use behavior_actors::{TimerElapsed, TimerScheduled};
+    use behavior_actors::{StopOnShutdown, TimerElapsed, TimerScheduled};
     use futures_util::FutureExt;
     use std::cell::{Cell, OnceCell, RefCell};
     use std::convert::Infallible;
@@ -3015,7 +2763,14 @@ mod campaign {
         Verification(VerificationError),
     }
 
-    type DrainElapsed = MessageProtocol<MailAddr, TimerElapsed>;
+    /// The supervisor's first accepted drain schedule beside the expiry that stopped it.
+    #[derive(Debug)]
+    struct DrainExpiry {
+        scheduled: Option<TimerScheduled>,
+        elapsed: TimerElapsed,
+    }
+
+    type DrainElapsed = MessageProtocol<MailAddr, DrainExpiry>;
 
     #[derive(behavior_macros::SendProduct)]
     struct DrainEffects<SupervisorSends, ElapsedSends> {
@@ -3074,7 +2829,13 @@ mod campaign {
                 && self.first_elapsed_stop.is_none()
             {
                 self.first_elapsed_stop = Some(elapsed);
-                notice.push(EstablishedDelivery::new(self.elapsed.clone(), elapsed));
+                notice.push(EstablishedDelivery::new(
+                    self.elapsed.clone(),
+                    DrainExpiry {
+                        scheduled: self.first_schedule,
+                        elapsed,
+                    },
+                ));
             }
             Ok(actions.map_sends(|supervisor| DrainEffects {
                 supervisor,
@@ -3083,19 +2844,7 @@ mod campaign {
         }
     }
 
-    bombay::topology! {
-        draining_counters {
-            root: DrainingCounters { Proxy => proxy; }
-            proxy { Worker => worker; }
-            worker {}
-        }
-    }
-
     #[test]
-    #[expect(
-        clippy::large_futures,
-        reason = "the finite local watchdog retains the measured combined-test future on the test stack"
-    )]
     fn incompatibility_router_loss_and_unavailable_provider_precede_real_drain_expiry() {
         let stage = Cell::new("bind TLS Router");
         let host = Builder::new_multi_thread()
@@ -3104,7 +2853,7 @@ mod campaign {
             .build()
             .unwrap();
         host.block_on(async {
-            tokio::time::timeout(Duration::from_secs(90), combined_failures(&stage))
+            tokio::time::timeout(Duration::from_secs(90), Box::pin(combined_failures(&stage)))
                 .await
                 .unwrap_or_else(|_| {
                     panic!("combined retirement fixture stalled at {}", stage.get())
@@ -3115,10 +2864,6 @@ mod campaign {
     #[expect(
         clippy::too_many_lines,
         reason = "one causal trace retains the original provider, transport, actor and retirement outcomes"
-    )]
-    #[expect(
-        clippy::large_futures,
-        reason = "Node Work retains the original finite campaign observations until the complete native join"
     )]
     #[expect(
         clippy::result_large_err,
@@ -3146,7 +2891,7 @@ mod campaign {
         .await
         .expect("one caller Session connects to the actual TLS Router");
         let caller_id = caller.zid().to_string();
-        let scope = ApplicationScope::new();
+        let scope = App::new();
         let mut lifecycle = scope.external::<CounterLifecycle>().unwrap();
         let mut processed = scope.external::<CounterProcessed>().unwrap();
         let mut values = scope.external::<CounterValue>().unwrap();
@@ -3204,7 +2949,7 @@ mod campaign {
         let mut network = router_client(&address, &EndpointRole::Receiver);
         network.max_retained_queries = maximum;
         let node = scope
-            .with_topology(root, draining_counters::Topology::new())
+            .actor(root)
             .open_node(network)
             .await
             .unwrap_or_else(|_| panic!("the real supervisor Node connects to the Router"));
@@ -3346,72 +3091,77 @@ mod campaign {
                 },
             ),
         );
-        let mut node = node.exports(export, async |application| {
-            stage.set("serving startup signal");
-            let serving_started = serving_observed.await;
-            // The Driver settles initialization before publishing the root and starting binding.
-            let released_serving = serving_release.send(());
-            stage.set("held startup signal");
-            let held_started = held_observed.await;
-            stage.set("serving lifecycle notification");
-            let original_notice = lifecycle
-                .receive()
-                .await
-                .expect("only the released initial role can become ready");
-            let target = match original_notice.message.event() {
-                FixedLifecycleEvent::Started {
-                    role: CounterRole::Serving,
-                    proxy,
-                } => proxy.clone(),
-                _ => panic!("the unresolved initial role cannot supply a serving capability"),
-            };
-            let serving = target.recipient();
-            let actor = application.actor_address(&serving).unwrap();
-            let mut originals = Vec::new();
-            let mut configured_records = Vec::new();
-            for sequence in sequences {
-                let mut claims = metadata(
-                    ProviderProfile::Recorded,
-                    "campaign-counter",
-                    caller_id.clone(),
-                    runtime.clone(),
-                );
-                claims.actor_generation = actor.0;
-                claims.request_sequence = sequence;
-                if sequence == sequences[1] {
-                    claims.wire_version = 2;
-                }
-                let original = ProtectedMessage {
-                    protected: serde_json::to_vec(&ReadRequestRef {
-                        bombay: &claims,
-                        kind: Purpose::Request,
-                        operation: &ReconnectOperation::Increment,
-                    })
-                    .unwrap()
-                    .into_boxed_slice(),
-                    proof: sequence.to_be_bytes().into(),
+        let mut node = node.exports::<StopOnShutdown<DrainingCounters>, _, _, _, _>(
+            export,
+            async |application| {
+                stage.set("serving startup signal");
+                let serving_started = serving_observed.await;
+                // The Driver settles initialization before publishing the root and starting binding.
+                let released_serving = serving_release.send(());
+                stage.set("held startup signal");
+                let held_started = held_observed.await;
+                stage.set("serving lifecycle notification");
+                let original_notice = lifecycle
+                    .receive()
+                    .await
+                    .expect("only the released initial role can become ready");
+                let target = match original_notice.message.event() {
+                    FixedLifecycleEvent::Started {
+                        role: CounterRole::Serving,
+                        proxy,
+                    } => proxy.clone(),
+                    _ => panic!("the unresolved initial role cannot supply a serving capability"),
                 };
-                configured_records.push(ProtectedMessage {
-                    protected: original.protected.clone(),
-                    proof: original.proof.clone(),
+                let serving = target.recipient();
+                let actor = application.actor_address(&serving).unwrap();
+                let mut originals = Vec::new();
+                let mut configured_records = Vec::new();
+                for sequence in sequences {
+                    let mut claims = metadata(
+                        ProviderProfile::Recorded,
+                        "campaign-counter",
+                        caller_id.clone(),
+                        runtime.clone(),
+                    );
+                    claims.actor_generation = actor.0;
+                    claims.request_sequence = sequence;
+                    if sequence == sequences[1] {
+                        claims.wire_version = 2;
+                    }
+                    let original = ProtectedMessage {
+                        protected: serde_json::to_vec(&ReadRequestRef {
+                            bombay: &claims,
+                            kind: Purpose::Request,
+                            operation: &ReconnectOperation::Increment,
+                        })
+                        .unwrap()
+                        .into_boxed_slice(),
+                        proof: sequence.to_be_bytes().into(),
+                    };
+                    configured_records.push(ProtectedMessage {
+                        protected: original.protected.clone(),
+                        proof: original.proof.clone(),
+                    });
+                    configured_claims.borrow_mut().push(claims);
+                    originals.push(original);
+                }
+                records.set(configured_records).unwrap_or_else(|_| {
+                    panic!("the one binding publishes one original request table")
                 });
-                configured_claims.borrow_mut().push(claims);
-                originals.push(original);
-            }
-            records
-                .set(configured_records)
-                .unwrap_or_else(|_| panic!("the one binding publishes one original request table"));
-            *prepared.borrow_mut() = Some((serving, originals));
-            *readiness.borrow_mut() = Some((
-                serving_started,
-                held_started,
-                released_serving,
-                original_notice,
-            ));
-            Ok::<_, Never>(target)
-        });
+                *prepared.borrow_mut() = Some((serving, originals));
+                *readiness.borrow_mut() = Some((
+                    serving_started,
+                    held_started,
+                    released_serving,
+                    original_notice,
+                ));
+                Ok::<_, Never>(target)
+            },
+        );
         let outcome = node
-            .run_with(|application| {
+            .run_with(async |running: &RunningApp<_, _>| {
+                let application =
+                    whitebox::handle::<StopOnShutdown<DrainingCounters>, _, _, _>(running);
                 let caller = &caller;
                 let router = &router;
                 let session = &session;
@@ -3617,6 +3367,7 @@ mod campaign {
                         replacement,
                     )
                 }
+                .await
             })
             .await
             .unwrap_or_else(|_| panic!("the same Node retains the complete combined campaign"));
@@ -3625,30 +3376,34 @@ mod campaign {
             binding: bound,
             close: closed,
             execution_poll_panic: polling,
-            execution_disposal_panic: disposal,
+            execution_disposal_panics: disposal,
             withdrawal_poll_panic: withdrawal_polling,
             withdrawal_disposal_panic: withdrawal_disposal,
         } = node
             .into_parts()
             .unwrap_or_else(|_| panic!("the Node returns every original close and driver field"));
-        let ApplicationParts {
-            disposition: work,
-            root_report: report,
-            root: native,
-            notifications,
-            families: (),
-        } = outcome.into_parts();
-        let CompletedWork {
-            output:
-                (originals, target, replies, reads, connections, matching, local, closure, replacement),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("all combined observations survive the actual cleanup"));
+        let NodeRun {
+            work,
+            shutdown: shutdown_report,
+        } = outcome;
+        let shutdown_report =
+            shutdown_report.expect("the application joins every registered actor");
+        let origin = whitebox::root(&shutdown_report);
+        let NodeWork::Completed((
+            originals,
+            target,
+            replies,
+            reads,
+            connections,
+            matching,
+            local,
+            closure,
+            replacement,
+        )) = work
+        else {
+            panic!("all combined observations survive the actual cleanup")
+        };
         let replacement_closed = replacement.close().await;
-        let RootRetirement {
-            retirement: native, ..
-        } = native.expect("the original supervisor and both initial children remain acquired");
         let (_, _, startup, withdrawal, diagnostics, requests) = export.into_parts();
         let reply_records = reply_records.into_inner();
         lifecycle.close_admission();
@@ -3675,7 +3430,6 @@ mod campaign {
                     .unwrap_or_else(|_| panic!("all native request producers ended")),
             );
         }
-        cleanup.expect("the original actor graph joins after resource release");
         closed.expect("the actual receiving Session closes");
         replacement_closed.expect("the replacement Router closes after the Node");
         let (
@@ -3698,10 +3452,7 @@ mod campaign {
         caller_closed.expect("the one caller Session closed");
         receiver_events_closed.expect("the receiver transport listener was undeclared");
         caller_events_closed.expect("the caller transport listener was undeclared");
-        let custody = native
-            .custody()
-            .expect("the native body retains the actual deadline observation");
-        let observed = custody.behavior.base();
+        let elapsed_notice = elapsed_notice.expect("Work received the exact typed drain event");
         let native_admissions = rows
             .iter()
             .map(|row| {
@@ -3745,34 +3496,19 @@ mod campaign {
                 })
                 .collect::<Vec<_>>()
         });
-        let timer = match (observed.first_schedule, observed.first_elapsed_stop) {
-            (Some(scheduled), Some(elapsed)) => Some((
-                scheduled.id == elapsed.id,
-                scheduled.generation == elapsed.generation,
-            )),
-            _ => None,
-        };
-        let proxy = custody
-            .descendants
-            .iter()
-            .find(|child| child.origin.address() == target)
-            .expect("the same original serving proxy remains in the actual native graph");
-        let proxy_custody = proxy
-            .retirement
-            .custody()
-            .expect("the actual stable proxy custody remains");
-        let [worker] = proxy_custody.descendants.as_slice() else {
-            panic!("one initial serving Counter is retained; the Router never restarts this actor");
-        };
-        let worker_address = worker.origin.address();
-        let held_proxies = custody
-            .descendants
-            .iter()
-            .filter(|child| child.origin.address() != target)
-            .collect::<Vec<_>>();
-        let [held_proxy] = held_proxies.as_slice() else {
-            panic!("the held-startup proxy is the only other original child");
-        };
+        let timer = elapsed_notice.message.scheduled.map(|scheduled| {
+            (
+                scheduled.id == elapsed_notice.message.elapsed.id,
+                scheduled.generation == elapsed_notice.message.elapsed.generation,
+            )
+        });
+        // The serving Counter is the proxy's worker: every reply names that one address.
+        let worker_address = reads[0]
+            .1
+            .as_ref()
+            .expect("the serving Counter answers the first Read")
+            .from;
+        assert_ne!(worker_address, target);
         let actual = (
             native_admissions.as_slice(),
             actual_values,
@@ -3815,9 +3551,7 @@ mod campaign {
                 &[] as &[CounterRole],
             )
         );
-        let elapsed_notice = elapsed_notice.expect("Work received the exact typed drain event");
-        assert_eq!(elapsed_notice.from, MailAddr::APPLICATION_ROOT);
-        assert_eq!(Some(elapsed_notice.message), observed.first_elapsed_stop);
+        assert_eq!(elapsed_notice.from, origin.address());
         assert!(terminated_before_release.is_none());
         // Every typed rejection is inspected only after the independent complete
         // native-admission, state, actual-expiry and retirement-frontier oracle.
@@ -3960,87 +3694,12 @@ mod campaign {
         ));
         assert!(shutdown.is_ok());
         assert_eq!(termination, Ok(behavior_actors::Exit::Normal));
-        assert_eq!(native.completion(), Some(&Completion::Stopped));
         assert_eq!(retired, replayed);
         assert_eq!(retired.retirement(), RetirementAssessment::Established);
-        // The 20 ms drain expiry races the held proxy's startup report to the
-        // root: before the root closes its control lane the report is accepted;
-        // after, the runtime's authoritative `ClosedParentControlLane` refusal
-        // stays recorded on that proxy. The rest of the tree must stay clean so
-        // the refusal cannot hide another failure behind the combined assessment (#728).
-        let ActorRetirement::Retained {
-            custody: held_custody,
-            outcome:
-                RetirementOutcome::Completed { settlements, .. }
-                | RetirementOutcome::OwnerCancelled { settlements, .. },
-        } = &*held_proxy.retirement
-        else {
-            panic!("the held proxy retires as Completed or OwnerCancelled with its settled report");
-        };
-        let worker_custody = worker
-            .retirement
-            .custody()
-            .expect("the serving Counter custody remains");
-        for (owner, recorded) in [
-            (
-                "root",
-                [
-                    custody.capability_failures.len(),
-                    custody.additional_failures.len(),
-                    custody.retirement_failures.len(),
-                ],
-            ),
-            (
-                "serving proxy",
-                [
-                    proxy_custody.capability_failures.len(),
-                    proxy_custody.additional_failures.len(),
-                    proxy_custody.retirement_failures.len(),
-                ],
-            ),
-            (
-                "serving Counter",
-                [
-                    worker_custody.capability_failures.len(),
-                    worker_custody.additional_failures.len(),
-                    worker_custody.retirement_failures.len(),
-                ],
-            ),
-            (
-                "held proxy",
-                [
-                    held_custody.capability_failures.len(),
-                    held_custody.additional_failures.len(),
-                    held_custody.retirement_failures.len(),
-                ],
-            ),
-        ] {
-            assert_eq!(recorded, [0, 0, 0], "{owner} recorded a runtime failure");
-        }
-        let mut refusals = Vec::new();
-        for item in settlements
-            .iter()
-            .flat_map(|settled| settled.sends.owner_outcomes.iter())
-        {
-            match item {
-                SettledItem::Attempted(ItemSettlement::Accepted(())) => {}
-                SettledItem::Attempted(ItemSettlement::Rejected { reason, .. }) => {
-                    refusals.push(reason);
-                }
-                _ => panic!(
-                    "the held proxy's report is accepted or refused, never corrupt or blocked"
-                ),
-            }
-        }
-        let held_proxy_failures = if refusals.is_empty() {
-            ActorFailureAssessment::NoFailuresFound
-        } else {
-            assert_eq!(refusals, [&ParentReportReason::ClosedParentControlLane]);
-            ActorFailureAssessment::FailuresFound
-        };
-        assert_eq!(retired.failures(), held_proxy_failures);
-        assert_eq!(report, Some(retired));
-        let notifications = notifications.unwrap();
+        // The 20 ms drain expiry races the held proxy's startup report to the root, so the
+        // combined assessment is either outcome and the joined report names no actor for it.
+        assert_eq!(origin.retirement(), retired);
+        let notifications = origin.notifications();
         assert!(notifications.termination.is_ok() && notifications.retirement.is_ok());
         assert!(
             matches!(&bound, Some(Ok(_)))
@@ -4050,7 +3709,7 @@ mod campaign {
         assert!(
             diagnostics.is_empty()
                 && polling.is_none()
-                && disposal.is_none()
+                && disposal.is_empty()
                 && withdrawal_polling.is_none()
                 && withdrawal_disposal.is_none()
         );

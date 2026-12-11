@@ -1,13 +1,16 @@
-//! Public Application trace: preload ingress before arming already-due timers.
+//! Public application trace: preload ingress before arming already-due timers.
+mod application_support;
+
+use application_support::{retired_clean, within};
 use behavior_actors::{Exit, ScheduleAt, TimerElapsed, TimerGeneration, TimerId};
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+use bombay::actors::ActorExt;
 use bombay::behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, ClassifySettlement, Here,
-    InjectEvent, InterpreterRequests, MessageProtocol, Never, NoBirths, SettlementStatus, User,
-    UserEvent,
+    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Here, InjectEvent,
+    InterpreterRequests, MessageProtocol, Never, NoBirths, User, UserEvent,
 };
-use bombay::{ActorRetirement, Application, ApplicationParts, CompletedWork, Completion, MailAddr};
+use bombay::{App, MailAddr};
+use core::mem;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
@@ -47,9 +50,9 @@ enum Service {
     Timer,
 }
 
-struct Flood {
-    deadline: Instant,
-    counts: [u64; 2],
+/// Everything the actor served, handed to the test with its final turn.
+#[derive(Default)]
+struct Served {
     trace: Vec<Service>,
     #[expect(
         clippy::vec_box,
@@ -57,6 +60,13 @@ struct Flood {
     )]
     messages: Vec<Box<u64>>,
     timers: Vec<TimerElapsed>,
+}
+
+struct Flood {
+    deadline: Instant,
+    counts: [u64; 2],
+    served: Served,
+    completed: mpsc::SyncSender<Served>,
 }
 
 impl BehaviorBase for Flood {
@@ -94,16 +104,19 @@ impl Behavior for Flood {
                 message: FloodInput::Message(message),
                 ..
             }) => {
-                self.trace.push(Service::Mailbox);
-                self.messages.push(message);
+                self.served.trace.push(Service::Mailbox);
+                self.served.messages.push(message);
             }
             FloodEvent::Timer(event) => {
-                self.trace.push(Service::Timer);
-                self.timers.push(event);
+                self.served.trace.push(Service::Timer);
+                self.served.timers.push(event);
             }
         }
         Ok(
-            if self.trace.len() as u64 == self.counts.iter().sum::<u64>() {
+            if self.served.trace.len() as u64 == self.counts.iter().sum::<u64>() {
+                self.completed
+                    .try_send(mem::take(&mut self.served))
+                    .expect("the test awaits the complete served trace");
                 Actions::stop()
             } else {
                 Actions::cont()
@@ -113,10 +126,6 @@ impl Behavior for Flood {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one complete source-service trace proves all pressure balances, original payloads and independent retirement lanes together"
-)]
 async fn actual_actor_bounds_both_sources_and_returns_every_original_payload() {
     for counts in [[256, 256], [512, 1], [1, 512]] {
         let messages = (0..counts[0]).map(Box::new).collect::<Vec<_>>();
@@ -124,77 +133,38 @@ async fn actual_actor_bounds_both_sources_and_returns_every_original_payload() {
             .iter()
             .map(|message| (&raw const **message) as usize)
             .collect::<Vec<_>>();
+        let (completed, served) = mpsc::sync_channel(1);
         let flood = Flood {
             deadline: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
             counts,
-            trace: Vec::new(),
-            messages: Vec::new(),
-            timers: Vec::new(),
+            served: Served::default(),
+            completed,
         };
-        let ApplicationParts {
-            disposition: work,
-            root_report: _root_report,
-            root: native,
-            notifications,
-            families: (),
-        } = Application::new(flood)
-            .run_with(move |application| async move {
-                let sender = application.sender().expect("the actual root sender");
-                // These synchronous admissions cannot yield to the actor on this
-                // current-thread host. Arm is first; the full flood follows it.
-                sender.try_send(FloodInput::Arm).unwrap();
-                for message in messages {
-                    sender.try_send(FloodInput::Message(message)).unwrap();
-                }
-                tokio::time::timeout(Duration::from_secs(5), application.termination()).await
-            })
+        let mut app = App::new().start().await.expect("the application starts");
+        let root = app
+            .launch(flood.stop_on_shutdown())
             .await
-            .unwrap_or_else(|_| panic!("the entered application host is available"))
-            .into_parts();
-        let CompletedWork {
-            output: termination,
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the finite workload completes"));
-        cleanup.unwrap();
-        let notifications = notifications.unwrap();
-        notifications.termination.unwrap();
-        notifications.retirement.unwrap();
-        let RootRetirement { retirement, .. } = native.unwrap();
-        let termination = termination.unwrap();
-        assert_eq!(&termination, &Ok(Exit::Normal));
-        let ActorRetirement::Retained {
-            custody,
-            outcome:
-                RetirementOutcome::Completed {
-                    completion,
-                    interpretation,
-                    source,
-                    settlements,
-                },
-        } = retirement
-        else {
-            panic!("the actual actor returns its complete trace and original messages");
-        };
-        assert_eq!(completion, Completion::Stopped);
-        assert!(interpretation.is_none());
-        assert!(source.is_none());
-        assert_eq!(settlements.settlement_status(), SettlementStatus::Accepted);
-        assert_eq!(custody.child_failures.len(), 0);
-        assert_eq!(custody.descendants.len(), 0);
-        assert!(custody.control.is_empty());
-        assert!(custody.user.is_empty());
-        assert!(custody.capability_failures.is_empty());
-        assert!(custody.additional_failures.is_empty());
-        assert!(custody.retirement_failures.is_empty());
-        assert!(custody.received_interpretation.is_none());
-        assert!(custody.received_source.is_none());
-        assert!(custody.source_index.is_none());
-        assert!(custody.acquired_ingress.is_none());
-        assert!(custody.terminal_report.is_none());
-        assert!(custody.unread_owner_cancellation.is_none());
-        let flood = custody.behavior;
+            .expect("the flooded actor launches");
+        let sender = app
+            .external::<MessageProtocol<MailAddr, Never>>()
+            .expect("the actual sender identity");
+        let target = root.established_recipient();
+        // These synchronous admissions cannot yield to the actor on this
+        // current-thread host. Arm is first; the full flood follows it.
+        sender.try_send(&target, FloodInput::Arm).unwrap();
+        for message in messages {
+            sender
+                .try_send(&target, FloodInput::Message(message))
+                .unwrap();
+        }
+        let termination = within(root.termination()).await;
+        assert_eq!(termination, Ok(Exit::Normal));
+        let flood = served
+            .try_recv()
+            .expect("the stopped actor handed over its complete trace");
+        let report = retired_clean(app).await;
+        assert_eq!(report.actors().len(), 1);
+        assert_eq!(report.actors()[0].address(), root.address());
         assert_eq!(flood.trace.len() as u64, counts.iter().sum::<u64>());
         // Independent oracle: measure distances in the completed actor trace,
         // without reproducing the selector's cursor or rotation order.

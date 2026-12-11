@@ -3,17 +3,13 @@
 mod application_support;
 
 mod stopped_child {
-    use crate::application_support::current_thread_host;
-    use bombay::behavior::{
-        Children, ClassifySettlement, CreationSequence, Never, SettlementStatus,
-    };
+    use crate::application_support::{retired, within};
+    use bombay::behavior::{Children, CreationSequence, Never};
     use bombay::lifecycle::{FinalizeOnShutdown, shutdown_after_children};
     use bombay::prelude::*;
-    use bombay::{ActorCustody, ApplicationParts, RetirementOutcome, WorkOutcome};
+    use bombay::{ActorFailureAssessment, RetirementAssessment};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
-    use std::thread;
     use std::time::Duration;
 
     #[derive(Clone, Copy)]
@@ -99,109 +95,64 @@ mod stopped_child {
         }
     }
 
-    bombay::topology! {
-        pub(super) stopped_application {
-            root: System {
-                SelfStopping(SystemChildrenSelfStopping) => self_stopping;
-                Steady(SystemChildrenSteady) => steady;
-            }
-            self_stopping {}
-            steady {}
-        }
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     pub(super) struct Shutdown {
         pub(super) exit: Option<Exit<MailAddr>>,
-        pub(super) root_settlement: SettlementStatus,
-        pub(super) child_failures: usize,
+        pub(super) retirement: RetirementAssessment,
+        pub(super) failures: ActorFailureAssessment,
         pub(super) later_phase_finalized: bool,
     }
 
-    fn run_phased_shutdown(departure: Departure) -> Shutdown {
+    async fn run_phased_shutdown(departure: Departure) -> Shutdown {
         let finalized = Arc::new(AtomicBool::new(false));
-        let application = shutdown_after_children(System {
+        let system = shutdown_after_children(System {
             departure,
             finalized: Arc::clone(&finalized),
         })
         .shutdown_phase(SystemChild::SelfStopping)
         .shutdown_phase(SystemChild::Steady)
         .finish();
-        let host = current_thread_host();
-        let outcome = host
-            .block_on(
-                Application::with_topology(application, stopped_application::Topology::new())
-                    .run_with(|application| async move {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        assert_eq!(application.shutdown(), Ok(()));
-                        tokio::time::timeout(Duration::from_secs(5), application.termination())
-                            .await
-                    }),
-            )
-            .unwrap_or_else(|_| panic!("the application runs"))
-            .into_parts();
-        drop(host);
-        let ApplicationParts {
-            disposition:
-                WorkOutcome::Completed {
-                    output: Ok(termination),
-                    cleanup: Ok(()),
-                },
-            root:
-                Ok(RootRetirement {
-                    retirement:
-                        ActorRetirement::Retained {
-                            custody: ActorCustody { child_failures, .. },
-                            outcome: RetirementOutcome::Completed { settlements, .. },
-                        },
-                    ..
-                }),
-            ..
-        } = outcome
-        else {
-            panic!("the application terminated within its bound with a completed root");
+        let mut app = App::new().start().await.expect("the application starts");
+        let root = app.launch(system).await.expect("the system launches");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let termination = root.termination();
+        // The bound on this join is the regression: a phase waiting for the
+        // already-stopped child would never let the root retire.
+        let report = retired(app).await;
+        let [system] = report.actors() else {
+            panic!("the launched system is the only reported actor");
         };
+        assert_eq!(system.address(), root.address());
         Shutdown {
-            exit: termination.ok(),
-            root_settlement: settlements.settlement_status(),
-            child_failures: child_failures.len(),
+            exit: within(termination).await.ok(),
+            retirement: system.retirement().retirement(),
+            failures: system.retirement().failures(),
             later_phase_finalized: finalized.load(Ordering::SeqCst),
         }
     }
 
-    /// Cleanup of a never-terminating application blocks past the in-app timeout,
-    /// so the bound has to live outside the runtime.
-    pub(super) fn bounded<T: Send + 'static>(scenario: impl FnOnce() -> T + Send + 'static) -> T {
-        let (done, outcome) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            drop(done.send(scenario()));
-        });
-        outcome
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("phased shutdown must terminate once a child stopped"))
-    }
-
-    #[test]
-    fn phased_shutdown_finishes_after_a_child_stopped_normally() {
+    #[tokio::test]
+    async fn phased_shutdown_finishes_after_a_child_stopped_normally() {
         assert_eq!(
-            bounded(|| run_phased_shutdown(Departure::Normal)),
+            run_phased_shutdown(Departure::Normal).await,
             Shutdown {
                 exit: Some(Exit::Normal),
-                root_settlement: SettlementStatus::Accepted,
-                child_failures: 0,
+                retirement: RetirementAssessment::Established,
+                failures: ActorFailureAssessment::NoFailuresFound,
                 later_phase_finalized: true,
             }
         );
     }
 
-    #[test]
-    fn phased_shutdown_finishes_after_a_child_crashed() {
+    #[tokio::test]
+    async fn phased_shutdown_finishes_after_a_child_crashed() {
         assert_eq!(
-            bounded(|| run_phased_shutdown(Departure::Crash)),
+            run_phased_shutdown(Departure::Crash).await,
             Shutdown {
                 exit: Some(Exit::Normal),
-                root_settlement: SettlementStatus::Accepted,
-                child_failures: 0,
+                retirement: RetirementAssessment::Established,
+                // The root exits normally; its joined tree records the crash.
+                failures: ActorFailureAssessment::FailuresFound,
                 later_phase_finalized: true,
             }
         );
@@ -209,19 +160,17 @@ mod stopped_child {
 }
 
 mod repeated_request {
-    use crate::application_support::current_thread_host;
-    use crate::stopped_child::bounded;
-    use behavior_actors::{
-        ChildShutdownRejected, ChildShutdownRejection, ChildStopped, ShutdownChild,
-    };
+    use crate::application_support::{retired, within};
+    use behavior_actors::{ChildShutdownRejected, ChildStopped, ShutdownChild};
     use bombay::behavior::{
         ActiveTurn, Behavior, BehaviorBase, Births, ChildHead, CreateChild, CreationEvent,
         CreationId, CreationSequence, Creations, CreationsSettled, EventIngress, Here,
-        InitializationTurn, InjectEvent, InterpreterRequests, ItemSettlement, Never, SettledItem,
-        User, UserEvent,
+        InitializationTurn, InjectEvent, InterpreterRequests, Never, User, UserEvent,
     };
     use bombay::prelude::*;
-    use bombay::{ActorCustody, ApplicationParts, RetirementOutcome, WorkOutcome};
+    use bombay::{ActorFailureAssessment, RetirementAssessment};
+    use core::mem;
+    use std::sync::mpsc;
 
     pub(super) struct Idle;
 
@@ -276,10 +225,20 @@ mod repeated_request {
         }
     }
 
+    /// How often the repeater asks for the first child's shutdown.
+    #[derive(Clone, Copy)]
+    enum Requests {
+        Once,
+        Repeated,
+    }
+
     pub(super) struct Repeater {
+        requests: Requests,
         repeated: CreationId,
         other: CreationId,
         stopped: Vec<CreationId>,
+        /// Receives every reported child once the repeater stops itself.
+        reported: mpsc::SyncSender<Vec<CreationId>>,
     }
 
     impl Protocol for Repeater {
@@ -309,25 +268,31 @@ mod repeated_request {
         }
         fn transition(&mut self, _: ActiveTurn, event: Seen) -> BehaviorActed<Self> {
             let requests = match event {
-                Seen::Born(CreationEvent::Settlements(_)) => vec![
-                    ShutdownChild::new(self.repeated),
-                    ShutdownChild::new(self.repeated),
-                ],
+                Seen::Born(CreationEvent::Settlements(_)) => match self.requests {
+                    Requests::Once => vec![ShutdownChild::new(self.repeated)],
+                    Requests::Repeated => vec![
+                        ShutdownChild::new(self.repeated),
+                        ShutdownChild::new(self.repeated),
+                    ],
+                },
                 Seen::Stopped(stopped) => {
                     self.stopped.push(stopped.child);
                     if stopped.child == self.other {
+                        self.reported
+                            .try_send(mem::take(&mut self.stopped))
+                            .expect("the test awaits the reported children");
                         return Ok(Actions::stop());
                     }
                     // A late repeat, then the other child. Ready observations are
                     // delivered in registration order, so a duplicate for the
                     // repeated child would arrive before the other child's stop.
-                    if self.stopped.len() == 1 {
-                        vec![
+                    match (self.stopped.len(), self.requests) {
+                        (1, Requests::Once) => vec![ShutdownChild::new(self.other)],
+                        (1, Requests::Repeated) => vec![
                             ShutdownChild::new(self.repeated),
                             ShutdownChild::new(self.other),
-                        ]
-                    } else {
-                        Vec::new()
+                        ],
+                        _ => Vec::new(),
                     }
                 }
                 Seen::Born(CreationEvent::User(user)) => match user.message {},
@@ -341,99 +306,80 @@ mod repeated_request {
         }
     }
 
-    bombay::topology! {
-        pub(super) repeated_children {
-            root { Worker => worker; }
-            worker {}
-        }
-    }
-
     #[derive(Debug, PartialEq, Eq)]
     struct Repeat {
-        completion: Completion,
-        child_failures: usize,
-        rejections: Vec<(CreationId, ChildShutdownRejection)>,
+        exit: Option<Exit<MailAddr>>,
+        retirement: RetirementAssessment,
+        failures: ActorFailureAssessment,
         stopped: Vec<CreationId>,
     }
 
-    fn run_repeated_request(repeated: CreationId, other: CreationId) -> Repeat {
-        let host = current_thread_host();
-        let outcome = host
-            .block_on(
-                Application::with_topology(
-                    Repeater {
-                        repeated,
-                        other,
-                        stopped: Vec::new(),
-                    }
-                    .stop_on_shutdown(),
-                    repeated_children::Topology::new(),
-                )
-                .run_with(|application| async move { application.termination().await }),
-            )
-            .unwrap_or_else(|_| panic!("the application runs"))
-            .into_parts();
-        drop(host);
-        let ApplicationParts {
-            disposition: WorkOutcome::Completed {
-                cleanup: Ok(()), ..
-            },
-            root:
-                Ok(RootRetirement {
-                    retirement:
-                        ActorRetirement::Retained {
-                            custody:
-                                ActorCustody {
-                                    behavior,
-                                    control,
-                                    child_failures,
-                                    ..
-                                },
-                            outcome:
-                                RetirementOutcome::Completed {
-                                    settlements,
-                                    completion,
-                                    ..
-                                },
-                        },
-                    ..
-                }),
-            ..
-        } = outcome
-        else {
-            panic!("the application terminated with a completed root");
-        };
-        assert!(control.is_empty());
-        let rejections = settlements
-            .iter()
-            .flat_map(|settlement| &settlement.sends.inner)
-            .map(|request| match request {
-                SettledItem::Attempted(ItemSettlement::Rejected { item, reason }) => {
-                    (item.child, *reason)
-                }
-                _ => panic!("only a rejected request is retained"),
-            })
-            .collect();
-        Repeat {
-            completion,
-            child_failures: child_failures.len(),
-            rejections,
-            stopped: behavior.base().stopped.clone(),
-        }
-    }
-
-    #[test]
-    fn a_repeated_shutdown_request_is_rejected_and_reports_the_child_once() {
+    async fn run_requests(requests: Requests) -> Repeat {
         let mut creations = CreationSequence::new();
         let repeated = creations.issue().expect("first creation ID");
         let other = creations.issue().expect("second creation ID");
+        let (reported, reports) = mpsc::sync_channel(1);
+        let mut app = App::new().start().await.expect("the application starts");
+        let root = app
+            .launch(
+                Repeater {
+                    requests,
+                    repeated,
+                    other,
+                    stopped: Vec::new(),
+                    reported,
+                }
+                .stop_on_shutdown(),
+            )
+            .await
+            .expect("the repeater launches");
+        let exit = within(root.termination()).await.ok();
+        let stopped = reports
+            .try_recv()
+            .expect("the stopped repeater handed over its reported children");
+        let report = retired(app).await;
+        let [actor] = report.actors() else {
+            panic!("the launched repeater is the only reported actor");
+        };
+        Repeat {
+            exit,
+            retirement: actor.retirement().retirement(),
+            failures: actor.retirement().failures(),
+            stopped,
+        }
+    }
+
+    fn issued() -> Vec<CreationId> {
+        let mut creations = CreationSequence::new();
+        let repeated = creations.issue().expect("first creation ID");
+        let other = creations.issue().expect("second creation ID");
+        vec![repeated, other]
+    }
+
+    #[tokio::test]
+    async fn a_repeated_shutdown_request_is_refused_and_reports_the_child_once() {
         assert_eq!(
-            bounded(move || run_repeated_request(repeated, other)),
+            run_requests(Requests::Repeated).await,
             Repeat {
-                completion: Completion::Stopped,
-                child_failures: 0,
-                rejections: vec![(repeated, ChildShutdownRejection::AlreadyStopping); 2],
-                stopped: vec![repeated, other],
+                exit: Some(Exit::Normal),
+                retirement: RetirementAssessment::Established,
+                // The two refused repeats are this run's only failures; see
+                // the single-request control below.
+                failures: ActorFailureAssessment::FailuresFound,
+                stopped: issued(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn single_shutdown_requests_retire_without_failures() {
+        assert_eq!(
+            run_requests(Requests::Once).await,
+            Repeat {
+                exit: Some(Exit::Normal),
+                retirement: RetirementAssessment::Established,
+                failures: ActorFailureAssessment::NoFailuresFound,
+                stopped: issued(),
             }
         );
     }

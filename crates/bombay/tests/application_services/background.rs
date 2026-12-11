@@ -1,17 +1,18 @@
-use bombay::RootRetirement;
+use super::application_support::{retired, retired_clean, within};
 use bombay::actors::ActorExt;
 use bombay::actors::external::{AsyncRequest, Outcome, Service};
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedDelivery,
     EstablishedRecipient, EventLayer, InitializationTurn, InterpreterRequests, MessageProtocol,
-    Never, NoBirths, NoSends, OwnedItem, SendLayer, Step, User,
+    Never, NoBirths, OwnedItem, SendLayer, User,
 };
 use bombay::prelude::{Crash, Exit, StopOnShutdown};
 use bombay::testing::{CapabilityHost, CapabilitySender, PendingCapability, capability_host};
 use bombay::{
-    ActorRetirement, ApplicationParts, ApplicationScope, CompletedWork, Completion, ExternalActor,
-    InterpreterFactory, MailAddr, MailboxCapacity, RetirementOutcome,
+    ActorFailureAssessment, App, ExternalActor, InterpreterFactory, MailAddr, MailboxCapacity,
+    RetirementAssessment, RunningApp,
 };
+use core::iter;
 use core::time::Duration;
 use std::fs;
 use std::io;
@@ -62,7 +63,7 @@ type Notices = MessageProtocol<MailAddr, Notice>;
 struct Reader {
     initial: Option<ReadFile>,
     replies: EstablishedRecipient<Notices>,
-    outcomes: Vec<ReadOutcome>,
+    folded: mpsc::Sender<ReadOutcome>,
 }
 
 impl BehaviorBase for Reader {
@@ -105,7 +106,9 @@ impl Behavior for Reader {
                         Notice::Uncertain(operation.correlation)
                     }
                 };
-                self.outcomes.push(outcome);
+                self.folded
+                    .try_send(outcome)
+                    .expect("the test reads every folded outcome");
                 notice
             }
         };
@@ -148,25 +151,40 @@ impl InterpreterFactory for TestFiles {
 
 type Root = StopOnShutdown<Reader>;
 
-bombay::topology! {
-    files {
-        interpreter: TestFiles;
-        root: Root {}
-    }
+/// A started application with an unlaunched reader and both of its witnesses.
+struct Reading {
+    app: RunningApp,
+    root: Root,
+    replies: ExternalActor<Notices>,
+    folded: mpsc::Receiver<ReadOutcome>,
 }
 
-fn reader() -> (ApplicationScope, Root, ExternalActor<Notices>) {
-    let scope = ApplicationScope::new().mailbox_capacity(capacity());
-    let replies = scope
-        .external()
+async fn reading() -> Reading {
+    let app = App::new()
+        .mailbox_capacity(capacity())
+        .start()
+        .await
+        .expect("the application starts");
+    let replies = app
+        .external::<Notices>()
         .expect("establish the exact reply recipient");
+    let (fold, folded) = mpsc::channel(4);
     let root = Reader {
         initial: Some(read(1, "Cargo.toml")),
         replies: replies.recipient(),
-        outcomes: Vec::new(),
+        folded: fold,
     }
     .stop_on_shutdown();
-    (scope, root, replies)
+    Reading {
+        app,
+        root,
+        replies,
+        folded,
+    }
+}
+
+fn folded_outcomes(folded: &mut mpsc::Receiver<ReadOutcome>) -> Vec<ReadOutcome> {
+    iter::from_fn(|| folded.try_recv().ok()).collect()
 }
 
 fn capacity() -> MailboxCapacity {
@@ -201,77 +219,43 @@ async fn ticket(requests: &mut mpsc::Receiver<ReadTicket>, correlation: u8) -> R
     ticket
 }
 
-fn expect_stopped(outcome: RetirementOutcome<Root>) {
-    let RetirementOutcome::Completed {
-        completion: Completion::Stopped,
-        settlements,
-        interpretation: None,
-        source: None,
-    } = outcome
-    else {
-        panic!("the reader completes all its turns before stopping");
-    };
-    let [terminal] = settlements.as_slice() else {
-        panic!("only the terminal turn remains, without refused requests or notices");
-    };
-    assert!(matches!(terminal.become_, Step::Stop(_)));
-    assert_eq!(terminal.creations.len(), 0);
-    assert_eq!(terminal.sends.owned, NoSends);
-    assert_eq!(terminal.sends.inner.owned.len(), 0);
-    assert_eq!(terminal.sends.inner.inner.len(), 0);
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn the_reader_uses_a_real_async_service() {
     timeout(Duration::from_secs(10), async {
-        let (scope, root, mut replies) = reader();
-        let application = scope
-            .with_root(root)
-            .with_interpreter(|| FileService)
-            .run_with(|app| async move {
-                expect_notice(&mut replies, Notice::Completed(1)).await;
-                let sender = app.sender().expect("the reader is active");
-                sender
-                    .try_send(read(2, "Cargo.toml/missing"))
-                    .expect("send the unreadable path");
-                expect_notice(&mut replies, Notice::Requested(2)).await;
-                expect_notice(&mut replies, Notice::Rejected(2)).await;
-                app.shutdown().expect("stop after folding both outcomes");
-                let termination = app.termination().await;
-                assert_eq!(termination, Ok(Exit::Normal));
-                replies
-            })
+        let Reading {
+            mut app,
+            root,
+            mut replies,
+            mut folded,
+        } = reading().await;
+        let reader = app
+            .launch(root.with_interpreter(|| FileService))
             .await
-            .unwrap_or_else(|_| panic!("the real provider starts"));
-        let ApplicationParts {
-            disposition: work,
-            root: native,
-            families: (),
-            ..
-        } = application.into_parts();
-        let CompletedWork {
-            output: replies,
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the real test work finishes"));
-        cleanup.expect("the real reader retires");
-        expect_no_more_notices(replies).await;
-        let RootRetirement {
-            retirement: ActorRetirement::Retained { custody, outcome },
-            ..
-        } = native.expect("the real reader joins")
-        else {
-            panic!("the real reader retains its outcomes");
+            .expect("the real provider starts");
+        expect_notice(&mut replies, Notice::Completed(1)).await;
+        replies
+            .try_send(
+                &reader.established_recipient(),
+                read(2, "Cargo.toml/missing"),
+            )
+            .expect("send the unreadable path");
+        expect_notice(&mut replies, Notice::Requested(2)).await;
+        expect_notice(&mut replies, Notice::Rejected(2)).await;
+        let report = retired_clean(app).await;
+        assert_eq!(within(reader.termination()).await, Ok(Exit::Normal));
+        let [retired] = report.actors() else {
+            panic!("the real reader is the only reported actor");
         };
-        expect_stopped(outcome);
+        assert_eq!(retired.address(), reader.address());
+        expect_no_more_notices(replies).await;
+        let outcomes = folded_outcomes(&mut folded);
         let [
             Outcome::Completed(receipt),
             Outcome::Rejected {
                 operation,
                 reason: Refusal::Unreadable(reason),
             },
-        ] = custody.behavior.base().outcomes.as_slice()
+        ] = outcomes.as_slice()
         else {
             panic!("the real reader folds the receipt and the filesystem refusal");
         };
@@ -280,9 +264,6 @@ async fn the_reader_uses_a_real_async_service() {
         assert_eq!(operation.correlation, 2);
         assert_eq!(operation.path, read(2, "Cargo.toml/missing").path);
         assert_eq!(reason.kind(), io::ErrorKind::NotADirectory);
-        assert!(custody.control.is_empty());
-        assert!(custody.user.is_empty());
-        assert!(custody.capability_failures.is_empty());
     })
     .await
     .expect("the real provider and reader finish");
@@ -291,88 +272,73 @@ async fn the_reader_uses_a_real_async_service() {
 #[tokio::test(flavor = "current_thread")]
 async fn the_test_host_settles_reads_in_the_tests_chosen_order() {
     timeout(Duration::from_secs(10), async {
-        let (scope, root, mut replies) = reader();
+        let Reading {
+            mut app,
+            root,
+            mut replies,
+            mut folded,
+        } = reading().await;
         let held_allocation = allocation(root.base().initial.as_ref().expect("the initial read"));
         let CapabilityHost {
             sender: host,
             mut requests,
         } = capability_host(capacity());
-        let application = scope
-            .with_topology(root, files::Topology::new(TestFiles(host)))
-            .run_with(|app| async move {
-                let sender = app.sender().expect("the reader is active");
-                let held = ticket(&mut requests, 1).await;
-                assert_eq!(held.operation().path, read(1, "Cargo.toml").path);
-                assert_eq!(allocation(held.operation()), held_allocation);
-                let readme = read(2, "README.md");
-                sender.try_send(readme).expect("send the second read");
-                expect_notice(&mut replies, Notice::Requested(2)).await;
-                let ready = ticket(&mut requests, 2).await;
-                assert_eq!(ready.operation().path, read(2, "README.md").path);
-                let receipt = Receipt {
-                    correlation: 2,
-                    bytes: vec![3, 5, 7],
-                };
-                let receipt_allocation = receipt.bytes.as_ptr();
-                let sent = ready.complete(receipt);
-                assert!(sent.is_ok());
-                expect_notice(&mut replies, Notice::Completed(2)).await;
-
-                let third = read(3, "src/lib.rs");
-                let third_allocation = allocation(&third);
-                sender.try_send(third).expect("send a separate third read");
-                expect_notice(&mut replies, Notice::Requested(3)).await;
-                let uncertain = ticket(&mut requests, 3).await;
-                assert_eq!(allocation(uncertain.operation()), third_allocation);
-                let reason = Box::<str>::from("access refused");
-                let reason_allocation = reason.as_ptr();
-                let sent = held.reject(Refusal::Denied(reason));
-                assert!(sent.is_ok());
-                expect_notice(&mut replies, Notice::Rejected(1)).await;
-                let sent = uncertain.uncertain(Interrupted);
-                assert!(sent.is_ok());
-                expect_notice(&mut replies, Notice::Uncertain(3)).await;
-                app.shutdown().expect("stop after folding each outcome");
-                let termination = app.termination().await;
-                assert_eq!(termination, Ok(Exit::Normal));
-                (
-                    [
-                        receipt_allocation,
-                        held_allocation,
-                        reason_allocation,
-                        third_allocation,
-                    ],
-                    replies,
-                )
-            })
+        let reader = app
+            .launch(root.with_interpreter(TestFiles(host)))
             .await
-            .unwrap_or_else(|_| panic!("the named test topology starts"));
-        let ApplicationParts {
-            disposition: work,
-            root: native,
-            families: (),
-            ..
-        } = application.into_parts();
-        let CompletedWork {
-            output: (allocations, replies),
-            cleanup,
-        } = work
-            .try_into_completed()
-            .unwrap_or_else(|_| panic!("the test work finishes"));
-        cleanup.expect("the original reader retires");
-        expect_no_more_notices(replies).await;
-        let RootRetirement {
-            retirement: ActorRetirement::Retained { custody, outcome },
-            ..
-        } = native.expect("the original reader joins")
-        else {
-            panic!("the original reader retains its outcomes");
+            .expect("the named test factory starts");
+        let target = reader.established_recipient();
+        let held = ticket(&mut requests, 1).await;
+        assert_eq!(held.operation().path, read(1, "Cargo.toml").path);
+        assert_eq!(allocation(held.operation()), held_allocation);
+        let readme = read(2, "README.md");
+        replies
+            .try_send(&target, readme)
+            .expect("send the second read");
+        expect_notice(&mut replies, Notice::Requested(2)).await;
+        let ready = ticket(&mut requests, 2).await;
+        assert_eq!(ready.operation().path, read(2, "README.md").path);
+        let receipt = Receipt {
+            correlation: 2,
+            bytes: vec![3, 5, 7],
         };
-        expect_stopped(outcome);
-        expect_host_outcomes(&custody.behavior.base().outcomes, allocations);
-        assert!(custody.control.is_empty());
-        assert!(custody.user.is_empty());
-        assert!(custody.capability_failures.is_empty());
+        let receipt_allocation = receipt.bytes.as_ptr();
+        let sent = ready.complete(receipt);
+        assert!(sent.is_ok());
+        expect_notice(&mut replies, Notice::Completed(2)).await;
+
+        let third = read(3, "src/lib.rs");
+        let third_allocation = allocation(&third);
+        replies
+            .try_send(&target, third)
+            .expect("send a separate third read");
+        expect_notice(&mut replies, Notice::Requested(3)).await;
+        let uncertain = ticket(&mut requests, 3).await;
+        assert_eq!(allocation(uncertain.operation()), third_allocation);
+        let reason = Box::<str>::from("access refused");
+        let reason_allocation = reason.as_ptr();
+        let sent = held.reject(Refusal::Denied(reason));
+        assert!(sent.is_ok());
+        expect_notice(&mut replies, Notice::Rejected(1)).await;
+        let sent = uncertain.uncertain(Interrupted);
+        assert!(sent.is_ok());
+        expect_notice(&mut replies, Notice::Uncertain(3)).await;
+        let report = retired_clean(app).await;
+        assert_eq!(within(reader.termination()).await, Ok(Exit::Normal));
+        let [retired] = report.actors() else {
+            panic!("the original reader is the only reported actor");
+        };
+        assert_eq!(retired.address(), reader.address());
+        expect_no_more_notices(replies).await;
+        expect_host_outcomes(
+            &folded_outcomes(&mut folded),
+            [
+                receipt_allocation,
+                held_allocation,
+                reason_allocation,
+                third_allocation,
+            ],
+        );
     })
     .await
     .expect("each captured operation is explicitly settled and joined");
@@ -502,49 +468,40 @@ async fn abandoning_the_host_or_a_pending_read_fails_the_provider_task() {
             "{closed}"
         );
 
-        let (scope, root, _replies) = reader();
+        let Reading {
+            mut app,
+            root,
+            replies: _replies,
+            mut folded,
+        } = reading().await;
         let CapabilityHost {
             sender: host,
             mut requests,
         } = capability_host(capacity());
-        let application = scope
-            .with_root(root)
-            .with_interpreter(move || host.clone())
-            .run_with(|app| async move {
-                let pending = ticket(&mut requests, 1).await;
-                drop(pending);
-                let terminated = app.termination().await;
-                assert_eq!(terminated, Err(Crash::CapabilityFailed));
-            })
+        let reader = app
+            .launch(root.with_interpreter(move || host.clone()))
             .await
-            .unwrap_or_else(|_| panic!("the test provider starts"));
-        let ApplicationParts {
-            root: native,
-            families: (),
-            ..
-        } = application.into_parts();
-        let RootRetirement {
-            retirement:
-                ActorRetirement::Retained {
-                    custody,
-                    outcome:
-                        RetirementOutcome::CapabilityFailed {
-                            error: abandoned, ..
-                        },
-                },
-            ..
-        } = native.expect("the original provider panic remains in retirement")
-        else {
-            panic!("an unanswered ticket fails the provider and the actor");
-        };
-        assert!(abandoned.is_panic());
-        assert!(
-            abandoned
-                .to_string()
-                .contains("the test left a pending capability unanswered"),
-            "{abandoned}"
+            .expect("the test provider starts");
+        let pending = ticket(&mut requests, 1).await;
+        drop(pending);
+        assert_eq!(
+            within(reader.termination()).await,
+            Err(Crash::CapabilityFailed)
         );
-        assert!(custody.behavior.base().outcomes.is_empty());
+        let report = retired(app).await;
+        let [retired] = report.actors() else {
+            panic!("the failed reader is the only reported actor");
+        };
+        assert_eq!(retired.address(), reader.address());
+        assert_eq!(
+            retired.retirement().retirement(),
+            RetirementAssessment::Established
+        );
+        assert_eq!(
+            retired.retirement().failures(),
+            ActorFailureAssessment::FailuresFound
+        );
+        assert_eq!(folded_outcomes(&mut folded).len(), 0);
     })
     .await
     .expect("abandoned test work terminates");

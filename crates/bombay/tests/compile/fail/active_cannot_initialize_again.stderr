@@ -8,13 +8,13 @@ error[E0277]: the trait bound `bombay::composition::Active<Subject>: behavior::B
    |
    = help: the following other types implement trait `behavior::Behavior`:
              Acknowledgements<A, K, P, Route>
-             ApplicationBehavior<Root, Product>
              Buffer<A, T, TargetRoute, ReplyRoute>
              Cache<A, K, V, Route>
              CircuitBreaker<A, Route>
              Configuration<A, C, Route>
              Correlator<A, K, V, Route>
              Deadline<B>
+             Deduplicator<A, K, T, TargetRoute, ReplyRoute>
            and $N others
 note: required by a bound in `require_behavior`
   --> tests/compile/fail/active_cannot_initialize_again.rs:6:24

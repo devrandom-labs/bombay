@@ -2,24 +2,22 @@
 //! The supervisor owns recovery policy; Bombay interprets its typed actions.
 
 mod application_support;
-use application_support::current_thread_host;
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
-use bombay::WorkOutcome;
-use bombay::{ActorCustody, ActorNotificationReceipts, ApplicationParts};
+use application_support::{retired_clean, within};
+use bombay::{ActorNotificationReceipts, App};
 use core::time::Duration;
 
+use bombay::WorkerFactory;
 use bombay::actors::ActorExt as _;
 use bombay::behavior::MessageProtocol;
 use bombay::diagnostic::DiagnosticDisposition;
 use bombay::lifecycle::ActorDrainPolicy;
-use bombay::prelude::{ActorRetirement, Completion, Exit, MailAddr};
+use bombay::prelude::{Exit, MailAddr};
 use bombay::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, Recovery, RecoveryPolicy, Strategy,
 };
 use bombay::worker::{OrderedRoles, RestartLimit, RestartRelease, StartupLimit};
-use bombay::{Application, WorkerFactory};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
 
 #[path = "supervision/restart.rs"]
 mod restart;
@@ -33,24 +31,8 @@ use worker::{Worker, WorkerCommand, WorkerRole, worker_submission};
 
 type Capability = MessageProtocol<MailAddr, CapabilityResult<WorkerRole, Worker>>;
 
-bombay::topology! {
-    supervisor_application {
-        root { Proxy => proxy; }
-        proxy { Worker => worker; }
-        worker {}
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "one complete replacement and drain trace preserves original incarnation and terminal custody"
-)]
-#[test]
-#[allow(
-    clippy::cognitive_complexity,
-    reason = "keep the complete test scenario and its assertions together"
-)]
-fn supervisor_replaces_worker_and_preserves_complete_retirement() {
+#[tokio::test]
+async fn supervisor_replaces_worker_and_preserves_complete_retirement() {
     let (activated, mut activations) = mpsc::channel(2);
     let supervisor = {
         let roles =
@@ -77,163 +59,64 @@ fn supervisor_replaces_worker_and_preserves_complete_retirement() {
         .build()
         .unwrap_or_else(|_| panic!("the declared worker is prepared"))
     };
-    let spaces = supervisor_application::Topology::new();
-    let application_host = current_thread_host();
-    let application_outcome = application_host
-        .block_on(
-            Application::with_topology(supervisor.stop_on_shutdown(), spaces).run_with(
-                move |application| async move {
-                    let first = tokio::time::timeout(Duration::from_secs(5), activations.recv())
-                        .await
-                        .expect("the first worker activates")
-                        .expect("the first activation has a role");
-                    assert_eq!(first, WorkerRole::Primary);
+    let mut app = App::new().start().await.expect("the application starts");
+    let root = app
+        .launch(supervisor.stop_on_shutdown())
+        .await
+        .expect("the supervisor launches");
+    let first = within(activations.recv())
+        .await
+        .expect("the first activation has a role");
+    assert_eq!(first, WorkerRole::Primary);
 
-                    let supervisor = application.root().established_recipient();
-                    let mut caller = application
-                        .external::<Capability>()
-                        .expect("the capability caller is established");
-                    caller
-                        .send(
-                            &supervisor,
-                            FixedCommand::capability(WorkerRole::Primary, caller.recipient()),
-                        )
-                        .await
-                        .expect("the supervisor accepts the capability query");
-                    let reply = caller
-                        .receive()
-                        .await
-                        .expect("the primary capability is returned");
-                    let CapabilityResult::Ready { role, proxy } = reply.message else {
-                        panic!("the primary proxy is ready")
-                    };
-                    assert_eq!(role, WorkerRole::Primary);
-                    caller
-                        .send(&proxy, WorkerCommand::Stop)
-                        .await
-                        .expect("the first worker accepts its stop command");
-
-                    let replacement =
-                        tokio::time::timeout(Duration::from_secs(5), activations.recv())
-                            .await
-                            .expect("the replacement activates")
-                            .expect("the replacement activation has a role");
-                    assert_eq!(replacement, WorkerRole::Primary);
-                    caller
-                        .send(&supervisor, FixedCommand::shutdown())
-                        .await
-                        .expect("the supervisor accepts shutdown");
-                    tokio::time::timeout(Duration::from_secs(5), application.termination())
-                        .await
-                        .expect("the supervisor retires after replacement and shutdown")
-                },
-            ),
+    let supervisor = root.established_recipient();
+    let mut caller = app
+        .external::<Capability>()
+        .expect("the capability caller is established");
+    caller
+        .send(
+            &supervisor,
+            FixedCommand::capability(WorkerRole::Primary, caller.recipient()),
         )
-        .unwrap_or_else(|failed| {
-            drop(failed);
-            panic!("the supervisor runs its recovery policy");
-        })
-        .into_parts();
-    drop(application_host);
-    let ApplicationParts {
-        disposition:
-            WorkOutcome::Completed {
-                output: termination,
-                cleanup: Ok(()),
-            },
-        root_report: _root_report,
-        root:
-            Ok(RootRetirement {
-                origin: root_origin,
-                retirement: joined_actor,
-            }),
-        notifications:
-            Ok(ActorNotificationReceipts {
-                termination: Ok(()),
-                retirement: Ok(()),
-            }),
-        families: (),
-    } = application_outcome
-    else {
-        panic!("the original completed Work and joined root remain independently owned");
+        .await
+        .expect("the supervisor accepts the capability query");
+    let reply = within(caller.receive())
+        .await
+        .expect("the primary capability is returned");
+    let CapabilityResult::Ready { role, proxy } = reply.message else {
+        panic!("the primary proxy is ready")
     };
-    assert_eq!(termination, Ok(Exit::Normal));
-    let origin = root_origin;
-    let terminal = match joined_actor {
-        ActorRetirement::ActorTaskFailed(failure) => {
-            panic!("the actual application actor task failed: {failure}")
+    assert_eq!(role, WorkerRole::Primary);
+    caller
+        .send(&proxy, WorkerCommand::Stop)
+        .await
+        .expect("the first worker accepts its stop command");
+
+    let replacement = within(activations.recv())
+        .await
+        .expect("the replacement activation has a role");
+    assert_eq!(replacement, WorkerRole::Primary);
+    caller
+        .send(&supervisor, FixedCommand::shutdown())
+        .await
+        .expect("the supervisor accepts shutdown");
+    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+
+    let report = retired_clean(app).await;
+    let [retired] = report.actors() else {
+        panic!("the application launched exactly the supervisor");
+    };
+    assert_eq!(retired.address(), root.address());
+    assert!(matches!(
+        retired.notifications(),
+        ActorNotificationReceipts {
+            termination: Ok(()),
+            retirement: Ok(()),
         }
-        retirement => retirement,
-    };
-    assert_eq!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                capability_failures,
-                unread_owner_cancellation,
-                descendants,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = terminal
-    else {
-        panic!("the supervisor returns completed terminal custody")
-    };
-    assert_eq!(capability_failures.len(), 0);
-    assert!(unread_owner_cancellation.is_none());
-    assert_eq!(completion, Completion::Stopped);
-    assert_eq!(descendants.len(), 1);
-    let supervisor_application::RootRetirements {
-        origin,
-        retirement: terminal,
-    } = descendants
-        .into_iter()
-        .next()
-        .expect("the primary role retains its proxy");
-    let terminal = *terminal;
-    assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-    let ActorRetirement::Retained {
-        custody:
-            ActorCustody {
-                capability_failures,
-                unread_owner_cancellation,
-                descendants,
-                ..
-            },
-        outcome: RetirementOutcome::Completed { completion, .. },
-    } = terminal
-    else {
-        panic!("the proxy returns both worker incarnations")
-    };
-    assert_eq!(capability_failures.len(), 0);
-    assert!(unread_owner_cancellation.is_none());
-    assert_eq!(completion, Completion::Stopped);
-    assert_eq!(descendants.len(), 2);
-    for descendant in descendants {
-        let supervisor_application::ProxyRetirements {
-            origin,
-            retirement: terminal,
-        } = descendant;
-        let terminal = *terminal;
-        assert_ne!(origin.address(), MailAddr::APPLICATION_ROOT);
-        let ActorRetirement::Retained {
-            custody:
-                ActorCustody {
-                    capability_failures,
-                    unread_owner_cancellation,
-                    descendants,
-                    ..
-                },
-            outcome: RetirementOutcome::Completed { completion, .. },
-        } = terminal
-        else {
-            panic!("the worker returns completed terminal custody")
-        };
-        assert_eq!(capability_failures.len(), 0);
-        assert!(unread_owner_cancellation.is_none());
-        assert_eq!(completion, Completion::Stopped);
-        assert_eq!(descendants.len(), 0);
-    }
+    ));
+    // Exactly two worker incarnations ever activated, and the retired
+    // supervisor released both activation observers.
+    assert_eq!(activations.try_recv(), Err(TryRecvError::Disconnected));
 }
 
 mod tests {

@@ -1,10 +1,6 @@
 //! Public cold Export construction remains an external consumer.
 use super::{Counter, CounterMessage, LedgerCommand, MailLedger};
 
-#[path = "../application_support/mod.rs"]
-mod application_support;
-use application_support::assert_completed;
-
 #[path = "protocol.rs"]
 #[expect(
     dead_code,

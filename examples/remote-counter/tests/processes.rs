@@ -17,7 +17,7 @@ use tokio::net::UnixListener;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::runtime::Builder as RuntimeBuilder;
 
-#[path = "../../counter/src/counter.rs"]
+#[path = "../src/counter.rs"]
 #[expect(
     dead_code,
     reason = "the controller reuses the application's actual wire functions, not its separately executed actor"

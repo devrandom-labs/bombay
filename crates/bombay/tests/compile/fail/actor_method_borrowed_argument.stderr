@@ -1,0 +1,5 @@
+error: actor call arguments and return values must be owned concrete types
+ --> tests/compile/fail/actor_method_borrowed_argument.rs:5:27
+  |
+5 |     fn greet(&self, name: &str) -> usize {
+  |                           ^^^^

@@ -1,12 +1,12 @@
 //! Complete pure application actions; no runtime or effect interpretation.
 //! Proposed destination: examples/remote-counter/tests/protocol.rs.
-use bombay::ApplicationScope;
 use bombay::actors::ActorExt;
 use bombay::behavior::{BehaviorBase, EventLayer, Step, User, delegate_transition, initialize};
 use bombay::testing::InfallibleResultExt;
+use bombay::{App, ExternalActor, RunningApp};
 use std::time::Duration;
 
-#[path = "../../counter/src/counter.rs"]
+#[path = "../src/counter.rs"]
 #[expect(
     dead_code,
     reason = "the pure caller tests compile the real counter protocol without executing its separately tested actor"
@@ -27,19 +27,42 @@ mod protocol;
 use deployment::Operation;
 use protocol::{Caller, Journey, Outcome, Reply, Requests, Results, Unexpected, Value};
 
-#[test]
+/// The typed request and result mailboxes of one started application without actors.
+struct Ports {
+    application: RunningApp,
+    requests: ExternalActor<Requests>,
+    results: ExternalActor<Results>,
+}
+
+async fn ports() -> Ports {
+    let application = App::new()
+        .start()
+        .await
+        .expect("an application without actors starts");
+    let requests = application
+        .external::<Requests>()
+        .expect("actual typed request port");
+    let results = application
+        .external::<Results>()
+        .expect("actual typed domain-result port");
+    Ports {
+        application,
+        requests,
+        results,
+    }
+}
+
+#[tokio::test]
 #[allow(
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn replies_emit_the_complete_ordered_request_and_terminal_result_actions() {
-    let scope = ApplicationScope::new();
-    let requests = scope
-        .external::<Requests>()
-        .expect("actual typed request port");
-    let results = scope
-        .external::<Results>()
-        .expect("actual typed domain-result port");
+async fn replies_emit_the_complete_ordered_request_and_terminal_result_actions() {
+    let Ports {
+        application,
+        requests,
+        results,
+    } = ports().await;
     let request_destination = requests.recipient();
     let result_destination = results.recipient();
     let mut caller = Caller {
@@ -120,17 +143,19 @@ fn replies_emit_the_complete_ordered_request_and_terminal_result_actions() {
     assert!(expired.sends.requests.is_empty() && expired.sends.results.is_empty());
     assert!(expired.creates.is_empty() && matches!(expired.become_, Step::Stop(_)));
     assert_eq!(caller.journey, Journey::Complete(17));
+    application
+        .shutdown()
+        .await
+        .expect("the application without actors retires");
 }
 
-#[test]
-fn refused_replies_stop_with_the_exact_original_and_no_further_request() {
-    let scope = ApplicationScope::new();
-    let requests = scope
-        .external::<Requests>()
-        .expect("actual typed request port");
-    let results = scope
-        .external::<Results>()
-        .expect("actual typed domain-result port");
+#[tokio::test]
+async fn refused_replies_stop_with_the_exact_original_and_no_further_request() {
+    let Ports {
+        application,
+        requests,
+        results,
+    } = ports().await;
     let request_destination = requests.recipient();
     let result_destination = results.recipient();
     let cases = [
@@ -176,9 +201,13 @@ fn refused_replies_stop_with_the_exact_original_and_no_further_request() {
         assert_eq!(observed, expected);
         assert_eq!(caller.journey, journey);
     }
+    application
+        .shutdown()
+        .await
+        .expect("the application without actors retires");
 }
 
-#[test]
+#[tokio::test]
 #[expect(
     clippy::too_many_lines,
     reason = "each phase's complete actions and actual timer generation precede replay of that same fact"
@@ -187,19 +216,17 @@ fn refused_replies_stop_with_the_exact_original_and_no_further_request() {
     clippy::cognitive_complexity,
     reason = "keep the complete test scenario and its assertions together"
 )]
-fn each_active_receive_timeout_reports_only_its_actual_operation_once() {
+async fn each_active_receive_timeout_reports_only_its_actual_operation_once() {
     for (expected_journey, expected_operation) in [
         (Journey::Increment, Operation::Increment),
         (Journey::Read, Operation::Read),
         (Journey::Stop(17), Operation::Stop),
     ] {
-        let scope = ApplicationScope::new();
-        let requests = scope
-            .external::<Requests>()
-            .expect("actual typed request port");
-        let results = scope
-            .external::<Results>()
-            .expect("actual typed domain-result port");
+        let Ports {
+            application,
+            requests,
+            results,
+        } = ports().await;
         let request_destination = requests.recipient();
         let result_destination = results.recipient();
         let caller = Caller {
@@ -320,5 +347,9 @@ fn each_active_receive_timeout_reports_only_its_actual_operation_once() {
         assert!(replay.sends.inner.requests.is_empty() && replay.sends.inner.results.is_empty());
         assert!(replay.creates.is_empty() && matches!(replay.become_, Step::Continue));
         assert_eq!(replayed_journey, expected_journey);
+        application
+            .shutdown()
+            .await
+            .expect("the application without actors retires");
     }
 }

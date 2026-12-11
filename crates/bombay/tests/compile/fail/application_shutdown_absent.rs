@@ -1,10 +1,17 @@
 use bombay::behavior::Behavior;
+use bombay::prelude::*;
 use bombay::ApplicationLifecycle;
 
-#[path = "../../../../../examples/counter/src/counter.rs"]
-mod counter;
+struct Counter;
 
-fn request(lifecycle: ApplicationLifecycle<counter::Counter, <counter::Counter as Behavior>::Event>) {
+#[bombay::actor]
+impl Counter {
+    fn receive(&mut self, _: u64) -> BehaviorActed<Self> {
+        Ok(Actions::cont())
+    }
+}
+
+fn request(lifecycle: ApplicationLifecycle<Counter, <Counter as Behavior>::Event>) {
     lifecycle.shutdown().expect("a shutdown lane must exist");
 }
 

@@ -7,25 +7,22 @@ use std::sync::Arc;
 use mnesis_store::inbox::PolicyInbox;
 
 use crate::domain::placement::PlacementScope;
-#[cfg(feature = "remote")]
-use crate::entity::EntityFamilyAt;
 use crate::entity::durable::{DurableDescriptor, DurableScope, DurableTarget};
 use crate::entity::{Entities, EntityDefinition, EntityId};
 #[cfg(feature = "remote")]
-use crate::interface::ApplicationHandle;
+use crate::interface::{ApplicationHandle, InstalledFamilies};
 use crate::ports::identity::ProtocolName;
 #[cfg(feature = "remote")]
-use crate::remote_adapter::{BindDurable, DurableRoute};
-use crate::topology::Hosts;
+use crate::remote_adapter::BindDurable;
 
 use super::mnesis_port::IdOf;
 use super::placement::Assignments;
-use super::{DurableEntity, DurableProtocol, Mnesis, Model, ScopeError};
+use super::{DurableEntity, Mnesis, Model, ScopeError};
 
-type FamilyEntity<Backend, Family, Authority, Spaces, const EXTRA: usize> =
-    DurableEntity<Mnesis<Backend, Family, Authority, EXTRA>, Spaces>;
-type Target<Backend, Family, Authority, Spaces, const EXTRA: usize> =
-    DurableTarget<FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>>;
+type FamilyEntity<Backend, Family, Authority, const EXTRA: usize> =
+    DurableEntity<Mnesis<Backend, Family, Authority, EXTRA>>;
+type Target<Backend, Family, Authority, const EXTRA: usize> =
+    DurableTarget<FamilyEntity<Backend, Family, Authority, EXTRA>>;
 
 impl DurableScope {
     pub(super) fn check<ProviderError>(
@@ -74,16 +71,13 @@ where
     }
 }
 
-impl<Backend, Family, Authority, Spaces, const EXTRA: usize>
-    Entities<FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>>
+impl<Backend, Family, Authority, const EXTRA: usize>
+    Entities<FamilyEntity<Backend, Family, Authority, EXTRA>>
 where
     Backend: PolicyInbox + 'static,
     Family: Model<EXTRA>,
     Authority: Assignments<IdOf<Family, EXTRA>>,
-    Spaces:
-        Hosts<DurableProtocol<Mnesis<Backend, Family, Authority, EXTRA>>> + Send + Sync + 'static,
-    FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>:
-        EntityDefinition<Id = IdOf<Family, EXTRA>>,
+    FamilyEntity<Backend, Family, Authority, EXTRA>: EntityDefinition<Id = IdOf<Family, EXTRA>>,
 {
     /// Select the installed family's exact protected Entity and route.
     ///
@@ -92,8 +86,7 @@ where
     pub fn target(
         &self,
         id: IdOf<Family, EXTRA>,
-    ) -> Result<Target<Backend, Family, Authority, Spaces, EXTRA>, ScopeError<Authority::Error>>
-    {
+    ) -> Result<Target<Backend, Family, Authority, EXTRA>, ScopeError<Authority::Error>> {
         let id = EntityId::new(id);
         let scope = self.definition().port().target_scope(&id)?;
         Ok(DurableTarget {
@@ -109,8 +102,7 @@ where
     pub fn bind_target(
         &self,
         descriptor: &DurableDescriptor<Mnesis<Backend, Family, Authority, EXTRA>>,
-    ) -> Result<Target<Backend, Family, Authority, Spaces, EXTRA>, ScopeError<Authority::Error>>
-    {
+    ) -> Result<Target<Backend, Family, Authority, EXTRA>, ScopeError<Authority::Error>> {
         if !self.definition().port().same_family(&descriptor.port) {
             return Err(ScopeError::DifferentFamily);
         }
@@ -125,33 +117,23 @@ where
 }
 
 #[cfg(feature = "remote")]
-impl<Families, Role, Position, Backend, Family, Authority, Spaces, const EXTRA: usize>
-    BindDurable<Families>
-    for DurableRoute<Role, Position, Mnesis<Backend, Family, Authority, EXTRA>>
+impl<Backend, Family, Authority, const EXTRA: usize> BindDurable
+    for DurableDescriptor<Mnesis<Backend, Family, Authority, EXTRA>>
 where
     Backend: PolicyInbox + 'static,
     Family: Model<EXTRA>,
     Authority: Assignments<IdOf<Family, EXTRA>>,
-    Spaces:
-        Hosts<DurableProtocol<Mnesis<Backend, Family, Authority, EXTRA>>> + Send + Sync + 'static,
-    Families: EntityFamilyAt<
-            Role,
-            Position,
-            Definition = FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>,
-        >,
-    FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>:
-        EntityDefinition<Id = IdOf<Family, EXTRA>>,
-    Role: Clone,
+    FamilyEntity<Backend, Family, Authority, EXTRA>: EntityDefinition<Id = IdOf<Family, EXTRA>>,
 {
-    type Definition = FamilyEntity<Backend, Family, Authority, Spaces, EXTRA>;
+    type Definition = FamilyEntity<Backend, Family, Authority, EXTRA>;
     type Error = ScopeError<Authority::Error>;
 
     fn bind<Root: Protocol, Event>(
         &self,
-        application: &ApplicationHandle<Root, Event, Families>,
-    ) -> Result<DurableTarget<Self::Definition>, Self::Error> {
+        application: &ApplicationHandle<Root, Event, InstalledFamilies>,
+    ) -> Option<Result<DurableTarget<Self::Definition>, Self::Error>> {
         application
-            .entities(self.role().clone())
-            .bind_target(self.descriptor())
+            .entities::<Self::Definition>()
+            .map(|entities| entities.bind_target(self))
     }
 }

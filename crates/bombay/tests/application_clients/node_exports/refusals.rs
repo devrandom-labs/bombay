@@ -8,23 +8,20 @@ use super::super::super::counter::{
     CounterIncremented, CounterMessage, CounterProcessed, CounterValue,
 };
 use super::super::super::ledger::{LedgerCommand, Receipts};
-use super::super::actors::{ActorExports, Counters, CountersRole, Creator, Exports, topology};
-use super::super::{assert_exports, assert_retirement};
+use super::super::actors::{ActorExports, Counters, Creator, Exports};
 use super::{peer, protocol, wire};
-use bombay::RetirementOutcome;
-use bombay::RootRetirement;
+use bombay::RunningApp;
 use bombay::actors::ActorExt;
-use bombay::behavior::{BehaviorBase, User};
+use bombay::behavior::User;
 use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
+use bombay::prelude::{App, StopOnShutdown};
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
     NodeParts, ProducerPanics, RefusalRetention, RequestParts, key, reply, stop, submission,
 };
+use bombay::remote::{NodeRun, NodeWork};
 use bombay::remote::{ReplyOriginal, SubmissionOriginal};
-use bombay::{
-    ActorFailureAssessment, ActorRetirement, ApplicationParts, ApplicationScope, Completion,
-    MailAddr, RetirementAssessment, WorkOutcome,
-};
+use bombay::{ActorFailureAssessment, MailAddr, RetirementAssessment};
 use futures_util::future::Either;
 use protocol::{
     EndpointRole, ProtectedMessage, ProviderProfile, configuration, limits, listener_address,
@@ -232,17 +229,9 @@ async fn protection_factory_panic_preserves_the_actual_native_reply() {
 async fn refused(stage: RefusalStage) {
     let address = "tls/localhost:0".to_owned();
     let reports = Arc::new(Mutex::new(Vec::new()));
-    let scope = ApplicationScope::new();
-    let mut exported = scope.external::<Exports>().unwrap();
-    let mut values = scope.external::<CounterValue>().unwrap();
-    let mut receipts = scope.external::<Receipts>().unwrap();
-    let application = scope
-        .with_topology(
-            Creator::default().stop_on_shutdown(),
-            topology::Topology::new(),
-        )
+    let application = App::new()
+        .actor(Creator::default().stop_on_shutdown())
         .entity_family(
-            CountersRole,
             Counters {
                 reports: Arc::clone(&reports),
             },
@@ -548,96 +537,113 @@ async fn refused(stage: RefusalStage) {
     );
     let binding = RefCell::new(None);
     let (published, received) = oneshot::channel();
-    let mut node = node.exports((counter, ledger), async |application| {
-        let admission = exported
-            .send(
-                &application.root().established_recipient(),
-                exported.recipient(),
-            )
-            .await;
-        let actual = exported
-            .receive()
-            .await
-            .expect("actual established child proof reply");
-        let ActorExports {
-            counter,
-            sibling,
-            ledger,
-        } = &actual.message;
-        let target = application
-            .actor_address(&counter.recipient())
-            .expect("the actual associated Counter address");
-        let sibling_address = application
-            .actor_address(&sibling.recipient())
-            .expect("the actual associated sibling address");
-        let ledger_address = application
-            .actor_address(&ledger.recipient())
-            .expect("the actual associated Ledger address");
-        let request = wire::register(
-            wire::claims(
-                ProviderProfile::Recorded,
-                "counter",
-                &caller_id,
-                &receiver_id,
-                target,
-                293,
-            ),
-            CounterInput::Increment(293),
-            &requests,
-        );
-        let mut family = application
-            .interface(())
-            .client_to::<_, CounterProcessed>(application.entities(CountersRole).entity(307))
-            .unwrap_or_else(|_| panic!("the same concrete family client allocates"));
-        let family_admission = family
-            .send(CounterMessage::IncrementAndReply {
-                request_sequence: 311,
-                reply_to: family.recipient(),
-            })
-            .await;
-        let family_reply = family.receive().await;
-        let targets = (counter.clone(), ledger.clone());
-        let lifecycle = application.lifecycle();
-        let read_target = counter.clone();
-        let ledger_target = ledger.clone();
-        *binding.borrow_mut() = Some((
-            admission,
-            actual,
-            family_admission,
-            family_reply,
-            (target, sibling_address, ledger_address),
-        ));
-        let sibling_request = match stage {
-            RefusalStage::VerifiedDisposal
-            | RefusalStage::RefusedDisposal
-            | RefusalStage::VerificationPoll
-            | RefusalStage::VerificationDoublePanic => Some(wire::register(
+    let root_handle = RefCell::new(None);
+    let work_handle = &root_handle;
+    let mut node = node.exports::<StopOnShutdown<Creator>, _, _, _, _>(
+        (counter, ledger),
+        async |application| {
+            *root_handle.borrow_mut() = Some(application.clone());
+            let mut exported = application.external::<Exports>().unwrap();
+            let values = application.external::<CounterValue>().unwrap();
+            let receipts = application.external::<Receipts>().unwrap();
+            let admission = exported
+                .send(
+                    &application.root().established_recipient(),
+                    exported.recipient(),
+                )
+                .await;
+            let actual = exported
+                .receive()
+                .await
+                .expect("actual established child proof reply");
+            let ActorExports {
+                counter,
+                sibling,
+                ledger,
+            } = &actual.message;
+            let target = application
+                .actor_address(&counter.recipient())
+                .expect("the actual associated Counter address");
+            let sibling_address = application
+                .actor_address(&sibling.recipient())
+                .expect("the actual associated sibling address");
+            let ledger_address = application
+                .actor_address(&ledger.recipient())
+                .expect("the actual associated Ledger address");
+            let request = wire::register(
                 wire::claims(
-                    ProviderProfile::Scheduled,
-                    "ledger",
+                    ProviderProfile::Recorded,
+                    "counter",
                     &caller_id,
                     &receiver_id,
-                    ledger_address,
-                    317,
+                    target,
+                    293,
                 ),
-                LedgerInput::Append(vec![101, 103].into_boxed_slice()),
-                &ledger_requests,
-            )),
-            _ => None,
-        };
-        let publication = published.send((
-            request,
-            sibling_request,
-            lifecycle,
-            read_target,
-            ledger_target,
-        ));
-        publication.unwrap_or_else(|_| panic!("the actual private peer waits for child binding"));
-        match stage {
-            RefusalStage::Binding => Err(withhold(&configuration, &original_cause, &returned)),
-            _ => Ok(targets),
-        }
-    });
+                CounterInput::Increment(293),
+                &requests,
+            );
+            let mut family = application
+                .interface(())
+                .client_to::<_, CounterProcessed>(
+                    application
+                        .entities::<Counters>()
+                        .expect("the application declares the Counter family")
+                        .entity(307),
+                )
+                .unwrap_or_else(|_| panic!("the same concrete family client allocates"));
+            let family_admission = family
+                .send(CounterMessage::IncrementAndReply {
+                    request_sequence: 311,
+                    reply_to: family.recipient(),
+                })
+                .await;
+            let family_reply = family.receive().await;
+            let targets = (counter.clone(), ledger.clone());
+            let lifecycle = application.lifecycle();
+            let read_target = counter.clone();
+            let ledger_target = ledger.clone();
+            *binding.borrow_mut() = Some((
+                admission,
+                actual,
+                family_admission,
+                family_reply,
+                (target, sibling_address, ledger_address),
+            ));
+            let sibling_request = match stage {
+                RefusalStage::VerifiedDisposal
+                | RefusalStage::RefusedDisposal
+                | RefusalStage::VerificationPoll
+                | RefusalStage::VerificationDoublePanic => Some(wire::register(
+                    wire::claims(
+                        ProviderProfile::Scheduled,
+                        "ledger",
+                        &caller_id,
+                        &receiver_id,
+                        ledger_address,
+                        317,
+                    ),
+                    LedgerInput::Append(vec![101, 103].into_boxed_slice()),
+                    &ledger_requests,
+                )),
+                _ => None,
+            };
+            let publication = published.send((
+                request,
+                sibling_request,
+                lifecycle,
+                read_target,
+                ledger_target,
+                values,
+                receipts,
+            ));
+            publication
+                .unwrap_or_else(|_| panic!("the actual private peer waits for child binding"));
+            match stage {
+                RefusalStage::Binding => Err(withhold(&configuration, &original_cause, &returned)),
+                _ => Ok(targets),
+            }
+        },
+    );
     let (finished, peer_finished) = oneshot::channel();
     let (server_closed, server_retired) = oneshot::channel();
     let counter_observation = RefCell::new(None);
@@ -645,9 +651,10 @@ async fn refused(stage: RefusalStage) {
     let wait_observation = RefCell::new(None);
     let sibling_retention = RefCell::new(None);
     let exchange = async {
-        let (request, sibling_request, lifecycle, target, ledger_target) = received
-            .await
-            .expect("actual child binding preceded refusal");
+        let (request, sibling_request, lifecycle, target, ledger_target, mut values, mut receipts) =
+            received
+                .await
+                .expect("actual child binding preceded refusal");
         match stage {
             RefusalStage::Binding | RefusalStage::Declaration => (peer.close().await, None),
             _ => {
@@ -707,16 +714,19 @@ async fn refused(stage: RefusalStage) {
     let payload: Box<[u8]> = [53, 59].into();
     let payload_address = payload.as_ptr();
     let execution = async {
-        let operation = node.run_with(|application| {
+        let configuration = &configuration;
+        let invoked = &invoked;
+        let operation = node.run_with(async move |_: &RunningApp<_, _>| {
             invoked.borrow_mut().push(payload.as_ptr());
-            let configuration = &configuration;
-            async move {
-                peer_finished
-                    .await
-                    .expect("actual refusal trace precedes Work completion");
-                let report = application.lifecycle().retirement().await;
-                (configuration.as_str(), payload, report)
-            }
+            let application = work_handle
+                .borrow_mut()
+                .take()
+                .expect("the actual binding retains the root handle before Work");
+            peer_finished
+                .await
+                .expect("actual refusal trace precedes Work completion");
+            let report = application.lifecycle().retirement().await;
+            (configuration.as_str(), payload, report)
         });
         let mut operation = pin!(operation);
         let early = match stage {
@@ -754,33 +764,40 @@ async fn refused(stage: RefusalStage) {
         binding: bound,
         close: closed,
         execution_poll_panic: polling,
-        execution_disposal_panic: kernel_disposal,
+        execution_disposal_panics: kernel_disposal,
         withdrawal_poll_panic: withdrawal_polling,
         withdrawal_disposal_panic: withdrawal_disposal,
     } = node
         .into_parts()
         .unwrap_or_else(|_| panic!("actual issued refusal cleanup and close were acquired"));
-    let ApplicationParts {
-        disposition: work,
-        root_report,
-        root: native,
-        notifications,
-        families: (family, ()),
-    } = outcome.into_parts();
-    let root_report = root_report.expect("the joined root retains its runtime report");
+    let NodeRun {
+        work,
+        shutdown: cleanup,
+    } = outcome;
+    let shutdown_report = cleanup.expect("actual Work cleanup succeeds before refusal assertions");
+    let [root_actor] = shutdown_report.actors() else {
+        panic!("exactly the registered Creator retires with the application");
+    };
+    let root_report = root_actor.retirement();
     assert_eq!(root_report.retirement(), RetirementAssessment::Established);
     assert_eq!(
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    assert!(polling.is_none() && kernel_disposal.is_none());
+    assert!(polling.is_none() && kernel_disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
-    let RootRetirement {
-        retirement: native, ..
-    } = native.expect("actual root with every descendant original");
-    let notifications = notifications.expect("both actual original notifications");
-    let (_, family) = family.expect("actual nonempty family cleanup result");
-    let (shutdown, metrics, disposal) = family.into_parts();
+    let notifications = root_actor.notifications();
+    let [family] = shutdown_report.families() else {
+        panic!("actual nonempty family cleanup result");
+    };
+    let family = family
+        .evidence::<Counters>()
+        .expect("the Counter family retains its typed shutdown evidence");
+    let (shutdown, metrics, disposal) = (
+        family.shutdown(),
+        family.metrics(),
+        family.disposal_failure(),
+    );
     let binding = binding.borrow();
     let (admission, actual, family_admission, family_reply, addresses) =
         binding.as_ref().expect("actual binding trace acquired");
@@ -794,14 +811,10 @@ async fn refused(stage: RefusalStage) {
         ledger_ingress,
         ledger_rows,
     ) = ledger.into_parts();
-    match &work {
-        WorkOutcome::Completed { cleanup, .. } | WorkOutcome::NotInvoked { cleanup, .. } => {
-            cleanup
-                .as_ref()
-                .expect("actual Work cleanup succeeds before refusal assertions");
-        }
-        _ => panic!("the actual refusal retains completed or uninvoked Work"),
-    }
+    assert!(
+        matches!(work, NodeWork::Completed(_) | NodeWork::NotInvoked(_)),
+        "the actual refusal retains completed or uninvoked Work"
+    );
     closed.expect("actual Node connection close result");
     peer.closed
         .as_ref()
@@ -816,81 +829,15 @@ async fn refused(stage: RefusalStage) {
             .request_sequence,
         311
     );
-    assert_retirement(&native);
-    assert_exports(
-        native
-            .custody()
-            .expect("actual original Creator")
-            .behavior
-            .base(),
-        &actual.message,
-    );
-    let custody = native
-        .custody()
-        .expect("complete original descendant custody");
-    assert_eq!(custody.descendants.len(), 3);
-    let mut counter_origins = Vec::new();
-    let mut ledger_origins = Vec::new();
-    let mut append_origin = None;
-    for child in &custody.descendants {
-        match child {
-            topology::RootRetirements::Counter { origin, retirement } => {
-                counter_origins.push(origin.address());
-                assert_retirement(retirement.as_ref());
-                assert!(matches!(
-                    retirement.as_ref(),
-                    ActorRetirement::Retained {
-                        outcome: RetirementOutcome::OwnerCancelled { .. },
-                        ..
-                    }
-                ));
-            }
-            topology::RootRetirements::MailLedger { origin, retirement } => {
-                ledger_origins.push(origin.address());
-                assert_retirement(retirement.as_ref());
-                let entries = &retirement
-                    .custody()
-                    .expect("original untouched Ledger")
-                    .behavior
-                    .entries;
-                match stage {
-                    RefusalStage::VerifiedDisposal
-                    | RefusalStage::RefusedDisposal
-                    | RefusalStage::VerificationPoll
-                    | RefusalStage::VerificationDoublePanic => {
-                        let [(from, original)] = entries.as_slice() else {
-                            panic!("actual sibling Append survives its pending protector disposal");
-                        };
-                        assert_eq!(retirement.completion(), Some(&Completion::Stopped));
-                        append_origin = Some(*from);
-                        let allocation = ledger_allocation.borrow();
-                        assert_eq!(original.as_ref(), [101, 103]);
-                        assert_eq!(Some(original.as_ptr()), *allocation);
-                    }
-                    _ => {
-                        assert!(matches!(
-                            retirement.as_ref(),
-                            ActorRetirement::Retained {
-                                outcome: RetirementOutcome::OwnerCancelled { .. },
-                                ..
-                            }
-                        ));
-                        assert_eq!(entries.as_slice(), []);
-                    }
-                }
-            }
-        }
-    }
-    counter_origins.sort_unstable();
-    let mut expected_counters = vec![addresses.0, addresses.1];
-    expected_counters.sort_unstable();
-    assert_eq!(counter_origins, expected_counters);
-    assert_eq!(ledger_origins, [addresses.2]);
+    protocol::assert_retired(&shutdown_report);
+    assert_eq!(root_actor.address(), actual.from);
     notifications
         .termination
+        .as_ref()
         .expect("termination fact survives refusal");
     notifications
         .retirement
+        .as_ref()
         .expect("joined retirement fact survives refusal");
     let EntityShutdown::Settled {
         represented,
@@ -899,10 +846,10 @@ async fn refused(stage: RefusalStage) {
     else {
         panic!("actual family settled");
     };
-    assert_eq!(represented, 1);
-    assert_eq!(entities, [EntityId::new(307)]);
+    assert_eq!(*represented, 1);
+    assert_eq!(entities.as_slice(), [EntityId::new(307)]);
     assert_eq!(
-        metrics,
+        *metrics,
         EntityMetrics {
             activations: 1,
             hydration_failures: 0,
@@ -1364,7 +1311,6 @@ async fn refused(stage: RefusalStage) {
             assert_eq!(original.from, addresses.2);
             let origin = sender.address();
             assert_eq!(original.message, [origin]);
-            assert_eq!(append_origin, Some(origin));
             assert!(matches!(admission, Attempt::Returned(Ok(()))));
         }
         _ => {
@@ -1396,21 +1342,12 @@ async fn refused(stage: RefusalStage) {
         _ => assert_eq!(disposals.as_slice(), [stage]),
     }
     match (stage, work) {
-        (
-            RefusalStage::Binding | RefusalStage::Declaration,
-            WorkOutcome::NotInvoked { work, .. },
-        ) => {
+        (RefusalStage::Binding | RefusalStage::Declaration, NodeWork::NotInvoked(work)) => {
             let invocations = invoked.borrow();
             assert!(invocations.is_empty());
             let _original_work = work;
         }
-        (
-            _,
-            WorkOutcome::Completed {
-                output: (scope, payload, report),
-                ..
-            },
-        ) => {
+        (_, NodeWork::Completed((scope, payload, report))) => {
             assert_eq!(scope, configuration);
             assert_eq!(payload.as_ptr(), payload_address);
             assert_eq!(payload.as_ref(), [53, 59]);
@@ -1422,16 +1359,18 @@ async fn refused(stage: RefusalStage) {
             panic!("original unused Work or original completed output must survive actual refusal")
         }
     }
+    drop(shutdown_report);
+    drop(root_handle.borrow_mut().take());
     let reports = Arc::try_unwrap(reports)
         .unwrap_or_else(|_| panic!("joined family releases its definition"))
         .into_inner()
         .unwrap();
-    let [super::super::actors::CounterReport::Retired(id, _, native, report)] = reports.as_slice()
+    let [super::super::actors::CounterReport::Retired(id, _, joined, report)] = reports.as_slice()
     else {
         panic!("exactly one original family native retirement after refusal");
     };
     assert_eq!(*id.get(), 307);
-    assert_retirement(native.as_ref().expect("original family native task joins"));
+    assert!(joined.is_ok(), "original family native task joins");
     assert_eq!(report.retirement(), RetirementAssessment::Established);
     assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
 }

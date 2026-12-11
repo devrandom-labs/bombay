@@ -1,12 +1,12 @@
 use core::cell::Cell;
 use core::convert::Infallible;
 use core::num::{NonZeroU32, NonZeroUsize};
+use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use behavior::Never;
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use mnesis::{Aggregate, AggregateState, DomainEvent, Events, Handle, Message, Version};
 use mnesis_store::bytes::Bytes;
@@ -18,23 +18,22 @@ use mnesis_store::{
     AppendError, Decode, Encode, EventMorsel, Payload, PendingBatch, PersistedEnvelope,
     RawEventStore, SchemaVersion, Store, StreamKey, pending_envelope,
 };
+use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::oneshot;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
-use crate::actors::ActorExt;
+use crate::application::{App, RunningApp};
 use crate::entity::durable::{
     DurablePanic, DurablePort, InterruptedBy, Interruption, Progress, SessionUpdate, sealed,
 };
 use crate::entity::{
-    DirectoryConfig, DrainStage, EntityCapacity, EntityId, EntityShutdown, RetirementMode,
+    DirectoryConfig, DrainStage, Entities, EntityCapacity, EntityDefinition, EntityHost, EntityId,
+    EntityShutdown, FamilyRetirement, HostIdentity, InstalledEntityFamily, RetirementMode,
 };
-use crate::{ActorRetirement, Application, RetirementOutcome};
 
 use super::replay::{ReplayError, lookup, read, replay};
-use super::{
-    Answer, Decision, DurableCall, DurableEntity, DurableProtocol, IncompatibleEvent, Model,
-};
+use super::{Answer, Decision, DurableCall, DurableEntity, IncompatibleEvent, Model};
 
 pub(crate) mod native;
 mod simulation;
@@ -535,18 +534,92 @@ impl DurablePort for Port {
     }
 }
 
-struct Root;
+/// One durable family installed on the native Entity host beside its test callers.
+pub(crate) struct Live<D: EntityDefinition> {
+    callers: Arc<RunningApp>,
+    family: InstalledEntityFamily<D>,
+}
 
-#[crate::actor(message = Never)]
-impl Root {}
+impl<D: EntityDefinition> Live<D> {
+    /// Install `definition` with the default directory and the standard capacity.
+    pub(crate) async fn start(definition: D) -> Self {
+        Self::start_family(
+            definition,
+            DirectoryConfig::default(),
+            EntityCapacity::standard(),
+            None,
+        )
+        .await
+    }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Counters;
+    /// Install `definition` on a host that may carry one authenticated identity.
+    pub(crate) async fn start_family(
+        definition: D,
+        directory: DirectoryConfig,
+        capacity: EntityCapacity,
+        identity: Option<HostIdentity>,
+    ) -> Self {
+        let callers = App::new()
+            .start()
+            .await
+            .expect("the caller application starts");
+        let host = callers.host();
+        let family = InstalledEntityFamily::install(
+            definition,
+            directory,
+            capacity,
+            Arc::clone(&host.spaces),
+            &EntityHost {
+                allocations: host.allocations.clone(),
+                executor: RuntimeHandle::current(),
+                mailbox_capacity: host.mailbox_capacity,
+                identity: identity.map(Arc::new),
+            },
+        );
+        Self {
+            callers: Arc::new(callers),
+            family,
+        }
+    }
 
-crate::topology! {
-    topology {
-        root: Root {}
-        hosts { counters: DurableProtocol<Port>; }
+    pub(crate) fn family(&self) -> Entities<D> {
+        self.family.entities()
+    }
+
+    /// Share the caller application with one spawned task.
+    pub(crate) fn caller(&self) -> Arc<RunningApp> {
+        Arc::clone(&self.callers)
+    }
+
+    /// Retire the family, then shut the caller application down once every
+    /// spawned caller released it.
+    pub(crate) async fn retire(self) -> FamilyRetirement<D::Id> {
+        let retired = self.family.retire().await;
+        let callers =
+            Arc::into_inner(self.callers).expect("every spawned caller released the application");
+        let shutdown = callers.shutdown().await;
+        assert!(
+            shutdown.is_ok(),
+            "the caller application owns no actor and shuts down cleanly"
+        );
+        retired
+    }
+
+    /// Retire like [`Self::retire`] and require a panic-free family disposal.
+    pub(crate) async fn shut_down(self) {
+        let retired = self.retire().await;
+        assert!(
+            retired.disposal_failure().is_none(),
+            "the family disposes without a panic"
+        );
+    }
+}
+
+impl<D: EntityDefinition> Deref for Live<D> {
+    type Target = RunningApp;
+
+    fn deref(&self) -> &RunningApp {
+        &self.callers
     }
 }
 
@@ -558,23 +631,18 @@ async fn forced_retirement_keeps_a_live_reply_and_returns_the_next_unstarted_req
     port.claim(&stream).await;
     let one = NonZeroUsize::MIN;
     let capacity = EntityCapacity::new(one, one).expect("one resident and one job");
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entity_family(
-            Counters,
-            DurableEntity::new(port).losing_fence(),
-            DirectoryConfig::default(),
-            capacity,
-        );
-    let result = timeout(DEADLINE, app.run_with(move |live| async move {
-        let counter = live.entities(Counters).entity("counter".into());
-        let client = live.clone();
+    let definition = DurableEntity::new(port).losing_fence();
+    timeout(DEADLINE, async move {
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let counter = live.family().entity("counter".into());
+        let client = live.caller();
         let original = counter.clone();
         let answer = tokio::spawn(async move {
             original.call(&client, |reply| DurableCall::new(Probe::Write(vec![41]), reply)).await
                 .expect("first call answers after retirement")
         });
         writes.entered(1).await;
-        let retirement = live.retire_entity(Counters, counter.id()).await.expect("force retirement");
+        let retirement = live.family().retire_entity(counter.id()).await.expect("force retirement");
         assert!(matches!(retirement, RetirementMode::Forced(failed) if failed.stage == DrainStage::FenceAcknowledgement));
         assert!(!answer.is_finished(), "the backend still owns the unresolved write");
         let second = vec![99_u8];
@@ -598,10 +666,8 @@ async fn forced_retirement_keeps_a_live_reply_and_returns_the_next_unstarted_req
         };
         assert_eq!(record.receipt, original);
         assert_eq!(record.outcome.payload.as_slice(), &[41]);
-        let shutdown = live.shutdown();
-        assert_eq!(shutdown, Ok(()));
-    })).await.expect("forced retirement and reply both settle");
-    assert!(result.is_ok());
+        live.shut_down().await;
+    }).await.expect("forced retirement and reply both settle");
 }
 
 #[tokio::test]
@@ -611,63 +677,53 @@ async fn family_shutdown_retires_before_joining_the_held_write() {
     let stream = StreamKey::from_slice(b"counter");
     port.claim(&stream).await;
     let (observed, mut retired) = mpsc::channel(1);
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(
-            Counters,
-            DurableEntity::new(port)
-                .losing_fence()
-                .observe_retirement(observed),
-        );
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let family = live.entities(Counters);
-            let counter = family.entity("counter".into());
-            let client = live.clone();
-            let answer = tokio::spawn(async move {
-                counter
-                    .call(&client, |reply| {
-                        DurableCall::new(Probe::Write(vec![43]), reply)
-                    })
-                    .await
-                    .expect("the original call answers")
-            });
-            writes.entered(1).await;
-            let shutdown = tokio::spawn(async move { family.shutdown_for_test().await });
-            let retirement = retired
-                .recv()
-                .await
-                .expect("actor retires with backend still held");
-            assert!(matches!(
-                retirement,
-                Ok(ActorRetirement::Retained {
-                    outcome: RetirementOutcome::OwnerCancelled {
-                        interpretation: Some(_),
-                        ..
-                    },
-                    ..
+    let definition = DurableEntity::new(port)
+        .losing_fence()
+        .observe_retirement(observed);
+    timeout(DEADLINE, async move {
+        let live = Live::start(definition).await;
+        let family = live.family();
+        let counter = family.entity("counter".into());
+        let client = live.caller();
+        let answer = tokio::spawn(async move {
+            counter
+                .call(&client, |reply| {
+                    DurableCall::new(Probe::Write(vec![43]), reply)
                 })
-            ));
-            assert!(!shutdown.is_finished(), "the family still owns the write");
-            assert!(!answer.is_finished(), "the caller still awaits a result");
-            writes.release.add_permits(1);
-            let response = answer.await.expect("caller joins");
-            assert!(
-                matches!(response, Answer::Outcome(Outcome::Committed(receipt))
+                .await
+                .expect("the original call answers")
+        });
+        writes.entered(1).await;
+        let shutdown = tokio::spawn(async move { family.shutdown_for_test().await });
+        let retirement = retired
+            .recv()
+            .await
+            .expect("actor retires with backend still held");
+        assert!(
+            retirement.is_ok(),
+            "the cancelled actor task joins while its backend write is held"
+        );
+        assert!(!shutdown.is_finished(), "the family still owns the write");
+        assert!(!answer.is_finished(), "the caller still awaits a result");
+        writes.release.add_permits(1);
+        let response = answer.await.expect("caller joins");
+        assert!(
+            matches!(response, Answer::Outcome(Outcome::Committed(receipt))
             if receipt.version == Some(Version::INITIAL) && receipt.position.is_some())
-            );
-            let completion = shutdown.await.expect("closed family joins");
-            assert!(matches!(
-                completion,
-                EntityShutdown::Settled { represented: 1, .. }
-            ));
-            let root_shutdown = live.shutdown();
-            assert_eq!(root_shutdown, Ok(()));
-        }),
-    )
+        );
+        let completion = shutdown.await.expect("closed family joins");
+        assert!(matches!(
+            completion,
+            EntityShutdown::Settled { represented: 1, .. }
+        ));
+        let already_shut_down = live.retire().await;
+        assert!(matches!(
+            already_shut_down.shutdown(),
+            EntityShutdown::AlreadyClaimed
+        ));
+    })
     .await
     .expect("family shutdown and detached write settle");
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
@@ -737,77 +793,65 @@ async fn cold_receipt_recovery_bypasses_two_held_replays_and_corrupt_history() {
             .await;
         assert_eq!(committed.version, Some(Version::INITIAL));
     }
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Counters, DurableEntity::new(port));
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let counters = live.entities(Counters);
-            let mut pending = Vec::new();
-            for id in ["first", "second", "third"] {
-                let counter = counters.entity(id.into());
-                let caller = live.clone();
-                pending.push(tokio::spawn(async move {
-                    counter
-                        .call(&caller, |reply| DurableCall::new(Probe::Scan, reply))
-                        .await
-                        .expect("healthy replay answers")
-                }));
-            }
-            scans.entered(2).await;
-            let affected = counters.entity("corrupt".into());
-            let original = affected
-                .call(&live, |reply| DurableCall::new(Probe::Recover, reply))
-                .await
-                .expect("cold recovery bypasses replay permits");
-            let Answer::Outcome(Outcome::Lookup(CommandLookup::Recorded(record))) = original else {
-                panic!("recovery keeps the original stored receipt");
-            };
-            assert_eq!(record.receipt, receipt);
-            assert_eq!(record.outcome.payload.as_slice(), b"original");
-            assert_eq!(
-                scans.calls(),
-                2,
-                "the third replay must still be queued for its permit"
-            );
-            scans.release.add_permits(1);
-            scans.entered(1).await;
-            scans.release.add_permits(2);
-            for answer in pending {
-                let answer = answer.await.expect("replay caller joins");
-                assert!(matches!(answer, Answer::Outcome(Outcome::Replayed(Ok(1)))));
-            }
-            scans.release.add_permits(1);
-            let corrupt = affected
-                .call(&live, |reply| DurableCall::new(Probe::Scan, reply))
-                .await
-                .expect("quarantine answers");
-            let Answer::Outcome(Outcome::Replayed(Err(ReplayError::Quarantined(evidence)))) =
-                corrupt
-            else {
-                panic!("no aggregate root may escape an incompatible replay");
-            };
-            assert!(matches!(
-                evidence.cause(),
-                IncompatibleEvent::Decode(Malformed)
-            ));
-            assert_eq!(evidence.original().payload(), b"bad");
-            assert_eq!(evidence.original().version(), Version::INITIAL);
-            assert_eq!(evidence.original().schema_version(), 1);
-            assert_eq!(evidence.target(), SchemaVersion::INITIAL);
-            assert_eq!(writes.calls(), 0, "a scan or recovery never writes");
-            let shutdown = live.shutdown();
-            assert_eq!(shutdown, Ok(()));
-        }),
-    )
+    let family = timeout(DEADLINE, async move {
+        let live = Live::start(DurableEntity::new(port)).await;
+        let counters = live.family();
+        let mut pending = Vec::new();
+        for id in ["first", "second", "third"] {
+            let counter = counters.entity(id.into());
+            let caller = live.caller();
+            pending.push(tokio::spawn(async move {
+                counter
+                    .call(&caller, |reply| DurableCall::new(Probe::Scan, reply))
+                    .await
+                    .expect("healthy replay answers")
+            }));
+        }
+        scans.entered(2).await;
+        let affected = counters.entity("corrupt".into());
+        let original = affected
+            .call(&live, |reply| DurableCall::new(Probe::Recover, reply))
+            .await
+            .expect("cold recovery bypasses replay permits");
+        let Answer::Outcome(Outcome::Lookup(CommandLookup::Recorded(record))) = original else {
+            panic!("recovery keeps the original stored receipt");
+        };
+        assert_eq!(record.receipt, receipt);
+        assert_eq!(record.outcome.payload.as_slice(), b"original");
+        assert_eq!(
+            scans.calls(),
+            2,
+            "the third replay must still be queued for its permit"
+        );
+        scans.release.add_permits(1);
+        scans.entered(1).await;
+        scans.release.add_permits(2);
+        for answer in pending {
+            let answer = answer.await.expect("replay caller joins");
+            assert!(matches!(answer, Answer::Outcome(Outcome::Replayed(Ok(1)))));
+        }
+        scans.release.add_permits(1);
+        let corrupt = affected
+            .call(&live, |reply| DurableCall::new(Probe::Scan, reply))
+            .await
+            .expect("quarantine answers");
+        let Answer::Outcome(Outcome::Replayed(Err(ReplayError::Quarantined(evidence)))) = corrupt
+        else {
+            panic!("no aggregate root may escape an incompatible replay");
+        };
+        assert!(matches!(
+            evidence.cause(),
+            IncompatibleEvent::Decode(Malformed)
+        ));
+        assert_eq!(evidence.original().payload(), b"bad");
+        assert_eq!(evidence.original().version(), Version::INITIAL);
+        assert_eq!(evidence.original().schema_version(), 1);
+        assert_eq!(evidence.target(), SchemaVersion::INITIAL);
+        assert_eq!(writes.calls(), 0, "a scan or recovery never writes");
+        live.retire().await
+    })
     .await
     .expect("lookup and all scans settle");
-    let Ok(result) = result else {
-        panic!("application runs")
-    };
-    let parts = result.into_parts();
-    let (family, ()) = parts.families;
-    let (_, family) = family.expect("family cleanup publishes");
     assert_eq!(family.metrics().peak_hydrations, 2);
     assert_eq!(family.metrics().hydration_failures, 1);
 }
@@ -818,56 +862,50 @@ async fn drain_returns_an_admitted_request_ahead_of_the_fence() {
     let port = Port::new(Gate::closed(), Arc::clone(&writes));
     let stream = StreamKey::from_slice(b"counter");
     port.claim(&stream).await;
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Counters, DurableEntity::new(port));
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let counter = live.entities(Counters).entity("counter".into());
-            let client = live.clone();
-            let original = counter.clone();
-            let first = tokio::spawn(async move {
-                original
-                    .call(&client, |reply| {
-                        DurableCall::new(Probe::WriteAndDrain(vec![17]), reply)
-                    })
-                    .await
-                    .expect("first call answers")
-            });
-            writes.entered(1).await;
-            let (reply, queued) = crate::local::reply::correlate();
-            let second = vec![29_u8];
-            let allocation = second.as_ptr();
-            let admission = counter
-                .admit_from(
-                    crate::MailAddr(301),
-                    DurableCall::new(Probe::Write(second), reply),
-                )
-                .await;
-            assert!(
-                admission.is_ok(),
-                "the second request precedes the drain fence"
-            );
-            writes.release.add_permits(1);
-            let first = first.await.expect("the original call joins");
-            assert!(matches!(first, Answer::Outcome(Outcome::Committed(_))));
-            let returned = queued
-                .answer::<Infallible>()
+    timeout(DEADLINE, async move {
+        let live = Live::start(DurableEntity::new(port)).await;
+        let counter = live.family().entity("counter".into());
+        let client = live.caller();
+        let original = counter.clone();
+        let first = tokio::spawn(async move {
+            original
+                .call(&client, |reply| {
+                    DurableCall::new(Probe::WriteAndDrain(vec![17]), reply)
+                })
                 .await
-                .expect("the queued call answers");
-            let Answer::Busy(Probe::Write(returned)) = returned else {
-                panic!("draining preserves the unstarted request");
-            };
-            assert_eq!(returned, [29]);
-            assert_eq!(returned.as_ptr(), allocation);
-            assert_eq!(writes.calls(), 1);
-            let shutdown = live.shutdown();
-            assert_eq!(shutdown, Ok(()));
-        }),
-    )
+                .expect("first call answers")
+        });
+        writes.entered(1).await;
+        let (reply, queued) = crate::local::reply::correlate();
+        let second = vec![29_u8];
+        let allocation = second.as_ptr();
+        let admission = counter
+            .admit_from(
+                crate::MailAddr(301),
+                DurableCall::new(Probe::Write(second), reply),
+            )
+            .await;
+        assert!(
+            admission.is_ok(),
+            "the second request precedes the drain fence"
+        );
+        writes.release.add_permits(1);
+        let first = first.await.expect("the original call joins");
+        assert!(matches!(first, Answer::Outcome(Outcome::Committed(_))));
+        let returned = queued
+            .answer::<Infallible>()
+            .await
+            .expect("the queued call answers");
+        let Answer::Busy(Probe::Write(returned)) = returned else {
+            panic!("draining preserves the unstarted request");
+        };
+        assert_eq!(returned, [29]);
+        assert_eq!(returned.as_ptr(), allocation);
+        assert_eq!(writes.calls(), 1);
+        live.shut_down().await;
+    })
     .await
     .expect("the queued request and fence settle");
-    assert!(result.is_ok());
 }
 
 #[tokio::test]
@@ -875,70 +913,59 @@ async fn panics_preserve_submission_progress_and_the_original_join_failure() {
     let port = Port::new(Gate::closed(), Gate::closed());
     let stream = StreamKey::from_slice(b"settled");
     port.claim(&stream).await;
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entities(Counters, DurableEntity::new(port));
-    let result = timeout(
-        DEADLINE,
-        app.run_with(move |live| async move {
-            let counters = live.entities(Counters);
-            let before = counters.entity("before".into());
-            let before = before
-                .call(&live, |reply| {
-                    DurableCall::new(Probe::Panic(PanicAt::BeforeSubmission), reply)
-                })
-                .await
-                .expect("pre-submission panic answers");
-            let Answer::Interrupted(Interruption::BeforeSubmission(InterruptedBy::Panic(before))) =
-                before
-            else {
-                panic!("the first panic proves no submission");
-            };
-            assert_eq!(
-                before.inspect(|payload| payload.downcast_ref::<&str>().copied()),
-                Some("before submission")
-            );
+    let (answer_causes, family) = timeout(DEADLINE, async move {
+        let live = Live::start(DurableEntity::new(port)).await;
+        let counters = live.family();
+        let before = counters.entity("before".into());
+        let before = before
+            .call(&live, |reply| {
+                DurableCall::new(Probe::Panic(PanicAt::BeforeSubmission), reply)
+            })
+            .await
+            .expect("pre-submission panic answers");
+        let Answer::Interrupted(Interruption::BeforeSubmission(InterruptedBy::Panic(before))) =
+            before
+        else {
+            panic!("the first panic proves no submission");
+        };
+        assert_eq!(
+            before.inspect(|payload| payload.downcast_ref::<&str>().copied()),
+            Some("before submission")
+        );
 
-            let submitted = counters.entity("submitted".into());
-            let submitted = submitted
-                .call(&live, |reply| {
-                    DurableCall::new(Probe::Panic(PanicAt::Submission), reply)
-                })
-                .await
-                .expect("submission panic answers");
-            let Answer::Interrupted(Interruption::Uncertain(InterruptedBy::Panic(submitted))) =
-                submitted
-            else {
-                panic!("the second panic preserves uncertainty");
-            };
-            assert_eq!(
-                submitted.inspect(|payload| payload.downcast_ref::<&str>().copied()),
-                Some("during submission")
-            );
+        let submitted = counters.entity("submitted".into());
+        let submitted = submitted
+            .call(&live, |reply| {
+                DurableCall::new(Probe::Panic(PanicAt::Submission), reply)
+            })
+            .await
+            .expect("submission panic answers");
+        let Answer::Interrupted(Interruption::Uncertain(InterruptedBy::Panic(submitted))) =
+            submitted
+        else {
+            panic!("the second panic preserves uncertainty");
+        };
+        assert_eq!(
+            submitted.inspect(|payload| payload.downcast_ref::<&str>().copied()),
+            Some("during submission")
+        );
 
-            let committed = counters.entity("settled".into());
-            let committed = committed
-                .call(&live, |reply| {
-                    DurableCall::new(Probe::Panic(PanicAt::AfterCommit), reply)
-                })
-                .await
-                .expect("post-commit panic still answers");
-            assert!(
-                matches!(committed, Answer::Outcome(Outcome::Committed(receipt))
+        let committed = counters.entity("settled".into());
+        let committed = committed
+            .call(&live, |reply| {
+                DurableCall::new(Probe::Panic(PanicAt::AfterCommit), reply)
+            })
+            .await
+            .expect("post-commit panic still answers");
+        assert!(
+            matches!(committed, Answer::Outcome(Outcome::Committed(receipt))
             if receipt.version == Some(Version::INITIAL) && receipt.position.is_some())
-            );
-            let shutdown = live.shutdown();
-            assert_eq!(shutdown, Ok(()));
-            [before, submitted]
-        }),
-    )
+        );
+        drop(counters);
+        ([before, submitted], live.retire().await)
+    })
     .await
     .expect("jobs answer and family shutdown joins");
-    let Ok(result) = result else {
-        panic!("application runs")
-    };
-    let answer_causes = result.work_output().expect("work completed").clone();
-    let (family, ()) = result.into_parts().families;
-    let (_, family) = family.expect("family cleanup publishes");
     let EntityShutdown::Unsettled { failures, .. } = family.shutdown() else {
         panic!("family retains the three job failures");
     };
@@ -971,17 +998,13 @@ async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
     let port = Port::new(Gate::closed(), Arc::clone(&writes));
     port.claim(&StreamKey::from_slice(b"orphan")).await;
     let one = NonZeroUsize::MIN;
-    let app = Application::with_topology(Root.stop_on_shutdown(), topology::Topology::new())
-        .entity_family(
-            Counters,
-            DurableEntity::new(port).losing_fence(),
-            DirectoryConfig::default(),
-            EntityCapacity::new(one, one).expect("capacity one"),
-        );
-    let result = timeout(DEADLINE, app.run_with(move |live| async move {
-        let counter = live.entities(Counters).entity("orphan".into());
+    let definition = DurableEntity::new(port).losing_fence();
+    let capacity = EntityCapacity::new(one, one).expect("capacity one");
+    timeout(DEADLINE, async move {
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let counter = live.family().entity("orphan".into());
         let source = counter.clone();
-        let client = live.clone();
+        let client = live.caller();
         let (arrived, dropping) = oneshot::channel();
         let (release, wait) = std::sync::mpsc::sync_channel(1);
         let disposal = Disposal { arrived: Some(arrived), release: wait };
@@ -989,7 +1012,7 @@ async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
             source.call(&client, |reply| DurableCall::new(Probe::Orphan { reply: vec![42], disposal }, reply)).await
         });
         writes.entered(1).await;
-        let retired = live.retire_entity(Counters, counter.id()).await.expect("forced source retirement");
+        let retired = live.family().retire_entity(counter.id()).await.expect("forced source retirement");
         assert!(matches!(retired, RetirementMode::Forced(_)));
         writes.release.add_permits(1);
         dropping.await.expect("the orphan destructor has possession of the old session");
@@ -1007,7 +1030,6 @@ async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
             }
         }
         assert_eq!(writes.calls(), 1);
-        assert_eq!(live.shutdown(), Ok(()));
-    })).await.expect("retirement, disposal and replacement finish");
-    assert!(result.is_ok());
+        live.shut_down().await;
+    }).await.expect("retirement, disposal and replacement finish");
 }

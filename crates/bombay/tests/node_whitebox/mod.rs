@@ -1,6 +1,6 @@
 //! The network owner keeps SDK driving separate from ordinary actor Work.
 
-#[path = "../../../../examples/counter/src/counter.rs"]
+#[path = "../../../../examples/remote-counter/src/counter.rs"]
 #[expect(
     clippy::duplicate_mod,
     reason = "Node and private Export tests independently compile the same public Counter application"
@@ -22,7 +22,6 @@ mod protocol;
 use counter::{Counter, CounterMessage};
 use ledger::{LedgerCommand, MailLedger, Receipts};
 
-mod attachment;
 mod identity;
 mod replay;
 
@@ -40,15 +39,11 @@ use requester::{
 };
 
 use counter::CounterValue;
-#[path = "../protected_counter/custody.rs"]
-#[expect(
-    clippy::duplicate_mod,
-    reason = "independent Node and Export test owners reuse the same complete custody assertions"
-)]
-mod custody;
-use custody::completed_actor;
-
 #[path = "../protected_counter/providers.rs"]
+#[allow(
+    dead_code,
+    reason = "the shared provider fixture retains causes that only its owning integration suite reads"
+)]
 mod providers;
 
 mod requests;
