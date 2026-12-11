@@ -526,6 +526,8 @@ jq -n '
        repository: {nameWithOwner: $repo},
        timelineItems: {nodes: (if $state == "OPEN" then [] else [{closer: $closer}] end)}}};
   def pr: {merged: true};
+  def commit($oid; $prs): {oid: $oid, associatedPullRequests: {nodes: $prs}};
+  def merged_into($oid): {merged: true, mergeCommit: {oid: $oid}};
   "labcast/labcast-server" as $here
   | [card(14; "Active"; "CLOSED"; "NOT_PLANNED"; pr; $here),
      card(12; "Active"; "CLOSED"; "COMPLETED"; pr; $here),
@@ -534,7 +536,12 @@ jq -n '
      card(15; null; "CLOSED"; "COMPLETED"; pr; $here),
      card(16; "Active"; "OPEN"; null; null; $here),
      card(17; "Merged"; "CLOSED"; "COMPLETED"; pr; $here),
-     card(18; "Active"; "CLOSED"; "COMPLETED"; pr; "other/tools")] as $nodes
+     card(18; "Active"; "CLOSED"; "COMPLETED"; pr; "other/tools"),
+     card(19; "Active"; "CLOSED"; "COMPLETED"; commit("c19"; [merged_into("c19")]); $here),
+     card(20; "Active"; "CLOSED"; "COMPLETED"; commit("c20"; [merged_into("m20")]); $here),
+     card(21; "Active"; "CLOSED"; "COMPLETED"; commit("c21"; [{merged: false, mergeCommit: {oid: "c21"}}]); $here),
+     card(22; "Active"; "CLOSED"; "COMPLETED"; commit("c22"; []); $here),
+     card(23; "Active"; "CLOSED"; "COMPLETED"; commit(null; [{merged: true, mergeCommit: null}]); $here)] as $nodes
   | {data: {organization: {projectV2: {items: {totalCount: ($nodes | length), nodes: $nodes}}}}}
 ' > "$work/closed.json"
 sed 's/"options":\[{"id":"active","name":"Active"}\]/"options":[{"id":"merged","name":"Merged"}]/; s/"id":"sequence","dataType":"NUMBER"/"id":"status"/; s/"name":"Needs review"/"name":"Active"/' \
@@ -551,12 +558,21 @@ output <<'EXPECTED'
 #14 NOT CHANGED: Status Active, closed as NOT_PLANNED, merged pull request: Card 14
 #15 Status before: Active
 #15 Status Merged
+#19 Status before: Active
+#19 Status Merged
+#20 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 20
+#21 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 21
+#22 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 22
+#23 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 23
 EXPECTED
 writes <<'EXPECTED'
 ["project","item-edit","--project-id","board","--id","our-item","--field-id","status","--single-select-option-id","merged"]
 ["project","item-edit","--project-id","board","--id","our-item","--field-id","status","--single-select-option-id","merged"]
+["project","item-edit","--project-id","board","--id","our-item","--field-id","status","--single-select-option-id","merged"]
 EXPECTED
-for field in stateReason 'timelineItems(last: 1, itemTypes: [CLOSED_EVENT])'; do
+for field in stateReason 'timelineItems(last: 1, itemTypes: [CLOSED_EVENT])' \
+  '... on PullRequest { merged }' \
+  '... on Commit { oid associatedPullRequests(first: 10) { nodes { merged mergeCommit { oid } } } }'; do
   grep -Fq "$field" "$work/calls" || fail 'the board read does not ask for the closing record'
 done
 
@@ -573,6 +589,13 @@ Would run: gh project item-edit --project-id board --id our-item --field-id stat
 #15 Status before: Active
 Would run: gh project item-edit --project-id board --id our-item --field-id status --single-select-option-id merged
 #15 Status would be: Merged
+#19 Status before: Active
+Would run: gh project item-edit --project-id board --id our-item --field-id status --single-select-option-id merged
+#19 Status would be: Merged
+#20 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 20
+#21 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 21
+#22 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 22
+#23 NOT CHANGED: Status Active, closed as COMPLETED, no merged pull request: Card 23
 EXPECTED
 
 run 'a failed status write stops the tool' 7 env FAIL_WRITE='project item-edit' "${set_merged[@]}"
