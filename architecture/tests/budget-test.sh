@@ -424,7 +424,8 @@ expect '2 3 3 2' "$(awk '
 #    session (#777): the ready order changes during the wait, and the session
 #    starts on the new first card. Each selection of the waiter tries the slot
 #    through RUN_OPEN: the reselection runs while the waiter holds the slot, so
-#    no other lane can take it between the wait and the session.
+#    no other lane can take it between the wait and the session, and no child
+#    of the reselection inherits the slot's descriptor.
 repo_d=$work/repo-d
 git clone -q "$repo_dir" "$repo_d"
 export REPO_D_STATUS=$repo_d/.cache/run.status WORK_HOLD_IN=$work/hold-in WORK_REORDERED=$work/reordered
@@ -433,11 +434,18 @@ rm -f "$WORK_HOLD_IN" "$WORK_REORDERED"
 : > "$WORK_PROBE"
 cat > "$work/bin/slot-probe" <<'STUB'
 #!/usr/bin/env bash
+# The slot must not reach a child of the supervisor.
+if [ -e /dev/fd/7 ]; then echo fd7-leaked >> "$WORK_PROBE"; exit 1; fi
 exec 8>> "$HARNESS_STATE/active-lane.1.control"
-if [[ ${OSTYPE:-} == darwin* ]]; then /usr/bin/lockf -s -t 0 8 && taken=1 || taken=0
-else flock -n -x 8 && taken=1 || taken=0; fi
+rc=0
+if [[ ${OSTYPE:-} == darwin* ]]; then /usr/bin/lockf -s -t 0 8 || rc=$?; busy=75
+else flock -n -x 8 || rc=$?; busy=1; fi
 exec 8>&-
-if [ "$taken" = 1 ]; then echo free >> "$WORK_PROBE"; else echo held >> "$WORK_PROBE"; fi
+case "$rc" in
+  0) echo free >> "$WORK_PROBE" ;;
+  "$busy") echo held >> "$WORK_PROBE" ;;
+  *) echo "error $rc" >> "$WORK_PROBE" ;;
+esac
 exit 1
 STUB
 chmod +x "$work/bin/slot-probe"
@@ -445,6 +453,7 @@ chmod +x "$work/bin/slot-probe"
 cat > "$work/bin/order-lead" <<'STUB'
 #!/usr/bin/env bash
 prompt=${*: -1}
+if [ -e /dev/fd/7 ]; then echo fd7-leaked >> "$WORK_CALLS"; exit 9; fi
 printf 'enter\t%s\t%s\n' "$LANE_TAG" "$prompt" >> "$WORK_CALLS"
 if [ "$LANE_TAG" = holder ]; then
   touch "$WORK_HOLD_IN"

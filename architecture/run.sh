@@ -567,6 +567,7 @@ wait_for_turn_queue() {
     fi
     [ "$lane" != turn ] || { say "$message"; return 1; }
     if [ "$told" = 0 ]; then say "$message"; note "$message"; notify "$message"; told=1; fi
+    release_active_lane
     sleep "$turn_poll"
   done
 }
@@ -606,6 +607,7 @@ take_turn() {
         told=1
       fi
     fi
+    release_active_lane
     sleep "$turn_poll"
   done
   report_turn_pass "${2:-}"
@@ -783,9 +785,9 @@ acquire_active_lane() {
     say "waiting for the active-lane slot"
     echo "waiting for the active-lane slot" > "$status"
     if [[ ${OSTYPE:-} == darwin* ]]; then
-      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0; say "active-lane lock unavailable; continuing unlocked"; }
+      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0 slot_waited=0; say "active-lane lock unavailable; continuing unlocked"; }
     else
-      flock -x 7 || { exec 7>&-; active_lane_held=0; say "active-lane lock unavailable; continuing unlocked"; }
+      flock -x 7 || { exec 7>&-; active_lane_held=0 slot_waited=0; say "active-lane lock unavailable; continuing unlocked"; }
     fi
     return 0
   fi
@@ -796,6 +798,7 @@ acquire_active_lane() {
       if [ "$rc" = 0 ]; then
         return 0
       elif [ "$rc" = 2 ]; then
+        slot_waited=0
         say "active-lane lock unavailable; continuing unlocked"
         return 0
       fi
@@ -812,6 +815,11 @@ acquire_active_lane() {
 # A wait for the slot can outlast the selection: a set-aside ends, a card
 # merges, the order changes (#777). After a wait the run keeps the slot and
 # selects again, so no other lane takes it between the selection and the session.
+# Until the session, the slot is released only before a wait (the merge turn,
+# the gate), and the reads of the loop run with 7>&-: bash keeps the lock on a
+# close-on-exec copy of fd 7, so no child (a detached git gc, an fsmonitor
+# daemon) can hold the slot. A function that may release the slot runs without
+# 7>&-: bash would restore fd 7, and the lock with it, when the function returns.
 slot_ready() {
   slot_waited=0
   acquire_active_lane
@@ -1001,11 +1009,12 @@ full_gate() {
     gate_note=" The run did not run the full gate: main is not in the step. It does not merge cleanly, or files that are not tracked stopped the run from merging it. Integrate main, remove or commit those files, then end with STEP gate."
     return
   fi
-  if ! changes=$(git status --porcelain --untracked-files=no 2> /dev/null) || [ -n "$changes" ]; then
+  if ! changes=$(git status --porcelain --untracked-files=no 2> /dev/null 7>&-) || [ -n "$changes" ]; then
     gate_note=" The run did not run the full gate: the worktree holds tracked changes that are not committed. Commit the step, then end with STEP gate."
     return
   fi
   if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$((gate_limit * unit))"); fi
+  release_active_lane
   echo "$label" > "$status"
   : > "$timing"
   started=$(now)
@@ -1257,6 +1266,7 @@ sync_main() {
           else
             release_turn
           fi
+          release_active_lane
           RUN_TURN_RESUME=$turn_waiter RUN_TURN_REPORTED=$turn_pass_reported \
             RUN_STATE=.cache/run.state exec bash architecture/run.sh "$lane"
         fi
@@ -1316,10 +1326,10 @@ turn_held=0
 while true; do
   checks_read=0
   for number in "${!aside_ends[@]}"; do
-    if [ "$slept" = 0 ] && ! open_change; then aside_over "$number"; fi
+    if [ "$slept" = 0 ] && ! open_change 7>&-; then aside_over "$number" 7>&-; fi
   done
   card=""
-  if ! select_card; then
+  if ! select_card 7>&-; then
     release_active_lane
     leave_turn_queue
     github_down=$((github_down + 1))
@@ -1411,16 +1421,15 @@ while true; do
     fi
   fi
   full=0
-  if [ "$due" = 0 ]; then checks_failed; fi
+  if [ "$due" = 0 ]; then checks_failed 7>&-; fi
   number=${card%%$'\t'*}; number=${number#\#}
   if [ -n "$turn_enabled" ] && [ "$once" != --once ] && [ "$due" = 0 ] \
     && [ "${gate_requests[number]+set}" = set ] && [ -z "${gate_results[number]:-}" ]; then
-    release_active_lane
     take_card_turn "$number"
   else
     leave_turn_queue
   fi
-  sync_main
+  sync_main 7>&-
 
   waiting=0
   if [ "$due" = 1 ]; then
@@ -1442,7 +1451,7 @@ while true; do
   slept=0
   gate_note=""
   land_head="" gate_again=0
-  if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then release_active_lane; full_gate; fi
+  if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then full_gate; fi
   if [ -n "$land_head" ] && land_step; then
     release_turn
     post_merge_cleanup
