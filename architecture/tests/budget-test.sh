@@ -89,6 +89,22 @@ expect 'provider quota or rate limit reached' "$REPLY"
 printf 'ordinary compile error in cargo test\nHTTP/1.1 429 Too Many Requests\nchecking usage limit in axum handler\nuser is not logged in to application\n' > "$work/normal.log"
 expect_code 1 "$BASH" "$budget" detect-quota claude "$work/normal.log"
 
+# A model-scoped Fable limit names its model and records no cooldown; the
+# account-wide limits name no model (#800).
+printf '%s\n' "You've hit your Fable limit · resets Dec 14 at 5pm (Europe/Oslo). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue." \
+  > "$work/claude-fable-limit.log"
+expect_code 0 "$BASH" "$budget" detect-model-limit claude "$work/claude-fable-limit.log"
+expect fable "$REPLY"
+expect_code 1 "$BASH" "$budget" detect-quota claude "$work/claude-fable-limit.log"
+[ ! -e "$state/budget-claude.cooldown" ]
+expect_code 1 "$BASH" "$budget" detect-model-limit agy "$work/claude-fable-limit.log"
+printf '%s\n' "You've hit your limit · resets 5pm (Europe/Oslo)" > "$work/claude-account-limit.log"
+printf '%s\n' "You've hit your usage limit" > "$work/claude-usage-limit.log"
+for log in claude-account-limit claude-usage-limit claude-legacy-limit normal; do
+  expect_code 1 "$BASH" "$budget" detect-model-limit claude "$work/$log.log"
+  expect '' "$REPLY"
+done
+
 # 4. End-to-end run.sh verification: claude lead, agy lead, --max-steps cap, and quota stop.
 repo_dir=$work/repo
 git init -q -b main "$repo_dir"

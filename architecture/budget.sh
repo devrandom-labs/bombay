@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: budget.sh status [<state folder>], budget.sh reserve <provider> <role> [model],
 #        budget.sh cooldown <provider> <seconds> <reason>,
-#        budget.sh detect-quota <provider> <log file>, budget.sh clear <provider>
+#        budget.sh detect-quota <provider> <log file>,
+#        budget.sh detect-model-limit <provider> <log file>, budget.sh clear <provider>
 # Rolling 24-hour session budget and quota/authentication circuit-breaker for
 # Claude Code (claude) and Google Antigravity (agy). Prevents runaway loops from
 # draining subscription pools.
@@ -237,8 +238,22 @@ detect_quota() {
   return 0
 }
 
+# Prints, in lower case, the Claude model whose own pool is spent when the log
+# ends with a model-scoped limit (`You've hit your Fable limit`). The account
+# pool still serves the other models, so this records no cooldown (#800).
+detect_model_limit() {
+  local provider=$1 log_file=$2 model
+  valid_provider "$provider" || return $?
+  [ "$provider" = claude ] || return 1
+  [ -r "$log_file" ] || return 1
+  model=$(tail -n 40 "$log_file" 2>/dev/null |
+    sed -nE "s/.*You've hit your (Fable|Opus|Sonnet|Haiku) limit.*/\1/p" | tail -n 1) || return 1
+  [ -n "$model" ] || return 1
+  printf '%s\n' "$model" | tr '[:upper:]' '[:lower:]'
+}
+
 usage() {
-  echo 'usage: budget.sh status [<state folder>], reserve <provider> <role> [model], cooldown <provider> <seconds> <reason>, detect-quota <provider> <log file>, or clear <provider>' >&2
+  echo 'usage: budget.sh status [<state folder>], reserve <provider> <role> [model], cooldown <provider> <seconds> <reason>, detect-quota <provider> <log file>, detect-model-limit <provider> <log file>, or clear <provider>' >&2
   exit 2
 }
 
@@ -263,6 +278,10 @@ case "${1:-}" in
   detect-quota)
     [ "$#" -eq 3 ] || usage
     detect_quota "$2" "$3"
+    ;;
+  detect-model-limit)
+    [ "$#" -eq 3 ] || usage
+    detect_model_limit "$2" "$3"
     ;;
   *) usage ;;
 esac

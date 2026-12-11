@@ -15,6 +15,7 @@
 # for space and tells Joel. It waits while a card is set aside or waits for
 # Joel. It stops when no card is ready, none is set aside and none waits for
 # Joel, or when the lead or GitHub stays unusable for RUN_RETRIES tries.
+# A claude lead that ends at the Fable limit goes on with Opus at once (#800).
 # STEP gate [reason] asks the run to run the full gate and, after a pass, land the step.
 # A session that reaches its limit on the clean, pushed head of its card's open
 # PR while the checks are pending is set aside on that PR, as
@@ -867,6 +868,30 @@ limit_pr() { # card number
   echo "$pr"
 }
 
+# A Fable lead whose own pool is spent, while the Claude account still serves
+# other models, goes on with Opus for the rest of this run (#800). The ended
+# session is not a lead that cannot start, and it records no cooldown.
+fable_fallback() {
+  local model words=() lead=() index=0 fable=0
+  [ -f "$root/architecture/budget.sh" ] || return 1
+  model=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-model-limit claude .cache/step.log 2> /dev/null) || return 1
+  [ "$model" = fable ] || return 1
+  read -ra words <<< "$STEP_LEAD"
+  while [ "$index" -lt "${#words[@]}" ]; do
+    case "${words[index]}" in
+      --model)
+        [ "${words[index + 1]:-}" = fable ] || return 1
+        fable=1 lead+=(--model opus --effort high) index=$((index + 2)) ;;
+      --effort) index=$((index + 2)) ;;
+      *) lead+=("${words[index]}") index=$((index + 1)) ;;
+    esac
+  done
+  [ "$fable" = 1 ] || return 1
+  STEP_LEAD=${lead[*]}
+  say "the Fable limit is reached; the lead goes on as: $STEP_LEAD"
+  note "the Fable limit is reached; the lead goes on with Opus"
+}
+
 # One session of the lead on a card. Sets `result` and `seconds`.
 # The prompt is the next step of the card, unless a third argument gives another.
 session() { # card line or a label, note for the lead, prompt
@@ -913,6 +938,10 @@ session() { # card line or a label, note for the lead, prompt
   result=$(tail -n 15 .cache/step 2> /dev/null | grep -E '^STEP (merged|planned|waiting|later|blocked|failed|reviewed|gate)' | tail -n 1)
   wrote=1
   if [ -z "$result" ]; then
+    if [ "$provider" = claude ] && fable_fallback; then
+      session "$@"
+      return
+    fi
     wrote=0
     if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ] &&
        quota_reason=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-quota "$provider" .cache/step.log 2> /dev/null); then

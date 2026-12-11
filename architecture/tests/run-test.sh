@@ -699,6 +699,48 @@ sessions "$name" 3
 expect "$name" 'the lead could not start 3 times in a row'
 grep -q 'parked #' "$dir/out" && fail "$name: a card was parked"
 
+# A claude on PATH that ends at once with a limit while it names Fable, and
+# otherwise runs the scripted lead with its result on stdout (#800).
+mkdir "$work/claude-bin"
+printf '#!%s\n' "$BASH" > "$work/claude-bin/claude"
+cat >> "$work/claude-bin/claude" << 'STUB'
+printf '%s\n' "$*" >> "$STUB_DIR/claude.args"
+case " $* " in *' --model fable '*)
+  if [ "${CLAUDE_LIMIT:-}" = account ]; then echo "You've hit your limit · resets 5pm (Europe/Oslo)"
+  else echo "You've hit your Fable limit · resets Dec 14 at 5pm (Europe/Oslo). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."; fi
+  exit 1 ;;
+esac
+exec "$RUN_TEST_BASH" "$LEAD_STUB" -o /dev/stdout "${@: -1}"
+STUB
+chmod +x "$work/claude-bin/claude"
+fable_lead='claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto'
+claude_flags() { sed 's/ -- .*//' "$dir/claude.args"; }
+
+name="a claude lead at the Fable limit goes on with Opus at once, with no strike and no cooldown"
+dir=$work/case$((case_number + 1))
+run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
+  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+sessions "$name" 2; order 1 2
+[ "$(claude_flags)" = "$(printf '%s\n' "${fable_lead#claude }" \
+  '-p --model opus --effort high --strict-mcp-config --permission-mode auto' \
+  '-p --model opus --effort high --strict-mcp-config --permission-mode auto')" ] ||
+  fail "$name: wrong claude calls: $(claude_flags)"
+sed -n 1p "$dir/claude.args" | grep -Fq -- ' -- Lead the next step of card #1 in' || fail "$name: the Fable session was not on #1"
+[ "$(grep -c 'the Fable limit is reached' "$dir/out")" -eq 1 ] || fail "$name: the fallback was not reported once"
+expect "$name" '^run: the Fable limit is reached; the lead goes on as: claude -p --model opus --effort high --strict-mcp-config --permission-mode auto$'
+[ ! -e "$dir/state/budget-claude.cooldown" ] || fail "$name: the Fable limit recorded a cooldown of claude"
+expect "$name" '^run: parked #2: blocked y$'
+
+name="a claude lead at the account limit cools down and does not go on with Opus"
+dir=$work/case$((case_number + 1))
+run_case "$name" 2 'blocked x' RUN_QUICK=999 RUN_RETRIES=5 HARNESS_STATE="$dir/state" CLAUDE_LIMIT=account \
+  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+sessions "$name" 0
+[ "$(claude_flags)" = "${fable_lead#claude }" ] || fail "$name: wrong claude calls: $(claude_flags)"
+expect "$name" '^run: claude provider quota or rate limit reached \(cooldown recorded\)$'
+[ -s "$dir/state/budget-claude.cooldown" ] || fail "$name: no cooldown of claude was recorded"
+! grep -q 'Fable limit is reached' "$dir/out" || fail "$name: the account limit was taken for the Fable limit"
+
 name="a failure that the lead states is not taken for a lead that cannot start"
 run_case "$name" 1 'failed real|failed real|blocked b' RUN_QUICK=999
 sessions "$name" 3
