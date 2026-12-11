@@ -1338,7 +1338,9 @@ SH
       name="a session that the limit stops $what fails and stays on its branch"
       limit_branch "$branch"
       [ "$what" != 'after its checks failed' ] || touch checks.failed
-      before 1 "$action; \"\$RUN_TEST_REAL_SLEEP\" 5"
+      # The run reads the worktree only after the limit, so the lead's change is made before the run starts.
+      eval "$action"
+      before 1 '"$RUN_TEST_REAL_SLEEP" 5'
       SUPERVISOR=architecture/run.sh run_case "$name" 1 '-|blocked x|blocked b' STEP_LIMIT=1 \
         RUN_TEST_REAL_SLEEP="$(command -v sleep)" RUN_GH="bash $work/limit-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" \
         RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
@@ -1352,8 +1354,9 @@ with an uncommitted repair|studio/1-step|echo repair >> change|0|0
 with a commit that its PR does not hold|studio/1-step|echo more >> change; git commit -qam more|1|0
 after its checks failed|studio/1-step|:|1|1
 on a branch that names no card|studio/step|:|0|0
+on a branch that names another card|studio/99-step|:|0|0
 CASES
-    [ "$(git -C "$work/case$((case_number - 3))" status --porcelain)" = ' M change' ] ||
+    [ "$(git -C "$work/case$((case_number - 4))" status --porcelain)" = ' M change' ] ||
       fail "a session that the limit stops with an uncommitted repair: the repair was not kept"
   else
     echo 'run-test: unavailable: the session limit at the head of an open PR: timeout is not on PATH'
