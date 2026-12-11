@@ -389,6 +389,16 @@ release_turn() {
   leave_turn_queue
   release_turn_lock
 }
+
+# Defined before the merge turn, whose waits release the slot (#777); a run of
+# the turn command never holds it.
+active_lane_held=0 slot_waited=0
+release_active_lane() {
+  if [ "${active_lane_held:-0}" = 1 ]; then
+    exec 7>&-
+    active_lane_held=0
+  fi
+}
 trap release_turn EXIT
 
 is_run() {
@@ -567,6 +577,7 @@ wait_for_turn_queue() {
     fi
     [ "$lane" != turn ] || { say "$message"; return 1; }
     if [ "$told" = 0 ]; then say "$message"; note "$message"; notify "$message"; told=1; fi
+    release_active_lane
     sleep "$turn_poll"
   done
 }
@@ -606,6 +617,7 @@ take_turn() {
         told=1
       fi
     fi
+    release_active_lane
     sleep "$turn_poll"
   done
   report_turn_pass "${2:-}"
@@ -740,7 +752,6 @@ lead_provider() {
   esac
 }
 
-active_lane_held=0
 try_lock_active_slot() {
   local slot=$1 rc=0
   exec 7>> "$HARNESS_STATE/active-lane.$slot.control" 2>/dev/null || return 2
@@ -766,8 +777,10 @@ try_lock_active_slot() {
   fi
 }
 
+# Sets slot_waited to 1 when the slot was not free at once. A held slot is kept.
 acquire_active_lane() {
   local slot rc waited=0
+  [ "${active_lane_held:-0}" = 0 ] || return 0
   [ "${max_active_lanes:-0}" -gt 0 ] || return 0
   [ -n "${HARNESS_STATE:-}" ] || return 0
   (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
@@ -777,13 +790,13 @@ acquire_active_lane() {
     [ "$rc" = 0 ] && return 0
     [ "$rc" = 2 ] && { say "active-lane lock unavailable; continuing unlocked"; return 0; }
     exec 7>> "$HARNESS_STATE/active-lane.1.control" 2>/dev/null || return 0
-    active_lane_held=1
+    active_lane_held=1 slot_waited=1
     say "waiting for the active-lane slot"
     echo "waiting for the active-lane slot" > "$status"
     if [[ ${OSTYPE:-} == darwin* ]]; then
-      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0; say "active-lane lock unavailable; continuing unlocked"; }
+      /usr/bin/lockf -s 7 || { exec 7>&-; active_lane_held=0 slot_waited=0; say "active-lane lock unavailable; continuing unlocked"; }
     else
-      flock -x 7 || { exec 7>&-; active_lane_held=0; say "active-lane lock unavailable; continuing unlocked"; }
+      flock -x 7 || { exec 7>&-; active_lane_held=0 slot_waited=0; say "active-lane lock unavailable; continuing unlocked"; }
     fi
     return 0
   fi
@@ -794,12 +807,13 @@ acquire_active_lane() {
       if [ "$rc" = 0 ]; then
         return 0
       elif [ "$rc" = 2 ]; then
+        slot_waited=0
         say "active-lane lock unavailable; continuing unlocked"
         return 0
       fi
     done
     if [ "$waited" = 0 ]; then
-      waited=1
+      waited=1 slot_waited=1
       say "waiting for the active-lane slot"
       echo "waiting for the active-lane slot" > "$status"
     fi
@@ -807,11 +821,20 @@ acquire_active_lane() {
   done
 }
 
-release_active_lane() {
-  if [ "${active_lane_held:-0}" = 1 ]; then
-    exec 7>&-
-    active_lane_held=0
-  fi
+# A wait for the slot can outlast the selection: a set-aside ends, a card
+# merges, the order changes (#777). After a wait the run keeps the slot and
+# selects again, so no other lane takes it between the selection and the session.
+# Until the session, the slot is released only before a wait (the merge turn,
+# the gate), and the reads of the loop run with 7>&-: bash keeps the lock on a
+# close-on-exec copy of fd 7, so no child (a detached git gc, an fsmonitor
+# daemon) can hold the slot. A function that may release the slot runs without
+# 7>&-: bash would restore fd 7, and the lock with it, when the function returns.
+slot_ready() {
+  slot_waited=0
+  acquire_active_lane
+  [ "$slot_waited" = 1 ] || return 0
+  say "selecting again after the wait for the active-lane slot"
+  return 1
 }
 
 post_merge_cleanup() {
@@ -988,11 +1011,12 @@ full_gate() {
     gate_note=" The run did not run the full gate: main is not in the step. It does not merge cleanly, or files that are not tracked stopped the run from merging it. Integrate main, remove or commit those files, then end with STEP gate."
     return
   fi
-  if ! changes=$(git status --porcelain --untracked-files=no 2> /dev/null) || [ -n "$changes" ]; then
+  if ! changes=$(git status --porcelain --untracked-files=no 2> /dev/null 7>&-) || [ -n "$changes" ]; then
     gate_note=" The run did not run the full gate: the worktree holds tracked changes that are not committed. Commit the step, then end with STEP gate."
     return
   fi
   if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$((gate_limit * unit))"); fi
+  release_active_lane
   echo "$label" > "$status"
   : > "$timing"
   started=$(now)
@@ -1244,6 +1268,7 @@ sync_main() {
           else
             release_turn
           fi
+          release_active_lane
           RUN_TURN_RESUME=$turn_waiter RUN_TURN_REPORTED=$turn_pass_reported \
             RUN_STATE=.cache/run.state exec bash architecture/run.sh "$lane"
         fi
@@ -1303,10 +1328,11 @@ turn_held=0
 while true; do
   checks_read=0
   for number in "${!aside_ends[@]}"; do
-    if [ "$slept" = 0 ] && ! open_change; then aside_over "$number"; fi
+    if [ "$slept" = 0 ] && ! open_change 7>&-; then aside_over "$number" 7>&-; fi
   done
   card=""
-  if ! select_card; then
+  if ! select_card 7>&-; then
+    release_active_lane
     leave_turn_queue
     github_down=$((github_down + 1))
     [ "$github_down" -lt "$retries" ] || stop "GitHub could not be read $retries times in a row" 2
@@ -1329,6 +1355,7 @@ while true; do
     if [ "$tries" != done ] && [ "$tries" -lt 2 ] && [ "$pause" != pause ]; then due=1; fi
   fi
   if [ -z "$card" ] && [ "$due" = 0 ]; then
+    release_active_lane
     leave_turn_queue
     if [ "$once" != --once ] && { [ "${#aside_ends[@]}" -gt 0 ] \
       || [ "$for_joel" -gt 0 ]; }; then sync_main; fi
@@ -1381,6 +1408,7 @@ while true; do
   fi
 
   if [ "$(free_gib)" -lt "$free" ]; then
+    release_active_lane
     leave_turn_queue
     say "less than $free GiB free; making space"
     if [ -n "${RUN_CLEAN:-}" ]; then $RUN_CLEAN --own-target "$free" || true
@@ -1395,7 +1423,7 @@ while true; do
     fi
   fi
   full=0
-  if [ "$due" = 0 ]; then checks_failed; fi
+  if [ "$due" = 0 ]; then checks_failed 7>&-; fi
   number=${card%%$'\t'*}; number=${number#\#}
   if [ -n "$turn_enabled" ] && [ "$once" != --once ] && [ "$due" = 0 ] \
     && [ "${gate_requests[number]+set}" = set ] && [ -z "${gate_results[number]:-}" ]; then
@@ -1403,10 +1431,11 @@ while true; do
   else
     leave_turn_queue
   fi
-  sync_main
+  sync_main 7>&-
 
   waiting=0
   if [ "$due" = 1 ]; then
+    slot_ready || continue
     session "the weekly design review" "" \
       "Run the weekly design review of the $lane lane for week $week. Follow the weekly review in .agents/skills/design-review/SKILL.md."
     if [[ "$result" == "STEP reviewed"* ]]; then down=0; echo "$week done" > .cache/design-review
@@ -1433,6 +1462,7 @@ while true; do
   fi
   release_turn
   [ "$gate_again" = 0 ] || continue
+  slot_ready || continue
   if [ "${card%%$'\t'*}" != "#$first" ]; then
     say "taking #$owner with its open change before first ready card #$first"
   fi

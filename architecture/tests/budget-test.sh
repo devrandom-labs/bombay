@@ -420,4 +420,86 @@ expect '2 3 3 2' "$(awk '
   END { printf "%d %d %d %d\n", first_two + 0, enters + 0, exits + 0, peak + 0 }
 ' "$WORK_CALLS")"
 
-echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization and bounded batches pass'
+# 8. A supervisor that waited for the active-lane slot selects again before its
+#    session (#777): the ready order changes during the wait, and the session
+#    starts on the new first card. Each selection of the waiter tries the slot
+#    through RUN_OPEN: the reselection runs while the waiter holds the slot, so
+#    no other lane can take it between the wait and the session, and no child
+#    of the reselection inherits the slot's descriptor.
+repo_d=$work/repo-d
+git clone -q "$repo_dir" "$repo_d"
+export REPO_D_STATUS=$repo_d/.cache/run.status WORK_HOLD_IN=$work/hold-in WORK_REORDERED=$work/reordered
+export WORK_PROBE=$work/probe
+rm -f "$WORK_HOLD_IN" "$WORK_REORDERED"
+: > "$WORK_PROBE"
+cat > "$work/bin/slot-probe" <<'STUB'
+#!/usr/bin/env bash
+# The slot must not reach a child of the supervisor.
+if [ -e /dev/fd/7 ]; then echo fd7-leaked >> "$WORK_PROBE"; exit 1; fi
+exec 8>> "$HARNESS_STATE/active-lane.1.control"
+rc=0
+if [[ ${OSTYPE:-} == darwin* ]]; then /usr/bin/lockf -s -t 0 8 || rc=$?; busy=75
+else flock -n -x 8 || rc=$?; busy=1; fi
+exec 8>&-
+case "$rc" in
+  0) echo free >> "$WORK_PROBE" ;;
+  "$busy") echo held >> "$WORK_PROBE" ;;
+  *) echo "error $rc" >> "$WORK_PROBE" ;;
+esac
+exit 1
+STUB
+chmod +x "$work/bin/slot-probe"
+: > "$WORK_CALLS"
+cat > "$work/bin/order-lead" <<'STUB'
+#!/usr/bin/env bash
+prompt=${*: -1}
+if [ -e /dev/fd/7 ]; then echo fd7-leaked >> "$WORK_CALLS"; exit 9; fi
+printf 'enter\t%s\t%s\n' "$LANE_TAG" "$prompt" >> "$WORK_CALLS"
+if [ "$LANE_TAG" = holder ]; then
+  touch "$WORK_HOLD_IN"
+  for ((w = 0; w < 500; w++)); do [ -e "$WORK_REORDERED" ] && break; sleep 0.02; done
+fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then
+    printf 'STEP planned\n' > "$2"
+    exit 0
+  fi
+  shift
+done
+exit 1
+STUB
+chmod +x "$work/bin/order-lead"
+cp "$work/items.json" "$work/order.json"
+(
+  cd "$repo_dir"
+  LANE_TAG=holder HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=1 \
+    STEP_LEAD='order-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/order1.out" 2>&1
+) &
+ph=$!
+for ((i = 0; i < 500; i++)); do [ -e "$WORK_HOLD_IN" ] && break; sleep 0.02; done
+[ -e "$WORK_HOLD_IN" ]
+(
+  cd "$repo_d"
+  LANE_TAG=waiter HARNESS_STATE=$state HARNESS_MAX_ACTIVE_LANES=1 RUN_OPEN=slot-probe \
+    STEP_LEAD='order-lead' RUN_ITEMS="$work/order.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/order2.out" 2>&1
+) &
+pw=$!
+for ((i = 0; i < 500; i++)); do
+  if [ -r "$REPO_D_STATUS" ] && grep -Fxq 'waiting for the active-lane slot' "$REPO_D_STATUS"; then break; fi
+  sleep 0.02
+done
+grep -Fxq 'waiting for the active-lane slot' "$REPO_D_STATUS"
+jq '.items |= map(if .content.number == 101 then .status = "Merged" else . end)' "$work/items.json" > "$work/order.json.new"
+mv "$work/order.json.new" "$work/order.json"
+touch "$WORK_REORDERED"
+wait "$ph"
+wait "$pw"
+expect $'enter\tholder\tLead the next step of card #101 in the runtime lane. Follow the automatic run in .agents/project.md.\nenter\twaiter\tLead the next step of card #102 in the runtime lane. Follow the automatic run in .agents/project.md.' \
+  "$(cat "$WORK_CALLS")"
+expect 1 "$(grep -Fc 'waiting for the active-lane slot' "$work/order2.out")"
+expect $'held\nheld' "$(cat "$WORK_PROBE")"
+grep -Fq 'session on #102 ' "$work/order2.out"
+
+echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization, reselection after the slot wait and bounded batches pass'
