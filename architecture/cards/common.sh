@@ -78,7 +78,14 @@ read_board() {
                 number title body state repository { nameWithOwner }
                 stateReason
                 timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
-                  nodes { ... on ClosedEvent { closer { ... on PullRequest { merged } } } }
+                  nodes {
+                    ... on ClosedEvent {
+                      closer {
+                        ... on PullRequest { merged }
+                        ... on Commit { oid associatedPullRequests(first: 10) { nodes { merged mergeCommit { oid } } } }
+                      }
+                    }
+                  }
                 }
               }
             }
