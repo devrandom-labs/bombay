@@ -6,9 +6,10 @@ use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Weak};
+#[cfg(feature = "durable")]
+use std::sync::Arc;
+use std::sync::Weak;
 
 use behavior::{Behavior, Never, Protocol};
 use communication::ControlSender;
@@ -18,7 +19,6 @@ use tokio::runtime::{Handle, TryCurrentError};
 use tokio::sync::oneshot;
 
 use super::actor::{BehaviorOf, ProtocolOf, RegisteredActor};
-use super::families::FamilyDeclarations;
 use super::registration::{HasActor, Registrations, SelectActor};
 use super::{App, RunningApp, ShutdownError, StartupError};
 use crate::address::MailAddr;
@@ -53,20 +53,17 @@ pub(crate) struct ExportRoot<Actor: RegisteredActor> {
 
 /// The handle of export root `Actor`, or `None` when `Actor` runs as a pool
 /// or under a supervisor rather than as a single actor.
-fn node_handle<Actor, Index, Actors, Families>(
-    application: &RunningApp<Actors, Families>,
+fn node_handle<Actor, Index, Actors, Store>(
+    application: &RunningApp<Actors, Store>,
     cleanup: Shared<oneshot::Receiver<()>>,
 ) -> Option<NodeHandle<Actor>>
 where
     Actor: RegisteredActor,
     Actors: HasActor<Actor, Index>,
-    Families: FamilyDeclarations,
 {
     let root = <Actors as SelectActor<Actor, Index>>::started(&application.actors)
         .export
         .as_ref()?;
-    let mut receptionists = HashMap::new();
-    Families::publish(&application.families, &mut receptionists);
     let host = application.host();
     Some(ApplicationHandle::new(
         root.endpoint.clone(),
@@ -74,16 +71,16 @@ where
         root.retirement.clone(),
         host.allocations.clone(),
         host.mailbox_capacity,
-        InstalledFamilies::new(Arc::new(receptionists)),
+        InstalledFamilies,
         Some(cleanup),
     ))
 }
 
 #[cfg(feature = "durable")]
-fn hosted<Actors, Families>(
-    mut application: App<Actors, Families>,
+fn hosted<Actors, Store>(
+    mut application: App<Actors, Store>,
     identity: Option<&NodeIdentity>,
-) -> App<Actors, Families> {
+) -> App<Actors, Store> {
     application.host_identity = identity.map(|identity| {
         Arc::new(HostIdentity {
             deployment: identity.deployment().clone(),
@@ -211,15 +208,14 @@ impl<Run: Future<Output = ()>> Serving<'_, Run> {
     }
 
     /// Run the supplied work while the exports serve. An unwind of either ends both.
-    async fn beside_work<Work, Output, Actors, Families>(
+    async fn beside_work<Work, Output, Actors, Store>(
         &mut self,
         work: Work,
-        application: &RunningApp<Actors, Families>,
+        application: &RunningApp<Actors, Store>,
     ) -> NodeWork<Work, Output>
     where
-        Work: AsyncFnOnce(&RunningApp<Actors, Families>) -> Output,
+        Work: AsyncFnOnce(&RunningApp<Actors, Store>) -> Output,
         Actors: Registrations,
-        Families: FamilyDeclarations,
     {
         let mut running =
             Box::pin(AssertUnwindSafe(async move { work(application).await }).catch_unwind());
@@ -248,9 +244,9 @@ impl<Run: Future<Output = ()>> Serving<'_, Run> {
     }
 
     /// Join the application's shutdown while the exports settle their accepted requests.
-    async fn beside_shutdown<Actors: Registrations, Families: FamilyDeclarations>(
+    async fn beside_shutdown<Actors: Registrations, Store>(
         &mut self,
-        application: RunningApp<Actors, Families>,
+        application: RunningApp<Actors, Store>,
     ) -> Result<ShutdownReport, ShutdownError> {
         let mut retiring = pin!(application.shutdown_with_report());
         poll_fn(|context| {
@@ -268,20 +264,19 @@ impl<Run: Future<Output = ()>> Serving<'_, Run> {
 
 /// One declared application and its fresh owned native Session.
 ///
-/// Register actors and Entity families on [`App`] before opening. Node issues
+/// Register actors and aggregates on [`App`] before opening. Node issues
 /// that declaration once; it adds no actor lifecycle or replacement policy.
 /// Dropping an entire operation is surrender, not a joined retirement fact.
-/// `Actors` and `Families` are the declared [`App`]'s registrations and
-/// Entity families.
+/// `Actors` and `Store` are the declared [`App`]'s registrations and store.
 pub struct Node<
     Actor = (),
     Exports = (),
     BindingFn = (),
     BindResult = Never,
     Actors = (),
-    Families = (),
+    Store = (),
 > {
-    application: Option<App<Actors, Families>>,
+    application: Option<App<Actors, Store>>,
     session: TransportSession,
     identity: Option<Box<NodeIdentity>>,
     identity_startup: Option<Result<(), IdentityStartupError>>,
@@ -294,8 +289,8 @@ pub struct Node<
     actor: PhantomData<fn() -> Actor>,
 }
 
-impl<Actor, Exports, BindingFn, BindResult, Actors, Families> fmt::Debug
-    for Node<Actor, Exports, BindingFn, BindResult, Actors, Families>
+impl<Actor, Exports, BindingFn, BindResult, Actors, Store> fmt::Debug
+    for Node<Actor, Exports, BindingFn, BindResult, Actors, Store>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let application = match &self.application {
@@ -417,9 +412,9 @@ impl<Work> fmt::Debug for NodeExecutionRefusal<Work> {
 /// Error opening a Node with an identity deployment, retaining all inputs.
 #[derive(thiserror::Error)]
 #[error("{cause}")]
-pub struct IdentityNodeOpenError<Actors = (), Families = ()> {
+pub struct IdentityNodeOpenError<Actors = (), Store = ()> {
     /// The original unopened application declaration.
-    pub application: App<Actors, Families>,
+    pub application: App<Actors, Store>,
     /// The original native network settings.
     pub network: Network,
     /// The original identity deployment configuration.
@@ -429,7 +424,7 @@ pub struct IdentityNodeOpenError<Actors = (), Families = ()> {
     pub cause: NodeStartupRefusal,
 }
 
-impl<Actors, Families> fmt::Debug for IdentityNodeOpenError<Actors, Families> {
+impl<Actors, Store> fmt::Debug for IdentityNodeOpenError<Actors, Store> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("IdentityNodeOpenError")
@@ -441,9 +436,9 @@ impl<Actors, Families> fmt::Debug for IdentityNodeOpenError<Actors, Families> {
 /// The original inputs and observed refusal from opening a native Node.
 #[derive(thiserror::Error)]
 #[error("{cause}")]
-pub struct NodeOpenError<Actors = (), Families = ()> {
+pub struct NodeOpenError<Actors = (), Store = ()> {
     /// The original unopened application declaration.
-    pub application: App<Actors, Families>,
+    pub application: App<Actors, Store>,
     /// The original native network settings.
     pub network: Network,
     /// The observed startup refusal.
@@ -451,7 +446,7 @@ pub struct NodeOpenError<Actors = (), Families = ()> {
     pub cause: NodeStartupRefusal,
 }
 
-impl<Actors, Families> fmt::Debug for NodeOpenError<Actors, Families> {
+impl<Actors, Store> fmt::Debug for NodeOpenError<Actors, Store> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("NodeOpenError")
@@ -460,7 +455,7 @@ impl<Actors, Families> fmt::Debug for NodeOpenError<Actors, Families> {
     }
 }
 
-impl<Actors, Families> App<Actors, Families> {
+impl<Actors, Store> App<Actors, Store> {
     /// Open one private network connection for this application.
     ///
     /// Network inputs explicitly supply each direction, its credentials, deployment
@@ -488,7 +483,7 @@ impl<Actors, Families> App<Actors, Families> {
     pub async fn open_node(
         self,
         network: Network,
-    ) -> Result<Node<(), (), (), Never, Actors, Families>, NodeOpenError<Actors, Families>> {
+    ) -> Result<Node<(), (), (), Never, Actors, Store>, NodeOpenError<Actors, Store>> {
         match TransportSession::open(&network).await {
             Ok(session) => Ok(self.with_session(session, None)),
             Err(cause) => Err(NodeOpenError {
@@ -518,8 +513,7 @@ impl<Actors, Families> App<Actors, Families> {
         self,
         network: Network,
         deployment: IdentityDeployment,
-    ) -> Result<Node<(), (), (), Never, Actors, Families>, IdentityNodeOpenError<Actors, Families>>
-    {
+    ) -> Result<Node<(), (), (), Never, Actors, Store>, IdentityNodeOpenError<Actors, Store>> {
         let session = match TransportSession::open(&network).await {
             Ok(session) => session,
             Err(cause) => {
@@ -552,7 +546,7 @@ impl<Actors, Families> App<Actors, Families> {
         self,
         session: TransportSession,
         identity: Option<Box<NodeIdentity>>,
-    ) -> Node<(), (), (), Never, Actors, Families> {
+    ) -> Node<(), (), (), Never, Actors, Store> {
         Node {
             application: Some(self),
             session,
@@ -574,20 +568,20 @@ impl<Actors, Families> App<Actors, Families> {
 /// Surrendering the operation that holds it cancels every actor, as dropping
 /// the application does, and then, on the entered Tokio runtime, joins them
 /// and publishes the cleanup the binding observes.
-struct Surrenderable<Actors: Registrations, Families: FamilyDeclarations> {
-    application: Option<RunningApp<Actors, Families>>,
+struct Surrenderable<Actors: Registrations, Store> {
+    application: Option<RunningApp<Actors, Store>>,
     cleaned: Option<oneshot::Sender<()>>,
 }
 
-impl<Actors: Registrations, Families: FamilyDeclarations> Surrenderable<Actors, Families> {
-    fn running(&self) -> &RunningApp<Actors, Families> {
+impl<Actors: Registrations, Store> Surrenderable<Actors, Store> {
+    fn running(&self) -> &RunningApp<Actors, Store> {
         self.application
             .as_ref()
             .expect("the issued application runs until its shutdown is joined")
     }
 
     /// Take the application to shut it down; its cleanup is published afterwards.
-    fn into_joining(mut self) -> (RunningApp<Actors, Families>, oneshot::Sender<()>) {
+    fn into_joining(mut self) -> (RunningApp<Actors, Store>, oneshot::Sender<()>) {
         let application = self
             .application
             .take()
@@ -600,7 +594,7 @@ impl<Actors: Registrations, Families: FamilyDeclarations> Surrenderable<Actors, 
     }
 }
 
-impl<Actors: Registrations, Families: FamilyDeclarations> Drop for Surrenderable<Actors, Families> {
+impl<Actors: Registrations, Store> Drop for Surrenderable<Actors, Store> {
     fn drop(&mut self) {
         let (Some(application), Some(cleaned)) = (self.application.take(), self.cleaned.take())
         else {
@@ -618,13 +612,13 @@ impl<Actors: Registrations, Families: FamilyDeclarations> Drop for Surrenderable
 }
 
 /// A started application and the work it has not yet run.
-struct Issued<Work, Actors: Registrations, Families: FamilyDeclarations> {
-    application: RunningApp<Actors, Families>,
+struct Issued<Work, Actors: Registrations, Store> {
+    application: RunningApp<Actors, Store>,
     work: Work,
 }
 
-impl<Actor, Exports, BindingFn, BindResult, Actors, Families>
-    Node<Actor, Exports, BindingFn, BindResult, Actors, Families>
+impl<Actor, Exports, BindingFn, BindResult, Actors, Store>
+    Node<Actor, Exports, BindingFn, BindResult, Actors, Store>
 {
     /// Read this connection owner's runtime identity as metadata text.
     ///
@@ -659,10 +653,9 @@ impl<Actor, Exports, BindingFn, BindResult, Actors, Families>
     async fn start_application<Work>(
         &mut self,
         work: Work,
-    ) -> Result<Issued<Work, Actors, Families>, NodeExecutionRefusal<Work>>
+    ) -> Result<Issued<Work, Actors, Store>, NodeExecutionRefusal<Work>>
     where
         Actors: Registrations,
-        Families: FamilyDeclarations,
     {
         let Some(application) = self.application.take() else {
             return Err(NodeExecutionRefusal::ExecutionIssued { work });
@@ -710,7 +703,7 @@ impl<Actor, Exports, BindingFn, BindResult, Actors, Families>
     }
 }
 
-impl<Actors, Families> Node<(), (), (), Never, Actors, Families> {
+impl<Actors, Store> Node<(), (), (), Never, Actors, Store> {
     /// Attach one closed export product and the asynchronous binding of registered actor `Actor`.
     ///
     /// `Actor` is the export root: its address and lifecycle prove the exports, and the
@@ -720,7 +713,7 @@ impl<Actors, Families> Node<(), (), (), Never, Actors, Families> {
         self,
         exports: Exports,
         binding: BindingFn,
-    ) -> Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Families>
+    ) -> Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Store>
     where
         Actor: RegisteredActor,
         BindingFn:
@@ -755,9 +748,8 @@ impl<Actors, Families> Node<(), (), (), Never, Actors, Families> {
         work: Work,
     ) -> Result<NodeRun<Work, Output>, NodeExecutionRefusal<Work>>
     where
-        Work: AsyncFnOnce(&RunningApp<Actors, Families>) -> Output,
+        Work: AsyncFnOnce(&RunningApp<Actors, Store>) -> Output,
         Actors: Registrations,
-        Families: FamilyDeclarations,
     {
         let Issued { application, work } = self.start_application(work).await?;
         let output = work(&application).await;
@@ -795,8 +787,8 @@ impl<Exports, Targets, BindError> fmt::Debug for NodeParts<Exports, Targets, Bin
     }
 }
 
-impl<Actor, Exports, BindingFn, Targets, BindError, Actors, Families>
-    Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Families>
+impl<Actor, Exports, BindingFn, Targets, BindError, Actors, Store>
+    Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Store>
 {
     /// Consume exports, binding, close disposition and original panic causes.
     ///
@@ -840,8 +832,8 @@ impl<Actor, Exports, BindingFn, Targets, BindError, Actors, Families>
     private_bounds,
     reason = "only the closed export and client products implement the declaration contract"
 )]
-impl<Actor, Exports, BindingFn, Targets, BindError, Actors, Families>
-    Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Families>
+impl<Actor, Exports, BindingFn, Targets, BindError, Actors, Store>
+    Node<Actor, Exports, BindingFn, Result<Targets, BindError>, Actors, Store>
 where
     Actor: RegisteredActor,
     Exports: ActorExports<
@@ -888,9 +880,8 @@ where
         work: Work,
     ) -> Result<NodeRun<Work, Output>, NodeExecutionRefusal<Work>>
     where
-        Work: AsyncFnOnce(&RunningApp<Actors, Families>) -> Output,
+        Work: AsyncFnOnce(&RunningApp<Actors, Store>) -> Output,
         Actors: HasActor<Actor, Index>,
-        Families: FamilyDeclarations,
         BindingFn:
             for<'handle> AsyncFnOnce(&'handle NodeHandle<Actor>) -> Result<Targets, BindError>,
     {

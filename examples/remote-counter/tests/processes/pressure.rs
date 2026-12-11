@@ -212,15 +212,14 @@ impl Burst {
 }
 
 /// The registered Counter's exact recipient and one fresh local Read mailbox.
-fn reader<Actors, Families, Index>(
-    application: &RunningApp<Actors, Families>,
+fn reader<Actors, Store, Index>(
+    application: &RunningApp<Actors, Store>,
 ) -> (
     EstablishedRecipient<<Counter as bombay::behavior::Behavior>::Protocol>,
     ExternalActor<CounterValue>,
 )
 where
     Actors: HasActor<StopOnShutdown<Counter>, Index>,
-    Families: FamilyDeclarations,
 {
     let target = application
         .actor::<StopOnShutdown<Counter>, _>()

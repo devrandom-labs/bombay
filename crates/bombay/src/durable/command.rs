@@ -1,73 +1,84 @@
 //! Prepare a durable command and retain its state update until storage confirms it.
 
-use mnesis::{AggregateRoot, DecisionError, DomainEvent, EventOf, Events, KernelError, Version};
+use mnesis::{Aggregate, AggregateRoot, DomainEvent, EventOf, Events, KernelError, Version};
 use mnesis_store::envelope::EnvelopeError;
 use mnesis_store::inbox::{CommandOutcome, CommandReceipt};
 use mnesis_store::{
-    Encode, MetadataProvider, Payload, PendingBatch, PendingEnvelope, pending_envelope,
+    Encode, Payload, PendingBatch, PendingEnvelope, SchemaVersion, pending_envelope,
 };
 
-use super::{CommandOffer, Decision, DecisionOf, Model, Receipts};
+use super::{Accepted, CommandOffer, ConfirmedAnswer, Decide, Receipts, folded};
 
 pub(crate) mod record;
 
 #[cfg(test)]
 mod tests;
 
-pub(super) type FamilyDecision<Family, const EXTRA: usize> =
-    DecisionOf<<Family as Model<EXTRA>>::Aggregate, <Family as Model<EXTRA>>::Reply>;
-type FamilyEvent<Family, const EXTRA: usize> = EventOf<<Family as Model<EXTRA>>::Aggregate>;
-type EncodeError<Family, const EXTRA: usize> =
-    <<Family as Model<EXTRA>>::Codec as Encode<FamilyEvent<Family, EXTRA>>>::Error;
-pub(super) type Failure<Family, const EXTRA: usize> = PrepareError<
-    <Family as Model<EXTRA>>::CommandError,
-    EncodeError<Family, EXTRA>,
-    <Family as Model<EXTRA>>::ResultError,
->;
-type Preparation<'attempt, Family, const EXTRA: usize> =
-    Result<Prepared<'attempt, Family, EXTRA>, Failure<Family, EXTRA>>;
+pub(super) type Failure<Codec, A> = PrepareError<<Codec as Encode<EventOf<A>>>::Error>;
 
+/// Why a decided command could not be prepared for the guarded inbox.
 #[derive(Debug, thiserror::Error)]
-pub enum PrepareError<CommandError, EventError, ResultError> {
-    #[error("unable to decode the original command")]
-    Command(#[source] CommandError),
+pub enum PrepareError<EventError> {
     #[error("aggregate command preparation failed")]
     Kernel(#[source] KernelError),
     #[error("unable to encode the domain event")]
     Event(#[source] EventError),
     #[error("unable to prepare the event envelope")]
     Envelope(#[source] EnvelopeError),
-    #[error("unable to encode the application result")]
-    Result(#[source] ResultError),
     #[error("unable to prepare the command record")]
     Record(#[source] record::EncodeFailure),
 }
 
-struct EventBatch<Event: DomainEvent, const EXTRA: usize> {
-    events: Events<Event, EXTRA>,
+/// The nonempty events of one decided change.
+pub(crate) struct DecidedEvents<Event> {
+    pub(crate) first: Event,
+    pub(crate) rest: Vec<Event>,
+}
+
+impl<Event: DomainEvent> DecidedEvents<Event> {
+    /// Split mnesis's nonempty event batch; `None` only for an empty iterator.
+    pub(crate) fn from_events<const N: usize>(events: Events<Event, N>) -> Option<Self> {
+        let mut events = events.into_iter();
+        let first = events.next()?;
+        Some(Self {
+            first,
+            rest: events.collect(),
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Event> {
+        core::iter::once(&self.first).chain(&self.rest)
+    }
+}
+
+struct EventBatch<Event> {
+    events: DecidedEvents<Event>,
     first: PendingEnvelope,
     rest: Vec<PendingEnvelope>,
     version: Version,
 }
 
-pub(super) struct Prepared<'attempt, Family: Model<EXTRA>, const EXTRA: usize> {
-    root: &'attempt mut AggregateRoot<Family::Aggregate>,
+/// The aggregate's answer: a write to submit, or a rejection that writes nothing.
+pub(super) type Preparation<'attempt, A> = Result<Prepared<'attempt, A>, <A as Aggregate>::Error>;
+
+pub(super) struct Prepared<'attempt, A: Aggregate> {
+    root: &'attempt mut AggregateRoot<A>,
     offer: &'attempt CommandOffer,
-    decision: FamilyDecision<Family, EXTRA>,
-    change: Option<EventBatch<FamilyEvent<Family, EXTRA>, EXTRA>>,
+    accepted: Accepted<A::State>,
+    change: Option<EventBatch<EventOf<A>>>,
     result: Option<CommandOutcome>,
 }
 
 /// Retain the losing decision without borrowing the root. Destroy it only
 /// after the authoritative return has been recorded by the interpreter.
-pub(super) struct Discarded<Family: Model<EXTRA>, const EXTRA: usize> {
-    _decision: FamilyDecision<Family, EXTRA>,
-    _change: Option<EventBatch<FamilyEvent<Family, EXTRA>, EXTRA>>,
+pub(super) struct Discarded<A: Aggregate> {
+    _accepted: Accepted<A::State>,
+    _change: Option<EventBatch<EventOf<A>>>,
     _result: Option<CommandOutcome>,
 }
 
 /// Values needed by the guarded inbox. A recorded outcome owns the complete
-/// original command and the application's independently versioned result.
+/// original command and the engine's recorded decision.
 pub(super) struct PreparedWrite<'attempt> {
     pub(super) offer: &'attempt CommandOffer,
     pub(super) expected: Option<Version>,
@@ -75,73 +86,69 @@ pub(super) struct PreparedWrite<'attempt> {
     pub(super) result: Option<&'attempt CommandOutcome>,
 }
 
-pub(super) fn prepare<'attempt, Family: Model<EXTRA>, const EXTRA: usize>(
-    root: &'attempt mut AggregateRoot<Family::Aggregate>,
-    model: &Family,
+pub(super) fn prepare<'attempt, A, Codec>(
+    root: &'attempt mut AggregateRoot<A>,
+    codec: &Codec,
     offer: &'attempt CommandOffer,
+    command: Box<dyn Decide<A>>,
     receipts: Receipts,
-) -> Preparation<'attempt, Family, EXTRA> {
-    let original = offer.original();
-    let command = model
-        .decode_command(original)
-        .map_err(PrepareError::Command)?;
-    let (decision, change) = match root.handle::<Family::Command, EXTRA>(command) {
-        Ok(events) => {
-            let change = events
-                .map(|events| encode_change::<Family, EXTRA>(model, root, events))
-                .transpose()?;
-            let prior = root.state().map_err(PrepareError::Kernel)?;
-            let reply = model.reply(prior, original, change.as_ref().map(|batch| &batch.events));
-            let decision = match &change {
-                Some(_) => Decision::Changed(reply),
-                None => Decision::NoOp(reply),
-            };
-            (decision, change)
+) -> Result<Preparation<'attempt, A>, Failure<Codec, A>>
+where
+    A: Aggregate<State: Clone>,
+    Codec: Encode<EventOf<A>>,
+{
+    let prior = root.state().map_err(PrepareError::Kernel)?;
+    let decided = match command.decide(prior) {
+        Ok(decided) => decided,
+        Err(rejection) => return Ok(Err(rejection)),
+    };
+    let (accepted, change) = match decided {
+        Some(events) => {
+            let state = folded::<A>(prior, events.iter());
+            let change = encode_change::<A, Codec>(codec, root, events)?;
+            (Accepted::Changed(state), Some(change))
         }
-        Err(DecisionError::Domain(cause)) => (Decision::Rejected(cause), None),
-        Err(DecisionError::Kernel(cause)) => return Err(PrepareError::Kernel(cause)),
+        None => (Accepted::NoOp(prior.clone()), None),
     };
     let result = match receipts {
-        Receipts::Record => {
-            let outcome = model
-                .encode_result(&decision)
-                .map_err(PrepareError::Result)?;
-            Some(record::encode(offer, &outcome).map_err(PrepareError::Record)?)
-        }
+        Receipts::Record => Some(
+            record::encode(offer, &record::outcome(accepted.kind()))
+                .map_err(PrepareError::Record)?,
+        ),
         Receipts::Omit => None,
     };
-    Ok(Prepared {
+    Ok(Ok(Prepared {
         root,
         offer,
-        decision,
+        accepted,
         change,
         result,
-    })
+    }))
 }
 
 // Mnesis's repository save_events combines this envelope preparation with
 // append and aggregate mutation. Use its public primitives so the inbox still
 // owns submission and the caller can acquire its receipt before applying events.
-fn encode_change<Family: Model<EXTRA>, const EXTRA: usize>(
-    model: &Family,
-    root: &AggregateRoot<Family::Aggregate>,
-    events: Events<FamilyEvent<Family, EXTRA>, EXTRA>,
-) -> Result<EventBatch<FamilyEvent<Family, EXTRA>, EXTRA>, Failure<Family, EXTRA>> {
-    let version = root.commit_version(&events).map_err(PrepareError::Kernel)?;
+fn encode_change<A: Aggregate, Codec: Encode<EventOf<A>>>(
+    codec: &Codec,
+    root: &AggregateRoot<A>,
+    events: DecidedEvents<EventOf<A>>,
+) -> Result<EventBatch<EventOf<A>>, Failure<Codec, A>> {
     let overflow = || PrepareError::Kernel(KernelError::VersionOverflow);
+    root.state().map_err(PrepareError::Kernel)?;
     let start = match root.version() {
         Some(current) => current.next().ok_or_else(overflow)?,
         None => Version::INITIAL,
     };
-    let mut versions = Version::run(start, events.len()).ok_or_else(overflow)?;
-    let first = encode_event::<Family, EXTRA>(
-        model,
-        events.first(),
-        versions.next().ok_or_else(overflow)?,
-    )?;
-    let rest = versions
-        .zip(events.rest())
-        .map(|(version, event)| encode_event::<Family, EXTRA>(model, event, version))
+    let count = events.rest.len().checked_add(1).ok_or_else(overflow)?;
+    let versions: Vec<Version> = Version::run(start, count).ok_or_else(overflow)?.collect();
+    let (&first_version, rest_versions) = versions.split_first().ok_or_else(overflow)?;
+    let version = versions.last().copied().ok_or_else(overflow)?;
+    let first = encode_event::<A, Codec>(codec, &events.first, first_version)?;
+    let rest = rest_versions
+        .iter()
+        .zip(&events.rest)
+        .map(|(version, event)| encode_event::<A, Codec>(codec, event, *version))
         .collect::<Result<_, _>>()?;
     Ok(EventBatch {
         events,
@@ -151,30 +158,26 @@ fn encode_change<Family: Model<EXTRA>, const EXTRA: usize>(
     })
 }
 
-fn encode_event<Family: Model<EXTRA>, const EXTRA: usize>(
-    model: &Family,
-    event: &FamilyEvent<Family, EXTRA>,
+fn encode_event<A: Aggregate, Codec: Encode<EventOf<A>>>(
+    codec: &Codec,
+    event: &EventOf<A>,
     version: Version,
-) -> Result<PendingEnvelope, Failure<Family, EXTRA>> {
-    let bytes = model.codec().encode(event).map_err(PrepareError::Event)?;
+) -> Result<PendingEnvelope, Failure<Codec, A>> {
+    let bytes = codec.encode(event).map_err(PrepareError::Event)?;
     let payload =
         Payload::from_bytes(bytes).map_err(|cause| PrepareError::Envelope(cause.into()))?;
-    let metadata = model.metadata().metadata(version, event, &payload);
-    let builder = pending_envelope(version)
+    pending_envelope(version)
         .event(event)
         .payload(payload.into_bytes())
-        .schema_version(model.event_schema(event.name()));
-    match metadata {
-        Some(metadata) => builder.metadata(metadata.into_bytes()).build(),
-        None => builder.build(),
-    }
-    .map_err(PrepareError::Envelope)
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .map_err(PrepareError::Envelope)
 }
 
-impl<'attempt, Family: Model<EXTRA>, const EXTRA: usize> Prepared<'attempt, Family, EXTRA> {
-    pub(super) fn discard(self) -> Discarded<Family, EXTRA> {
+impl<'attempt, A: Aggregate> Prepared<'attempt, A> {
+    pub(super) fn discard(self) -> Discarded<A> {
         Discarded {
-            _decision: self.decision,
+            _accepted: self.accepted,
             _change: self.change,
             _result: self.result,
         }
@@ -197,7 +200,7 @@ impl<'attempt, Family: Model<EXTRA>, const EXTRA: usize> Prepared<'attempt, Fami
     pub(super) fn confirm<Position>(
         self,
         receipt: CommandReceipt<Position>,
-    ) -> Confirmed<'attempt, Family, Position, EXTRA> {
+    ) -> Confirmed<'attempt, A, Position> {
         let expected = self
             .change
             .as_ref()
@@ -217,7 +220,7 @@ impl<'attempt, Family: Model<EXTRA>, const EXTRA: usize> Prepared<'attempt, Fami
         };
         Confirmed {
             answer: ConfirmedAnswer {
-                decision: self.decision,
+                accepted: self.accepted,
                 receipt,
             },
             cache,
@@ -227,16 +230,12 @@ impl<'attempt, Family: Model<EXTRA>, const EXTRA: usize> Prepared<'attempt, Fami
 
 /// A confirmed result is available even if the local root needs to reload.
 #[must_use = "retain the native answer before deciding whether to update the root"]
-pub(super) struct Confirmed<'attempt, Family: Model<EXTRA>, Position, const EXTRA: usize> {
-    pub(super) answer: ConfirmedAnswer<FamilyDecision<Family, EXTRA>, Position>,
-    pub(super) cache: Result<Apply<'attempt, Family, EXTRA>, ReceiptMismatch>,
+pub(super) struct Confirmed<'attempt, A: Aggregate, Position> {
+    pub(super) answer: ConfirmedAnswer<A::State, Position>,
+    pub(super) cache: Result<Apply<'attempt, A>, ReceiptMismatch>,
 }
 
-pub struct ConfirmedAnswer<Outcome, Position> {
-    pub decision: Outcome,
-    pub receipt: CommandReceipt<Position>,
-}
-
+/// Why a store receipt does not match the prepared write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiptMismatch {
     Version { expected: Option<Version> },
@@ -245,19 +244,24 @@ pub enum ReceiptMismatch {
 }
 
 #[must_use = "apply the confirmed events or discard the root and reload"]
-pub(super) enum Apply<'attempt, Family: Model<EXTRA>, const EXTRA: usize> {
+pub(super) enum Apply<'attempt, A: Aggregate> {
     Unchanged,
     Events {
-        root: &'attempt mut AggregateRoot<Family::Aggregate>,
-        events: Events<FamilyEvent<Family, EXTRA>, EXTRA>,
+        root: &'attempt mut AggregateRoot<A>,
+        events: DecidedEvents<EventOf<A>>,
     },
 }
 
-impl<Family: Model<EXTRA>, const EXTRA: usize> Apply<'_, Family, EXTRA> {
+impl<A: Aggregate> Apply<'_, A> {
     pub(super) fn apply(self) -> Result<(), KernelError> {
         match self {
             Self::Unchanged => Ok(()),
-            Self::Events { root, events } => root.commit_persisted(&events),
+            Self::Events { root, events } => {
+                let DecidedEvents { first, rest } = events;
+                core::iter::once(first)
+                    .chain(rest)
+                    .try_for_each(|event| root.commit_persisted(&Events::<_, 0>::new(event)))
+            }
         }
     }
 }

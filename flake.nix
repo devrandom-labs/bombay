@@ -633,16 +633,6 @@
               '';
             }
           );
-          bombay-example-entity = craneLib.mkCargoDerivation (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              buildPhaseCargoCommand = ''
-                cargo test --locked -p bombay-example-entity
-                cargo run --locked -p bombay-example-entity
-              '';
-            }
-          );
           bombay-example-durable-entity = craneLib.mkCargoDerivation (
             commonArgs
             // {

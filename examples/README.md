@@ -10,8 +10,7 @@ Every example is a separate Cargo package that depends on `bombay-rs`. The
 | [`supervision`](supervision/src/main.rs) | `actor.supervise()` | none |
 | [`actor-templates`](actor-templates/src/main.rs) | `app.launch` with `ActorExt` policies | none |
 | [`axum`](axum/src/main.rs) | `App::serve` | `axum` |
-| [`entity`](entity/src/main.rs) | `App::entities` | none |
-| [`durable-entity`](durable-entity/src/main.rs) | `DurableEntity` over `mnesis-fjall` | `durable` |
+| [`durable-entity`](durable-entity/src/main.rs) | `App::store` and an `#[mnesis::aggregate]` over `mnesis-fjall` | `durable` |
 | [`remote-counter`](remote-counter/README.md) | Two programs over a remote node | `remote` |
 
 ## `counter`
@@ -73,39 +72,21 @@ and both return `503` when the actor call fails. `DELETE /admin/shutdown`
 calls `StopHandle::stop`, which ends serving; `serve` then shuts the
 application down and `main` prints `server stopped`.
 
-## `entity`
-
-```text
-src/account.rs   account commands and the raw receive behavior
-src/accounts.rs  the EntityDefinition: hydration only, default hooks
-src/main.rs      one Entity reference, its calls, retirement and the report
-```
-
-`Accounts` implements `EntityDefinition` with `Id = u64` and
-`Behavior = StopOnShutdown<Account>`; `hydrate` returns an account with a zero
-balance. `main` declares the family with `App::new().entities(Accounts)`, binds
-`accounts.entity(7)` and deposits `40` through `account.call(&app, ..)`.
-`accounts.retire_entity(&7)` retires that account, and the next call through
-the same `EntityRef` reaches a newly hydrated one. `main` ends with
-`app.shutdown_with_report()` and prints each family's name, retirement and
-metrics.
-
 ## `durable-entity`
 
 ```text
-src/counter.rs    the mnesis aggregate, its event and the Model
-src/main.rs       Fjall store, Mnesis port, DurableEntity family, one call
+src/main.rs       the mnesis aggregate, its command, and the App that hosts it
 tests/sigkill.rs  SIGKILL and restart of the running program
 ```
 
 This package is its own Cargo workspace and enables the `durable` feature.
 `main` takes a store directory and an optional `hold` argument. It opens a
-`mnesis-fjall` store, builds `Mnesis::local(store, CounterModel::default())`,
-declares `App::new().entities(DurableEntity::new(port))`, and sends one
-command with `DurableCall::new(DurableRequest::execute(command), reply)`. It
-prints `committed <total>`; with `hold` it then waits to be killed. The test
-kills the program with `SIGKILL` twice and expects `committed 1`,
-`committed 2` and `committed 3` from three runs on one directory.
+`mnesis-fjall` store, starts `App::new().store(store).actor(Counter)`, and
+runs one `Bump` with `app.entity::<Counter, _>("counter").handle(Bump)`. It
+prints `committed <total>` from the returned `Decision::Changed` state; with
+`hold` it then waits to be killed. The test kills the program with `SIGKILL`
+twice and expects `committed 1`, `committed 2` and `committed 3` from three
+runs on one directory.
 
 ## `remote-counter`
 
@@ -129,7 +110,6 @@ nix develop -c cargo run --locked -p bombay-example-counter
 nix develop -c cargo run --locked -p bombay-example-worker-pool
 nix develop -c cargo run --locked -p bombay-example-supervision
 nix develop -c cargo run --locked -p bombay-example-actor-templates
-nix develop -c cargo run --locked -p bombay-example-entity
 nix develop -c cargo run --locked -p bombay-example-axum
 nix develop -c cargo test --locked --manifest-path examples/durable-entity/Cargo.toml
 nix develop -c cargo test --locked -p bombay-example-remote-counter --test processes

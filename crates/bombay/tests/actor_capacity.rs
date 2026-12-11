@@ -13,9 +13,6 @@ use bombay::{MailboxCapacity, RetirementAssessment};
 use communication::TrySendError;
 use std::ptr;
 
-#[path = "actor_capacity/entity.rs"]
-mod entity;
-
 type Receipt = MessageProtocol<MailAddr, usize>;
 /// The heap address of every document an archive holds, in arrival order.
 type Listing = MessageProtocol<MailAddr, Vec<usize>>;
@@ -34,13 +31,10 @@ type ArchiveProtocol = <Archive as Behavior>::Protocol;
 type ManagedArchive = StopOnShutdown<Archive>;
 type ArchiveReply = MessageProtocol<MailAddr, EstablishedRecipient<ArchiveProtocol>>;
 
-enum LibraryCommand {
-    Visit(Box<[u8]>, EstablishedRecipient<Receipt>),
-    Visitors(EstablishedRecipient<Listing>),
-}
+/// The library only creates its archive; it accepts no command of its own.
+enum LibraryCommand {}
 
 struct Library {
-    visitors: Vec<Box<[u8]>>,
     archive: Option<ManagedArchive>,
     reply: EstablishedRecipient<ArchiveReply>,
     settlements: Vec<CreationsSettled<MailAddr, ManagedArchive>>,
@@ -49,7 +43,6 @@ struct Library {
 impl Library {
     fn replying_to(reply: EstablishedRecipient<ArchiveReply>) -> StopOnShutdown<Self> {
         Self {
-            visitors: Vec::new(),
             archive: Some(
                 Archive {
                     documents: Vec::new(),
@@ -66,22 +59,11 @@ impl Library {
 #[bombay::actor(
     births = { archive: ManagedArchive },
     creation_settlements = return_to_creator,
-    sends = {
-        archives: Vec<EstablishedDelivery<ArchiveReply>>,
-        receipts: Vec<EstablishedDelivery<Receipt>>,
-        listings: Vec<EstablishedDelivery<Listing>>,
-    },
+    sends = { archives: Vec<EstablishedDelivery<ArchiveReply>> },
 )]
 impl Library {
     fn receive(&mut self, command: LibraryCommand) -> BehaviorActed<Self> {
-        match command {
-            LibraryCommand::Visit(visitor, reply) => {
-                self.visitors.push(visitor);
-                Ok(Actions::cont().with_send(EstablishedDelivery::new(reply, self.visitors.len())))
-            }
-            LibraryCommand::Visitors(reply) => Ok(Actions::cont()
-                .with_send(EstablishedDelivery::new(reply, addresses(&self.visitors)))),
-        }
+        match command {}
     }
 
     #[expect(
@@ -159,9 +141,7 @@ fn capacity(minimum: usize) -> MailboxCapacity {
     MailboxCapacity::new(minimum).expect("a supported positive minimum")
 }
 
-async fn running_with<Actors: Registrations, Families: FamilyDeclarations>(
-    application: App<Actors, Families>,
-) -> RunningApp<Actors, Families> {
+async fn running_with<Actors: Registrations>(application: App<Actors>) -> RunningApp<Actors> {
     within(application.start())
         .await
         .expect("the application starts")
@@ -178,8 +158,8 @@ async fn retired_cleanly(application: RunningApp) {
 }
 
 /// Read the heap address of every document `archive` holds.
-async fn held_addresses<Actors: Registrations, Families: FamilyDeclarations>(
-    application: &RunningApp<Actors, Families>,
+async fn held_addresses<Actors: Registrations>(
+    application: &RunningApp<Actors>,
     archive: &EstablishedRecipient<ArchiveProtocol>,
 ) -> Vec<usize> {
     let mut listing = application

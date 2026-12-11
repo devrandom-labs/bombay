@@ -38,6 +38,12 @@ pub type MessageOf<A> = <ProtocolOf<A> as Protocol>::Msg;
 /// `actor.stop_on_shutdown()` or `actor.finalize_on_shutdown(..)`. The actor type is the lookup key of
 /// [`RunningApp::actor`](crate::RunningApp::actor), so one application
 /// registers each actor type at most once.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an actor this `App` can register",
+    label = "not a registrable actor",
+    note = "an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`",
+    note = "a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`"
+)]
 #[allow(
     private_bounds,
     reason = "the runtime alone decides which behaviors it can launch; applications name the behavior type without implementing the launch contract"

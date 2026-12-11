@@ -6,8 +6,6 @@ mod outbox;
 mod receipt;
 mod reminder;
 
-pub mod schema;
-
 pub use dedup::{
     CommandGeneration, CommandId, DeduplicationFence, DeduplicationKey, DeduplicationLookup,
     DeduplicationRecord, DeduplicationRefusal, DeduplicationStop, DeduplicationVerdict,
@@ -34,8 +32,4 @@ pub use reminder::{
     ReminderGeneration, ReminderHead, ReminderKey, ReminderLookup, ReminderMutation,
     ReminderPending, ReminderProgress, ReminderReceipt, ReminderRefusal, ReminderSchedule,
     ReminderScheduleMachine, ReminderStop, ReminderUpdate, ReplayLimitOutOfRange,
-};
-pub use schema::{
-    HydrationCompatibility, Incompatibility, InvalidSchemaChain, Quarantine, SchemaUpcaster,
-    SchemaVersion, StoredRecord, Upcast,
 };

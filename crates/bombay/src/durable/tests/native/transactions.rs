@@ -1,7 +1,8 @@
 //! Transaction evidence observed through native Entity calls.
 
+use core::convert::Infallible;
 use core::fmt::Write as _;
-use core::num::{NonZeroU8, NonZeroU64};
+use core::num::NonZeroU64;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -10,41 +11,40 @@ use futures_util::TryStreamExt;
 use mnesis::Version;
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
-    AuthorityChange, CommandCommit, CommandInbox, CommandLookup, CommandReceipt, GuardedCommit,
-    GuardedWrite, PolicyChange, PolicyInbox,
+    AuthorityChange, CommandCommit, CommandInbox, CommandLookup, CommandOutcome, CommandReceipt,
+    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox,
 };
-use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey, pending_envelope};
+use mnesis_store::{
+    AppendError, Payload, PendingBatch, RawEventStore, SchemaVersion, Store, StreamKey,
+    pending_envelope,
+};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::domain::durable::Horizon;
-use crate::durable::{DeduplicationRefusal, HorizonError};
+use crate::durable::{DeduplicationRefusal, HorizonError, MalformedRecord};
+use crate::entity::durable::{Answer, DurableCall, DurableEntity};
 use crate::entity::{DirectoryConfig, DrainStage, EntityCapacity, EntityId, RetirementMode};
 
 use super::super::super::command::record;
 use super::super::super::ledger;
+use super::super::super::mnesis_port::ResolutionOf;
 use super::super::super::{
-    AdoptionError, AdvanceError, Answer, AuthorityError, CommandGeneration, CommandOffer, Decision,
-    DeduplicationStop, DurableCall, DurableEntity, DurableRequest, Evidence, IssueError,
-    LegacyIssuance, LegacyStream, Mnesis, Model, Receipts, RecordError, RecordedEvidence,
-    Resolution, ResultOf, Retry,
+    Accepted, AdvanceError, AuthorityError, CommandGeneration, CommandOffer, DeduplicationStop,
+    DurableRequest, Evidence, IssueError, Receipts, RecordError, RecordedEvidence, Resolution,
 };
-use super::super::{DEADLINE, Live};
+use super::super::{CallEntity, Codec, Counter, DEADLINE, Live};
 use super::inbox::{Acknowledgement, Commit, Counts, Cursor, Fault, Observed, Pending};
 use super::{
-    CHANGE, FIRST, NO_OP, Observations, REJECT, ResultEncoding, WalletModel, WalletReply, command,
-    entity, namespace, offer,
+    CHANGE, FIRST, NO_OP, Observations, REJECT, Wallet, WalletPort, command, entity, execute,
+    local, namespace, offer, scoped_local,
 };
 
-type Port = Mnesis<Observed, WalletModel>;
-type Response = ResultOf<Observed, WalletModel>;
-type ResultKind = Resolution<Observed, WalletModel, core::convert::Infallible>;
+type Port = WalletPort<Observed>;
+type Request = DurableRequest<Wallet<String>>;
+type ResultKind = ResolutionOf<Observed, Wallet<String>, Codec, Infallible>;
 
-fn execute(offer: CommandOffer, retry: Retry) -> DurableRequest {
-    DurableRequest::Execute { offer, retry }
-}
-
-fn settle(answer: Answer<DurableRequest, Response>) -> Response {
+fn settle(answer: Answer<Request, ResultKind>) -> ResultKind {
     match answer {
         Answer::Outcome(result) => result,
         Answer::Busy(_) => panic!("the native host had capacity"),
@@ -52,7 +52,7 @@ fn settle(answer: Answer<DurableRequest, Response>) -> Response {
     }
 }
 
-async fn visit(port: Port, id: EntityId<String>, request: DurableRequest) -> Response {
+async fn visit(port: Port, id: EntityId<String>, request: Request) -> ResultKind {
     let live = Live::start(DurableEntity::new(port)).await;
     let answer = settle(
         live.family()
@@ -79,7 +79,7 @@ struct Service {
 }
 
 impl Service {
-    async fn new(results: ResultEncoding, receipts: Receipts) -> Self {
+    async fn new(receipts: Receipts) -> Self {
         let raw = InMemoryStore::new().into_store();
         let observe = Arc::new(Observations::default());
         let (gate, submissions) = mpsc::channel(1);
@@ -90,12 +90,7 @@ impl Service {
         let namespace = namespace();
         let id = entity("wallet");
         let stream = namespace.stream(&id);
-        let port = Mnesis::scoped_local(
-            Store::new(store),
-            WalletModel::new(Arc::clone(&observe), results),
-            namespace,
-        )
-        .with_receipts(receipts);
+        let port = scoped_local(Store::new(store), namespace).with_receipts(receipts);
         assert_eq!(
             port.advance(&id, FIRST, None)
                 .await
@@ -113,6 +108,11 @@ impl Service {
             id,
             stream,
         }
+    }
+
+    /// Decide the command `offer`'s bytes name, counted by this service.
+    fn execute(&self, offer: CommandOffer) -> Request {
+        execute(offer, &self.observe)
     }
 
     async fn pending(&mut self) -> Pending {
@@ -169,23 +169,33 @@ fn committed(result: &Commit) -> CommandReceipt<Cursor> {
     }
 }
 
+/// Require the original accepted decision of `bytes`, decided from counter
+/// value `prior`, and its exact receipt.
 fn original(result: ResultKind, bytes: &[u8], prior: u32, receipt: CommandReceipt<Cursor>) {
-    let (Resolution::Committed {
-        answer,
-        receipt_check: Ok(()),
-    }
-    | Resolution::Recovered(answer)) = result
-    else {
-        panic!("expected the original accepted decision and receipt");
-    };
-    match (bytes, answer.decision) {
-        (CHANGE, Decision::Changed(reply)) | (NO_OP, Decision::NoOp(reply)) => {
-            assert_eq!(reply.get(), prior + 19);
+    match result {
+        Resolution::Committed {
+            answer,
+            receipt_check: Ok(()),
+        } => {
+            let decided = match bytes {
+                CHANGE => Accepted::Changed(Counter(prior + 1)),
+                NO_OP => Accepted::NoOp(Counter(prior)),
+                _ => panic!("only an accepted command commits"),
+            };
+            assert_eq!(answer.accepted, decided);
+            assert_eq!(answer.receipt, receipt);
         }
-        (REJECT, Decision::Rejected(_)) => {}
-        _ => panic!("the returned decision belongs to the original command"),
+        Resolution::Recovered(answer) => {
+            let recorded = match bytes {
+                CHANGE => Accepted::Changed(()),
+                NO_OP => Accepted::NoOp(()),
+                _ => panic!("only an accepted command is recorded"),
+            };
+            assert_eq!(answer.accepted, recorded);
+            assert_eq!(answer.receipt, receipt);
+        }
+        _ => panic!("expected the original accepted decision and receipt"),
     }
-    assert_eq!(answer.receipt, receipt);
 }
 
 #[test]
@@ -226,11 +236,11 @@ fn fingerprint_preserves_the_complete_original_representation() {
 async fn cutoff_and_commit_share_one_native_order_for_changed_and_eventless_commands() {
     for bytes in [CHANGE, NO_OP] {
         for order in [Order::CutoffFirst, Order::CommitFirst] {
-            let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+            let mut service = Service::new(Receipts::Record).await;
             let call = visit(
                 service.port.clone(),
                 service.id.clone(),
-                execute(command(bytes), Retry::Once),
+                service.execute(command(bytes)),
             );
             let (result, receipt) = tokio::join!(call, async {
                 let Pending { write, ack } = service.pending().await;
@@ -277,10 +287,9 @@ async fn cutoff_and_commit_share_one_native_order_for_changed_and_eventless_comm
                 assert!(ack.send(result).is_ok());
                 receipt
             });
-            assert_eq!(result.offer.original(), bytes);
             assert_eq!(service.observe.decisions(), 1);
             assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
-            assert_cutoff(&service, result.result, bytes, receipt).await;
+            assert_cutoff(&service, result, bytes, receipt).await;
         }
     }
 }
@@ -318,7 +327,7 @@ async fn assert_cutoff(
     let Resolution::Retention(DeduplicationStop::RetentionExpired {
         through: FIRST,
         recorded: Some(RecordedEvidence::Matching(Evidence::Matching(record))),
-    }) = recovered.result
+    }) = recovered
     else {
         panic!("expired recovery retains the recorded evidence")
     };
@@ -345,7 +354,7 @@ async fn assert_cutoff_refusal(service: &Service, result: ResultKind, bytes: &'s
 
 #[tokio::test]
 async fn omitted_eventless_write_checks_a_second_generation_cutoff() {
-    let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+    let mut service = Service::new(Receipts::Omit).await;
     let second = FIRST.checked_next().expect("second generation");
     let third = second.checked_next().expect("third generation");
     let offered = offer(second, 8, NO_OP);
@@ -357,7 +366,7 @@ async fn omitted_eventless_write_checks_a_second_generation_cutoff() {
     let call = visit(
         service.port.clone(),
         service.id.clone(),
-        execute(offered.clone(), Retry::Once),
+        service.execute(offered.clone()),
     );
     let (answer, ()) = tokio::join!(call, async {
         let Pending { write, ack } = service.pending().await;
@@ -377,9 +386,8 @@ async fn omitted_eventless_write_checks_a_second_generation_cutoff() {
         );
         assert!(ack.send(result).is_ok());
     });
-    assert_eq!(answer.offer.original(), NO_OP);
     assert!(
-        matches!(answer.result, Resolution::Retention(DeduplicationStop::RetentionExpired {
+        matches!(answer, Resolution::Retention(DeduplicationStop::RetentionExpired {
         through, recorded: None,
     }) if through == second)
     );
@@ -388,7 +396,6 @@ async fn omitted_eventless_write_checks_a_second_generation_cutoff() {
         CommandLookup::Missing
     ));
     assert_eq!(service.events().await, [] as [Version; 0]);
-    assert_eq!(service.observe.encodes(), 0);
     assert_eq!(service.observe.decisions(), 1);
     assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
 }
@@ -396,11 +403,11 @@ async fn omitted_eventless_write_checks_a_second_generation_cutoff() {
 #[tokio::test]
 async fn omitted_eventless_write_checks_native_replay_and_real_fingerprint_mismatch() {
     for bytes in [NO_OP, REJECT] {
-        let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+        let mut service = Service::new(Receipts::Omit).await;
         let call = visit(
             service.port.clone(),
             service.id.clone(),
-            execute(command(NO_OP), Retry::Once),
+            service.execute(command(NO_OP)),
         );
         let (answer, saved) = tokio::join!(call, async {
             let Pending { write, ack } = service.pending().await;
@@ -418,12 +425,11 @@ async fn omitted_eventless_write_checks_native_replay_and_real_fingerprint_misma
             assert!(ack.send(result).is_ok());
             saved
         });
-        assert_eq!(answer.offer.original(), NO_OP);
         if bytes == NO_OP {
-            original(answer.result, NO_OP, 0, saved);
+            original(answer, NO_OP, 0, saved);
         } else {
             assert!(matches!(
-                answer.result,
+                answer,
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             ));
             assert!(matches!(
@@ -436,7 +442,6 @@ async fn omitted_eventless_write_checks_native_replay_and_real_fingerprint_misma
             if super::inbox::receipt(kept.receipt) == saved)
         );
         assert_eq!(service.events().await, [] as [Version; 0]);
-        assert_eq!(service.observe.encodes(), 0);
         assert_eq!(service.observe.decisions(), 1);
         assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
     }
@@ -451,15 +456,7 @@ async fn save_eventless(
     let key = ledger::key(&service.stream, &offered);
     assert_eq!(key.id, write.key.id);
     assert_eq!(key.fingerprint == write.key.fingerprint, bytes == NO_OP);
-    let model = WalletModel::default();
-    let decision = if bytes == NO_OP {
-        Decision::NoOp(WalletReply::new(19))
-    } else {
-        Decision::Rejected(super::Rejection(Box::new(13)))
-    };
-    let encoded = model
-        .encode_result(&decision)
-        .expect("original eventless decision");
+    let encoded = record::outcome(Accepted::NoOp(()));
     let written = service
         .raw
         .raw()
@@ -489,30 +486,28 @@ enum Order {
 
 #[tokio::test]
 async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
-    for bytes in [CHANGE, NO_OP, REJECT] {
-        let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    for bytes in [CHANGE, NO_OP] {
+        let mut service = Service::new(Receipts::Record).await;
         let definition = DurableEntity::new(service.port.clone());
         let id = service.id.clone();
+        let first = service.execute(command(bytes));
+        let retry = service.execute(command(bytes));
         let calls = async move {
             let live = Live::start(definition).await;
             let wallet = live.family().entity(id.into_inner());
             let first = settle(
                 wallet
-                    .call(&live, |reply| {
-                        DurableCall::new(execute(command(bytes), Retry::Once), reply)
-                    })
+                    .call(&live, |reply| DurableCall::new(first, reply))
                     .await
                     .expect("original native call"),
             );
             assert!(matches!(
-                first.result,
+                first,
                 Resolution::Uncertain(AppendError::Store(Fault::Lost(_)))
             ));
             let answer = settle(
                 wallet
-                    .call(&live, |reply| {
-                        DurableCall::new(execute(command(bytes), Retry::Once), reply)
-                    })
+                    .call(&live, |reply| DurableCall::new(retry, reply))
                     .await
                     .expect("retry native call"),
             );
@@ -535,9 +530,8 @@ async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
             assert!(ack.send(result).is_ok());
             receipt
         });
-        assert!(matches!(&reply.result, Resolution::Recovered(_)));
-        assert_eq!(reply.offer.original(), bytes);
-        original(reply.result, bytes, 0, receipt);
+        assert!(matches!(&reply, Resolution::Recovered(_)));
+        original(reply, bytes, 0, receipt);
         assert_eq!(
             receipt.position,
             (bytes == CHANGE).then_some(Cursor::at(InMemoryAllPos::INITIAL))
@@ -556,16 +550,31 @@ async fn a_late_original_beats_the_last_attempt_even_after_head_advance() {
 }
 
 #[tokio::test]
-async fn forward_conflict_reloads_once_and_checks_expiry_before_deciding() {
+async fn a_forward_conflict_reloads_on_the_next_call_and_checks_expiry_before_deciding() {
     for order in [Order::CommitFirst, Order::CutoffFirst] {
-        let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
-        let retry = Retry::OnConflict(NonZeroU8::new(2).expect("two attempts"));
-        let call = visit(
-            service.port.clone(),
-            service.id.clone(),
-            execute(command(CHANGE), retry),
-        );
-        let (answer, receipt) = tokio::join!(call, async {
+        let mut service = Service::new(Receipts::Record).await;
+        let definition = DurableEntity::new(service.port.clone());
+        let first = service.execute(command(CHANGE));
+        let retry = service.execute(command(CHANGE));
+        let calls = async move {
+            let live = Live::start(definition).await;
+            let wallet = live.family().entity("wallet".to_owned());
+            let conflicted = settle(
+                wallet
+                    .call(&live, |reply| DurableCall::new(first, reply))
+                    .await
+                    .expect("original native call"),
+            );
+            let retried = settle(
+                wallet
+                    .call(&live, |reply| DurableCall::new(retry, reply))
+                    .await
+                    .expect("retried native call"),
+            );
+            live.shut_down().await;
+            (conflicted, retried)
+        };
+        let ((conflicted, retried), receipt) = tokio::join!(calls, async {
             let Pending { write, ack } = service.pending().await;
             assert_eq!(write.expected, None);
             service.append(3).await;
@@ -578,7 +587,7 @@ async fn forward_conflict_reloads_once_and_checks_expiry_before_deciding() {
                     .port
                     .advance(&service.id, FIRST, Some(FIRST))
                     .await
-                    .expect("expiry before conflict is observed");
+                    .expect("expiry before the retry is decided");
             }
             assert!(ack.send(result).is_ok());
             if matches!(order, Order::CutoffFirst) {
@@ -591,8 +600,11 @@ async fn forward_conflict_reloads_once_and_checks_expiry_before_deciding() {
             assert!(ack.send(result).is_ok());
             Some(receipt)
         });
+        assert!(
+            matches!(conflicted, Resolution::Conflict { expected: None, actual } if actual == Version::new(3))
+        );
         if let Some(receipt) = receipt {
-            original(answer.result, CHANGE, 3, receipt);
+            original(retried, CHANGE, 3, receipt);
             assert_eq!(receipt.version, Version::new(4));
             assert_eq!(receipt.position, InMemoryAllPos::new(4).map(Cursor::at));
             assert_eq!(service.events().await.len(), 4);
@@ -602,7 +614,7 @@ async fn forward_conflict_reloads_once_and_checks_expiry_before_deciding() {
             );
         } else {
             assert!(matches!(
-                answer.result,
+                retried,
                 Resolution::Retention(DeduplicationStop::RetentionExpired {
                     through: FIRST,
                     recorded: None
@@ -619,21 +631,22 @@ async fn forward_conflict_reloads_once_and_checks_expiry_before_deciding() {
 }
 
 #[tokio::test]
-async fn original_bytes_win_over_a_matching_digest_and_unreadable_results_keep_evidence() {
+async fn original_bytes_win_over_a_matching_digest_and_unreadable_decisions_keep_evidence() {
     for bytes in [&[2, 1, 2, 3][..], NO_OP, &[1, 1, 2, 4][..], CHANGE] {
-        let mut service = Service::new(ResultEncoding::Unreadable, Receipts::Record).await;
+        let mut service = Service::new(Receipts::Record).await;
         let call = visit(
             service.port.clone(),
             service.id.clone(),
-            execute(command(CHANGE), Retry::Once),
+            service.execute(command(CHANGE)),
         );
         let (answer, evidence) = tokio::join!(call, async {
             let Pending { write, ack } = service.pending().await;
             let replacement = command(bytes);
-            let other_result = WalletModel::default()
-                .encode_result(&Decision::NoOp(WalletReply::new(3)))
-                .expect("result");
-            let record = record::encode(&replacement, &other_result).expect("native frame");
+            let unknown = CommandOutcome {
+                schema: SchemaVersion::INITIAL,
+                payload: Payload::from_bytes(Bytes::from_static(&[9])).expect("one byte"),
+            };
+            let record = record::encode(&replacement, &unknown).expect("native frame");
             // Preserve this fingerprint intentionally to exercise the exact byte check.
             let stored = service
                 .raw
@@ -670,9 +683,10 @@ async fn original_bytes_win_over_a_matching_digest_and_unreadable_results_keep_e
             receipt
         });
         if bytes == CHANGE {
-            let Resolution::Unreadable(RecordError::Result(unreadable)) = answer.result else {
-                panic!("result decoder refusal preserves the original outcome");
+            let Resolution::Unreadable(RecordError::Result(unreadable)) = answer else {
+                panic!("an unknown recorded decision preserves the original outcome");
             };
+            assert!(matches!(unreadable.cause, MalformedRecord::Decision));
             assert_eq!(unreadable.record.receipt, evidence);
             assert!(
                 record::inspect(&unreadable.record.outcome, CHANGE)
@@ -681,7 +695,7 @@ async fn original_bytes_win_over_a_matching_digest_and_unreadable_results_keep_e
             );
         } else {
             assert!(matches!(
-                answer.result,
+                answer,
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             ));
         }
@@ -694,12 +708,12 @@ async fn original_bytes_win_over_a_matching_digest_and_unreadable_results_keep_e
 #[tokio::test]
 async fn stale_epoch_and_regressed_head_take_precedence_over_a_saved_receipt() {
     for stale in [false, true] {
-        let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+        let mut service = Service::new(Receipts::Record).await;
         service.append(2).await;
         let call = visit(
             service.port.clone(),
             service.id.clone(),
-            execute(command(CHANGE), Retry::Once),
+            service.execute(command(CHANGE)),
         );
         let (answer, ()) = tokio::join!(call, async {
             let Pending { write, ack } = service.pending().await;
@@ -781,14 +795,12 @@ async fn stale_epoch_and_regressed_head_take_precedence_over_a_saved_receipt() {
         });
         if stale {
             assert!(
-                matches!(answer.result, Resolution::Authority(AuthorityError::Stale { offered, current: Some(current) })
+                matches!(answer, Resolution::Authority(AuthorityError::Stale { offered, current: Some(current) })
                 if offered.get().get() == 1 && current.get().get() == 2)
             );
         } else {
-            assert!(
-                matches!(answer.result, Resolution::Regressed { floor, actual }
-                if floor == Version::new(2) && actual == Version::new(1))
-            );
+            assert!(matches!(answer, Resolution::Regressed { floor, actual }
+                if floor == Version::new(2) && actual == Version::new(1)));
         }
         assert_eq!(service.events().await.len(), 2);
         assert_eq!(service.observe.decisions(), 1);
@@ -797,13 +809,13 @@ async fn stale_epoch_and_regressed_head_take_precedence_over_a_saved_receipt() {
 }
 
 #[tokio::test]
-async fn omission_still_submits_each_kind_without_encoding_or_recording() {
-    for bytes in [CHANGE, NO_OP, REJECT] {
-        let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+async fn omission_still_submits_each_accepted_kind_without_recording() {
+    for bytes in [CHANGE, NO_OP] {
+        let mut service = Service::new(Receipts::Omit).await;
         let call = visit(
             service.port.clone(),
             service.id.clone(),
-            execute(command(bytes), Retry::Once),
+            service.execute(command(bytes)),
         );
         let (answer, ()) = tokio::join!(call, async {
             let Pending { write, ack } = service.pending().await;
@@ -824,11 +836,10 @@ async fn omission_still_submits_each_kind_without_encoding_or_recording() {
             assert!(ack.send(write.apply(service.raw.raw()).await).is_ok());
         });
         assert!(matches!(
-            answer.result,
+            answer,
             Resolution::Authority(AuthorityError::Stale { .. })
         ));
         assert_eq!(service.observe.decisions(), 1);
-        assert_eq!(service.observe.encodes(), 0);
         assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
         assert_eq!(service.events().await, Vec::<Version>::new());
         assert!(matches!(
@@ -840,7 +851,7 @@ async fn omission_still_submits_each_kind_without_encoding_or_recording() {
 
 #[tokio::test]
 async fn cold_recovery_reads_retention_and_receipt_without_admission_or_corrupt_history() {
-    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let mut service = Service::new(Receipts::Record).await;
     let second = FIRST.checked_next().expect("second generation");
     service
         .port
@@ -851,7 +862,7 @@ async fn cold_recovery_reads_retention_and_receipt_without_admission_or_corrupt_
     let call = visit(
         service.port.clone(),
         service.id.clone(),
-        execute(later.clone(), Retry::Once),
+        service.execute(later.clone()),
     );
     let (answer, receipt) = tokio::join!(call, async {
         let Pending { write, ack } = service.pending().await;
@@ -860,7 +871,7 @@ async fn cold_recovery_reads_retention_and_receipt_without_admission_or_corrupt_
         assert!(ack.send(result).is_ok());
         receipt
     });
-    original(answer.result, NO_OP, 0, receipt);
+    original(answer, NO_OP, 0, receipt);
     let corrupt = event(1, b"bad");
     let _position = service
         .raw
@@ -879,7 +890,7 @@ async fn cold_recovery_reads_retention_and_receipt_without_admission_or_corrupt_
         DurableRequest::Recover(later),
     )
     .await;
-    original(recovered.result, NO_OP, 0, receipt);
+    original(recovered, NO_OP, 0, receipt);
     let missing = visit(
         service.port.clone(),
         service.id.clone(),
@@ -887,7 +898,7 @@ async fn cold_recovery_reads_retention_and_receipt_without_admission_or_corrupt_
     )
     .await;
     assert!(matches!(
-        missing.result,
+        missing,
         Resolution::Retention(DeduplicationStop::RetentionExpired {
             through: FIRST,
             recorded: None
@@ -919,15 +930,17 @@ mod fjall {
     use mnesis_store::inbox::{CommandInbox, CommandLookup};
     use mnesis_store::{PersistedEnvelope, RawEventStore};
 
-    use super::super::WalletFamily;
     use super::*;
 
-    type DiskModel = WalletFamily<StreamKey>;
-    type DiskPort = Mnesis<FjallStore, DiskModel>;
-    type DiskResponse = ResultOf<FjallStore, DiskModel>;
+    type DiskPort = WalletPort<FjallStore, StreamKey>;
+    type DiskResponse = ResolutionOf<FjallStore, Wallet<StreamKey>, Codec, Infallible>;
     type DiskReceipt = CommandReceipt<<FjallStore as RawEventStore>::AllPosition>;
 
-    async fn call(port: DiskPort, key: StreamKey, request: DurableRequest) -> DiskResponse {
+    async fn call(
+        port: DiskPort,
+        key: StreamKey,
+        request: DurableRequest<Wallet<StreamKey>>,
+    ) -> DiskResponse {
         let live = Live::start(DurableEntity::new(port)).await;
         let answer = live
             .family()
@@ -954,31 +967,35 @@ mod fjall {
             .into_store();
         let original = offer(second, 12, CHANGE);
         let saved = seed_native_receipt(&store, &stream, second, &original).await;
-        let port = Mnesis::local(store.clone(), DiskModel::default());
+        let port: DiskPort = local(store.clone());
         let original_answer = call(
             port.clone(),
             stream.clone(),
             DurableRequest::Recover(original.clone()),
         )
         .await;
-        assert_eq!(original_answer.stream, stream);
-        let Resolution::Recovered(answer) = original_answer.result else {
+        let Resolution::Recovered(answer) = original_answer else {
             panic!("recover the pre-existing native record")
         };
         assert_eq!(answer.receipt, saved);
-        assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 19));
+        assert_eq!(answer.accepted, Accepted::Changed(()));
         let issue = port.issue(&id).await.expect("issued id");
         let offered = CommandOffer::new(issue, Bytes::from_static(CHANGE));
-        let result = call(port, stream.clone(), execute(offered.clone(), Retry::Once)).await;
+        let result = call(
+            port,
+            stream.clone(),
+            execute(offered.clone(), &Arc::default()),
+        )
+        .await;
         let Resolution::Committed {
             answer,
             receipt_check: Ok(()),
-        } = result.result
+        } = result
         else {
             panic!("the application committed through Fjall");
         };
         let receipt = answer.receipt;
-        assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 20));
+        assert_eq!(answer.accepted, Accepted::Changed(Counter(2)));
         disk_history(&store, &stream, &saved, &receipt).await;
         drop(store);
 
@@ -986,7 +1003,7 @@ mod fjall {
             .open()
             .expect("reopen persisted Fjall")
             .into_store();
-        let port = Mnesis::local(store.clone(), DiskModel::default());
+        let port: DiskPort = local(store.clone());
         assert_eq!(
             port.issue(&id)
                 .await
@@ -1001,7 +1018,6 @@ mod fjall {
             DurableRequest::Recover(offered.clone()),
         )
         .await;
-        assert_eq!(recovered.stream, stream);
         let previous = call(
             port,
             stream.clone(),
@@ -1009,22 +1025,20 @@ mod fjall {
         )
         .await;
         assert!(
-            matches!(previous.result, Resolution::Recovered(answer) if answer.receipt == saved
-                && matches!(&answer.decision, Decision::Changed(reply) if reply.get() == 19))
+            matches!(previous, Resolution::Recovered(answer) if answer.receipt == saved
+                && answer.accepted == Accepted::Changed(()))
         );
-        assert_eq!(previous.offer.original(), original.original());
         let point = store
             .raw()
             .read_policy(&stream, None)
             .await
             .expect("reopened native head");
         assert_eq!(point.head, Version::new(2));
-        let Resolution::Recovered(answer) = recovered.result else {
+        let Resolution::Recovered(answer) = recovered else {
             panic!("cold point recovery")
         };
         assert_eq!(answer.receipt, receipt);
-        assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 20));
-        assert_eq!(recovered.offer.original(), CHANGE);
+        assert_eq!(answer.accepted, Accepted::Changed(()));
         assert!(
             matches!(store.raw().lookup_command(&stream, ledger::key(&stream, &offered)).await.expect("saved receipt"),
             CommandLookup::Recorded(saved) if saved.receipt == receipt)
@@ -1103,9 +1117,7 @@ mod fjall {
             .metadata(Bytes::from_static(b"pre-existing"))
             .build()
             .expect("native event frame");
-        let decision = DiskModel::default()
-            .encode_result(&Decision::Changed(WalletReply::new(19)))
-            .expect("persisted result schema");
+        let decision = record::outcome(Accepted::Changed(()));
         let committed = store
             .raw()
             .commit_guarded(
@@ -1128,180 +1140,49 @@ mod fjall {
         };
         receipt
     }
-
-    async fn append_legacy(
-        store: &FjallStore,
-        stream: &StreamKey,
-        epoch: NonZeroU64,
-    ) -> DiskReceipt {
-        let original = pending_envelope(Version::INITIAL)
-            .event_type("increment")
-            .payload(Bytes::from_static(b"1"))
-            .metadata(Bytes::from_static(b"pre-existing"))
-            .build()
-            .expect("legacy event");
-        let saved = store
-            .append(stream, None, PendingBatch::of(&original))
-            .await
-            .expect("raw owner appends before running Bombay");
-        assert_eq!(
-            store
-                .transfer_authority(stream, None)
-                .await
-                .expect("legacy epoch"),
-            AuthorityChange::Advanced(epoch)
-        );
-        DiskReceipt {
-            version: Some(Version::INITIAL),
-            position: Some(saved),
-        }
-    }
-
-    #[tokio::test]
-    async fn adopts_a_raw_legacy_fjall_stream_with_attested_generation_and_expiry() {
-        let directory = bombay_durable_drivers::tempdir().expect("legacy Fjall path");
-        let stream = StreamKey::from_slice(b"legacy/\xff\x00wallet");
-        let id = EntityId::new(stream.clone());
-        let expired = FIRST.checked_next().expect("legacy cutoff");
-        let issued = expired.checked_next().expect("legacy issuance");
-        let store = FjallStore::builder(directory.path())
-            .open()
-            .expect("legacy open")
-            .into_store();
-        let epoch = NonZeroU64::MIN;
-        let original = append_legacy(store.raw(), &stream, epoch).await;
-        let port = Mnesis::local(store.clone(), DiskModel::default());
-        assert!(matches!(
-            port.advance(&id, issued, Some(expired)).await,
-            Err(AdvanceError::MissingOnExistingStream {
-                epoch: Some(_),
-                head: Some(Version::INITIAL)
-            })
-        ));
-        let attested = LegacyStream {
-            stream: stream.clone(),
-            head: Some(Version::INITIAL),
-            epoch: Some(crate::durable::HostingEpoch::new(epoch)),
-            issuance: LegacyIssuance::Reconciled {
-                issued_through: issued,
-                expired_through: Some(expired),
-            },
-        };
-        assert_eq!(
-            port.adopt_existing(&id, &attested)
-                .await
-                .expect("maintenance owner adopts")
-                .get(),
-            1
-        );
-        let observed = store
-            .raw()
-            .read_policy(&stream, None)
-            .await
-            .expect("adoption preserves raw stream");
-        assert_eq!(observed.head, attested.head);
-        assert_eq!(observed.epoch, Some(epoch));
-        let old = call(
-            port.clone(),
-            stream.clone(),
-            DurableRequest::Recover(offer(expired, 8, CHANGE)),
-        )
-        .await;
-        assert!(
-            matches!(old.result, Resolution::Retention(DeduplicationStop::RetentionExpired { through, recorded: None }) if through == expired)
-        );
-        let id = port.issue(&id).await.expect("existing issuance survives");
-        assert_eq!(id.get().generation(), issued);
-        let offered = CommandOffer::new(id, Bytes::from_static(CHANGE));
-        let wrote = call(port, stream.clone(), execute(offered.clone(), Retry::Once)).await;
-        let Resolution::Committed {
-            answer,
-            receipt_check: Ok(()),
-        } = wrote.result
-        else {
-            panic!("the first ordinary Entity command extends the legacy head");
-        };
-        assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 20));
-        let retained = answer.receipt;
-        drop(store);
-        let store = FjallStore::builder(directory.path())
-            .open()
-            .expect("legacy reopen")
-            .into_store();
-        disk_history(&store, &stream, &original, &retained).await;
-        let port = Mnesis::local(store, DiskModel::default());
-        let recovered = call(port, stream, DurableRequest::Recover(offered)).await;
-        assert!(
-            matches!(recovered.result, Resolution::Recovered(answer) if answer.receipt == retained)
-        );
-    }
 }
 
 #[tokio::test]
-async fn a_forward_conflict_at_the_limit_preserves_the_proven_head_and_sets_no_record() {
-    for retry in [
-        Retry::Once,
-        Retry::OnConflict(NonZeroU8::MIN),
-        Retry::OnConflict(NonZeroU8::new(2).expect("two attempts")),
-        Retry::OnConflict(NonZeroU8::MAX),
-    ] {
-        let limit = match &retry {
-            Retry::Once => 1,
-            Retry::OnConflict(limit) => limit.get(),
-        };
-        let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
-        let call = visit(
-            service.port.clone(),
-            service.id.clone(),
-            execute(command(CHANGE), retry),
+async fn a_forward_conflict_preserves_the_proven_head_and_sets_no_record() {
+    let mut service = Service::new(Receipts::Record).await;
+    let call = visit(
+        service.port.clone(),
+        service.id.clone(),
+        service.execute(command(CHANGE)),
+    );
+    let (answer, ()) = tokio::join!(call, async {
+        let Pending { write, ack } = service.pending().await;
+        assert_eq!(write.expected, None);
+        let next_event = event(1, b"1");
+        let _position = service
+            .raw
+            .raw()
+            .append(&service.stream, None, PendingBatch::of(&next_event))
+            .await
+            .expect("independent writer advances the head");
+        let conflict = write.apply(service.raw.raw()).await;
+        assert!(
+            matches!(&conflict, Err(AppendError::Conflict { actual, .. }) if *actual == Version::new(1))
         );
-        let (answer, ()) = tokio::join!(call, async {
-            for next in 1..=u64::from(limit) {
-                let Pending { write, ack } = service.pending().await;
-                let expected = Version::new(next - 1);
-                assert_eq!(write.expected, expected);
-                let next_event = event(next, b"1");
-                let _position = service
-                    .raw
-                    .raw()
-                    .append(&service.stream, expected, PendingBatch::of(&next_event))
-                    .await
-                    .expect("independent writer advances the head");
-                let conflict = write.apply(service.raw.raw()).await;
-                assert!(
-                    matches!(&conflict, Err(AppendError::Conflict { actual, .. }) if *actual == Version::new(next))
-                );
-                assert!(ack.send(conflict).is_ok());
-            }
-        });
-        assert!(matches!(
-            answer.result,
-            Resolution::Conflict { expected, actual, attempts }
-                if actual == Version::new(u64::from(limit)) && expected == Version::new(u64::from(limit) - 1) && attempts == limit
-        ));
-        let versions: Vec<_> = (1..=u64::from(limit))
-            .map(|version| Version::new(version).expect("positive version"))
-            .collect();
-        assert_eq!(service.events().await, versions);
-        assert_eq!(service.observe.decisions(), usize::from(limit));
-        assert_eq!(
-            service.counts.scans.load(Ordering::Relaxed),
-            usize::from(limit)
-        );
-        assert_eq!(
-            service.counts.submits.load(Ordering::Relaxed),
-            usize::from(limit)
-        );
-        assert!(matches!(
-            service.lookup(&command(CHANGE)).await,
-            CommandLookup::Missing
-        ));
-    }
+        assert!(ack.send(conflict).is_ok());
+    });
+    assert!(matches!(
+        answer,
+        Resolution::Conflict { expected: None, actual } if actual == Version::new(1)
+    ));
+    assert_eq!(service.events().await, [Version::INITIAL]);
+    assert_eq!(service.observe.decisions(), 1);
+    assert_eq!(service.counts.scans.load(Ordering::Relaxed), 1);
+    assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        service.lookup(&command(CHANGE)).await,
+        CommandLookup::Missing
+    ));
 }
 
 #[tokio::test]
 async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
-    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let mut service = Service::new(Receipts::Record).await;
     let second = FIRST.checked_next().expect("second generation");
     service
         .port
@@ -1312,7 +1193,7 @@ async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
     let call = visit(
         service.port.clone(),
         service.id.clone(),
-        execute(late.clone(), Retry::Once),
+        service.execute(late.clone()),
     );
     let (reply, receipt) = tokio::join!(call, async {
         let Pending { write, ack } = service.pending().await;
@@ -1321,7 +1202,7 @@ async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
         assert!(ack.send(result).is_ok());
         receipt
     });
-    original(reply.result, NO_OP, 0, receipt);
+    original(reply, NO_OP, 0, receipt);
     let policy = service
         .raw
         .raw()
@@ -1356,7 +1237,7 @@ async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
         issued_through: FIRST,
         observed,
         recorded: RecordedEvidence::Matching(Evidence::Matching(saved)),
-    }) = recovered.result
+    }) = recovered
     else {
         panic!("current policy disagrees with the retained record")
     };
@@ -1368,7 +1249,7 @@ async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
         DurableRequest::Recover(offer(second, 10, CHANGE)),
     )
     .await;
-    assert!(matches!(missing.result,
+    assert!(matches!(missing,
         Resolution::Retention(DeduplicationStop::Refused(DeduplicationRefusal::UnissuedGeneration { issued_through: FIRST, requested }))
         if requested == second));
     assert_eq!(service.counts.scans.load(Ordering::Relaxed), 1);
@@ -1378,11 +1259,11 @@ async fn recovery_distinguishes_a_future_record_from_an_unissued_miss() {
 
 #[tokio::test]
 async fn quarantine_keeps_the_first_incompatible_envelope_while_recovery_stays_available() {
-    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let mut service = Service::new(Receipts::Record).await;
     let call = visit(
         service.port.clone(),
         service.id.clone(),
-        execute(command(NO_OP), Retry::Once),
+        service.execute(command(NO_OP)),
     );
     let (reply, receipt) = tokio::join!(call, async {
         let Pending { write, ack } = service.pending().await;
@@ -1391,7 +1272,7 @@ async fn quarantine_keeps_the_first_incompatible_envelope_while_recovery_stays_a
         assert!(ack.send(result).is_ok());
         receipt
     });
-    original(reply.result, NO_OP, 0, receipt);
+    original(reply, NO_OP, 0, receipt);
     let first = event(1, b"corrupt first event");
     let second = event(2, b"corrupt second event");
     let _position = service
@@ -1410,20 +1291,18 @@ async fn quarantine_keeps_the_first_incompatible_envelope_while_recovery_stays_a
         let wallet = live.family().entity("wallet".to_owned());
         let mut quarantined = Vec::new();
         for id in [10, 12] {
+            let request = service.execute(offer(FIRST, id, CHANGE));
             let outcome = settle(
                 wallet
-                    .call(&live, |reply| {
-                        DurableCall::new(execute(offer(FIRST, id, CHANGE), Retry::Once), reply)
-                    })
+                    .call(&live, |reply| DurableCall::new(request, reply))
                     .await
                     .expect("fresh native call"),
             );
-            let Resolution::Quarantined(record) = outcome.result else {
+            let Resolution::Quarantined(record) = outcome else {
                 panic!("fresh work must stop at corrupt history")
             };
             assert_eq!(record.original().version(), Version::INITIAL);
             assert_eq!(record.original().payload(), b"corrupt first event");
-            assert_eq!(record.target(), mnesis_store::SchemaVersion::INITIAL);
             assert!(matches!(
                 record.cause(),
                 crate::durable::IncompatibleEvent::Decode(_)
@@ -1439,7 +1318,7 @@ async fn quarantine_keeps_the_first_incompatible_envelope_while_recovery_stays_a
                 .await
                 .expect("point lookup on quarantined writer"),
         );
-        original(recovered.result, NO_OP, 0, receipt);
+        original(recovered, NO_OP, 0, receipt);
         live.shut_down().await;
     }
     assert_eq!(service.counts.scans.load(Ordering::Relaxed), 2);
@@ -1454,28 +1333,24 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
     let scans = super::super::Gate::closed();
     observed.scans = Some(Arc::clone(&scans));
     let counts = Arc::clone(&observed.counts);
-    let port = Mnesis::scoped_local(Store::new(observed), WalletModel::default(), namespace());
+    let port = scoped_local(Store::new(observed), namespace());
     for id in ["first", "second", "third", "recovered"] {
         let _revision = port
             .advance(&entity(id), FIRST, None)
             .await
             .expect("initialized stream policy");
     }
-    let seed = Mnesis::scoped_local(
-        Store::new(Observed::new(raw)),
-        WalletModel::default(),
-        namespace(),
-    );
+    let seed = scoped_local(Store::new(Observed::new(raw)), namespace());
     let initial = visit(
         seed,
         entity("recovered"),
-        DurableRequest::execute(command(CHANGE)),
+        execute(command(CHANGE), &Arc::default()),
     )
     .await;
     let Resolution::Committed {
         answer,
         receipt_check: Ok(()),
-    } = initial.result
+    } = initial
     else {
         panic!("the public Entity records the original reply");
     };
@@ -1490,7 +1365,7 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
             let client = live.caller();
             let wallet = wallets.entity(id.to_owned());
             pending.push(tokio::spawn(async move {
-                let request = DurableRequest::execute(command(NO_OP));
+                let request = execute(command(NO_OP), &Arc::default());
                 settle(
                     wallet
                         .call(&client, |reply| DurableCall::new(request, reply))
@@ -1507,7 +1382,7 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
             })
             .await
             .expect("point lookup while the writer scans are held");
-        original(settle(recovered).result, CHANGE, 0, receipt);
+        original(settle(recovered), CHANGE, 0, receipt);
         assert_eq!(scans.calls(), 2);
         assert_eq!(counts.scans.load(Ordering::Relaxed), 2);
         assert_eq!(counts.submits.load(Ordering::Relaxed), 0);
@@ -1517,7 +1392,7 @@ async fn native_recovery_bypasses_two_held_writer_scans() {
         for call in pending {
             let answer = call.await.expect("writer call joined");
             original(
-                answer.result,
+                answer,
                 NO_OP,
                 0,
                 CommandReceipt {
@@ -1542,7 +1417,7 @@ async fn administration_preserves_compare_mismatch_and_uncertain_advancement() {
     let id = entity("wallet");
     let second = FIRST.checked_next().expect("second generation");
     let third = second.checked_next().expect("third generation");
-    let baseline = Mnesis::scoped_local(raw.clone(), WalletModel::default(), namespace());
+    let baseline = scoped_local(raw.clone(), namespace());
     let first = baseline
         .advance(&id, FIRST, None)
         .await
@@ -1550,7 +1425,7 @@ async fn administration_preserves_compare_mismatch_and_uncertain_advancement() {
     let gate = super::super::Gate::closed();
     let mut observed = Observed::new(raw.clone());
     observed.policy_gate = Some(Arc::clone(&gate));
-    let port = Mnesis::scoped_local(Store::new(observed), WalletModel::default(), namespace());
+    let port = scoped_local(Store::new(observed), namespace());
     let (left, right, ()) = tokio::join!(
         port.advance(&id, second, Some(FIRST)),
         port.advance(&id, second, Some(FIRST)),
@@ -1570,7 +1445,7 @@ async fn administration_preserves_compare_mismatch_and_uncertain_advancement() {
 
     let mut observed = Observed::new(raw);
     observed.policy_reply = Acknowledgement::Lost;
-    let port = Mnesis::scoped_local(Store::new(observed), WalletModel::default(), namespace());
+    let port = scoped_local(Store::new(observed), namespace());
     let observed = port.advance(&id, third, Some(second)).await;
     assert!(matches!(
         observed,
@@ -1594,10 +1469,14 @@ async fn administration_preserves_compare_mismatch_and_uncertain_advancement() {
 
 #[tokio::test]
 async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_offer() {
-    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let mut service = Service::new(Receipts::Record).await;
     let one = core::num::NonZeroUsize::MIN;
     let capacity = EntityCapacity::new(one, one).expect("one resident and one durable job");
     let definition = DurableEntity::new(service.port.clone()).losing_fence();
+    let original_request = service.execute(command(CHANGE));
+    let offered = offer(FIRST, 10, CHANGE);
+    let pointer = offered.original().as_ptr();
+    let replacement = service.execute(offered);
     let calls = async move {
         let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
         let wallet = live.family().entity("wallet".to_owned());
@@ -1606,9 +1485,7 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
         let writer = tokio::spawn(async move {
             settle(
                 first
-                    .call(&client, |reply| {
-                        DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
-                    })
+                    .call(&client, |reply| DurableCall::new(original_request, reply))
                     .await
                     .expect("the original caller remains live"),
             )
@@ -1616,25 +1493,17 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
         let Pending { write, ack } = service.pending().await;
         let retirement = live
             .family()
-            .retire_entity(wallet.id())
+            .retire_entity(&"wallet".to_owned())
             .await
             .expect("force retirement");
         assert!(matches!(retirement, RetirementMode::Forced(failed)
             if failed.stage == DrainStage::FenceAcknowledgement));
         assert!(!writer.is_finished());
-        let offered = offer(FIRST, 10, CHANGE);
-        let pointer = offered.original().as_ptr();
         let received = wallet
-            .call(&live, |reply| {
-                DurableCall::new(DurableRequest::execute(offered), reply)
-            })
+            .call(&live, |reply| DurableCall::new(replacement, reply))
             .await
             .expect("replacement reports saturation");
-        let Answer::Busy(DurableRequest::Execute {
-            offer,
-            retry: Retry::Once,
-        }) = received
-        else {
+        let Answer::Busy(DurableRequest::Execute { offer, .. }) = received else {
             panic!("the replacement returns the untouched request");
         };
         assert_eq!(offer.id().get().discriminator().get(), 10);
@@ -1644,14 +1513,14 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
         let receipt = committed(&result);
         assert!(ack.send(result).is_ok());
         let confirmed = writer.await.expect("writer joins");
-        original(confirmed.result, CHANGE, 0, receipt);
+        original(confirmed, CHANGE, 0, receipt);
         let recovered = wallet
             .call(&live, |reply| {
                 DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
             })
             .await
             .expect("replacement can recover the original response");
-        original(settle(recovered).result, CHANGE, 0, receipt);
+        original(settle(recovered), CHANGE, 0, receipt);
         assert_eq!(service.events().await, [Version::INITIAL]);
         assert_eq!(service.counts.scans.load(Ordering::Relaxed), 1);
         assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
@@ -1667,26 +1536,24 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
 async fn independent_stores_can_host_the_same_native_key() {
     let first = Store::new(Observed::new(InMemoryStore::new().into_store()));
     let second = Store::new(Observed::new(InMemoryStore::new().into_store()));
-    let one = Mnesis::local(first.clone(), WalletModel::default());
-    let two = Mnesis::local(second.clone(), WalletModel::default());
+    let one: Port = local(first.clone());
+    let two: Port = local(second.clone());
     let id = entity("already-scoped/wallet");
     let key = StreamKey::from_slice(id.get().as_bytes());
     let _revision = one.advance(&id, FIRST, None).await.expect("first policy");
     let _revision = two.advance(&id, FIRST, None).await.expect("second policy");
-    let answer = visit(one, id.clone(), DurableRequest::execute(command(CHANGE))).await;
-    assert_eq!(answer.stream, key);
-    assert!(matches!(answer.result, Resolution::Committed { .. }));
+    let answer = visit(one, id.clone(), execute(command(CHANGE), &Arc::default())).await;
+    assert!(matches!(answer, Resolution::Committed { .. }));
     let missing = visit(
         two.clone(),
         id.clone(),
         DurableRequest::Recover(command(CHANGE)),
     )
     .await;
-    assert_eq!(missing.stream, key);
-    assert!(matches!(missing.result, Resolution::Missing));
-    let answer = visit(two, id, DurableRequest::execute(command(NO_OP))).await;
-    assert!(matches!(answer.result, Resolution::Committed { answer, .. }
-        if matches!(answer.decision, Decision::NoOp(_)) && answer.receipt.position.is_none()));
+    assert!(matches!(missing, Resolution::Missing));
+    let answer = visit(two, id, execute(command(NO_OP), &Arc::default())).await;
+    assert!(matches!(answer, Resolution::Committed { answer, .. }
+        if answer.accepted == Accepted::NoOp(Counter(0)) && answer.receipt.position.is_none()));
     let first = first
         .raw()
         .read_policy(&key, None)
@@ -1710,8 +1577,8 @@ async fn shared_local_namespaces_isolate_equal_ids_in_distinct_families() {
     let wallet_key = wallet.stream(&id);
     let savings_key = savings.stream(&id);
     assert_ne!(wallet_key, savings_key);
-    let wallet = Mnesis::scoped_local(store.clone(), WalletModel::default(), wallet);
-    let savings = Mnesis::scoped_local(store.clone(), WalletModel::default(), savings);
+    let wallet = scoped_local(store.clone(), wallet);
+    let savings = scoped_local(store.clone(), savings);
     let _revision = wallet
         .advance(&id, FIRST, None)
         .await
@@ -1720,12 +1587,15 @@ async fn shared_local_namespaces_isolate_equal_ids_in_distinct_families() {
         .advance(&id, FIRST, None)
         .await
         .expect("savings window");
-    let written = visit(wallet, id.clone(), DurableRequest::execute(command(CHANGE))).await;
-    assert_eq!(written.stream, wallet_key);
-    assert!(matches!(written.result, Resolution::Committed { .. }));
+    let written = visit(
+        wallet,
+        id.clone(),
+        execute(command(CHANGE), &Arc::default()),
+    )
+    .await;
+    assert!(matches!(written, Resolution::Committed { .. }));
     let recovered = visit(savings, id, DurableRequest::Recover(command(CHANGE))).await;
-    assert_eq!(recovered.stream, savings_key);
-    assert!(matches!(recovered.result, Resolution::Missing));
+    assert!(matches!(recovered, Resolution::Missing));
     assert_eq!(
         store
             .raw()
@@ -1752,206 +1622,78 @@ fn durable_contracts_follow_their_payloads_thread_traits() {
     fn owned<Payload: Send + Unpin>() {}
 
     shared::<CommandOffer>();
-    shared::<DurableRequest>();
     shared::<CommandReceipt<Cursor>>();
-    shared::<crate::durable::Outcome<u32>>();
-    owned::<Response>();
-    owned::<Answer<DurableRequest, Response>>();
-}
-
-#[derive(Clone, Copy)]
-enum ModelPanic {
-    Apply,
-    LosingReply,
-}
-
-impl ModelPanic {
-    fn result_encoding(self) -> ResultEncoding {
-        match self {
-            Self::Apply => ResultEncoding::Enabled,
-            Self::LosingReply => ResultEncoding::PanickingReply,
-        }
-    }
-
-    fn body(self) -> &'static [u8] {
-        match self {
-            Self::Apply => CHANGE,
-            Self::LosingReply => NO_OP,
-        }
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Self::Apply => "actual aggregate apply",
-            Self::LosingReply => "losing model reply disposal",
-        }
-    }
+    owned::<Request>();
+    owned::<ResultKind>();
+    owned::<Answer<Request, ResultKind>>();
 }
 
 #[tokio::test]
-async fn real_apply_and_losing_reply_panics_keep_the_confirmed_original_result() {
-    for fault in [ModelPanic::Apply, ModelPanic::LosingReply] {
-        let mut service = Service::new(fault.result_encoding(), Receipts::Record).await;
-        let definition = DurableEntity::new(service.port.clone());
-        let app = async move {
-            let live = Live::start(definition).await;
-            let wallet = live.family().entity("wallet".to_owned());
-            let original_offer = command(fault.body());
-            let call = wallet.call(&live, |reply| {
-                DurableCall::new(execute(original_offer.clone(), Retry::Once), reply)
-            });
-            let (answer, saved) =
-                tokio::join!(call, acknowledge_panicking_model(&mut service, fault));
-            original(
-                settle(answer.expect("definitive reply despite model panic")).result,
-                fault.body(),
-                0,
-                saved,
-            );
-            let recovered = wallet
-                .call(&live, |reply| {
-                    DurableCall::new(DurableRequest::Recover(original_offer.clone()), reply)
-                })
-                .await
-                .expect("recover independent of writer");
-            original(settle(recovered).result, fault.body(), 0, saved);
-            assert!(
-                matches!(service.lookup(&original_offer).await, CommandLookup::Recorded(record)
-                if super::inbox::receipt(record.receipt) == saved)
-            );
-            assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
-            assert_eq!(service.observe.decisions(), 1);
-            live.retire().await
-        };
-        let family = timeout(DEADLINE, app)
-            .await
-            .expect("panic application settles");
-        let (shutdown, _, _) = family.into_parts();
-        let crate::entity::EntityShutdown::Unsettled { mut failures, .. } = shutdown else {
-            panic!("native detached job retains its original panic");
-        };
-        assert_eq!(failures.len(), 1);
-        let payload = failures.pop().expect("the model panic").into_panic();
-        let panic = payload
-            .downcast::<Arc<crate::entity::durable::DurablePanic>>()
-            .expect("owned native panic");
-        panic.inspect(|payload| {
-            let message = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-            assert_eq!(message, Some(fault.message()));
-        });
-    }
-}
-
-async fn acknowledge_panicking_model(
-    service: &mut Service,
-    fault: ModelPanic,
-) -> CommandReceipt<Cursor> {
-    let Pending { write, ack } = service.pending().await;
-    let (native, saved) = match fault {
-        ModelPanic::Apply => {
-            let native = write.apply(service.raw.raw()).await;
-            let receipt = committed(&native);
-            super::super::APPLY_PANIC.with(|armed| armed.set(Some(())));
-            (native, receipt)
-        }
-        ModelPanic::LosingReply => {
-            let receipt = save_eventless(service, &write, NO_OP).await;
-            let native = write.apply(service.raw.raw()).await;
-            assert!(
-                matches!(&native, Ok(GuardedCommit::Checked(CommandCommit::Replayed(replayed))) if replayed.receipt == receipt)
-            );
-            (native, receipt)
-        }
-    };
-    assert!(ack.send(native).is_ok());
-    saved
-}
-
-#[tokio::test]
-async fn adoption_checks_the_attestation_and_rereads_after_the_original_compare_uncertainty() {
-    let raw = InMemoryStore::new().into_store();
-    let key = StreamKey::from_slice(b"legacy");
-    let id = entity("legacy");
-    let _position = raw
-        .raw()
-        .append(&key, None, PendingBatch::of(&event(1, b"1")))
-        .await
-        .expect("raw legacy append");
-    let mut backend = Observed::new(raw.clone());
-    backend.policy_reply = Acknowledgement::Lost;
-    let port = Mnesis::local(Store::new(backend), WalletModel::default());
-    let evidence = LegacyStream {
-        stream: key.clone(),
-        head: Some(Version::INITIAL),
-        epoch: None,
-        issuance: LegacyIssuance::NoPriorIssuer,
-    };
-    let wrong = LegacyStream {
-        stream: StreamKey::from_slice(b"other"),
-        ..evidence.clone()
-    };
-    assert!(
-        matches!(port.adopt_existing(&id, &wrong).await, Err(AdoptionError::WrongStream { selected, attested })
-        if selected == key && attested == wrong.stream)
-    );
-    let wrong_head = LegacyStream {
-        head: Version::new(2),
-        ..evidence.clone()
-    };
-    let wrong_epoch = LegacyStream {
-        epoch: Some(crate::durable::HostingEpoch::new(NonZeroU64::MIN)),
-        ..evidence.clone()
-    };
-    for wrong in [&wrong_head, &wrong_epoch] {
-        assert!(
-            matches!(port.adopt_existing(&id, wrong).await, Err(AdoptionError::Changed(actual))
-            if actual.head == evidence.head && actual.epoch == evidence.epoch && actual.policy.is_none())
+async fn a_real_apply_panic_keeps_the_confirmed_original_result() {
+    let mut service = Service::new(Receipts::Record).await;
+    let definition = DurableEntity::new(service.port.clone());
+    let original_offer = command(CHANGE);
+    let request = service.execute(original_offer.clone());
+    let app = async move {
+        let live = Live::start(definition).await;
+        let wallet = live.family().entity("wallet".to_owned());
+        let call = wallet.call(&live, |reply| DurableCall::new(request, reply));
+        let (answer, saved) = tokio::join!(call, acknowledge_and_arm_apply(&mut service));
+        original(
+            settle(answer.expect("definitive reply despite the apply panic")),
+            CHANGE,
+            0,
+            saved,
         );
-    }
-    assert!(
-        raw.raw()
-            .read_policy(&key, None)
+        let recovered = wallet
+            .call(&live, |reply| {
+                DurableCall::new(DurableRequest::Recover(original_offer.clone()), reply)
+            })
             .await
-            .expect("pre-adoption observation")
-            .policy
-            .is_none()
-    );
-    let Err(AdoptionError::Uncertain {
-        cause: Fault::LostPolicy,
-        observed: Ok(observed),
-    }) = port.adopt_existing(&id, &evidence).await
-    else {
-        panic!("the applied but unacknowledged CAS returns its original error and a fresh read");
+            .expect("recover independent of writer");
+        original(settle(recovered), CHANGE, 0, saved);
+        assert!(
+            matches!(service.lookup(&original_offer).await, CommandLookup::Recorded(record)
+            if super::inbox::receipt(record.receipt) == saved)
+        );
+        assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(service.observe.decisions(), 1);
+        live.retire().await
     };
-    assert_eq!(observed.head, evidence.head);
-    assert_eq!(observed.epoch, evidence.epoch);
-    let policy = observed
-        .policy
-        .as_ref()
-        .expect("native initial policy was installed");
-    assert_eq!(policy.revision.get(), 1);
-    assert_eq!(policy.issued_through, FIRST);
-    assert_eq!(policy.expired_through, None);
-    assert!(
-        matches!(port.adopt_existing(&id, &evidence).await, Err(AdoptionError::AlreadyInstalled(actual)) if actual == observed)
-    );
-    assert_eq!(
-        port.issue(&id)
-            .await
-            .expect("trust the reconciled read")
-            .get()
-            .generation(),
-        FIRST
-    );
+    let family = timeout(DEADLINE, app)
+        .await
+        .expect("panic application settles");
+    let (shutdown, _, _) = family.into_parts();
+    let crate::entity::EntityShutdown::Unsettled { mut failures, .. } = shutdown else {
+        panic!("native detached job retains its original panic");
+    };
+    assert_eq!(failures.len(), 1);
+    let payload = failures.pop().expect("the apply panic").into_panic();
+    let panic = payload
+        .downcast::<Arc<crate::entity::durable::DurablePanic>>()
+        .expect("owned native panic");
+    panic.inspect(|payload| {
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("actual aggregate apply")
+        );
+    });
+}
+
+async fn acknowledge_and_arm_apply(service: &mut Service) -> CommandReceipt<Cursor> {
+    let Pending { write, ack } = service.pending().await;
+    let native = write.apply(service.raw.raw()).await;
+    let receipt = committed(&native);
+    super::super::APPLY_PANIC.with(|armed| armed.set(Some(())));
+    assert!(ack.send(native).is_ok());
+    receipt
 }
 
 #[tokio::test]
 async fn dropping_only_the_caller_after_backend_acceptance_keeps_the_real_commit() {
-    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let mut service = Service::new(Receipts::Record).await;
     let definition = DurableEntity::new(service.port.clone());
+    let request = service.execute(command(CHANGE));
     timeout(DEADLINE, async move {
         let live = Live::start(definition).await;
         let wallet = live.family().entity("wallet".to_owned());
@@ -1959,9 +1701,7 @@ async fn dropping_only_the_caller_after_backend_acceptance_keeps_the_real_commit
         let client = live.caller();
         let waiting = tokio::spawn(async move {
             caller
-                .call(&client, |reply| {
-                    DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
-                })
+                .call(&client, |reply| DurableCall::new(request, reply))
                 .await
         });
         let Pending { write, ack } = service.pending().await;
@@ -1976,7 +1716,7 @@ async fn dropping_only_the_caller_after_backend_acceptance_keeps_the_real_commit
             })
             .await
             .expect("same host recovers after caller cancellation");
-        original(settle(recovered).result, CHANGE, 0, saved);
+        original(settle(recovered), CHANGE, 0, saved);
         assert_eq!(service.counts.submits.load(Ordering::Relaxed), 1);
         assert_eq!(service.observe.decisions(), 1);
         assert_eq!(service.events().await, [Version::INITIAL]);
@@ -1988,8 +1728,9 @@ async fn dropping_only_the_caller_after_backend_acceptance_keeps_the_real_commit
 
 #[tokio::test]
 async fn a_normal_fence_waits_behind_the_admitted_write_and_keeps_its_original_receipt() {
-    let mut service = Service::new(ResultEncoding::Enabled, Receipts::Record).await;
+    let mut service = Service::new(Receipts::Record).await;
     let definition = DurableEntity::new(service.port.clone());
+    let request = service.execute(command(CHANGE));
     timeout(DEADLINE, async move {
         let live = Live::start(definition).await;
         let wallet = live.family().entity("wallet".to_owned());
@@ -1998,19 +1739,18 @@ async fn a_normal_fence_waits_behind_the_admitted_write_and_keeps_its_original_r
         let waiting = tokio::spawn(async move {
             settle(
                 caller
-                    .call(&client, |reply| {
-                        DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
-                    })
+                    .call(&client, |reply| DurableCall::new(request, reply))
                     .await
                     .expect("accepted writer answers"),
             )
         });
         let Pending { write, ack } = service.pending().await;
         let wallets = live.family();
-        let mut retiring = core::pin::pin!(wallets.retire_entity(wallet.id()));
+        let id = "wallet".to_owned();
+        let mut retiring = core::pin::pin!(wallets.retire_entity(&id));
         assert!(futures_util::poll!(retiring.as_mut()).is_pending());
         assert!(matches!(
-            wallets.passivate(wallet.id()),
+            wallets.passivate(&id),
             crate::entity::Passivation::AlreadyPassivating
         ));
         assert!(!waiting.is_finished());
@@ -2020,7 +1760,7 @@ async fn a_normal_fence_waits_behind_the_admitted_write_and_keeps_its_original_r
         assert!(ack.send(native).is_ok());
         let (reported, fenced) = tokio::join!(waiting, retiring);
         original(
-            reported.expect("the original caller joins").result,
+            reported.expect("the original caller joins"),
             CHANGE,
             0,
             saved,
@@ -2039,7 +1779,7 @@ async fn a_normal_fence_waits_behind_the_admitted_write_and_keeps_its_original_r
 
 #[tokio::test]
 async fn capacity_one_can_reenter_immediately_after_a_normal_durable_reply() {
-    let mut service = Service::new(ResultEncoding::Forbidden, Receipts::Omit).await;
+    let mut service = Service::new(Receipts::Omit).await;
     let one = core::num::NonZeroUsize::MIN;
     let definition = DurableEntity::new(service.port.clone());
     timeout(DEADLINE, async move {
@@ -2052,9 +1792,8 @@ async fn capacity_one_can_reenter_immediately_after_a_normal_durable_reply() {
         .await;
         let wallet = live.family().entity("wallet".to_owned());
         for offered in [offer(FIRST, 8, NO_OP), offer(FIRST, 10, NO_OP)] {
-            let call = wallet.call(&live, |reply| {
-                DurableCall::new(DurableRequest::execute(offered), reply)
-            });
+            let request = service.execute(offered);
+            let call = wallet.call(&live, |reply| DurableCall::new(request, reply));
             let (answer, saved) = tokio::join!(call, async {
                 let Pending { write, ack } = service.pending().await;
                 let native = write.apply(service.raw.raw()).await;
@@ -2063,7 +1802,7 @@ async fn capacity_one_can_reenter_immediately_after_a_normal_durable_reply() {
                 saved
             });
             original(
-                settle(answer.expect("no Busy on a normal handoff")).result,
+                settle(answer.expect("no Busy on a normal handoff")),
                 NO_OP,
                 0,
                 saved,

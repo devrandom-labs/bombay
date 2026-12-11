@@ -221,6 +221,13 @@ pub(super) type RuntimeState<I, C, R> = Runtime<
     <R as LocalEntityRuntime<I, C>>::TaskFailure,
     <R as LocalEntityRuntime<I, C>>::RetirementFailure,
 >;
+#[cfg_attr(
+    not(feature = "durable"),
+    expect(
+        dead_code,
+        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+    )
+)]
 type RuntimeReceptionist<I, C, R> = EntityReceptionist<
     I,
     C,
@@ -233,6 +240,13 @@ type RuntimeReceptionist<I, C, R> = EntityReceptionist<
     <R as LocalEntityRuntime<I, C>>::RetirementFailure,
 >;
 
+#[cfg_attr(
+    not(feature = "durable"),
+    expect(
+        dead_code,
+        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+    )
+)]
 pub(crate) struct EntityReceptionist<
     I,
     C,
@@ -701,6 +715,13 @@ where
         }
     }
 
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     pub(crate) fn receptionist(&self) -> RuntimeReceptionist<I, C, R> {
         EntityReceptionist {
             inner: Arc::clone(&self.inner),
@@ -947,6 +968,13 @@ where
 
     /// Begin retirement and observe completion of the captured incarnation.
     /// Native errors remain independently owned by the family shutdown result.
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     pub(crate) async fn retire_entity(
         &self,
         entity_id: &EntityId<I>,
@@ -960,9 +988,9 @@ where
             if matches!(*admission, EntityAdmission::Closed) {
                 return Err(EntityRetirementError::ShuttingDown);
             }
-            let (decision, observation) = self.inner.directory.begin_retirement(entity_id)?;
-            self.inner.interpret(decision);
-            observation
+            let started = self.inner.directory.begin_retirement(entity_id)?;
+            self.inner.interpret(started.decision);
+            started.observation
         };
         Ok(observation.await)
     }
@@ -1032,6 +1060,13 @@ where
         .await
     }
 
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     pub(crate) async fn admit(
         &self,
         origin: Origin,
@@ -1045,19 +1080,13 @@ where
         .await
     }
 
-    #[cfg(all(feature = "durable", feature = "remote"))]
-    pub(crate) fn dispatch(
-        &self,
-        origin: Origin,
-        entity_id: EntityId<I>,
-        command: C,
-    ) -> Result<DispatchWait<I, C, R>, AdmissionFailure<C>> {
-        EntityRuntime {
-            inner: Arc::clone(&self.inner),
-        }
-        .dispatch(origin, entity_id, command)
-    }
-
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     pub(crate) async fn retire_entity(
         &self,
         entity_id: &EntityId<I>,
@@ -1069,6 +1098,13 @@ where
         .await
     }
 
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     pub(crate) fn passivate(&self, entity_id: &EntityId<I>) -> Passivation {
         EntityRuntime {
             inner: Arc::clone(&self.inner),
@@ -1471,7 +1507,7 @@ where
     }
 }
 
-#[cfg(all(test, not(bombay_entity_loom)))]
+#[cfg(all(test, feature = "durable", not(bombay_entity_loom)))]
 mod tests {
     use super::{
         Activated, EntityRetirementError, EntityRuntime, FenceFailure, LocalEntityRuntime,

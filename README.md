@@ -48,9 +48,9 @@ its code blocks compile and run as doctests.
   `bombay::behavior` and the Behavior Actors templates, registers as
   `behavior.stop_on_shutdown()` or starts on a running application with
   `app.launch(behavior)`.
-- **Entities.** `App::entities(definition)` declares a family of actors that
-  are started on demand under stable identities.
-- **Optional features.** `durable` adds durable Entity families over `mnesis`,
+- **Aggregates.** With `durable`, `App::new().store(store).actor(Aggregate)`
+  hosts an `#[mnesis::aggregate]` as one actor per ID, started on demand.
+- **Optional features.** `durable` adds `mnesis` aggregate hosting,
   `axum` adds `App::serve`, and `remote` adds mutual-TLS Zenoh nodes with
   remote exports and clients. The default feature set is empty.
 
@@ -82,9 +82,8 @@ describes them and how to run them.
 - [actor-templates](examples/actor-templates/src/main.rs): launched template
   behaviors with a receive timeout and a shutdown policy.
 - [axum](examples/axum/src/main.rs): HTTP routes over a method actor.
-- [entity](examples/entity/src/main.rs): an Entity family.
-- [durable-entity](examples/durable-entity/src/main.rs): a durable Entity
-  family over an embedded store.
+- [durable-entity](examples/durable-entity/src/main.rs): an `mnesis`
+  aggregate hosted on `App` over an embedded store.
 - [remote-counter](examples/remote-counter/README.md): two programs that
   exchange requests over a remote node.
 

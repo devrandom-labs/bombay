@@ -647,7 +647,7 @@ mod tests {
 
     use crate::actors::ActorExt;
     use crate::entity::family::assert_activation_metrics;
-    use crate::entity::{AdmissionFailure, DrainFailure, DrainStage, EntityMetrics};
+    use crate::entity::{DrainFailure, DrainStage, EntityMetrics};
     use crate::interface::ExternalActor;
 
     type Deliveries = Vec<User<MailAddr, Vec<u64>>>;
@@ -791,10 +791,6 @@ mod tests {
             _: EntityActivationError<Never, Self::Behavior>,
         ) {
             panic!("the native ledger activation must succeed")
-        }
-
-        fn admission_refused(&self, _: EntityId<u64>, _: AdmissionFailure<Vec<u64>>) {
-            panic!("the native ledger commands must be admitted")
         }
 
         fn forced_retirement(&self, _: &EntityId<u64>, _: ActivationId, _: DrainFailure) {
@@ -1190,9 +1186,6 @@ mod tests {
         ) {
             panic!("the real native activation must succeed");
         }
-        fn admission_refused(&self, _: EntityId<u64>, _: AdmissionFailure<Never>) {
-            panic!("the conversion witness emits no user message");
-        }
         fn forced_retirement(
             &self,
             id: &EntityId<u64>,
@@ -1567,14 +1560,6 @@ mod tests {
             _: EntityActivationError<Self::HydrationError, Self::Behavior>,
         ) {
             unreachable!("the join regression never activates an entity")
-        }
-
-        fn admission_refused(
-            &self,
-            _: EntityId<Self::Id>,
-            _: AdmissionFailure<BehaviorMessage<Self::Behavior>>,
-        ) {
-            unreachable!("the join regression never admits a command")
         }
 
         fn forced_retirement(&self, _: &EntityId<Self::Id>, _: ActivationId, _: DrainFailure) {

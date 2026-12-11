@@ -259,7 +259,6 @@ fn root_clients_preserve_authority_and_protocol_denials() {
     cases.compile_fail("tests/compile/fail/application_client_wrong_root_message.rs");
     cases.compile_fail("tests/compile/fail/application_client_forged_root.rs");
     cases.compile_fail("tests/compile/fail/application_sender_requires_target_capability.rs");
-    cases.compile_fail("tests/compile/fail/application_sender_cannot_try_entity.rs");
     cases.compile_fail("tests/compile/fail/application_client_wrong_selected_message.rs");
 }
 

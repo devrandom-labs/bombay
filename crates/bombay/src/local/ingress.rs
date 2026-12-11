@@ -204,11 +204,25 @@ pub(crate) enum AdmissionClosure {
 
 pub(crate) enum LocalIngress<A, M> {
     Message(User<A, M>),
+    #[cfg_attr(
+        not(any(feature = "durable", test)),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     Fence(Publisher<Result<(), FenceFailure>>),
 }
 
 pub(crate) struct StandardIngress;
 
+#[cfg_attr(
+    not(any(feature = "durable", test)),
+    expect(
+        dead_code,
+        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+    )
+)]
 pub(crate) struct EntityIngress;
 
 pub(crate) enum EndpointMailbox<A, M> {

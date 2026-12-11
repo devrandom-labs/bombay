@@ -1,8 +1,15 @@
+//! The addressable Entity surface, and the capacity limits of the durable
+//! aggregate host.
+
+#[cfg(feature = "durable")]
 use core::num::NonZeroUsize;
 
+#[cfg(feature = "durable")]
 use bombay::entity::{EntityCapacity, EntityCapacityError};
+#[cfg(feature = "durable")]
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "durable")]
 #[test]
 fn capacity_accepts_the_native_maximum_for_both_bounds() {
     let maximum = NonZeroUsize::new(Semaphore::MAX_PERMITS).expect("positive native maximum");
@@ -12,6 +19,7 @@ fn capacity_accepts_the_native_maximum_for_both_bounds() {
     assert!(capacity.is_ok());
 }
 
+#[cfg(feature = "durable")]
 #[test]
 fn capacity_rejects_hydrations_above_the_native_maximum() {
     let value = NonZeroUsize::new(Semaphore::MAX_PERMITS + 1).expect("above the native maximum");
@@ -23,6 +31,7 @@ fn capacity_rejects_hydrations_above_the_native_maximum() {
     );
 }
 
+#[cfg(feature = "durable")]
 #[test]
 fn capacity_rejects_residents_above_the_native_maximum() {
     let value = NonZeroUsize::new(Semaphore::MAX_PERMITS + 1).expect("above the native maximum");
@@ -34,6 +43,7 @@ fn capacity_rejects_residents_above_the_native_maximum() {
     );
 }
 
+#[cfg(feature = "durable")]
 #[test]
 fn capacity_reports_hydrations_first_when_both_limits_overflow() {
     let hydrations =
@@ -46,6 +56,7 @@ fn capacity_reports_hydrations_first_when_both_limits_overflow() {
     );
 }
 
+#[cfg(feature = "durable")]
 #[test]
 fn capacity_default_matches_the_documented_standard() {
     const STANDARD: EntityCapacity = EntityCapacity::standard();

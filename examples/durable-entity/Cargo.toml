@@ -13,7 +13,6 @@ mnesis = { version = "0.7.0", default-features = false, features = ["std", "deri
 mnesis-fjall = "0.7.0"
 mnesis-store = { version = "0.7.0", default-features = false, features = ["std", "json"] }
 serde = { version = "1", features = ["derive"] }
-thiserror = "2.0.20"
 tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]

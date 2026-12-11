@@ -9,15 +9,19 @@
 use core::fmt;
 use core::hash::Hash;
 
+#[cfg(feature = "durable")]
 mod bombay;
 mod directory;
 #[cfg(feature = "durable")]
-pub mod durable;
+pub(crate) mod durable;
+#[cfg(feature = "durable")]
 mod family;
 mod lifecycle;
+#[cfg(feature = "durable")]
 mod retirement;
 mod runtime;
 
+#[cfg(feature = "durable")]
 pub(crate) use bombay::EntityHost;
 #[cfg(feature = "durable")]
 pub(crate) use bombay::EntityWork;
@@ -29,21 +33,21 @@ pub use directory::{
     DirectoryConfig, DirectoryConfigError, DirectoryError, EffectInterpreter, InstalledDispatch,
     InstalledSlotDecision, LocalDirectory,
 };
-#[cfg(all(feature = "durable", feature = "remote"))]
-pub(crate) use family::EntityDispatch;
 #[cfg(feature = "durable")]
-#[doc(hidden)]
-pub use family::HydrationTiming;
-pub(crate) use family::InstalledEntityFamily;
+pub(crate) use family::HydrationTiming;
+#[cfg(feature = "durable")]
+pub(crate) use family::{Entities, EntityDefinition, EntityRef, InstalledEntityFamily};
+#[cfg(feature = "durable")]
 pub use family::{
-    Entities, EntityActivationError, EntityAdmission, EntityCapacity, EntityCapacityError,
-    EntityDefinition, EntityMetrics, EntityRef, EntityRetirementFailure,
+    EntityActivationError, EntityCapacity, EntityCapacityError, EntityMetrics,
+    EntityRetirementFailure,
 };
 pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
     ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, LifecycleEdge, LifecyclePhase,
     Refusal, RetirementMode, SlotEvent, TransitionEvidence,
 };
+#[cfg(feature = "durable")]
 pub use retirement::FamilyRetirement;
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, EntityShutdown,

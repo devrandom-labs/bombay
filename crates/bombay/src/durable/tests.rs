@@ -4,18 +4,17 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
-use mnesis::{Aggregate, AggregateState, DomainEvent, Events, Handle, Message, Version};
+use mnesis::{Aggregate, AggregateState, DomainEvent, KernelError, Message, Version};
 use mnesis_store::bytes::Bytes;
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
     CommandReceipt, CommandWrite, Recording,
 };
 use mnesis_store::{
-    AppendError, Decode, Encode, EventMorsel, Payload, PendingBatch, PersistedEnvelope,
+    AppendError, Decode, Encode, Payload, PendingBatch, PendingEnvelope, PersistedEnvelope,
     RawEventStore, SchemaVersion, Store, StreamKey, pending_envelope,
 };
 use tokio::runtime::Handle as RuntimeHandle;
@@ -25,15 +24,19 @@ use tokio::time::timeout;
 
 use crate::application::{App, RunningApp};
 use crate::entity::durable::{
-    DurablePanic, DurablePort, InterruptedBy, Interruption, Progress, SessionUpdate, sealed,
+    Answer, DurableCall, DurableEntity, DurablePanic, DurablePort, InterruptedBy, Interruption,
+    Progress, SessionUpdate, sealed,
 };
 use crate::entity::{
     DirectoryConfig, DrainStage, Entities, EntityCapacity, EntityDefinition, EntityHost, EntityId,
-    EntityShutdown, FamilyRetirement, HostIdentity, InstalledEntityFamily, RetirementMode,
+    EntityRef, EntityShutdown, FamilyRetirement, HostIdentity, InstalledEntityFamily,
+    RetirementMode,
 };
+use crate::interface::ExternalTarget;
+use crate::local::reply::{ApplicationCallResult, Reply};
 
 use super::replay::{ReplayError, lookup, read, replay};
-use super::{Answer, Decision, DurableCall, DurableEntity, IncompatibleEvent, Model};
+use super::{IncompatibleEvent, Quarantine};
 
 pub(crate) mod native;
 mod simulation;
@@ -85,8 +88,8 @@ impl Decode<Increment> for Codec {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Counter(u32);
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Counter(pub(crate) u32);
 
 thread_local! {
     static APPLY_PANIC: Cell<Option<()>> = const { Cell::new(None) };
@@ -125,102 +128,15 @@ impl Aggregate for Family {
     type Error = Infallible;
 }
 
-impl Handle<Vec<u8>> for Family {
-    fn handle(_: &Counter, _: Vec<u8>) -> Result<Option<Events<Increment>>, Infallible> {
-        panic!("read-only recovery and verified replay must never decide a command")
-    }
-}
+/// The same aggregate, refusing to replay more than one event.
+struct SingleEvent;
 
-const RENAMED_INCREMENT: &str = "renamed_increment";
-const RENAMED_SCHEMA: SchemaVersion = SchemaVersion::new(NonZeroU32::new(3).expect("schema 3"));
+impl Aggregate for SingleEvent {
+    type State = Counter;
+    type Id = String;
+    type Error = Infallible;
 
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("original event rejected by verifier")]
-pub(crate) struct Unverified;
-
-struct CounterModel {
-    codec: Codec,
-    verification: Result<(), Unverified>,
-    upcasts: AtomicUsize,
-}
-
-impl CounterModel {
-    fn new(verification: Result<(), Unverified>) -> Self {
-        Self {
-            codec: Codec(Increment),
-            verification,
-            upcasts: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl Model for CounterModel {
-    type Aggregate = Family;
-    type Command = Vec<u8>;
-    type Reply = Cell<u32>;
-    type Codec = Codec;
-    type Metadata = ();
-    type VerifyError = Unverified;
-    type UpcastError = Infallible;
-    type CommandError = Infallible;
-    type ResultError = Malformed;
-
-    fn codec(&self) -> &Codec {
-        &self.codec
-    }
-
-    fn metadata(&self) -> &() {
-        &()
-    }
-
-    fn event_schema(&self, event_type: &str) -> SchemaVersion {
-        if event_type == RENAMED_INCREMENT {
-            RENAMED_SCHEMA
-        } else {
-            SchemaVersion::INITIAL
-        }
-    }
-
-    fn verify(&self, _: &PersistedEnvelope) -> Result<(), Unverified> {
-        self.verification
-    }
-
-    fn upcast<'event>(
-        &self,
-        event: EventMorsel<'event>,
-    ) -> Result<EventMorsel<'event>, Infallible> {
-        self.upcasts.fetch_add(1, Ordering::Relaxed);
-        if event.event_type() == "legacy_increment" {
-            Ok(event
-                .with_event_type(Cow::Borrowed(RENAMED_INCREMENT))
-                .with_schema_version(RENAMED_SCHEMA)
-                .with_payload(Cow::Borrowed(b"bad")))
-        } else {
-            Ok(event)
-        }
-    }
-
-    fn decode_command(&self, original: &[u8]) -> Result<Vec<u8>, Infallible> {
-        Ok(original.to_vec())
-    }
-
-    fn reply(&self, prior: &Counter, _: &[u8], _: Option<&Events<Increment>>) -> Cell<u32> {
-        Cell::new(prior.0)
-    }
-
-    fn encode_result(
-        &self,
-        _: &Decision<Cell<u32>, Infallible>,
-    ) -> Result<CommandOutcome, Malformed> {
-        Err(Malformed)
-    }
-
-    fn decode_result(
-        &self,
-        _: &CommandOutcome,
-    ) -> Result<Decision<Cell<u32>, Infallible>, Malformed> {
-        Err(Malformed)
-    }
+    const MAX_REHYDRATION_EVENTS: NonZeroUsize = NonZeroUsize::MIN;
 }
 
 pub(crate) struct Gate {
@@ -254,11 +170,6 @@ impl Gate {
             .expect("operation entered its gate")
             .expect("arrival gate is open")
             .forget();
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) fn open(&self) {
-        self.release.add_permits(1);
     }
 
     fn calls(&self) -> usize {
@@ -349,8 +260,10 @@ pub(crate) enum PanicAt {
     AfterCommit,
 }
 
-pub(crate) type ScanFailure =
-    ReplayError<InMemoryStoreError, IncompatibleEvent<Unverified, Infallible, Malformed>>;
+pub(crate) enum ScanFailure {
+    Read,
+    Quarantined(Quarantine<IncompatibleEvent<Malformed>>),
+}
 
 pub(crate) enum Outcome {
     Committed(CommandReceipt<InMemoryAllPos>),
@@ -505,15 +418,24 @@ impl DurablePort for Port {
                 Outcome::Lookup(lookup(&self.inbox, &stream, KEY).await.expect("point read"))
             }
             Probe::Scan => {
-                let replayed = replay(
+                let replayed = replay::<_, Family, _>(
                     &self.history,
-                    &CounterModel::new(Ok(())),
+                    &Codec(Increment),
                     session.id.clone(),
                     &stream,
                     &progress.scans,
                 )
                 .await;
-                Outcome::Replayed(replayed.map(|root| root.state().expect("hydrated state").0))
+                Outcome::Replayed(
+                    replayed
+                        .map(|root| root.state().expect("hydrated state").0)
+                        .map_err(|failure| match failure {
+                            ReplayError::Read { .. } => ScanFailure::Read,
+                            ReplayError::Quarantined(evidence) => {
+                                ScanFailure::Quarantined(evidence)
+                            }
+                        }),
+                )
             }
             Probe::Panic(PanicAt::BeforeSubmission) => panic!("before submission"),
             Probe::Panic(PanicAt::Submission) => {
@@ -533,6 +455,24 @@ impl DurablePort for Port {
         SessionUpdate::Resume(session)
     }
 }
+
+/// Calls one native Entity from a test caller application through the public
+/// [`RunningApp::call_to`] door.
+pub(crate) trait CallEntity: ExternalTarget + Sync + Sized {
+    fn call<'call, Value, Build>(
+        &'call self,
+        application: &'call RunningApp,
+        build: Build,
+    ) -> impl Future<Output = ApplicationCallResult<Value, Build, Self::Error>> + Send + 'call
+    where
+        Value: Send + 'call,
+        Build: FnOnce(Reply<Value>) -> Self::Message + Send + 'call,
+    {
+        application.call_to(self, build)
+    }
+}
+
+impl<D: EntityDefinition> CallEntity for EntityRef<D> {}
 
 /// One durable family installed on the native Entity host beside its test callers.
 pub(crate) struct Live<D: EntityDefinition> {
@@ -642,7 +582,7 @@ async fn forced_retirement_keeps_a_live_reply_and_returns_the_next_unstarted_req
                 .expect("first call answers after retirement")
         });
         writes.entered(1).await;
-        let retirement = live.family().retire_entity(counter.id()).await.expect("force retirement");
+        let retirement = live.family().retire_entity(&"counter".into()).await.expect("force retirement");
         assert!(matches!(retirement, RetirementMode::Forced(failed) if failed.stage == DrainStage::FenceAcknowledgement));
         assert!(!answer.is_finished(), "the backend still owns the unresolved write");
         let second = vec![99_u8];
@@ -726,49 +666,90 @@ async fn family_shutdown_retires_before_joining_the_held_write() {
     .expect("family shutdown and detached write settle");
 }
 
-#[tokio::test]
-async fn quarantine_reports_the_target_of_the_failing_replay_stage() {
-    let store = InMemoryStore::new().into_store();
-    let stream = StreamKey::from_slice(b"counter");
-    let original = pending_envelope(Version::INITIAL)
-        .event_type("legacy_increment")
-        .payload(Bytes::from_static(b"1"))
+fn persisted(version: u64, payload: &'static [u8], schema: SchemaVersion) -> PendingEnvelope {
+    pending_envelope(Version::new(version).expect("positive fixture version"))
+        .event_type("increment")
+        .payload(Bytes::from_static(payload))
+        .schema_version(schema)
         .metadata(Bytes::from_static(b"original metadata"))
         .build()
-        .expect("original v1 event");
-    store
-        .append(&stream, None, PendingBatch::of(&original))
-        .await
-        .expect("persist original event");
+        .expect("bounded fixture event")
+}
 
-    for verification in [Err(Unverified), Ok(())] {
-        let model = CounterModel::new(verification);
-        let result = read(&store, &model, "counter".into(), &stream).await;
-        let Err(ReplayError::Quarantined(evidence)) = result else {
-            panic!("either stage rejects the persisted event");
-        };
-        if let Err(Unverified) = verification {
-            assert!(matches!(
-                evidence.cause(),
-                IncompatibleEvent::Verification(Unverified)
-            ));
-            assert_eq!(evidence.target(), SchemaVersion::INITIAL);
-            assert_eq!(model.upcasts.load(Ordering::Relaxed), 0);
-        } else {
-            assert!(matches!(
-                evidence.cause(),
-                IncompatibleEvent::Decode(Malformed)
-            ));
-            assert_eq!(evidence.target(), RENAMED_SCHEMA);
-            assert_eq!(model.upcasts.load(Ordering::Relaxed), 1);
-        }
-        let persisted = evidence.original();
-        assert_eq!(persisted.version(), Version::INITIAL);
-        assert_eq!(persisted.schema_version_value(), SchemaVersion::INITIAL);
-        assert_eq!(persisted.event_type(), "legacy_increment");
-        assert_eq!(persisted.payload(), b"1");
-        assert_eq!(persisted.metadata(), Some(&b"original metadata"[..]));
-    }
+async fn history(store: &Store<InMemoryStore>, stream: &StreamKey, events: &[PendingEnvelope]) {
+    let (first, rest) = events.split_first().expect("nonempty fixture history");
+    let _position = store
+        .append(stream, None, PendingBatch::from_parts(first, rest))
+        .await
+        .expect("persist fixture history");
+}
+
+#[tokio::test]
+async fn replay_quarantines_a_future_schema_an_undecodable_payload_and_a_kernel_refusal() {
+    let store = InMemoryStore::new().into_store();
+    let codec = Codec(Increment);
+    let future_schema = SchemaVersion::new(NonZeroU32::new(2).expect("schema 2"));
+    let future = StreamKey::from_slice(b"future");
+    history(&store, &future, &[persisted(1, b"1", future_schema)]).await;
+    let undecodable = StreamKey::from_slice(b"undecodable");
+    history(
+        &store,
+        &undecodable,
+        &[persisted(1, b"bad", SchemaVersion::INITIAL)],
+    )
+    .await;
+    let long = StreamKey::from_slice(b"long");
+    let events = [
+        persisted(1, b"1", SchemaVersion::INITIAL),
+        persisted(2, b"1", SchemaVersion::INITIAL),
+    ];
+    history(&store, &long, &events).await;
+
+    let Err(ReplayError::Quarantined(evidence)) =
+        read::<_, Family, _>(&store, &codec, "future".into(), &future).await
+    else {
+        panic!("an event written by a newer schema stops replay");
+    };
+    assert!(matches!(evidence.cause(), IncompatibleEvent::FutureSchema));
+    assert_eq!(evidence.original().version(), Version::INITIAL);
+    assert_eq!(evidence.original().schema_version_value(), future_schema);
+    assert_eq!(evidence.original().event_type(), "increment");
+    assert_eq!(evidence.original().payload(), b"1");
+    assert_eq!(
+        evidence.original().metadata(),
+        Some(&b"original metadata"[..])
+    );
+
+    let Err(ReplayError::Quarantined(evidence)) =
+        read::<_, Family, _>(&store, &codec, "undecodable".into(), &undecodable).await
+    else {
+        panic!("an undecodable payload stops replay");
+    };
+    assert!(matches!(
+        evidence.cause(),
+        IncompatibleEvent::Decode(Malformed)
+    ));
+    assert_eq!(evidence.original().version(), Version::INITIAL);
+    assert_eq!(evidence.original().payload(), b"bad");
+
+    let Ok(root) = read::<_, Family, _>(&store, &codec, "long".into(), &long).await else {
+        panic!("the unbounded aggregate replays both events");
+    };
+    assert_eq!(root.version(), Version::new(2));
+    assert_eq!(root.state().expect("replayed state"), &Counter(2));
+    let Err(ReplayError::Quarantined(evidence)) =
+        read::<_, SingleEvent, _>(&store, &codec, "long".into(), &long).await
+    else {
+        panic!("the aggregate kernel refuses the second event");
+    };
+    assert!(matches!(
+        evidence.cause(),
+        IncompatibleEvent::Replay(KernelError::RehydrationLimitExceeded { max: 1 })
+    ));
+    assert_eq!(
+        evidence.original().version(),
+        Version::new(2).expect("second event")
+    );
 }
 
 #[tokio::test]
@@ -835,7 +816,7 @@ async fn cold_receipt_recovery_bypasses_two_held_replays_and_corrupt_history() {
             .call(&live, |reply| DurableCall::new(Probe::Scan, reply))
             .await
             .expect("quarantine answers");
-        let Answer::Outcome(Outcome::Replayed(Err(ReplayError::Quarantined(evidence)))) = corrupt
+        let Answer::Outcome(Outcome::Replayed(Err(ScanFailure::Quarantined(evidence)))) = corrupt
         else {
             panic!("no aggregate root may escape an incompatible replay");
         };
@@ -846,7 +827,6 @@ async fn cold_receipt_recovery_bypasses_two_held_replays_and_corrupt_history() {
         assert_eq!(evidence.original().payload(), b"bad");
         assert_eq!(evidence.original().version(), Version::INITIAL);
         assert_eq!(evidence.original().schema_version(), 1);
-        assert_eq!(evidence.target(), SchemaVersion::INITIAL);
         assert_eq!(writes.calls(), 0, "a scan or recovery never writes");
         live.retire().await
     })
@@ -1012,7 +992,7 @@ async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
             source.call(&client, |reply| DurableCall::new(Probe::Orphan { reply: vec![42], disposal }, reply)).await
         });
         writes.entered(1).await;
-        let retired = live.family().retire_entity(counter.id()).await.expect("forced source retirement");
+        let retired = live.family().retire_entity(&"orphan".into()).await.expect("forced source retirement");
         assert!(matches!(retired, RetirementMode::Forced(_)));
         writes.release.add_permits(1);
         dropping.await.expect("the orphan destructor has possession of the old session");

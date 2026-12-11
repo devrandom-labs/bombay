@@ -1,17 +1,14 @@
-//! Correlated local calls through the application, actor and Entity entry points.
+//! Correlated local calls through the application and actor entry points.
 
 mod application_support;
 
 use application_support::{retired, within};
-use bombay::behavior::{Behavior, InterpreterRequests, Never};
-use bombay::entity::{EntityDefinition, EntityId, EntityRef};
+use bombay::behavior::{Behavior, InterpreterRequests};
 use bombay::prelude::*;
 use bombay::{ActorFailureAssessment, RetirementAssessment};
-use core::future::Future;
 use futures_util::FutureExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Semaphore;
 
 /// A move-only response whose heap allocation and disposal are observable.
 struct Payload {
@@ -64,7 +61,6 @@ enum Command {
     RecordThenDecline(Reply<Payload>),
     Effects(Reply<Payload>),
     Held(Reply<Payload>),
-    Received(Reply<Payload>),
     Stop,
 }
 
@@ -76,7 +72,6 @@ struct HeldCall {
 struct Ledger {
     held: Vec<HeldCall>,
     effects: u64,
-    received: u64,
 }
 
 impl Ledger {
@@ -84,7 +79,6 @@ impl Ledger {
         Self {
             held: Vec::new(),
             effects: 0,
-            received: 0,
         }
     }
 }
@@ -96,7 +90,6 @@ impl Ledger {
 )]
 impl Ledger {
     fn receive(&mut self, command: Command) -> BehaviorActed<Self> {
-        self.received += 1;
         let replies = match command {
             Command::Echo { payload, reply } => vec![reply.respond(payload)],
             Command::Hold { payload, reply } => {
@@ -122,7 +115,6 @@ impl Ledger {
             Command::Held(reply) => {
                 vec![reply.respond(Payload::new(self.held.len() as u64))]
             }
-            Command::Received(reply) => vec![reply.respond(Payload::new(self.received))],
             Command::Stop => return Ok(Actions::stop()),
         };
         Ok(replies.into_iter().fold(Actions::cont(), |actions, reply| {
@@ -132,63 +124,6 @@ impl Ledger {
 }
 
 type LedgerProtocol = <StopOnShutdown<Ledger> as Behavior>::Protocol;
-
-struct Ledgers {
-    hydrations: Arc<AtomicUsize>,
-    entered: Arc<Semaphore>,
-    release: Arc<Semaphore>,
-}
-
-impl Ledgers {
-    fn open() -> Self {
-        Self {
-            hydrations: Arc::new(AtomicUsize::new(0)),
-            entered: Arc::new(Semaphore::new(0)),
-            release: Arc::new(Semaphore::new(1)),
-        }
-    }
-
-    fn gated() -> Self {
-        Self {
-            release: Arc::new(Semaphore::new(0)),
-            ..Self::open()
-        }
-    }
-}
-
-impl EntityDefinition for Ledgers {
-    type Id = u64;
-    type Behavior = StopOnShutdown<Ledger>;
-    type HydrationError = Never;
-
-    async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
-        self.entered.add_permits(1);
-        if self.hydrations.fetch_add(1, Ordering::AcqRel) == 0 {
-            self.release
-                .acquire()
-                .await
-                .expect("the test-owned hydration gate remains open")
-                .forget();
-        }
-        Ok(Ledger::new().stop_on_shutdown())
-    }
-}
-
-/// A downstream caller generic over any Entity reachable through the public target bound.
-fn echo_through<'call, Definition, Actors, Families>(
-    entity: &'call EntityRef<Definition>,
-    application: &'call RunningApp<Actors, Families>,
-    payload: Payload,
-) -> impl Future<Output = Option<Payload>> + Send + 'call
-where
-    Definition: EntityDefinition,
-    EntityRef<Definition>: ExternalTarget<Message = Command> + Sync,
-    Actors: Registrations,
-    Families: FamilyDeclarations,
-{
-    let call = entity.call(application, move |reply| Command::Echo { payload, reply });
-    async move { call.await.ok() }
-}
 
 async fn running() -> RunningApp {
     within(App::new().start())
@@ -202,22 +137,7 @@ async fn launched_ledger(application: &mut RunningApp) -> ActorEndpoint<LedgerPr
         .expect("the ledger launches")
 }
 
-async fn with_ledgers(definition: Ledgers) -> RunningApp<(), (DeclaredFamily<Ledgers>, ())> {
-    within(App::new().entities(definition).start())
-        .await
-        .expect("the application installs its ledger family")
-}
-
-fn ledger_entity(
-    application: &RunningApp<(), (DeclaredFamily<Ledgers>, ())>,
-    id: u64,
-) -> EntityRef<Ledgers> {
-    application.entities::<Ledgers, _>().entity(id)
-}
-
-async fn retired_cleanly<Actors: Registrations, Families: FamilyDeclarations>(
-    application: RunningApp<Actors, Families>,
-) {
+async fn retired_cleanly(application: RunningApp) {
     within(application.shutdown())
         .await
         .expect("the application retires cleanly");
@@ -368,101 +288,6 @@ async fn cancelled_wait_disposes_its_response_while_the_actor_lives() {
     assert_eq!(independent.value(), 17);
     retired_cleanly(application).await;
     assert_eq!(disposals.load(Ordering::Acquire), 1);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn generic_entity_caller_runs_from_a_send_task() {
-    let application = Arc::new(with_ledgers(Ledgers::open()).await);
-    let entity = ledger_entity(&application, 7);
-    let caller = Arc::clone(&application);
-    let payload = Payload::new(23);
-    let address = payload.address();
-    let echoed = tokio::spawn(async move {
-        echo_through(&entity, &caller, payload)
-            .await
-            .map(|payload| (payload.value(), payload.address() as usize))
-    })
-    .await
-    .expect("the caller task completes");
-    assert_eq!(echoed, Some((23, address as usize)));
-    let application =
-        Arc::into_inner(application).expect("the finished caller task released the application");
-    retired_cleanly(application).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn cancelled_entity_hydration_wait_never_reaches_the_mailbox() {
-    let definition = Ledgers::gated();
-    let entered = Arc::clone(&definition.entered);
-    let release = Arc::clone(&definition.release);
-    let disposals = Arc::new(AtomicUsize::new(0));
-    let cancelled = Payload::witnessed(29, &disposals);
-    let application = with_ledgers(definition).await;
-    let entity = ledger_entity(&application, 9);
-    let mut waiting = Box::pin(entity.call(&application, move |reply| Command::Echo {
-        payload: cancelled,
-        reply,
-    }));
-    let polled = waiting.as_mut().now_or_never();
-    assert!(polled.is_none());
-    entered
-        .acquire()
-        .await
-        .expect("the hydration entry gate remains open")
-        .forget();
-    drop(waiting);
-    assert_eq!(disposals.load(Ordering::Acquire), 1);
-    release.add_permits(1);
-    let received = entity
-        .call(&application, Command::Received)
-        .await
-        .unwrap_or_else(|_| panic!("the later call is answered"));
-    assert_eq!(received.value(), 1);
-    retired_cleanly(application).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn cancelled_entity_wait_after_admission_keeps_the_command_and_disposes_the_answer() {
-    let disposals = Arc::new(AtomicUsize::new(0));
-    let witness = Payload::witnessed(31, &disposals);
-    let application = Arc::new(with_ledgers(Ledgers::open()).await);
-    let entity = ledger_entity(&application, 11);
-    let caller = Arc::clone(&application);
-    let target = entity.clone();
-    let waiting = tokio::spawn(async move {
-        target
-            .call(&caller, move |reply| Command::Hold {
-                payload: witness,
-                reply,
-            })
-            .await
-            .is_ok()
-    });
-    let held = loop {
-        let held = entity
-            .call(&application, Command::Held)
-            .await
-            .unwrap_or_else(|_| panic!("the held count is answered"))
-            .value();
-        if held > 0 {
-            break held;
-        }
-        tokio::task::yield_now().await;
-    };
-    assert_eq!(held, 1);
-    waiting.abort();
-    let cancelled = waiting.await;
-    assert!(cancelled.is_err_and(|error| error.is_cancelled()));
-    assert_eq!(disposals.load(Ordering::Acquire), 0);
-    let released = entity
-        .call(&application, Command::ReleaseReversed)
-        .await
-        .unwrap_or_else(|_| panic!("the release is answered"));
-    assert_eq!(released.value(), 1);
-    assert_eq!(disposals.load(Ordering::Acquire), 1);
-    let application =
-        Arc::into_inner(application).expect("the cancelled caller task released the application");
-    retired_cleanly(application).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

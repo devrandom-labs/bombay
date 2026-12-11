@@ -400,6 +400,7 @@ dependencies = [
 name = "bombay-durable-drivers"
 version = "0.0.0"
 dependencies = [
+ "mnesis",
  "mnesis-fjall",
  "mnesis-inmemory",
  "tempfile",
@@ -438,14 +439,6 @@ dependencies = [
 
 [[package]]
 name = "bombay-example-counter"
-version = "0.1.0"
-dependencies = [
- "bombay-rs",
- "tokio",
-]
-
-[[package]]
-name = "bombay-example-entity"
 version = "0.1.0"
 dependencies = [
  "bombay-rs",
@@ -2376,6 +2369,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ec09a98bfa542bd4502b976833d8e1336d4265edf9c9b3495adf022a8918fc5"
 dependencies = [
  "arrayvec",
+ "mnesis-macros",
  "thiserror",
 ]
 
@@ -2413,6 +2407,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnesis-macros"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86e93a09dab21313efdbc88f886d1d31e51647eef36a48cc8e37f916741f44f8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "mnesis-store"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2424,6 +2429,8 @@ dependencies = [
  "futures",
  "futures-core",
  "mnesis",
+ "serde",
+ "serde_json",
  "thiserror",
  "tracing",
 ]

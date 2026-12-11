@@ -39,48 +39,6 @@ pub struct IdentityExportConfig {
     pub protocol: ProtocolName,
 }
 
-#[cfg(feature = "durable")]
-impl IdentityExportConfig {
-    /// Derive the export's labels from an installed durable target.
-    #[must_use]
-    pub fn for_target<Definition: crate::entity::EntityDefinition>(
-        target: &crate::entity::durable::DurableTarget<Definition>,
-        key: String,
-        limits: ExportLimits,
-        json: json::Limits,
-    ) -> Self {
-        Self::durable(target.scope(), target.protocol(), key, limits, json)
-    }
-
-    /// Derive the labels for a route declared before native family installation.
-    #[must_use]
-    pub fn for_descriptor<Port: crate::entity::durable::DurablePort>(
-        target: &crate::entity::durable::DurableDescriptor<Port>,
-        key: String,
-        limits: ExportLimits,
-        json: json::Limits,
-    ) -> Self {
-        Self::durable(target.scope(), target.protocol(), key, limits, json)
-    }
-
-    fn durable(
-        scope: &crate::domain::placement::PlacementScope,
-        protocol: &ProtocolName,
-        key: String,
-        limits: ExportLimits,
-        json: json::Limits,
-    ) -> Self {
-        Self {
-            key,
-            limits,
-            json,
-            actor: scope.actor.clone(),
-            tenant: scope.tenant.clone(),
-            protocol: protocol.clone(),
-        }
-    }
-}
-
 /// Decode one bounded request and project its claimed binding.
 ///
 /// Decode and projection are separate from proof verification and authorization.
@@ -109,8 +67,6 @@ pub struct IdentityExportInputs<Provider, Policy, Codec> {
     codec: Codec,
     identity: Identity<Provider, Policy>,
     route: Option<ExportRoute>,
-    #[cfg(feature = "durable")]
-    durable_deployment: Option<DeploymentId>,
 }
 
 struct ExportRoute {
@@ -171,8 +127,6 @@ where
                 codec,
                 identity,
                 route: None,
-                #[cfg(feature = "durable")]
-                durable_deployment: None,
             },
             declarations,
         )
@@ -180,10 +134,6 @@ where
 }
 
 impl<Provider, Policy, Codec> IdentityExportInputs<Provider, Policy, Codec> {
-    #[cfg(feature = "durable")]
-    pub(super) fn require_deployment(&mut self, deployment: DeploymentId) {
-        self.durable_deployment = Some(deployment);
-    }
     fn route(&self) -> &ExportRoute {
         self.route
             .as_ref()
@@ -270,12 +220,6 @@ where
         address: MailAddr,
     ) -> Result<(), ()> {
         let node = preflight.authenticated(&self.identity)?;
-        #[cfg(feature = "durable")]
-        if let Some(deployment) = &self.durable_deployment
-            && deployment != node.deployment()
-        {
-            return preflight.refuse(crate::ports::identity::IdentityStartupError::Deployment);
-        }
         self.route = Some(ExportRoute {
             deployment: node.deployment().clone(),
             target: ActorHost {

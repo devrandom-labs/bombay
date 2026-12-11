@@ -1,18 +1,12 @@
 //! Whitebox entry to one started application through its export root's handle.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use futures_util::FutureExt;
 use futures_util::future::Shared;
 use tokio::sync::oneshot;
 
-#[cfg(all(feature = "durable", not(bombay_layer_check)))]
-use super::Node;
 use super::{NodeHandle, NodeRun, NodeWork};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::actor::RegisteredActor;
-use crate::application::families::FamilyDeclarations;
 use crate::application::registration::{HasActor, SelectActor};
 use crate::application::{App, MailboxCapacity, RunningApp, StartupError};
 use crate::behavior::Protocol;
@@ -20,21 +14,18 @@ use crate::interface::{ApplicationHandle, ExternalActor, ExternalActorError, Ins
 use crate::terminal::{RetiredActor, ShutdownReport};
 use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 
-fn handle_observing<Actor, Index, Actors, Families>(
-    application: &RunningApp<Actors, Families>,
+fn handle_observing<Actor, Index, Actors, Store>(
+    application: &RunningApp<Actors, Store>,
     joined: Option<Shared<oneshot::Receiver<()>>>,
 ) -> NodeHandle<Actor>
 where
     Actor: RegisteredActor,
     Actors: HasActor<Actor, Index>,
-    Families: FamilyDeclarations,
 {
     let root = <Actors as SelectActor<Actor, Index>>::started(&application.actors)
         .export
         .as_ref()
         .expect("the suite registers the actor alone, which records its export root");
-    let mut receptionists = HashMap::new();
-    Families::publish(&application.families, &mut receptionists);
     let host = application.host();
     ApplicationHandle::new(
         root.endpoint.clone(),
@@ -42,34 +33,32 @@ where
         root.retirement.clone(),
         host.allocations.clone(),
         host.mailbox_capacity,
-        InstalledFamilies::new(Arc::new(receptionists)),
+        InstalledFamilies,
         joined,
     )
 }
 
 /// The Node handle of the single-actor registration `Actor`, as a binding receives it
 /// but without a cleanup observation.
-pub(crate) fn handle<Actor, Index, Actors, Families>(
-    application: &RunningApp<Actors, Families>,
+pub(crate) fn handle<Actor, Index, Actors, Store>(
+    application: &RunningApp<Actors, Store>,
 ) -> NodeHandle<Actor>
 where
     Actor: RegisteredActor,
     Actors: HasActor<Actor, Index>,
-    Families: FamilyDeclarations,
 {
     handle_observing::<Actor, Index, _, _>(application, None)
 }
 
 /// Start `application` outside a Node, run `work` with `Actor`'s handle, then join
 /// the application's shutdown. The handle observes that join as its cleanup.
-pub(crate) async fn run<Actor, Index, Actors, Families, Work, Output>(
-    application: App<Actors, Families>,
+pub(crate) async fn run<Actor, Index, Actors, Store, Work, Output>(
+    application: App<Actors, Store>,
     work: Work,
 ) -> Result<NodeRun<Work, Output>, StartupError>
 where
     Actor: RegisteredActor,
     Actors: HasActor<Actor, Index>,
-    Families: FamilyDeclarations,
     Work: AsyncFnOnce(NodeHandle<Actor>) -> Output,
 {
     let application = application.start().await?;
@@ -82,14 +71,6 @@ where
         work: NodeWork::Completed(output),
         shutdown,
     })
-}
-
-/// Take the exports of a Node whose application was refused at startup, so it never joined.
-#[cfg(all(feature = "durable", not(bombay_layer_check)))]
-pub(crate) fn into_exports<Actor, Exports, BindingFn, BindResult, Actors, Families>(
-    node: Node<Actor, Exports, BindingFn, BindResult, Actors, Families>,
-) -> Exports {
-    node.exports
 }
 
 /// Address `App` gives its first registered actor: the first allocation of a fresh address space.

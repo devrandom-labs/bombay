@@ -13,11 +13,10 @@ use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
+use crate::durable::mnesis_port::ResolutionOf;
 use crate::durable::placement::{Holder, Ownership};
-use crate::durable::{
-    Answer, AssignedKeys, Decision, DurableCall, DurableEntity, DurableRequest, Mnesis, Resolution,
-    ResultOf, Retry,
-};
+use crate::durable::{Accepted, AssignedKeys, DurableRequest, Resolution};
+use crate::entity::durable::{Answer, DurableCall, DurableEntity};
 use crate::entity::{DirectoryConfig, EntityCapacity};
 use crate::ports::transport::Endpoint;
 use crate::testing::{
@@ -26,13 +25,17 @@ use crate::testing::{
 
 use super::native::assignment::Authority;
 use super::native::inbox::{Cursor, Fault, Observed, Pending};
-use super::native::{CHANGE, FIRST, WalletModel, command, entity, namespace, offer};
-use super::{Gate, Live};
+use super::native::{
+    CHANGE, FIRST, Wallet, assigned, command, entity, execute, namespace, offer, scoped_local,
+};
+use super::{CallEntity, Codec, Gate, Live};
 
-type Response = Answer<DurableRequest, ResultOf<Observed, WalletModel, Authority>>;
+type Request = DurableRequest<Wallet<String>>;
+type Outcome = ResolutionOf<Observed, Wallet<String>, Codec, Authority>;
+type Response = Answer<Request, Outcome>;
 
 enum Command {
-    Run(DurableRequest),
+    Run(Request),
     Pump,
 }
 
@@ -44,7 +47,7 @@ struct Configuration {
 
 struct Host {
     runtime: Runtime,
-    input: mpsc::Sender<DurableRequest>,
+    input: mpsc::Sender<Request>,
     output: mpsc::Receiver<Response>,
 }
 
@@ -72,9 +75,8 @@ impl SimHost for Host {
                 runtime: endpoint.session().clone(),
             },
         };
-        let port = Mnesis::assigned(
+        let port = assigned(
             config.store.clone(),
-            WalletModel::default(),
             namespace(),
             config.owner.clone(),
             AssignedKeys::Shared,
@@ -151,7 +153,7 @@ impl Scenario {
         let namespace = namespace();
         let id = entity("wallet");
         let stream = namespace.stream(&id);
-        let administration = Mnesis::scoped_local(store.clone(), WalletModel::default(), namespace);
+        let administration = scoped_local(store.clone(), namespace);
         let _revision = controller
             .block_on(administration.advance(&id, FIRST, None))
             .expect("persist policy");
@@ -219,10 +221,10 @@ impl Scenario {
     }
 
     fn execute(&mut self, discriminator: u128) {
-        let replies = self.turn(Command::Run(DurableRequest::Execute {
-            offer: offer(FIRST, discriminator, CHANGE),
-            retry: Retry::Once,
-        }));
+        let replies = self.turn(Command::Run(execute(
+            offer(FIRST, discriminator, CHANGE),
+            &Arc::default(),
+        )));
         assert!(replies.is_empty(), "the caller awaits the backend");
     }
 
@@ -267,7 +269,7 @@ impl Scenario {
         })
     }
 
-    fn recover(&mut self) -> ResultOf<Observed, WalletModel, Authority> {
+    fn recover(&mut self) -> Outcome {
         let answers = self.turn(Command::Run(DurableRequest::Recover(command(CHANGE))));
         let Ok([Answer::Outcome(answer)]) = <[Response; 1]>::try_from(answers) else {
             panic!("cold recovery returns one original observation");
@@ -276,18 +278,14 @@ impl Scenario {
     }
 }
 
-fn original(
-    recovered: ResultOf<Observed, WalletModel, Authority>,
-    receipt: CommandReceipt<Cursor>,
-) {
-    let Resolution::Recovered(answer) = recovered.result else {
+fn original(recovered: Outcome, receipt: CommandReceipt<Cursor>) {
+    let Resolution::Recovered(answer) = recovered else {
         panic!("recovered original receipt")
     };
     assert_eq!(answer.receipt, receipt);
     assert_eq!(receipt.version, Some(Version::INITIAL));
     assert_eq!(receipt.position, Some(Cursor::at(InMemoryAllPos::INITIAL)));
-    assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 19));
-    assert_eq!(recovered.offer.original(), CHANGE);
+    assert_eq!(answer.accepted, Accepted::Changed(()));
 }
 
 #[test]
@@ -305,7 +303,7 @@ fn a_crash_before_service_acceptance_leaves_no_record_or_effect() {
     ));
     scenario.crash();
     scenario.start();
-    assert!(matches!(scenario.recover().result, Resolution::Missing));
+    assert!(matches!(scenario.recover(), Resolution::Missing));
     assert_eq!(scenario.event_count(), 0);
 }
 
@@ -341,7 +339,7 @@ fn an_accepted_write_loses_after_the_successor_transfer() {
     );
     assert!(ack.send(committed).is_err(), "the old caller is gone");
     scenario.start();
-    assert!(matches!(scenario.recover().result, Resolution::Missing));
+    assert!(matches!(scenario.recover(), Resolution::Missing));
     assert_eq!(scenario.event_count(), 0);
 }
 
@@ -361,7 +359,7 @@ fn a_lost_acknowledgement_preserves_the_original_receipt() {
         panic!("the live host retains its lost acknowledgement");
     };
     assert!(matches!(
-        answer.result,
+        answer,
         Resolution::Uncertain(AppendError::Store(Fault::Lost(_)))
     ));
     scenario.crash();

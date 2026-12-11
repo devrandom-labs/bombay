@@ -83,7 +83,7 @@ async fn a_method_actor_answers_each_call_with_its_method_result() {
 }
 
 #[test]
-fn looking_up_an_unregistered_actor_or_undeclared_family_does_not_compile() {
+fn looking_up_an_unregistered_actor_does_not_compile() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/app_lookup_requires_registration.rs");
 }

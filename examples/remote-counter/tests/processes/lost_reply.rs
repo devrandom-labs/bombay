@@ -66,15 +66,14 @@ fn limits() -> json::Limits {
 
 /// Read the registered Counter through one fresh local reply mailbox. The reply is
 /// awaited only after the Counter admitted the Read.
-async fn read<Actors, Families, Index>(
-    application: &RunningApp<Actors, Families>,
+async fn read<Actors, Store, Index>(
+    application: &RunningApp<Actors, Store>,
 ) -> (
     Result<(), SendError<CounterMessage>>,
     Option<User<MailAddr, u64>>,
 )
 where
     Actors: HasActor<StopOnShutdown<Counter>, Index>,
-    Families: FamilyDeclarations,
 {
     let target = application
         .actor::<StopOnShutdown<Counter>, _>()

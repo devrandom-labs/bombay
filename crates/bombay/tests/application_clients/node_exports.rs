@@ -1,28 +1,22 @@
-//! Public remote consumer cohort. This first control validates its concrete actors and family.
+//! Public remote consumer cohort. This first control validates its concrete actors.
 use super::application_support::{retired, within};
 use super::counter::{Counter, CounterMessage, CounterProcessed, CounterValue};
 use super::ledger::{LedgerCommand, Receipts};
-use actors::{ActorExports, CounterReport, Counters, Creator, Exports};
+use actors::{ActorExports, Creator, Exports};
 use bombay::actors::ActorExt;
 use bombay::behavior::EstablishedRecipient;
-use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::{App, StopOnShutdown};
-use bombay::{
-    ActorFailureAssessment, FamilyDeclarations, HasActor, RetirementAssessment, RunningApp,
-};
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use bombay::{ActorFailureAssessment, HasActor, RetirementAssessment, RunningApp};
 
 #[path = "node_exports/actors.rs"]
 mod actors;
 
 /// The exact recipient of the `Creator` this application registered.
-fn creator_recipient<Actors, Families, Index>(
-    application: &RunningApp<Actors, Families>,
+fn creator_recipient<Actors, Store, Index>(
+    application: &RunningApp<Actors, Store>,
 ) -> EstablishedRecipient<Creator>
 where
     Actors: HasActor<StopOnShutdown<Creator>, Index>,
-    Families: FamilyDeclarations,
 {
     application
         .actor::<StopOnShutdown<Creator>, _>()
@@ -31,12 +25,11 @@ where
 }
 
 /// The exact recipient of the `Counter` this application registered.
-fn counter_recipient<Actors, Families, Index>(
-    application: &RunningApp<Actors, Families>,
+fn counter_recipient<Actors, Store, Index>(
+    application: &RunningApp<Actors, Store>,
 ) -> EstablishedRecipient<Counter>
 where
     Actors: HasActor<StopOnShutdown<Counter>, Index>,
-    Families: FamilyDeclarations,
 {
     application
         .actor::<StopOnShutdown<Counter>, _>()
@@ -45,24 +38,11 @@ where
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one concrete child-proof, move-only command and nominal family fixture control"
-)]
-async fn combined_actor_exports_use_the_exact_family() {
-    let reports = Arc::new(Mutex::new(Vec::new()));
+async fn combined_actor_exports_reach_their_exact_children() {
     let original = Box::<[u8]>::from([227, 229]);
     let application = within(
         App::new()
             .actor(Creator::default().stop_on_shutdown())
-            .entity_family(
-                Counters {
-                    reports: Arc::clone(&reports),
-                },
-                DirectoryConfig::default(),
-                EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
-                    .expect("valid entity capacity"),
-            )
             .start(),
     )
     .await
@@ -138,23 +118,6 @@ async fn combined_actor_exports_use_the_exact_family() {
         .await
         .expect("the ledger returns before its actual terminal Read");
     let ledger_origin = receipts.address();
-    let account = application.entities::<Counters, _>().entity(239);
-    let mut family = application.external::<CounterProcessed>().unwrap();
-    family
-        .send(
-            &account,
-            CounterMessage::IncrementAndReply {
-                request_sequence: 241,
-                reply_to: family.recipient(),
-            },
-        )
-        .await
-        .unwrap_or_else(|_| panic!("the concrete family admits its command"));
-    let family_reply = family
-        .receive()
-        .await
-        .expect("the actual hydrated family actor processes its command");
-    drop(account);
     let report = retired(application).await;
 
     let [root] = report.actors() else {
@@ -176,49 +139,6 @@ async fn combined_actor_exports_use_the_exact_family() {
     assert_ne!(sibling_value.from, value.from);
     assert_eq!(sibling_value.message, 0);
     assert_eq!(ledger_reply.message, [ledger_origin]);
-    assert_eq!(family_reply.message.request_sequence, 241);
-    assert_ne!(family_reply.from, value.from);
-
-    let [retired_family] = report.families() else {
-        panic!("the Counters family is the only declared family");
-    };
-    let evidence = retired_family
-        .evidence::<Counters>()
-        .expect("the exact family shutdown is acquired");
-    let EntityShutdown::Settled {
-        represented,
-        entities,
-    } = evidence.shutdown()
-    else {
-        panic!("the real nonempty family reaches its shutdown barrier");
-    };
-    assert_eq!(*represented, 1);
-    assert_eq!(entities, &[EntityId::new(239)]);
-    assert_eq!(
-        evidence.metrics(),
-        &EntityMetrics {
-            activations: 1,
-            hydration_failures: 0,
-            launch_failures: 0,
-            capacity_refusals: 0,
-            forced_retirements: 0,
-            peak_hydrations: 1,
-            residents: 0
-        }
-    );
-    assert!(evidence.disposal_failure().is_none());
-    drop(report);
-    let reports = Arc::try_unwrap(reports)
-        .unwrap_or_else(|_| panic!("the joined family releases its definition"))
-        .into_inner()
-        .unwrap();
-    let [CounterReport::Retired(id, _activation, joined, report)] = reports.as_slice() else {
-        panic!("the exact one activated family actor publishes its native retirement");
-    };
-    assert_eq!(*id.get(), 239);
-    assert!(joined.is_ok(), "the original Entity actor task joins");
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
 }
 
 #[path = "node_exports/consumer.rs"]

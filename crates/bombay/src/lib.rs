@@ -30,13 +30,14 @@ pub mod actors;
 #[cfg(feature = "axum")]
 pub use crate::application::ServeError;
 pub use crate::application::{
-    ActorInterface, ActorRef, Answer, App, ApplicationClient, ApplicationSender, BehaviorOf,
-    CallReply, ClientTargetError, DeclaredFamily, ExternalActor, ExternalActorError,
-    ExternalTarget, FamilyDeclarations, HasActor, HasFamily, LaunchError, LocalCallError,
-    LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor, MethodCalls,
-    Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, RunningApp, ShutdownError,
-    StartupError, StopHandle, Supervised,
+    ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
+    BehaviorOf, CallReply, ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
+    HasActor, LaunchError, LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError,
+    MessageOf, MethodActor, MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration,
+    Registrations, RunningApp, ShutdownError, StartupError, StopHandle, Supervised,
 };
+#[cfg(feature = "durable")]
+pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
 pub use bombay_engine::{Completion, SettlementFailure};
 pub use bombay_macros::actor;
@@ -91,11 +92,6 @@ pub mod remote {
         Submission, SubmissionOriginal, SubmissionPermission, json, reply, stop, submission,
         try_retain, verify,
     };
-    #[cfg(feature = "durable")]
-    pub use crate::remote_adapter::{
-        DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply,
-        durable_reply,
-    };
 }
 mod retirement;
 pub(crate) mod sim;
@@ -112,9 +108,10 @@ pub use crate::local::endpoint::{ActorRef as ActorEndpoint, InstalledActor, Send
 pub use crate::local::environment::LocalActivationRejection;
 pub use crate::local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use crate::retirement::Retirement;
+#[cfg(feature = "durable")]
+pub use crate::terminal::RetiredFamily;
 pub use crate::terminal::{
-    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
-    ShutdownReport,
+    ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
 };
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use crate::topology::Hosts;
@@ -130,16 +127,14 @@ pub mod prelude {
         EstablishedCreation, EstablishedDelivery, EstablishedRecipient, Never, Protocol, Recipient,
         Step,
     };
-    pub use crate::entity::{
-        Entities, EntityActivationError, EntityAdmission, EntityCapacity, EntityDefinition,
-        EntityMetrics, EntityRef,
-    };
+    #[cfg(feature = "durable")]
+    pub use crate::durable::{Decision, EntityRef, StoreConfig};
     pub use crate::{
         ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
-        ApplicationSender, CallError, CallReply, ClientTargetError, Completion, DeclaredFamily,
-        ExternalActor, ExternalActorError, ExternalTarget, FamilyDeclarations, HasActor, HasFamily,
-        LocalCallError, MailAddr, MethodCalls, RegisteredActor, Registrations, Reply,
-        ReplyToCaller, RunningApp, SettlementFailure, ShutdownError, ShutdownReport, StartupError,
+        ApplicationSender, CallError, CallReply, ClientTargetError, Completion, ExternalActor,
+        ExternalActorError, ExternalTarget, HasActor, LocalCallError, MailAddr, MethodCalls,
+        RegisteredActor, Registrations, Reply, ReplyToCaller, RunningApp, SettlementFailure,
+        ShutdownError, ShutdownReport, StartupError,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,

@@ -1,0 +1,28 @@
+error[E0277]: `Counter` is not an actor this `App` can register
+  --> tests/compile/fail/aggregate_requires_store.rs:39:37
+   |
+39 |     let _without_store = App::new().actor(Counter);
+   |                                     ^^^^^ not a registrable actor
+   |
+help: the trait `RegisteredActor` is not implemented for `Counter`
+  --> tests/compile/fail/aggregate_requires_store.rs:27:1
+   |
+27 | #[mnesis::aggregate(state = Total, error = Infallible, id = String)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`
+   = note: a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`
+help: the following other types implement trait `RegisteredActor`
+  --> src/application/actor.rs
+   |
+   | / impl<B> RegisteredActor for StopOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `StopOnShutdown<B>`
+...
+   | / impl<B: Behavior> RegisteredActor for FinalizeOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `FinalizeOnShutdown<B>`
+   = note: required for `Counter` to implement `bombay::application::registration::StartRegistration`
+   = note: required for `Counter` to implement `Registration<(), ActorRegistration>`
+   = note: this error originates in the attribute macro `mnesis::aggregate` (in Nightly builds, run with -Z macro-backtrace for more info)
