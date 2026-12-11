@@ -1284,26 +1284,36 @@ if command -v git > /dev/null; then
 
   if command -v timeout > /dev/null; then
     # The lead holds its session past the 1-second limit with the real sleep;
-    # the run's own waits use the fake clock.
+    # the run's own waits use the fake clock. Only #42 is a PR of this
+    # repository from the branch into main at its head. Checks are pending at
+    # the first read of a PR, and failed after, or at once with checks.failed.
     cat > "$work/limit-gh.sh" <<'SH'
+pr() { printf '{"number":%s,"baseRefName":"%s","headRefName":"%s","headRefOid":"%s","isCrossRepository":%s}' "$@"; }
 case "$1 $2" in
   'pr list') echo "$*" >> pr.lists
-    printf '[{"number":41,"headRefOid":"%s"},{"number":42,"headRefOid":"%s"}]\n' "$(git rev-parse origin/main)" "$(cat pr.head)" ;;
+    branch=$(git branch --show-current) main=$(git rev-parse origin/main) head=$(cat pr.head)
+    printf '[%s,%s,%s,%s]\n' "$(pr 41 main "$branch" "$main" false)" "$(pr 43 main "$branch" "$head" true)" \
+      "$(pr 44 release "$branch" "$head" false)" "$(pr 42 main "$branch" "$head" false)" ;;
   'pr view') echo "$*" >> pr.views
-    echo '{"state":"OPEN","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}' ;;
+    if [ "$(wc -l < pr.views)" -eq 1 ] && [ ! -e checks.failed ]; then
+      echo '{"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":null}]}'
+    else
+      echo '{"state":"OPEN","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}'
+    fi ;;
   *) exec bash "${RUN_TEST_LAND_GH:?}" "$@" ;;
 esac
 SH
-    limit_branch() {
+    limit_branch() { # branch
       supervisor_repo
-      git switch -qc studio/1-step
+      git switch -qc "$1"
       echo 'the pushed step' > change
       git add -f change; git commit -qm step
       git rev-parse HEAD > pr.head
     }
+    view_args="pr view 42 --repo $HARNESS_REPO --json state,statusCheckRollup"
 
     name="a session that the limit stops at the head of its open PR hands the PR wait to the run"
-    limit_branch
+    limit_branch studio/1-step
     before 1 '"$RUN_TEST_REAL_SLEEP" 5'
     SUPERVISOR=architecture/run.sh run_case "$name" 1 '-|blocked b|blocked repaired' STEP_LIMIT=1 \
       RUN_TEST_REAL_SLEEP="$(command -v sleep)" RUN_GH="bash $work/limit-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" \
@@ -1313,24 +1323,38 @@ SH
     expect "$name" 'set aside #1 for 10 minutes: the session reached its limit'
     expect "$name" 'parked #1: blocked repaired$'
     ! grep -q 'failed the session reached its limit' "$dir/out" || fail "$name: the limit still failed the card"
-    [ "$(cat "$dir/pr.lists")" = "pr list --repo $HARNESS_REPO --head studio/1-step --state open --json number,headRefOid" ] ||
+    [ "$(cat "$dir/pr.lists")" = "pr list --repo $HARNESS_REPO --head studio/1-step --state open --json number,baseRefName,headRefName,headRefOid,isCrossRepository" ] ||
       fail "$name: wrong PR lookup: $(cat "$dir/pr.lists")"
-    [ "$(wc -l < "$dir/pr.views")" -eq 1 ] || fail "$name: the run did not read the PR exactly once"
+    [ "$(cat "$dir/pr.views")" = "$(printf '%s\n%s' "$view_args" "$view_args")" ] ||
+      fail "$name: the run did not read PR #42 at the limit and once in its wait: $(cat "$dir/pr.views")"
     [ -z "$(git -C "$dir" branch --show-current)" ] || fail "$name: the run stayed on the branch"
     [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse origin/main)" ] || fail "$name: the run did not leave for origin/main"
     [ "$(git -C "$dir" rev-parse studio/1-step)" = "$(cat "$dir/pr.head")" ] || fail "$name: the branch moved"
 
-    name="a session that the limit stops with an uncommitted repair fails and keeps the repair"
-    limit_branch
-    before 1 'echo repair >> change; "$RUN_TEST_REAL_SLEEP" 5'
-    SUPERVISOR=architecture/run.sh run_case "$name" 1 '-|blocked x|blocked b' STEP_LIMIT=1 \
-      RUN_TEST_REAL_SLEEP="$(command -v sleep)" RUN_GH="bash $work/limit-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" \
-      RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
-    sessions "$name" 3; order 1 1 2
-    expect "$name" '^run: STEP failed the session reached its limit of 1 minutes$'
-    [ ! -e "$dir/pr.lists" ] || fail "$name: the run read the PRs of a changed worktree"
-    [ "$(git -C "$dir" branch --show-current)" = studio/1-step ] || fail "$name: the run left the branch"
-    [ "$(git -C "$dir" status --porcelain)" = ' M change' ] || fail "$name: the repair was not kept"
+    # Each: a name, the branch, the action of the lead before the limit, then
+    # the wanted PR lists and PR reads.
+    lines() { if [ -e "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
+    while IFS='|' read -r -u 3 what branch action lists views; do
+      name="a session that the limit stops $what fails and stays on its branch"
+      limit_branch "$branch"
+      [ "$what" != 'after its checks failed' ] || touch checks.failed
+      before 1 "$action; \"\$RUN_TEST_REAL_SLEEP\" 5"
+      SUPERVISOR=architecture/run.sh run_case "$name" 1 '-|blocked x|blocked b' STEP_LIMIT=1 \
+        RUN_TEST_REAL_SLEEP="$(command -v sleep)" RUN_GH="bash $work/limit-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" \
+        RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
+      sessions "$name" 3; order 1 1 2
+      expect "$name" '^run: STEP failed the session reached its limit of 1 minutes$'
+      [ "$(lines "$dir/pr.lists")" = "$lists" ] || fail "$name: not $lists PR lists"
+      [ "$(lines "$dir/pr.views")" = "$views" ] || fail "$name: not $views PR reads"
+      [ "$(git -C "$dir" branch --show-current)" = "$branch" ] || fail "$name: the run left the branch"
+    done 3<<'CASES'
+with an uncommitted repair|studio/1-step|echo repair >> change|0|0
+with a commit that its PR does not hold|studio/1-step|echo more >> change; git commit -qam more|1|0
+after its checks failed|studio/1-step|:|1|1
+on a branch that names no card|studio/step|:|0|0
+CASES
+    [ "$(git -C "$work/case$((case_number - 3))" status --porcelain)" = ' M change' ] ||
+      fail "a session that the limit stops with an uncommitted repair: the repair was not kept"
   else
     echo 'run-test: unavailable: the session limit at the head of an open PR: timeout is not on PATH'
   fi

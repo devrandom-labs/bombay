@@ -16,8 +16,9 @@
 # Joel. It stops when no card is ready, none is set aside and none waits for
 # Joel, or when the lead or GitHub stays unusable for RUN_RETRIES tries.
 # STEP gate [reason] asks the run to run the full gate and, after a pass, land the step.
-# A session that reaches its limit on the clean, pushed head of an open PR is
-# set aside on that PR, as `STEP later 10 ... PR #N` is; any other limit fails.
+# A session that reaches its limit on the clean, pushed head of its card's open
+# PR while the checks are pending is set aside on that PR, as
+# `STEP later 10 ... PR #N` is; any other limit fails.
 # A restart with main keeps parked cards, card counts and the set-aside cards.
 # History, status and the weekly design review file stay in place.
 # The run follows the supervisor copy in its worktree.
@@ -841,20 +842,28 @@ check_batch_limit() {
   fi
 }
 
-# Prints the open PR whose head is this clean branch, after leaving the branch
-# for origin/main as a lead does after it arms the PR (.agents/project.md,
-# Automatic run). The session limit then hands the wait for the PR's checks to
-# the run (#768). Any change in the worktree, or a head that the PR does not
-# hold, keeps the limit a failure.
-limit_pr() {
-  local branch head changes json pr
+# Prints the open PR of card $1 whose head is this clean branch while its checks
+# are pending, after leaving the branch for origin/main as a lead does after it
+# arms the PR (.agents/project.md, Automatic run). The session limit then hands
+# the wait for the PR's checks to the run (#768). The branch names the card by
+# the rule of backlog.jq. A change in the worktree, a HEAD that is not the head
+# of an open PR of this repository into main, or checks that already ended keep
+# the limit a failure.
+limit_pr() { # card number
+  local card=$1 branch owner head changes json pr
   branch=$(${RUN_BRANCH:-git branch --show-current} 2> /dev/null) && [ -n "$branch" ] || return 1
+  owner=$(jq -rn --arg branch "$branch" '[$branch | splits("[/_.-]") | select(test("^[0-9]+$")) | tonumber][0] // empty' 2> /dev/null) || return 1
+  [ "$owner" = "$card" ] || return 1
   head=$(git rev-parse --verify HEAD 2> /dev/null) || return 1
   changes=$(git status --porcelain 2> /dev/null) && [ -z "$changes" ] || return 1
-  json=$(${RUN_GH:-gh} pr list --repo "$repo" --head "$branch" --state open --json number,headRefOid 2> /dev/null) || return 1
-  pr=$(jq -r --arg head "$head" 'map(select(.headRefOid == $head))[0].number // empty' <<< "$json" 2> /dev/null) || return 1
+  json=$(${RUN_GH:-gh} pr list --repo "$repo" --head "$branch" --state open \
+    --json number,baseRefName,headRefName,headRefOid,isCrossRepository 2> /dev/null) || return 1
+  pr=$(jq -r --arg head "$head" --arg branch "$branch" '
+    [.[] | select(.headRefOid == $head and .headRefName == $branch and .baseRefName == "main" and .isCrossRepository == false)][0].number
+    // empty' <<< "$json" 2> /dev/null) || return 1
   [[ $pr =~ ^[1-9][0-9]{0,8}$ ]] || return 1
-  git switch -q --detach origin/main 2> /dev/null || return 1
+  [ "$(pr_checks_state "$pr")" = pending ] || return 1
+  git switch -q --detach origin/main > /dev/null 2>&1 || return 1
   echo "$pr"
 }
 
@@ -909,7 +918,8 @@ session() { # card line or a label, note for the lead, prompt
        quota_reason=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-quota "$provider" .cache/step.log 2> /dev/null); then
       stop "$provider $quota_reason (cooldown recorded)" 2
     fi
-    if [ "$code" -eq 124 ] && pr=$(limit_pr); then
+    if [ "$code" -eq 124 ] && [[ $number =~ ^#[1-9][0-9]*$ ]] && pr=$(limit_pr "${number#\#}"); then
+      wrote=1
       result="STEP later 10 the session reached its limit of $limit minutes at the head of PR #$pr; the run watches the PR"
     elif [ "$code" -eq 124 ]; then result="STEP failed the session reached its limit of $limit minutes"
     else result="STEP failed the lead wrote no result line"; fi
