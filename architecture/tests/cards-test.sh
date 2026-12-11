@@ -571,7 +571,8 @@ writes <<'EXPECTED'
 ["project","item-edit","--project-id","board","--id","our-item","--field-id","status","--single-select-option-id","merged"]
 EXPECTED
 for field in stateReason 'timelineItems(last: 1, itemTypes: [CLOSED_EVENT])' \
-  'associatedPullRequests(first: 10) { nodes { merged mergeCommit { oid } } }'; do
+  '... on PullRequest { merged }' \
+  '... on Commit { oid associatedPullRequests(first: 10) { nodes { merged mergeCommit { oid } } } }'; do
   grep -Fq "$field" "$work/calls" || fail 'the board read does not ask for the closing record'
 done
 
