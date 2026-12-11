@@ -1282,6 +1282,59 @@ if command -v git > /dev/null; then
   sessions "$name" 3; order 1 2 1
   [ "$(cat "$dir/session.times")" = "$(printf '0\n0\n3600')" ] || fail "$name: the wait delayed ready work"
 
+  if command -v timeout > /dev/null; then
+    # The lead holds its session past the 1-second limit with the real sleep;
+    # the run's own waits use the fake clock.
+    cat > "$work/limit-gh.sh" <<'SH'
+case "$1 $2" in
+  'pr list') echo "$*" >> pr.lists
+    printf '[{"number":41,"headRefOid":"%s"},{"number":42,"headRefOid":"%s"}]\n' "$(git rev-parse origin/main)" "$(cat pr.head)" ;;
+  'pr view') echo "$*" >> pr.views
+    echo '{"state":"OPEN","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}' ;;
+  *) exec bash "${RUN_TEST_LAND_GH:?}" "$@" ;;
+esac
+SH
+    limit_branch() {
+      supervisor_repo
+      git switch -qc studio/1-step
+      echo 'the pushed step' > change
+      git add -f change; git commit -qm step
+      git rev-parse HEAD > pr.head
+    }
+
+    name="a session that the limit stops at the head of its open PR hands the PR wait to the run"
+    limit_branch
+    before 1 '"$RUN_TEST_REAL_SLEEP" 5'
+    SUPERVISOR=architecture/run.sh run_case "$name" 1 '-|blocked b|blocked repaired' STEP_LIMIT=1 \
+      RUN_TEST_REAL_SLEEP="$(command -v sleep)" RUN_GH="bash $work/limit-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" \
+      RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH" RUN_RETRY_WAIT=600
+    sessions "$name" 3; order 1 2 1
+    expect "$name" '^run: STEP later 10 the session reached its limit of 1 minutes at the head of PR #42; the run watches the PR$'
+    expect "$name" 'set aside #1 for 10 minutes: the session reached its limit'
+    expect "$name" 'parked #1: blocked repaired$'
+    ! grep -q 'failed the session reached its limit' "$dir/out" || fail "$name: the limit still failed the card"
+    [ "$(cat "$dir/pr.lists")" = "pr list --repo $HARNESS_REPO --head studio/1-step --state open --json number,headRefOid" ] ||
+      fail "$name: wrong PR lookup: $(cat "$dir/pr.lists")"
+    [ "$(wc -l < "$dir/pr.views")" -eq 1 ] || fail "$name: the run did not read the PR exactly once"
+    [ -z "$(git -C "$dir" branch --show-current)" ] || fail "$name: the run stayed on the branch"
+    [ "$(git -C "$dir" rev-parse HEAD)" = "$(git -C "$dir" rev-parse origin/main)" ] || fail "$name: the run did not leave for origin/main"
+    [ "$(git -C "$dir" rev-parse studio/1-step)" = "$(cat "$dir/pr.head")" ] || fail "$name: the branch moved"
+
+    name="a session that the limit stops with an uncommitted repair fails and keeps the repair"
+    limit_branch
+    before 1 'echo repair >> change; "$RUN_TEST_REAL_SLEEP" 5'
+    SUPERVISOR=architecture/run.sh run_case "$name" 1 '-|blocked x|blocked b' STEP_LIMIT=1 \
+      RUN_TEST_REAL_SLEEP="$(command -v sleep)" RUN_GH="bash $work/limit-gh.sh" RUN_TEST_LAND_GH="$work/land.sh" \
+      RUN_NOW="bash $work/now.sh" PATH="$work/sleep:$PATH"
+    sessions "$name" 3; order 1 1 2
+    expect "$name" '^run: STEP failed the session reached its limit of 1 minutes$'
+    [ ! -e "$dir/pr.lists" ] || fail "$name: the run read the PRs of a changed worktree"
+    [ "$(git -C "$dir" branch --show-current)" = studio/1-step ] || fail "$name: the run left the branch"
+    [ "$(git -C "$dir" status --porcelain)" = ' M change' ] || fail "$name: the repair was not kept"
+  else
+    echo 'run-test: unavailable: the session limit at the head of an open PR: timeout is not on PATH'
+  fi
+
   no_restart() {
     grep -q 'started again with the supervisor of main' "$dir/out" && fail "$name: the supervisor restarted"
     grep -q 'main session on' "$dir/out" && fail "$name: the new supervisor ran"
