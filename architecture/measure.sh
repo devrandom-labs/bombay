@@ -67,7 +67,7 @@ fi
 github_list() {
   local label=$1 items
   shift
-  if ! { items=$(gh "$@") && jq -er --arg label "$label" 'arrays |
+  if ! { items=$(read_retry gh "$@") && jq -er --arg label "$label" 'arrays |
       "\($label): \(if length == 100 then "at least " else "" end)\(length)",
       (.[] | "  #\(.number) \(.title[0:90])")' <<< "$items"; }; then
     printf '%s: unavailable\n' "$label"

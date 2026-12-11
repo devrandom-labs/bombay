@@ -20,6 +20,11 @@ cat > "$work/bin/gh" <<'STUB'
 case "$*" in
   'api --method GET repos/fixture/open-prs/activity -f ref=refs/heads/feat/'*' -f direction=desc -F per_page=1')
     [ "${GH_ACTIVITY_FAIL:-0}" = 0 ] || { echo 'gh: activity failure' >&2; exit 1; }
+    if [ -n "${GH_ACTIVITY_TIMEOUT_ONCE:-}" ] && [ ! -e "$GH_ACTIVITY_TIMEOUT_ONCE" ]; then
+      : > "$GH_ACTIVITY_TIMEOUT_ONCE"
+      echo 'Get "https://api.github.com/repos/fixture/open-prs/activity": dial tcp 140.82.121.6:443: i/o timeout' >&2
+      exit 1
+    fi
     [ "${GH_ACTIVITY_EMPTY:-0}" = 0 ] || exit 0
     jq --arg ref "${6#ref=}" '.[$ref] // []' "$GH_ACTIVITY"
     exit ;;
@@ -27,6 +32,11 @@ esac
 [ "$#" -eq 10 ] && [ "$1 $2 $3 $4 $5 $6 $7" = 'api graphql -f owner=fixture -f name=open-prs -f' ] &&
   [ "$9" = '--jq' ] && [ "${10}" = '.data.repository.pullRequests' ] || exit 98
 [ "${GH_FAIL:-0}" = 0 ] || { echo 'gh: fixture failure' >&2; exit 1; }
+if [ -n "${GH_TIMEOUT_ONCE:-}" ] && [ ! -e "$GH_TIMEOUT_ONCE" ]; then
+  : > "$GH_TIMEOUT_ONCE"
+  echo 'Post "https://api.github.com/graphql": dial tcp 140.82.121.5:443: i/o timeout' >&2
+  exit 1
+fi
 jq 'if type == "array" then {totalCount: length, nodes: (.[0:100] | map(
   . + {commits: {nodes: [{commit: {
     oid: .headRefOid,
@@ -34,7 +44,8 @@ jq 'if type == "array" then {totalCount: length, nodes: (.[0:100] | map(
   }}]}} | del(.statusCheckRollup)
 ))} else . end' "$GH_FIXTURE"
 STUB
-chmod +x "$work/bin/"{date,gh}
+printf '#!/bin/sh\nexit 0\n' > "$work/bin/sleep"
+chmod +x "$work/bin/"{date,gh,sleep}
 export PATH="$work/bin:$PATH" HARNESS_REPO=fixture/open-prs GH_FIXTURE="$work/prs.json"
 export GH_ACTIVITY="$work/activity.json"
 
@@ -193,6 +204,10 @@ for mode in '' --check; do
   diff -u <(printf '%s\n' "${activity_failure_report[@]}") "$work/out" || fail 'wrong report after activity error'
   diff -u <(printf '%s\n' 'gh: activity failure') "$work/err" || fail 'wrong activity read error'
 done
+GH_ACTIVITY_TIMEOUT_ONCE=$work/activity-timed-out run 1 --check
+printf '%s\n' "${activity_failure_report[@]/could not verify CI/no CI run}" | diff -u - "$work/out" ||
+  fail 'a timed-out activity read was not retried'
+[ -e "$work/activity-timed-out" ] || fail 'the activity read did not time out'
 printf '%s\n' "[$(pr 54 'Missing CI' 30 MERGEABLE BLOCKED "$auto" '[]' | with_head "$head_oid")]" > "$GH_FIXTURE"
 GH_ACTIVITY_EMPTY=1 run 1 --check
 diff -u <(printf '%s\n' 'open pull requests: 1 (active: 0, stalled: 1, ignored: 0)' \
@@ -281,6 +296,11 @@ for mode in '' --check; do
   printf '%s\n' 'gh: fixture failure' 'open-prs: the open pull requests could not be read' | diff -u - "$work/err" ||
     fail 'wrong read error'
 done
+# A read that timed out once is read again.
+echo '[]' > "$GH_FIXTURE"
+GH_TIMEOUT_ONCE=$work/timed-out run 0
+diff -u <(echo 'open pull requests: 0') "$work/out" || fail 'a timed-out read was not retried'
+[ -e "$work/timed-out" ] || fail 'the read did not time out'
 echo '{"message":"not a list"}' > "$GH_FIXTURE"
 run 1
-echo 'open-prs-test: empty, healthy, ignored, conflict, failed checks, auto-merge, age, missing CI, order, check tail, pending, truncation, input and read errors pass'
+echo 'open-prs-test: empty, healthy, ignored, conflict, failed checks, auto-merge, age, missing CI, order, check tail, pending, truncation, input, read errors and a retried timeout pass'

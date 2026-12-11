@@ -35,6 +35,11 @@ case "$*" in
        "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"nodes":[{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"},{"name":"Nix Flake Check","status":"IN_PROGRESS","conclusion":""}]}}}}]}},
       {"number":61,"title":"Conflicting pull request","headRefName":"feat/61","isDraft":false,"createdAt":"2025-11-10T13:40:00Z","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","autoMergeRequest":{"mergeMethod":"SQUASH"}}]}' ;;
   'pr list -R devrandom-labs/bombay --state merged --search merged:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
+    if [ -n "${PR_TIMEOUT_ONCE:-}" ] && [ ! -e "$PR_TIMEOUT_ONCE" ]; then
+      : > "$PR_TIMEOUT_ONCE"
+      echo 'Get "https://api.github.com/graphql": dial tcp 140.82.121.5:443: i/o timeout' >&2
+      exit 1
+    fi
     echo '[{"number":50,"title":"Merged pull request"}]'
     exit "${PR_FAIL:-0}" ;;
   'issue list -R devrandom-labs/bombay --state closed --search closed:2025-11-10T10:00:00Z..2025-11-10T14:00:00Z --limit 100 --json number,title')
@@ -58,6 +63,11 @@ case "$*" in
     cat "$DISPATCHED_RUNS" ;;
   'api repos/devrandom-labs/bombay/compare/abcd1234abcd...main?per_page=1')
     [ "${COMPARE_FAIL:-0}" = 0 ] || exit 1
+    if [ -n "${COMPARE_TIMEOUT_ONCE:-}" ] && [ ! -e "$COMPARE_TIMEOUT_ONCE" ]; then
+      : > "$COMPARE_TIMEOUT_ONCE"
+      echo 'Get "https://api.github.com/repos/devrandom-labs/bombay/compare": dial tcp 140.82.121.5:443: i/o timeout' >&2
+      exit 1
+    fi
     printf '{"status":"%s","ahead_by":12}\n' "${COMPARE_STATUS:-ahead}" ;;
   'api repos/devrandom-labs/bombay/compare/defa5678defa...main?per_page=1')
     echo '{"status":"identical","ahead_by":0}' ;;
@@ -242,6 +252,15 @@ expect '  main commits since run: 0'
 reject '  7 schedule'
 reject '  9 workflow_dispatch'
 
+# gh | jq -e exits 4 when gh timed out; that is not a missing login.
+COMPARE_TIMEOUT_ONCE=$work/compare-timed-out bash "$measure" "$work/lane copies" fixture-owner > "$work/out" ||
+  fail 'a timed-out commit comparison was not retried'
+[ -e "$work/compare-timed-out" ] || fail 'the commit comparison did not time out'
+expect '  main commits since run: 12'
+PR_TIMEOUT_ONCE=$work/merged-timed-out bash "$measure" "$work/lane copies" fixture-owner > "$work/out" ||
+  fail 'a timed-out merged pull request list was not retried'
+[ -e "$work/merged-timed-out" ] || fail 'the merged pull request list did not time out'
+expect 'pull requests merged: 1'
 if COMPARE_FAIL=1 bash "$measure" "$work/lane copies" fixture-owner > "$work/out"; then fail 'failed commit comparison returned success'; fi
 expect '  7 schedule completed success 2025-11-10T09:00:00Z abcd1234'
 expect '  main commits since run: unavailable'

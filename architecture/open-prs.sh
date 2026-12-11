@@ -43,10 +43,12 @@ if [ -z "$repo" ]; then
   exit 2
 fi
 
+# shellcheck source=architecture/read-retry.sh
+. "$here/read-retry.sh" || exit 1
 now=$(date +%s) || exit 1
 # Read only the last commit so long PRs still give us the head and its checks.
 # shellcheck disable=SC2016  # GraphQL variables are supplied by gh.
-if ! prs=$(gh api graphql -f owner="${repo%/*}" -f name="${repo#*/}" -f query='
+if ! prs=$(read_retry gh api graphql -f owner="${repo%/*}" -f name="${repo#*/}" -f query='
   query($owner: String!, $name: String!) {
     repository(owner: $owner, name: $name) {
       pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
@@ -84,7 +86,7 @@ if ! ci_reasons=$(jq -er --argjson now "$now" --argjson ci_grace "$ci_grace_minu
     | [.number, .headRepository.nameWithOwner, .headRefName, .headRefOid] | @tsv
   ) | join("\n")' <<< "$prs" | while IFS=$'\t' read -r number head_repo branch oid; do
     [ -n "$number" ] || continue
-    if ! activity=$(gh api --method GET "repos/$head_repo/activity" \
+    if ! activity=$(read_retry gh api --method GET "repos/$head_repo/activity" \
          -f ref="refs/heads/$branch" -f direction=desc -F per_page=1) ||
        ! reason=$(jq -rs --arg oid "$oid" --argjson now "$now" --argjson ci_grace "$ci_grace_minutes" '
          if length == 1 and (.[0] | type) == "array" then .[0][0]
