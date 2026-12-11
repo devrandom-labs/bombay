@@ -627,6 +627,8 @@ command_after_run() {
   rm "$TEST_ROOT/gate-hold.A"; finish "$a"; finish "$c" 0
   [ "$(line " A release $a$")" -lt "$(line " C command.start $c$")" ] || fail 'command did not follow run release'
   [ ! -e "$TURN_PATH" ] || fail 'successful command left turn'
+  # The wait runs no function that the supervisor defines only for a lane (#777).
+  ! grep -Fq 'command not found' "$TEST_ROOT/C/out" || fail "the turn wait called a missing command: $(grep -F 'command not found' "$TEST_ROOT/C/out" | head -n 1)"
   command_alone
 }
 run_case 1 'turn command waits for a run, then starts without lane files or notices' command_after_run

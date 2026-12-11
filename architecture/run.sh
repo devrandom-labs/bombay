@@ -389,6 +389,16 @@ release_turn() {
   leave_turn_queue
   release_turn_lock
 }
+
+# Defined before the merge turn, whose waits release the slot (#777); a run of
+# the turn command never holds it.
+active_lane_held=0 slot_waited=0
+release_active_lane() {
+  if [ "${active_lane_held:-0}" = 1 ]; then
+    exec 7>&-
+    active_lane_held=0
+  fi
+}
 trap release_turn EXIT
 
 is_run() {
@@ -742,7 +752,6 @@ lead_provider() {
   esac
 }
 
-active_lane_held=0 slot_waited=0
 try_lock_active_slot() {
   local slot=$1 rc=0
   exec 7>> "$HARNESS_STATE/active-lane.$slot.control" 2>/dev/null || return 2
@@ -826,13 +835,6 @@ slot_ready() {
   [ "$slot_waited" = 1 ] || return 0
   say "selecting again after the wait for the active-lane slot"
   return 1
-}
-
-release_active_lane() {
-  if [ "${active_lane_held:-0}" = 1 ]; then
-    exec 7>&-
-    active_lane_held=0
-  fi
 }
 
 post_merge_cleanup() {
