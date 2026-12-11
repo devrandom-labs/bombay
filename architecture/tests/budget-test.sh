@@ -100,9 +100,18 @@ expect_code 1 "$BASH" "$budget" detect-quota claude "$work/claude-fable-limit.lo
 expect_code 1 "$BASH" "$budget" detect-model-limit agy "$work/claude-fable-limit.log"
 printf '%s\n' "You've hit your limit · resets 5pm (Europe/Oslo)" > "$work/claude-account-limit.log"
 printf '%s\n' "You've hit your usage limit" > "$work/claude-usage-limit.log"
-for log in claude-account-limit claude-usage-limit claude-legacy-limit normal; do
+printf '%s\n' "+  echo \"You've hit your Fable limit\"" "# You've hit your Fable limit · resets Dec 14" \
+  "run: last lines: You've hit your Fable limit" > "$work/claude-quoted-limit.log"
+for log in claude-account-limit claude-usage-limit claude-legacy-limit claude-quoted-limit normal; do
   expect_code 1 "$BASH" "$budget" detect-model-limit claude "$work/$log.log"
   expect '' "$REPLY"
+done
+for log in claude-account-limit claude-usage-limit; do
+  BUDGET_NOW=2000600 HARNESS_QUOTA_COOLDOWN_SECONDS=3600 \
+    expect_code 0 "$BASH" "$budget" detect-quota claude "$work/$log.log"
+  expect 'provider quota or rate limit reached' "$REPLY"
+  [ -s "$state/budget-claude.cooldown" ]
+  "$BASH" "$budget" clear claude
 done
 
 # 4. End-to-end run.sh verification: claude lead, agy lead, --max-steps cap, and quota stop.

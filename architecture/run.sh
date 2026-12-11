@@ -870,11 +870,11 @@ limit_pr() { # card number
 
 # A Fable lead whose own pool is spent, while the Claude account still serves
 # other models, goes on with Opus for the rest of this run (#800). The ended
-# session is not a lead that cannot start, and it records no cooldown.
+# launch is not a lead that cannot start, and it records no cooldown.
 fable_fallback() {
-  local model words=() lead=() index=0 fable=0
+  local IFS=$' \t\n' model words=() lead=() index=0 fable=0
   [ -f "$root/architecture/budget.sh" ] || return 1
-  model=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-model-limit claude .cache/step.log 2> /dev/null) || return 1
+  model=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-model-limit claude .cache/step.log 2> /dev/null 7>&-) || return 1
   [ "$model" = fable ] || return 1
   read -ra words <<< "$STEP_LEAD"
   while [ "$index" -lt "${#words[@]}" ]; do
@@ -882,18 +882,23 @@ fable_fallback() {
       --model)
         [ "${words[index + 1]:-}" = fable ] || return 1
         fable=1 lead+=(--model opus --effort high) index=$((index + 2)) ;;
+      --model=fable) fable=1 lead+=(--model opus --effort high) index=$((index + 1)) ;;
+      --model=*) return 1 ;;
       --effort) index=$((index + 2)) ;;
+      --effort=*) index=$((index + 1)) ;;
       *) lead+=("${words[index]}") index=$((index + 1)) ;;
     esac
   done
   [ "$fable" = 1 ] || return 1
   STEP_LEAD=${lead[*]}
   say "the Fable limit is reached; the lead goes on as: $STEP_LEAD"
-  note "the Fable limit is reached; the lead goes on with Opus"
+  note "the Fable limit is reached; the lead goes on with Opus" || true
 }
 
 # One session of the lead on a card. Sets `result` and `seconds`.
 # The prompt is the next step of the card, unless a third argument gives another.
+# A launch that ends at the Fable limit is started again with Opus inside the
+# same session: one budget slot and one active-lane slot.
 session() { # card line or a label, note for the lead, prompt
   local number=${1%%$'\t'*} started=$SECONDS cap=() provider quota_reason code pr
   local prompt=${3:-"Lead the next step of card $number in the $lane lane. Follow the automatic run in .agents/project.md.$2"}
@@ -901,47 +906,48 @@ session() { # card line or a label, note for the lead, prompt
   acquire_active_lane
   if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ]; then
     code=0
-    HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$provider" "lane:$lane:$number" 2> .cache/budget.err || code=$?
+    HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$provider" "lane:$lane:$number" 2> .cache/budget.err 7>&- || code=$?
     if [ "$code" -ne 0 ]; then
       release_active_lane
       stop "$(tail -n 1 .cache/budget.err 2> /dev/null || echo "daily $provider budget or cooldown active")" "$([ "$code" -eq 75 ] && echo 0 || echo "$code")"
     fi
   fi
-  rm -f .cache/step
   if command -v timeout > /dev/null; then cap=(timeout --signal=TERM "$((limit * unit))"); fi
   say "session on ${1//$'\t'/ }"
   note "session on $number"
-  case "$provider" in
-    claude)
-      # Print mode stops background tasks 10 minutes after the last turn, and
-      # the card then parks with its change not committed. STEP_LIMIT bounds it.
-      # shellcheck disable=SC2086
-      CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
-      code=$?
-      cp .cache/step.log .cache/step 2> /dev/null || true
-      ;;
-    agy)
-      # shellcheck disable=SC2086
-      ${cap[@]+"${cap[@]}"} $STEP_LEAD -p "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
-      code=$?
-      cp .cache/step.log .cache/step 2> /dev/null || true
-      ;;
-    *)
-      # shellcheck disable=SC2086
-      ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
-      code=$?
-      ;;
-  esac
+  while :; do
+    rm -f .cache/step
+    started=$SECONDS
+    case "$provider" in
+      claude)
+        # Print mode stops background tasks 10 minutes after the last turn, and
+        # the card then parks with its change not committed. STEP_LIMIT bounds it.
+        # shellcheck disable=SC2086
+        CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        code=$?
+        cp .cache/step.log .cache/step 2> /dev/null || true
+        ;;
+      agy)
+        # shellcheck disable=SC2086
+        ${cap[@]+"${cap[@]}"} $STEP_LEAD -p "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        code=$?
+        cp .cache/step.log .cache/step 2> /dev/null || true
+        ;;
+      *)
+        # shellcheck disable=SC2086
+        ${cap[@]+"${cap[@]}"} $STEP_LEAD -C . -o .cache/step "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        code=$?
+        ;;
+    esac
+    result=$(tail -n 15 .cache/step 2> /dev/null | grep -E '^STEP (merged|planned|waiting|later|blocked|failed|reviewed|gate)' | tail -n 1)
+    # A session cut by its limit keeps the limit's own handling.
+    if [ -n "$result" ] || [ "$provider" != claude ] || [ "$code" -eq 124 ] || ! fable_fallback; then break; fi
+  done
   release_active_lane
   post_merge_cleanup
   seconds=$((SECONDS - started))
-  result=$(tail -n 15 .cache/step 2> /dev/null | grep -E '^STEP (merged|planned|waiting|later|blocked|failed|reviewed|gate)' | tail -n 1)
   wrote=1
   if [ -z "$result" ]; then
-    if [ "$provider" = claude ] && fable_fallback; then
-      session "$@"
-      return
-    fi
     wrote=0
     if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ] &&
        quota_reason=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-quota "$provider" .cache/step.log 2> /dev/null); then

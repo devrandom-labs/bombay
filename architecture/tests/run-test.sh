@@ -700,36 +700,49 @@ expect "$name" 'the lead could not start 3 times in a row'
 grep -q 'parked #' "$dir/out" && fail "$name: a card was parked"
 
 # A claude on PATH that ends at once with a limit while it names Fable, and
-# otherwise runs the scripted lead with its result on stdout (#800).
+# otherwise runs the scripted lead and prints its result (#800).
+# CLAUDE_LIMIT=account prints the account-wide limit instead; =timeout prints
+# the Fable limit and then runs past the session limit.
 mkdir "$work/claude-bin"
 printf '#!%s\n' "$BASH" > "$work/claude-bin/claude"
 cat >> "$work/claude-bin/claude" << 'STUB'
 printf '%s\n' "$*" >> "$STUB_DIR/claude.args"
-case " $* " in *' --model fable '*)
-  if [ "${CLAUDE_LIMIT:-}" = account ]; then echo "You've hit your limit · resets 5pm (Europe/Oslo)"
-  else echo "You've hit your Fable limit · resets Dec 14 at 5pm (Europe/Oslo). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue."; fi
+case " $* " in *' --model fable '* | *' --model=fable '*)
+  case "${CLAUDE_LIMIT:-}" in
+    account) echo "You've hit your limit · resets 5pm (Europe/Oslo)" ;;
+    *) echo "You've hit your Fable limit · resets Dec 14 at 5pm (Europe/Oslo). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue." ;;
+  esac
+  [ "${CLAUDE_LIMIT:-}" != timeout ] || exec sleep 5
   exit 1 ;;
 esac
-exec "$RUN_TEST_BASH" "$LEAD_STUB" -o /dev/stdout "${@: -1}"
+result=$(mktemp "$STUB_DIR/claude-result.XXXXXX")
+"$RUN_TEST_BASH" "$LEAD_STUB" -o "$result" "${@: -1}"
+code=$?
+cat "$result"; rm -f "$result"
+exit "$code"
 STUB
 chmod +x "$work/claude-bin/claude"
 fable_lead='claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto'
+opus_flags='-p --model opus --effort high --strict-mcp-config --permission-mode auto'
 claude_flags() { sed 's/ -- .*//' "$dir/claude.args"; }
 
-name="a claude lead at the Fable limit goes on with Opus at once, with no strike and no cooldown"
-dir=$work/case$((case_number + 1))
-run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
-  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
-sessions "$name" 2; order 1 2
-[ "$(claude_flags)" = "$(printf '%s\n' "${fable_lead#claude }" \
-  '-p --model opus --effort high --strict-mcp-config --permission-mode auto' \
-  '-p --model opus --effort high --strict-mcp-config --permission-mode auto')" ] ||
-  fail "$name: wrong claude calls: $(claude_flags)"
-sed -n 1p "$dir/claude.args" | grep -Fq -- ' -- Lead the next step of card #1 in' || fail "$name: the Fable session was not on #1"
-[ "$(grep -c 'the Fable limit is reached' "$dir/out")" -eq 1 ] || fail "$name: the fallback was not reported once"
-expect "$name" '^run: the Fable limit is reached; the lead goes on as: claude -p --model opus --effort high --strict-mcp-config --permission-mode auto$'
-[ ! -e "$dir/state/budget-claude.cooldown" ] || fail "$name: the Fable limit recorded a cooldown of claude"
-expect "$name" '^run: parked #2: blocked y$'
+for lead in "$fable_lead" 'claude -p --model=fable --effort=xhigh --strict-mcp-config --permission-mode auto'; do
+  name="a claude lead at the Fable limit goes on with Opus in the same session, with no strike and no cooldown: $lead"
+  dir=$work/case$((case_number + 1))
+  run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
+    HARNESS_CLAUDE_DAILY_LIMIT=2 HARNESS_MAX_ACTIVE_LANES=1 \
+    STEP_LEAD="$lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+  sessions "$name" 2; order 1 2
+  [ "$(claude_flags)" = "$(printf '%s\n' "${lead#claude }" "$opus_flags" "$opus_flags")" ] ||
+    fail "$name: wrong claude calls: $(claude_flags)"
+  sed -n 1p "$dir/claude.args" | grep -Fq -- ' -- Lead the next step of card #1 in' || fail "$name: the Fable launch was not on #1"
+  [ "$(grep -c 'the Fable limit is reached' "$dir/out")" -eq 1 ] || fail "$name: the fallback was not reported once"
+  expect "$name" "^run: the Fable limit is reached; the lead goes on as: claude $opus_flags\$"
+  [ "$(grep -c '^run: session on' "$dir/out")" -eq 2 ] || fail "$name: the fallback did not stay in its session"
+  [ "$(wc -l < "$dir/state/budget.tsv" | tr -d ' ')" -eq 2 ] || fail "$name: wrong budget slots: $(cat "$dir/state/budget.tsv")"
+  [ ! -e "$dir/state/budget-claude.cooldown" ] || fail "$name: the Fable limit recorded a cooldown of claude"
+  expect "$name" '^run: parked #2: blocked y$'
+done
 
 name="a claude lead at the account limit cools down and does not go on with Opus"
 dir=$work/case$((case_number + 1))
@@ -740,6 +753,16 @@ sessions "$name" 0
 expect "$name" '^run: claude provider quota or rate limit reached \(cooldown recorded\)$'
 [ -s "$dir/state/budget-claude.cooldown" ] || fail "$name: no cooldown of claude was recorded"
 ! grep -q 'Fable limit is reached' "$dir/out" || fail "$name: the account limit was taken for the Fable limit"
+
+name="a claude session cut by its limit keeps the limit's handling while its log names the Fable limit"
+dir=$work/case$((case_number + 1))
+run_case "$name" 1 'blocked x' STEP_LIMIT=1 HARNESS_STATE="$dir/state" CLAUDE_LIMIT=timeout \
+  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+sessions "$name" 0
+[ "$(claude_flags)" = "$(printf '%s\n' "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }")" ] ||
+  fail "$name: wrong claude calls: $(claude_flags)"
+! grep -q 'Fable limit is reached' "$dir/out" || fail "$name: a cut session was taken for the Fable limit"
+expect "$name" '^run: parked #1: failed the session reached its limit of 1 minutes$'
 
 name="a failure that the lead states is not taken for a lead that cannot start"
 run_case "$name" 1 'failed real|failed real|blocked b' RUN_QUICK=999

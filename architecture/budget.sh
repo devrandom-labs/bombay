@@ -238,18 +238,20 @@ detect_quota() {
   return 0
 }
 
-# Prints, in lower case, the Claude model whose own pool is spent when the log
-# ends with a model-scoped limit (`You've hit your Fable limit`). The account
-# pool still serves the other models, so this records no cooldown (#800).
+# Prints, in lower case, the Claude model whose own pool is spent when a line
+# of the end of a plain-text log starts with a model-scoped limit (`You've hit
+# your Fable limit`), as `claude -p` prints it. A quote of that text inside a
+# line is not the limit. The account pool still serves the other models, so
+# this records no cooldown (#800).
 detect_model_limit() {
   local provider=$1 log_file=$2 model
   valid_provider "$provider" || return $?
   [ "$provider" = claude ] || return 1
   [ -r "$log_file" ] || return 1
   model=$(tail -n 40 "$log_file" 2>/dev/null |
-    sed -nE "s/.*You've hit your (Fable|Opus|Sonnet|Haiku) limit.*/\1/p" | tail -n 1) || return 1
+    LC_ALL=C sed -nE "s/^You've hit your (Fable|Opus|Sonnet|Haiku) limit.*/\1/p" | tail -n 1) || return 1
   [ -n "$model" ] || return 1
-  printf '%s\n' "$model" | tr '[:upper:]' '[:lower:]'
+  printf '%s\n' "$model" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 usage() {
