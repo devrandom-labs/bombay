@@ -13,20 +13,20 @@ read_retry() (
     else
       status=$?
     fi
-    if read_failure_is_authentication "$status" "$diagnostics"; then break; fi
+    if read_failure_is_authentication "$diagnostics"; then break; fi
     if [ "$attempt" -lt 3 ]; then sleep "$attempt" || return; fi
   done
   cat -- "$diagnostics" >&2
   return "$status"
 )
 
-# read_failure_is_authentication <status> <diagnostics file>: gh exits 4 without
-# a login and prints HTTP 401 for a rejected token. A wrapper may replace the
-# status, so the text decides too.
+# read_failure_is_authentication <diagnostics file>: gh prints "gh auth login"
+# when it has no login and "HTTP 401" for a rejected token. The text decides,
+# not the status: gh exits 4 without a login, but so does `jq -e` that read
+# nothing from a gh that timed out.
 read_failure_is_authentication() {
   local text
-  [ "$1" != 4 ] || return 0
-  text=$(< "$2") || return 1
+  text=$(< "$1") || return 1
   [[ $text == *'HTTP 401'* || $text == *'gh auth login'* ]]
 }
 

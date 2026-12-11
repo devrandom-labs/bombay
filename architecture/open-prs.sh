@@ -86,7 +86,7 @@ if ! ci_reasons=$(jq -er --argjson now "$now" --argjson ci_grace "$ci_grace_minu
     | [.number, .headRepository.nameWithOwner, .headRefName, .headRefOid] | @tsv
   ) | join("\n")' <<< "$prs" | while IFS=$'\t' read -r number head_repo branch oid; do
     [ -n "$number" ] || continue
-    if ! activity=$(gh api --method GET "repos/$head_repo/activity" \
+    if ! activity=$(read_retry gh api --method GET "repos/$head_repo/activity" \
          -f ref="refs/heads/$branch" -f direction=desc -F per_page=1) ||
        ! reason=$(jq -rs --arg oid "$oid" --argjson now "$now" --argjson ci_grace "$ci_grace_minutes" '
          if length == 1 and (.[0] | type) == "array" then .[0][0]
