@@ -740,7 +740,7 @@ lead_provider() {
   esac
 }
 
-active_lane_held=0
+active_lane_held=0 slot_waited=0
 try_lock_active_slot() {
   local slot=$1 rc=0
   exec 7>> "$HARNESS_STATE/active-lane.$slot.control" 2>/dev/null || return 2
@@ -766,8 +766,10 @@ try_lock_active_slot() {
   fi
 }
 
+# Sets slot_waited to 1 when the slot was not free at once. A held slot is kept.
 acquire_active_lane() {
   local slot rc waited=0
+  [ "${active_lane_held:-0}" = 0 ] || return 0
   [ "${max_active_lanes:-0}" -gt 0 ] || return 0
   [ -n "${HARNESS_STATE:-}" ] || return 0
   (umask 077; mkdir -p -- "$HARNESS_STATE") 2>/dev/null || return 0
@@ -777,7 +779,7 @@ acquire_active_lane() {
     [ "$rc" = 0 ] && return 0
     [ "$rc" = 2 ] && { say "active-lane lock unavailable; continuing unlocked"; return 0; }
     exec 7>> "$HARNESS_STATE/active-lane.1.control" 2>/dev/null || return 0
-    active_lane_held=1
+    active_lane_held=1 slot_waited=1
     say "waiting for the active-lane slot"
     echo "waiting for the active-lane slot" > "$status"
     if [[ ${OSTYPE:-} == darwin* ]]; then
@@ -799,12 +801,23 @@ acquire_active_lane() {
       fi
     done
     if [ "$waited" = 0 ]; then
-      waited=1
+      waited=1 slot_waited=1
       say "waiting for the active-lane slot"
       echo "waiting for the active-lane slot" > "$status"
     fi
     sleep "$slot_poll"
   done
+}
+
+# A wait for the slot can outlast the selection: a set-aside ends, a card
+# merges, the order changes (#777). After a wait the run keeps the slot and
+# selects again, so no other lane takes it between the selection and the session.
+slot_ready() {
+  slot_waited=0
+  acquire_active_lane
+  [ "$slot_waited" = 1 ] || return 0
+  say "selecting again after the wait for the active-lane slot"
+  return 1
 }
 
 release_active_lane() {
@@ -1307,6 +1320,7 @@ while true; do
   done
   card=""
   if ! select_card; then
+    release_active_lane
     leave_turn_queue
     github_down=$((github_down + 1))
     [ "$github_down" -lt "$retries" ] || stop "GitHub could not be read $retries times in a row" 2
@@ -1329,6 +1343,7 @@ while true; do
     if [ "$tries" != done ] && [ "$tries" -lt 2 ] && [ "$pause" != pause ]; then due=1; fi
   fi
   if [ -z "$card" ] && [ "$due" = 0 ]; then
+    release_active_lane
     leave_turn_queue
     if [ "$once" != --once ] && { [ "${#aside_ends[@]}" -gt 0 ] \
       || [ "$for_joel" -gt 0 ]; }; then sync_main; fi
@@ -1381,6 +1396,7 @@ while true; do
   fi
 
   if [ "$(free_gib)" -lt "$free" ]; then
+    release_active_lane
     leave_turn_queue
     say "less than $free GiB free; making space"
     if [ -n "${RUN_CLEAN:-}" ]; then $RUN_CLEAN --own-target "$free" || true
@@ -1399,6 +1415,7 @@ while true; do
   number=${card%%$'\t'*}; number=${number#\#}
   if [ -n "$turn_enabled" ] && [ "$once" != --once ] && [ "$due" = 0 ] \
     && [ "${gate_requests[number]+set}" = set ] && [ -z "${gate_results[number]:-}" ]; then
+    release_active_lane
     take_card_turn "$number"
   else
     leave_turn_queue
@@ -1407,6 +1424,7 @@ while true; do
 
   waiting=0
   if [ "$due" = 1 ]; then
+    slot_ready || continue
     session "the weekly design review" "" \
       "Run the weekly design review of the $lane lane for week $week. Follow the weekly review in .agents/skills/design-review/SKILL.md."
     if [[ "$result" == "STEP reviewed"* ]]; then down=0; echo "$week done" > .cache/design-review
@@ -1424,7 +1442,7 @@ while true; do
   slept=0
   gate_note=""
   land_head="" gate_again=0
-  if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then full_gate; fi
+  if [ "$once" != --once ] && [ "${gate_requests[number]+set}" = set ]; then release_active_lane; full_gate; fi
   if [ -n "$land_head" ] && land_step; then
     release_turn
     post_merge_cleanup
@@ -1433,6 +1451,7 @@ while true; do
   fi
   release_turn
   [ "$gate_again" = 0 ] || continue
+  slot_ready || continue
   if [ "${card%%$'\t'*}" != "#$first" ]; then
     say "taking #$owner with its open change before first ready card #$first"
   fi
