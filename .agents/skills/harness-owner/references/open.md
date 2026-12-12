@@ -73,13 +73,12 @@ and step, in the OpenTelemetry form.
   `architecture/telemetry/`.
 - State: designed. A probe proved the path for one Claude Code session.
 - Next acts: the design review (step 0 of the design). Step 2 needs the
-  packages of [#779](https://github.com/labcast/labcast-server/issues/779).
+  packages of step 1 of the telemetry design (no card yet).
 
 ### The mutation score of changed code
 
-- Where: [#774](https://github.com/labcast/labcast-server/issues/774), a card
-  of the Nix lane (a nightly job).
-- Next act: when it has merged, read its number in the measure and add it to
+- Where: no card exists yet (a nightly job of the Nix lane).
+- Next act: when a card has merged, read its number in the measure and add it to
   the quality numbers of the report.
 
 ## Owed

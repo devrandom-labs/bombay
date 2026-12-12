@@ -50,7 +50,7 @@ echo '2026-11-20 11:12:13'
 STUB
 chmod +x "$work/bin/"*
 export PATH="$work/bin:$PATH"
-unset GATE_TEST_DURATION
+unset GATE_TEST_DURATION HARNESS_TEST_LOG_PREFIX
 export HARNESS_LANES='server studio nix'
 
 wait_for() {
@@ -98,18 +98,18 @@ building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-overlong.drv'...
 building '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-no-extension'...
 noise from the full gate
     Finished release [optimized] target(s) in 7.00s
-labcast-architecture-tests> Running 2 tests
-labcast-architecture-tests> first-test: running
-labcast-architecture-tests> first-test: still running
-labcast-architecture-tests> first-test: two cases pass
-labcast-architecture-tests> first-test: 2 checks pass
-labcast-architecture-tests> first-test: 2 cases fail
-labcast-architecture-tests> first-test: 2 cases pass
-labcast-architecture-tests> test result: ok.
+bombay-architecture-tests> Running 2 tests
+bombay-architecture-tests> first-test: running
+bombay-architecture-tests> first-test: still running
+bombay-architecture-tests> first-test: two cases pass
+bombay-architecture-tests> first-test: 2 checks pass
+bombay-architecture-tests> first-test: 2 cases fail
+bombay-architecture-tests> first-test: 2 cases pass
+bombay-architecture-tests> test result: ok.
      Summary [  3.220s] 5 tests run: 5 passed
 LOG
 wait_for recorded $'server\tnextest 5 tests run: 5 passed in 3.220 s'
-printf 'labcast-architecture-tests> first-test: running in Studio\n' > "$studio"
+printf 'bombay-architecture-tests> first-test: running in Studio\n' > "$studio"
 wait_for recorded $'studio\tself-tests: first line of first-test'
 printf '    Finished dev [unoptimized] target(s) in 3s\n' >> "$nix"
 wait_for recorded $'nix\tFinished dev [unoptimized] target(s) in 3s'
@@ -182,14 +182,16 @@ diff -u <(printf '86400\n86400\n86400\n86400\n') "$work/durations"
 
 mkdir -p "$root/custom/.cache"
 : > "$root/custom/.cache/gate.log"
-HARNESS_LANES=custom bash "$script" start "$custom" "$root" > "$work/custom-start"
+HARNESS_LANES=custom HARNESS_TEST_LOG_PREFIX=custom-tests bash "$script" start "$custom" "$root" > "$work/custom-start"
 wait_for started custom
 echo 'Finished custom target(s) in 1s' >> "$root/custom/.cache/gate.log"
-wait_for grep -Fq $'custom\tFinished custom target(s) in 1s' "$custom/gate-times.tsv"
+echo 'custom-tests> Running 3 tests' >> "$root/custom/.cache/gate.log"
+wait_for grep -Fq $'custom\tself-tests: Running 3 tests' "$custom/gate-times.tsv"
 [ "$(bash "$script" stop "$custom" "$root")" = 'gate-times stopped' ]
 diff -u - "$custom/gate-times.tsv" <<'EXPECTED'
 time	lane	text
 2026-11-20 11:12:13	custom	Finished custom target(s) in 1s
+2026-11-20 11:12:13	custom	self-tests: Running 3 tests
 EXPECTED
 
 mkdir "$work/no-timeout"

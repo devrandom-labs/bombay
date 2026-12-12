@@ -9,7 +9,7 @@ set -euo pipefail
 unset CDPATH
 # shellcheck source=architecture/project.env
 source "$(dirname -- "$0")/project.env"
-export HARNESS_LANES
+export HARNESS_LANES HARNESS_TEST_LOG_PREFIX
 
 usage() {
   echo 'usage: gate-times.sh start|status|stop <state folder> <worktree parent>' >&2
@@ -35,6 +35,7 @@ record() {
         sub(/^.*\//, "", lane)
         next
       }
+      BEGIN { prefix = ENVIRON["HARNESS_TEST_LOG_PREFIX"] }
       {
         text = $0
         if (text ~ /^building .\/nix\/store\/[a-z0-9]+-/) {
@@ -47,11 +48,11 @@ record() {
           text = substr(text, 1, RLENGTH)
         } else if (match(text, /Finished .* target\(s\) in .*/)) {
           text = substr(text, RSTART)
-        } else if (match(text, /^labcast-architecture-tests> (Running [0-9]+ tests|test result: [[:alnum:]_]+)/)) {
+        } else if (match(text, "^" prefix "> (Running [0-9]+ tests|test result: [[:alnum:]_]+)")) {
           text = substr(text, 1, RLENGTH)
-          sub(/^labcast-architecture-tests> /, "", text)
+          sub("^" prefix "> ", "", text)
           text = "self-tests: " text
-        } else if (text ~ /^labcast-architecture-tests> [a-z-]+-test: /) {
+        } else if (text ~ ("^" prefix "> [a-z-]+-test: ")) {
           split(text, fields, " ")
           script = fields[2]
           sub(/:$/, "", script)

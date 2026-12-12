@@ -55,7 +55,7 @@ Looked at and not taken: a metrics, a log and a trace server (three services to 
 ## Steps
 
 - 0. Review the section above under the [design review rule](../../../../AGENTS.md#steps-reviews--merge) (Claude Opus + Gemini Carbon High). An open High or Medium finding holds step 2.
-- 1. The packages `opentelemetry-collector-contrib`, `otel-cli` and `duckdb` are in the development shell and in the inputs of the architecture tests ([#779](https://github.com/labcast/labcast-server/issues/779), a card of the Nix lane).
+- 1. The packages `opentelemetry-collector-contrib`, `otel-cli` and `duckdb` are in the development shell and in the inputs of the architecture tests (no card exists yet).
 - 2. The collector and the queries. `architecture/telemetry/collector.yaml`; `architecture/telemetry.sh start|status|stop <state folder>` (one process, the form of `architecture/host-series.sh`); `architecture/telemetry/q.sh <state folder> sessions | cost-by-card | tool-failures | slow-tools`; a test with fixture files; lines in the registry; `architecture/harness.sh up` starts it. Acceptance: one session `claude -p` with the harness attributes is a row of `q.sh sessions` with its tokens and its cost, and no personal attribute is in the record.
 - 3. Antigravity (`agy`) sessions export or wrap spans through `otel-cli` alongside `budget.sh` ledger rows. Acceptance: one `agy` review session is a row of `q.sh sessions`.
 - 4. The supervisor gives each session the harness attributes and the export settings when the collector answers. One behaviour of `architecture/run.sh`, its own step and review. Acceptance: the sessions of one real step of a lane carry the lane, the card and the step.
