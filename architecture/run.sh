@@ -1513,7 +1513,7 @@ while true; do
       if [ "$set_aside" = 1 ] && [ "$kind" = checks ] && checks_run; then
         checks_waits[number]=$((${checks_waits[number]:-0} + 1))
         if [ "$max_checks_waits" -gt 0 ] && [ "${checks_waits[number]}" -gt "$max_checks_waits" ]; then
-          park "$card" "waited $max_checks_waits Checks runs without reproduction: $rest"
+          park "$card" "waited $max_checks_waits times for a Checks run without reproduction: $rest"
         else
           aside_ends[number]=$(($(now) + checks_limit * unit))
           aside_runs[number]=${checks_latest%%$'\t'*}
