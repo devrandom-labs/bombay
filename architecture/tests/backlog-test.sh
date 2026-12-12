@@ -12,10 +12,11 @@ fail() { echo "backlog-test: $*" >&2; exit 1; }
 # 138 after it, so no order of the items hides one behind the other. The third,
 # 139, is merged. #205 holds links to done issues inside the characters that
 # wrap a link, so it is ready. #206 holds links that name no card of the
-# project: a host alone, one path part, a Markdown link to an upstream issue,
-# an upstream issue with the number of #206, and a link of the project with a
-# second link after a comma. The second link does not start after white space
-# or an opening character, so it is no link and names nothing. GitHub allows no "~" in a
+# project: a host alone, one path part, a Markdown link to an upstream issue
+# and an upstream issue with the number of #206. It also holds a link of the
+# project, the merged card 137, with a second link after a comma. The second
+# link does not start after white space or an opening character, so it is no
+# link and names nothing. GitHub allows no "~" in a
 # name; a link with one must still keep its repository.
 cat > "$work/board.json" <<'BOARD'
 {"items":[
@@ -150,8 +151,8 @@ cat > "$work/links.json" <<'BOARD'
   {"content":{"number":140,"repository":"fixture/home"},"title":"Open","kind":"Task","phase":"Phase 1","workstream":"Runtime","status":"Active","assignees":["fixture-owner"]}
 ]}
 BOARD
-named() { # body of the dependencies of the card 210
-  jq --arg body "## Dependencies"$'\n'"$1" '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
+named() { # body of the dependencies of the card 210, and what stands between the heading and it
+  jq --arg body "## Dependencies${2-$'\n'}$1" '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
     "$work/links.json" > "$work/named.json"
   jq -r --arg lane nix --arg mode status --arg skip '' --arg assignee fixture-owner \
     --arg repository fixture/home -f "$architecture/backlog.jq" "$work/named.json" | sed -n '1p;/^cards outside/,$p'
@@ -183,6 +184,10 @@ a Markdown link|[x](https://github.com/Fixture/Home/issues/140)|card
 an angle link|<https://github.com/fixture/home/issues/140>|card
 a path of the project at the start|/issues/140|card
 a Markdown mark|**/issues/140**|**#140
+text before a scheme|**https://fixture/home/issues/140**|**https://fixture/home#140
+no scheme and a host|//fixture/home/issues/140|//fixture/home#140
+an empty path part after a host|https://fixture//home/issues/140|https://fixture//home#140
+an empty path part at the start|/Home/issues/140|/Home#140
 a comma ends no link|/issues/140,/issues/141|card
 a semicolon is link text|a;/issues/140|a;#140
 CASES
@@ -198,6 +203,7 @@ for character in ')' ']' '>'; do
   [ "$(named "$upstream$character/issues/140")" = "$none" ] || fail "a link of the project starts after $character"
   [ "$(named "x$character/issues/140")" = "$none" ] || fail "a link of the project starts after x$character"
 done
+[ "$(named '/issues/140' '')" = "$card" ] || fail 'no link of the project at the start of the text'
 [ "$(named 'a|/issues/140')" = "$(key 'a|#140')" ] || fail 'a bar is link text'
 [ "$(named "7/issues/140")" = "$(key '7#140')" ] || fail 'a digit does not begin the text of a link'
 

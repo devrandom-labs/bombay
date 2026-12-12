@@ -41,16 +41,17 @@ def done:
 # A link is a run of characters with no space and none of the characters that
 # wrap a link in Markdown or HTML, and it ends in /issues/<number>. It starts
 # at the start of the text, after white space, or after a character that opens
-# a link ( [ < " ' or the backtick, so no text left of a closing character or
-# of a number is a link. With nothing before /issues/ it is a card of the
-# project. Else the text before /issues/ loses a scheme and host if it has
-# them, and its last two path parts name the repository. A host is not a part
-# of that name. Fewer than two path parts name no repository; the link keeps
-# its own text as the key, so it blocks the card and shows in the status.
+# a link ( [ < " ' or the backtick. So text that comes right after a closing
+# character or after a number starts no link. With nothing before /issues/ it
+# is a card of the project. Else the text before /issues/ loses everything up
+# to the first // and the host after it, if it has them, and its last two path
+# parts name the repository. A host is not a part of that name. Fewer than two
+# path parts, or an empty one, name no repository; the link keeps its own text
+# as the key, so it blocks the card and shows in the status.
 def link($prefix; $number):
   if $prefix == "" then $number
-  else ($prefix | sub("^[A-Za-z][A-Za-z0-9+.-]*://[^/]*/?"; "") | split("/")) as $path
-    | if ($path | length) < 2 then "\($prefix)#\($number)"
+  else ($prefix | sub("^[^/]*//[^/]*/?"; "") | split("/")) as $path
+    | if ($path | length) < 2 or ($path[-2:] | any(. == "")) then "\($prefix)#\($number)"
       else issue($path[-2:] | join("/"); $number) end
   end;
 def dependencies:
