@@ -6,10 +6,27 @@ use mnesis_store::inbox::{CommandLookup, CommandOutcome, RecordedCommand};
 use mnesis_store::wire::{self, DecodeError, WireError};
 use mnesis_store::{EventType, Metadata, Payload, SchemaVersion, ValueError};
 
-use super::{CommandOffer, ConfirmedAnswer, FamilyDecision, Model};
+use mnesis_store::bytes::Bytes;
+
+use super::{Accepted, CommandOffer, ConfirmedAnswer};
 
 const FORMAT: SchemaVersion = SchemaVersion::INITIAL;
 const TAG: &str = "bombay.durable.command-result";
+const CHANGED: u8 = 1;
+const NO_OP: u8 = 2;
+
+/// The engine's recorded decision: whether the command appended events.
+pub(crate) fn outcome(accepted: Accepted<()>) -> CommandOutcome {
+    let tag = match accepted {
+        Accepted::Changed(()) => CHANGED,
+        Accepted::NoOp(()) => NO_OP,
+    };
+    CommandOutcome {
+        schema: SchemaVersion::INITIAL,
+        payload: Payload::from_bytes(Bytes::copy_from_slice(&[tag]))
+            .expect("one byte fits every payload bound"),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncodeFailure {
@@ -68,6 +85,8 @@ pub enum MalformedRecord {
     Frame(#[source] DecodeError),
     #[error("recorded result does not fit the application payload")]
     ResultPayload(#[source] ValueError),
+    #[error("unknown recorded decision")]
+    Decision,
 }
 
 pub struct UnreadableRecord<Position, Cause> {
@@ -95,10 +114,8 @@ pub(in crate::durable) fn classify<Position>(
     }
 }
 
-type DecodedResult<Family, Position, const EXTRA: usize> = Result<
-    ConfirmedAnswer<FamilyDecision<Family, EXTRA>, Position>,
-    UnreadableRecord<Position, <Family as Model<EXTRA>>::ResultError>,
->;
+type DecodedResult<Position> =
+    Result<ConfirmedAnswer<(), Position>, UnreadableRecord<Position, MalformedRecord>>;
 
 impl<Position> MatchingRecord<Position> {
     pub fn recorded(&self) -> &RecordedCommand<Position> {
@@ -109,20 +126,22 @@ impl<Position> MatchingRecord<Position> {
         self.record
     }
 
-    pub(in crate::durable) fn decode<Family: Model<EXTRA>, const EXTRA: usize>(
-        self,
-        model: &Family,
-    ) -> DecodedResult<Family, Position, EXTRA> {
-        match model.decode_result(&self.result) {
-            Ok(decision) => Ok(ConfirmedAnswer {
-                decision,
-                receipt: self.record.receipt,
-            }),
-            Err(cause) => Err(UnreadableRecord {
-                record: self.record,
-                cause,
-            }),
-        }
+    pub(in crate::durable) fn decode(self) -> DecodedResult<Position> {
+        let current = self.result.schema == SchemaVersion::INITIAL;
+        let accepted = match self.result.payload.as_slice() {
+            [CHANGED] if current => Accepted::Changed(()),
+            [NO_OP] if current => Accepted::NoOp(()),
+            _ => {
+                return Err(UnreadableRecord {
+                    record: self.record,
+                    cause: MalformedRecord::Decision,
+                });
+            }
+        };
+        Ok(ConfirmedAnswer {
+            accepted,
+            receipt: self.record.receipt,
+        })
     }
 }
 

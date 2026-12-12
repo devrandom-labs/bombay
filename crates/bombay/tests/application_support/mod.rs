@@ -6,8 +6,8 @@
 )]
 
 use bombay::{
-    ActorFailureAssessment, FamilyDeclarations, Registrations, RetirementAssessment, RunningApp,
-    ShutdownError, ShutdownReport,
+    ActorFailureAssessment, Registrations, RetirementAssessment, RunningApp, ShutdownError,
+    ShutdownReport,
 };
 use core::future::Future;
 use core::time::Duration;
@@ -23,8 +23,8 @@ pub(crate) async fn within<Step: Future>(step: Step) -> Step::Output {
 }
 
 /// Shut the application down and return every actor's joined evidence.
-pub(crate) async fn retired<Actors: Registrations, Families: FamilyDeclarations>(
-    app: RunningApp<Actors, Families>,
+pub(crate) async fn retired<Actors: Registrations, Store>(
+    app: RunningApp<Actors, Store>,
 ) -> ShutdownReport {
     match within(app.shutdown_with_report()).await {
         Ok(report) => report,
@@ -39,8 +39,8 @@ pub(crate) async fn retired<Actors: Registrations, Families: FamilyDeclarations>
 
 /// Shut the application down and require every actor to retire with
 /// established retirement and no failures.
-pub(crate) async fn retired_clean<Actors: Registrations, Families: FamilyDeclarations>(
-    app: RunningApp<Actors, Families>,
+pub(crate) async fn retired_clean<Actors: Registrations, Store>(
+    app: RunningApp<Actors, Store>,
 ) -> ShutdownReport {
     let report = retired(app).await;
     for actor in report.actors() {

@@ -1,6 +1,5 @@
 use crate::address::{ApplicationAddresses, MailAddr};
-#[cfg(feature = "remote")]
-use crate::entity::Entities;
+#[cfg(feature = "durable")]
 use crate::entity::{AdmissionFailure, EntityDefinition, EntityRef};
 use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, SendError, request_actor_shutdown};
 use crate::local::ingress::{Admission, AdmissionClosure};
@@ -15,16 +14,12 @@ use behavior::{
 };
 use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested};
 use communication::{Consumer, ControlSender, Received, TrySendError, mailbox_channel};
-#[cfg(feature = "remote")]
-use core::any::{Any, TypeId};
 use core::fmt;
 use core::future::Future;
 #[cfg(feature = "remote")]
 use core::sync::atomic::AtomicU64;
 #[cfg(feature = "remote")]
 use futures_util::future::Shared;
-#[cfg(feature = "remote")]
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 #[cfg(feature = "remote")]
 use tokio::sync::oneshot;
@@ -230,21 +225,6 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         &self,
     ) -> impl Future<Output = ActorRetirementReport> + use<P, Event, Families> {
         self.lifecycle().retirement()
-    }
-}
-
-#[cfg(feature = "remote")]
-impl<P: Protocol, Event> ApplicationHandle<P, Event, InstalledFamilies> {
-    /// Look up the receptionist of Entity family `D`.
-    ///
-    /// Returns `None` when the application did not declare `D`.
-    #[must_use]
-    pub fn entities<D: EntityDefinition>(&self) -> Option<Entities<D>> {
-        self.families
-            .receptionists
-            .get(&TypeId::of::<D>())
-            .and_then(|entities| entities.downcast_ref::<Entities<D>>())
-            .cloned()
     }
 }
 
@@ -615,8 +595,10 @@ where
     }
 }
 
+#[cfg(feature = "durable")]
 impl<D> target_sealed::Sealed for EntityRef<D> where D: EntityDefinition {}
 
+#[cfg(feature = "durable")]
 impl<D> ExternalTarget for EntityRef<D>
 where
     D: EntityDefinition,
@@ -656,13 +638,6 @@ where
 }
 
 impl<Api> ActorInterface<Api> {
-    #[cfg(all(feature = "durable", feature = "remote"))]
-    pub(crate) fn allocate_caller(&self) -> Result<MailAddr, ExternalActorError> {
-        self.allocations
-            .allocate()
-            .map_err(ExternalActorError::Allocation)
-    }
-
     pub(crate) const fn new(
         api: Api,
         allocations: ApplicationAddresses,
@@ -886,21 +861,10 @@ pub struct ApplicationHandle<P: Protocol, Event, Families = ()> {
     cleanup: Option<Shared<oneshot::Receiver<()>>>,
 }
 
-/// The Entity families one started application installed, behind their definition types.
+/// The marker a Node handle carries in place of installed Entity families.
 #[cfg(feature = "remote")]
-#[derive(Clone)]
-pub struct InstalledFamilies {
-    receptionists: Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
-}
-
-#[cfg(feature = "remote")]
-impl InstalledFamilies {
-    pub(crate) const fn new(
-        receptionists: Arc<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
-    ) -> Self {
-        Self { receptionists }
-    }
-}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InstalledFamilies;
 
 /// Explicit application lifecycle authority, separate from actor messaging.
 pub struct ApplicationLifecycle<P: Protocol, Event> {

@@ -30,8 +30,6 @@ if [ -d examples ]; then
     name=${dir#examples/}
     lines=$(find "$dir/src" -type f -name '*.rs' -exec cat {} + | wc -l | tr -d '[:space:]')
     case "$name" in
-      entity) limit=300 ;;          # Shrinks to <= 160 in #624
-      durable-entity) limit=203 ;;  # Shrinks to <= 160 in #682
       remote-counter) limit=1360 ;; # Shrinks to <= 160 in #621
       *) limit=160 ;;
     esac

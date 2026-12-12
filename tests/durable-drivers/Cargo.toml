@@ -10,9 +10,10 @@ license.workspace = true
 workspace = true
 
 [features]
-durable = ["dep:mnesis-fjall", "dep:mnesis-inmemory", "dep:tempfile"]
+durable = ["dep:mnesis", "dep:mnesis-fjall", "dep:mnesis-inmemory", "dep:tempfile"]
 
 [dependencies]
+mnesis = { workspace = true, optional = true, features = ["derive"] }
 mnesis-fjall = { workspace = true, optional = true }
 mnesis-inmemory = { workspace = true, optional = true }
 tempfile = { version = "3.27.0", optional = true }

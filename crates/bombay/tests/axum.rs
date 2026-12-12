@@ -5,10 +5,6 @@
 #![cfg(feature = "axum")]
 
 mod application_support;
-#[path = "axum/echoes.rs"]
-mod echoes;
-#[path = "axum/families.rs"]
-mod families;
 
 use application_support::within;
 use behavior_actors::ShutdownRequested;

@@ -12,15 +12,12 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 
 use behavior::{
-    ActionItem, AllocationRejection, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements,
-    BirthMode, ClassifySettlement, Here, InjectEvent, InterpretItem, InterpretationProgress,
-    InterpreterRequest, ItemSettlement, Never, NoBirthProtocols, NoReturnToEmitter, Protocol,
-    finish_item, prepare_item,
+    AllocationRejection, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
+    ClassifySettlement, Here, InjectEvent, Never, Protocol,
 };
 use behavior_actors::ShutdownRequested;
 
 use crate::address::MailAddr;
-use crate::capabilities::ApplicationCapabilities;
 use crate::launch::{LaunchPhase, LaunchRefusal, SpawnError};
 use crate::local::endpoint::ActorRef;
 use crate::terminal::RetirementNotificationError;
@@ -32,8 +29,6 @@ use super::bombay::HydrationHost;
 use super::bombay::{
     BombayEntityRuntime, EntityHost, NativeEntity, NativeEntityLease, bombay_entity_runtime,
 };
-#[cfg(all(feature = "durable", feature = "remote"))]
-use super::runtime::DispatchWait;
 use super::runtime::EntityReceptionist;
 #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
 use super::runtime::EntityShutdown;
@@ -43,39 +38,6 @@ use super::{
 };
 
 /// One nominal, asynchronously hydrated native Entity family.
-#[cfg_attr(
-    all(feature = "durable", not(bombay_layer_check)),
-    doc = r"
-
-Only the native durable host can select separate replay accounting. An ordinary
-downstream definition implements `hydrate` and keeps the normal family limit.
-
-```compile_fail,E0050
-use bombay::behavior::Never;
-use bombay::entity::{EntityDefinition, EntityId, HydrationTiming};
-use bombay::prelude::*;
-
-struct Ordinary;
-#[bombay::actor(message = Never)]
-impl Ordinary {}
-
-struct Family;
-impl EntityDefinition for Family {
-    type Id = u64;
-    type Behavior = StopOnShutdown<Ordinary>;
-    type HydrationError = Never;
-
-    async fn hydrate(&self, _: EntityId<u64>) -> Result<Self::Behavior, Never> {
-        Ok(Ordinary.stop_on_shutdown())
-    }
-
-    fn hydration_timing(&self) -> HydrationTiming {
-        HydrationTiming::Replay
-    }
-}
-```
-"
-)]
 pub trait EntityDefinition: Send + Sync + 'static {
     /// Stable domain identity stored by one Entity reference.
     type Id: Clone + Eq + Hash + Send + Sync + 'static;
@@ -128,17 +90,6 @@ pub trait EntityDefinition: Send + Sync + 'static {
         _id: EntityId<Self::Id>,
         _activation: ActivationId,
         _failure: EntityActivationError<Self::HydrationError, Self::Behavior>,
-    ) {
-    }
-
-    /// Consume one exact actor-originated admission refusal.
-    ///
-    /// The default drops the identity and the refusal, including its original
-    /// message, without storing them.
-    fn admission_refused(
-        &self,
-        _id: EntityId<Self::Id>,
-        _failure: AdmissionFailure<BehaviorMessage<Self::Behavior>>,
     ) {
     }
 
@@ -445,50 +396,12 @@ impl EntityMetricState {
     }
 }
 
-impl<C, N, P, Bindings, D, Path, Services> InterpretItem<EntityAdmission<D>, C::Event, Path>
-    for ApplicationCapabilities<C, N, P, Bindings, Services>
-where
-    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    D: EntityDefinition,
-    Self: Send,
-{
-    #[expect(
-        clippy::manual_async_fn,
-        reason = "retain the original receiving-loan opaque future; an async function captures unused route tags and would require new lifetime bounds"
-    )]
-    fn interpret_item<'a>(
-        &'a mut self,
-        input: <EntityAdmission<D> as ActionItem>::Input<'a>,
-        received: &'a mut Option<<EntityAdmission<D> as ActionItem>::Reply>,
-    ) -> impl Future<Output = ()> + Send + 'a
-    where
-        EntityAdmission<D>: 'a,
-    {
-        async move {
-            if received.is_some() {
-                return;
-            }
-            if input.is_none() {
-                return;
-            }
-            EntityAdmission::interpret(input, self.address()).await;
-            *received = Some(ItemSettlement::Accepted(()));
-        }
-    }
-}
-
 #[cfg(test)]
 pub(super) fn assert_activation_metrics(metrics: &EntityMetricState, expected: EntityMetrics) {
     assert_eq!(metrics.snapshot(), expected);
 }
 
 type InstalledRuntimeFor<D> = EntityRuntime<
-    <D as EntityDefinition>::Id,
-    BehaviorMessage<<D as EntityDefinition>::Behavior>,
-    BombayEntityRuntime<D>,
->;
-#[cfg(all(feature = "durable", feature = "remote"))]
-pub(crate) type EntityDispatch<D> = DispatchWait<
     <D as EntityDefinition>::Id,
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
     BombayEntityRuntime<D>,
@@ -530,11 +443,6 @@ impl<D> Entities<D>
 where
     D: EntityDefinition,
 {
-    #[cfg(feature = "durable")]
-    pub(crate) fn definition(&self) -> &D {
-        &self.definition
-    }
-
     #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
     pub(crate) async fn shutdown_for_test(
         &self,
@@ -567,7 +475,10 @@ where
     ///
     /// # Errors
     /// Returns the exact early refusal without affecting another incarnation.
-    pub async fn retire_entity(&self, id: &D::Id) -> Result<RetirementMode, EntityRetirementError> {
+    pub(crate) async fn retire_entity(
+        &self,
+        id: &D::Id,
+    ) -> Result<RetirementMode, EntityRetirementError> {
         self.receptionist
             .retire_entity(&EntityId::new(id.clone()))
             .await
@@ -575,7 +486,7 @@ where
 
     /// Begin passivation of the live incarnation of `id`.
     #[must_use]
-    pub fn passivate(&self, id: &D::Id) -> Passivation {
+    pub(crate) fn passivate(&self, id: &D::Id) -> Passivation {
         self.receptionist.passivate(&EntityId::new(id.clone()))
     }
 }
@@ -605,9 +516,8 @@ impl<D> EntityRef<D>
 where
     D: EntityDefinition,
 {
-    /// Borrow the stable domain identity.
-    #[must_use]
-    pub const fn id(&self) -> &D::Id {
+    #[cfg(test)]
+    pub(crate) const fn id(&self) -> &D::Id {
         self.id.get()
     }
 
@@ -620,111 +530,6 @@ where
             .receptionist
             .admit(origin, self.id.clone(), command)
             .await
-    }
-
-    #[cfg(all(feature = "durable", feature = "remote"))]
-    pub(crate) fn dispatch_from(
-        &self,
-        origin: MailAddr,
-        command: BehaviorMessage<D::Behavior>,
-    ) -> Result<EntityDispatch<D>, AdmissionFailure<BehaviorMessage<D::Behavior>>> {
-        self.entities
-            .receptionist
-            .dispatch(origin, self.id.clone(), command)
-    }
-
-    /// Form one typed request for the emitting actor's interpreter.
-    #[must_use]
-    pub fn request(&self, command: BehaviorMessage<D::Behavior>) -> EntityAdmission<D> {
-        EntityAdmission {
-            entity: self.clone(),
-            command,
-        }
-    }
-}
-
-/// One actor-originated command admitted by the emitting actor's interpreter.
-pub struct EntityAdmission<D>
-where
-    D: EntityDefinition,
-{
-    pub(crate) entity: EntityRef<D>,
-    pub(crate) command: BehaviorMessage<D::Behavior>,
-}
-
-impl<D> InterpreterRequest for EntityAdmission<D>
-where
-    D: EntityDefinition,
-{
-    type ReturnToEmitter = NoReturnToEmitter;
-    type LogicalProtocols = NoBirthProtocols;
-}
-
-impl<D> ActionItem for EntityAdmission<D>
-where
-    D: EntityDefinition,
-{
-    type Accepted = ();
-    type Rejection = Never;
-    type Prerequisite = Never;
-    type Custody = (Option<Self>, Option<Self::Reply>);
-    type Input<'a>
-        = &'a mut Option<Self>
-    where
-        Self: 'a;
-    type Reply = ItemSettlement<Self, (), Never, Never>;
-
-    fn prepare_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        prepare_item::<Self>(progress);
-    }
-
-    fn interpretation_input<'a>(
-        custody: &'a mut Self::Custody,
-    ) -> Option<(Self::Input<'a>, &'a mut Option<Self::Reply>)>
-    where
-        Self: 'a,
-    {
-        let (input, received) = custody;
-        if input.is_some() && received.is_none() {
-            Some((input, received))
-        } else {
-            None
-        }
-    }
-
-    fn finish_interpretation(
-        progress: &mut Option<InterpretationProgress<Self, Self::Custody, Self::Reply>>,
-    ) {
-        finish_item::<Self>(progress);
-    }
-}
-
-impl<D> EntityAdmission<D>
-where
-    D: EntityDefinition,
-{
-    pub(crate) async fn interpret(input: &mut Option<Self>, origin: MailAddr) {
-        let Some(admission) = input.as_ref() else {
-            return;
-        };
-        let notification_id = admission.entity.id.clone();
-        let admission_id = admission.entity.id.clone();
-        let Some(Self { entity, command }) = input.take() else {
-            return;
-        };
-        if let Err(failure) = entity
-            .entities
-            .receptionist
-            .admit(origin, admission_id, command)
-            .await
-        {
-            entity
-                .entities
-                .definition
-                .admission_refused(notification_id, failure);
-        }
     }
 }
 

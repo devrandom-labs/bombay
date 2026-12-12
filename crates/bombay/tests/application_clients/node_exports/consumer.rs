@@ -4,11 +4,10 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
-use super::super::counter::{CounterMessage, CounterProcessed, CounterValue};
-use super::actors::{ActorExports, Counters, Creator, Exports};
+use super::super::counter::{CounterMessage, CounterValue};
+use super::actors::{ActorExports, Creator, Exports};
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
-use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::{App, StopOnShutdown};
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
@@ -22,7 +21,6 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::slice;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::oneshot;
@@ -728,7 +726,7 @@ async fn pending_verification_allows_other_actor_requests() {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one causal two-target trace retains all native, provider, family and cleanup originals"
+    reason = "one causal two-target trace retains all native, provider and cleanup originals"
 )]
 #[allow(
     clippy::cognitive_complexity,
@@ -736,17 +734,7 @@ async fn pending_verification_allows_other_actor_requests() {
 )]
 async fn complete(presence: Presence, pending: ProviderStage) {
     let address = "tls/localhost:0".to_owned();
-    let reports = Arc::new(Mutex::new(Vec::new()));
-    let application = App::new()
-        .actor(Creator::default().stop_on_shutdown())
-        .entity_family(
-            Counters {
-                reports: Arc::clone(&reports),
-            },
-            DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
-                .expect("valid entity capacity"),
-        );
+    let application = App::new().actor(Creator::default().stop_on_shutdown());
     let mut network = configuration(&address, &EndpointRole::Receiver);
     network.max_retained_queries = NonZeroUsize::new(16).unwrap();
     let node = application.open_node(network).await.unwrap_or_else(
@@ -1038,29 +1026,8 @@ async fn complete(presence: Presence, pending: ProviderStage) {
             publication
                 .unwrap_or_else(|_| panic!("the independent lifecycle consumer remains owned"));
             *supplied_lifecycle.borrow_mut() = Some(application.lifecycle());
-            let interface = application.interface(());
-            let account = application
-                .entities::<Counters>()
-                .expect("the application declares the Counter family")
-                .entity(281);
-            let mut family = interface
-                .client_to::<_, CounterProcessed>(account)
-                .unwrap_or_else(|_| panic!("the actual family reply client allocates"));
-            let family_admission = family
-                .send(CounterMessage::IncrementAndReply {
-                    request_sequence: 283,
-                    reply_to: family.recipient(),
-                })
-                .await;
-            let family_reply = family.receive().await;
             let targets = (counter.clone(), ledger.clone());
-            *bound.borrow_mut() = Some((
-                admitted,
-                original,
-                family_admission,
-                family_reply,
-                (sibling_admission, sibling_value),
-            ));
+            *bound.borrow_mut() = Some((admitted, original, (sibling_admission, sibling_value)));
             Ok::<_, Refusal>(targets)
         },
     );
@@ -1107,8 +1074,7 @@ async fn complete(presence: Presence, pending: ProviderStage) {
                             .expect("real peer completed without a Work-owned service loop");
                         let sibling = {
                             let bound = bound.borrow();
-                            let (_, exported, _, _, _) =
-                                bound.as_ref().expect("binding precedes Work");
+                            let (_, exported, _) = bound.as_ref().expect("binding precedes Work");
                             exported.message.sibling.recipient()
                         };
                         let admission = values
@@ -1187,15 +1153,6 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         root_report.failures(),
         ActorFailureAssessment::NoFailuresFound
     );
-    let [family] = report.families() else {
-        panic!("the original nonempty family report");
-    };
-    let family_evidence = family
-        .evidence::<Counters>()
-        .expect("the Counter family retains its typed shutdown evidence");
-    let family_metrics = family_evidence.metrics();
-    let family_shutdown = family_evidence.shutdown();
-    let family_disposal = family_evidence.disposal_failure();
     assert!(polling.is_none() && disposals.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     let (counter_target, ledger_target) = binding_result
@@ -1209,22 +1166,13 @@ async fn complete(presence: Presence, pending: ProviderStage) {
         ledger_target.recipient(),
         bound.1.message.ledger.recipient()
     );
-    assert!(bound.0.is_ok() && bound.2.is_ok() && bound.4.0.is_ok());
+    assert!(bound.0.is_ok() && bound.2.0.is_ok());
     let sibling_value = bound
-        .4
+        .2
         .1
         .as_ref()
         .expect("actual binding-time sibling read");
     assert_eq!(sibling_value.message, 0);
-    assert_eq!(
-        bound
-            .3
-            .as_ref()
-            .expect("actual family increment reply")
-            .message
-            .request_sequence,
-        283
-    );
     assert_eq!(creator.address(), bound.1.from);
     let notifications = creator.notifications();
     notifications
@@ -1246,7 +1194,6 @@ async fn complete(presence: Presence, pending: ProviderStage) {
             };
             assert!(admission.is_ok());
             assert_eq!((value.from, value.message), (sibling_value.from, 0));
-            assert_ne!(value.from, bound.3.as_ref().unwrap().from);
         }
         Presence::Absent => {
             assert_eq!(absent_shutdown, Some(Ok(())));
@@ -1255,30 +1202,8 @@ async fn complete(presence: Presence, pending: ProviderStage) {
             assert!(observations.is_empty());
         }
     }
-    assert_eq!(
-        *family_metrics,
-        EntityMetrics {
-            activations: 1,
-            hydration_failures: 0,
-            launch_failures: 0,
-            capacity_refusals: 0,
-            forced_retirements: 0,
-            peak_hydrations: 1,
-            residents: 0
-        }
-    );
-    let EntityShutdown::Settled {
-        represented,
-        entities,
-    } = family_shutdown
-    else {
-        panic!("the exact family reaches its real shutdown barrier");
-    };
-    assert_eq!(*represented, 1);
-    assert_eq!(entities.as_slice(), [EntityId::new(281)]);
-    assert!(family_disposal.is_none());
     // Consuming extraction transfers the original native operation values only
-    // after every independent application/family/notification/close fact is owned.
+    // after every independent application/notification/close fact is owned.
     let (
         _counter_inputs,
         _counter_declarations,
@@ -1668,17 +1593,6 @@ async fn complete(presence: Presence, pending: ProviderStage) {
     assert_eq!(observed_value["value"], 1);
     assert!(decoded_allocation.borrow().is_some());
     drop(report);
-    let reports = Arc::try_unwrap(reports)
-        .unwrap_or_else(|_| panic!("joined family releases its definition"))
-        .into_inner()
-        .unwrap();
-    let [super::actors::CounterReport::Retired(id, _, joined, report)] = reports.as_slice() else {
-        panic!("the original family callback receives exactly one actual retirement");
-    };
-    assert_eq!(*id.get(), 281);
-    assert!(joined.is_ok());
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
     let counter_loans = counter_construction.borrow();
     let ledger_loans = ledger_construction.borrow();
     let counter_current = counter_authority.try_borrow_mut();

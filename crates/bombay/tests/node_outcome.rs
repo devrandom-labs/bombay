@@ -44,12 +44,9 @@ async fn counter_node() -> Node<(), (), (), Never, (StopOnShutdown<Counter>, ())
 }
 
 /// Read the registered Counter through its exported read command.
-async fn read<Actors, Families, Index>(
-    application: &RunningApp<Actors, Families>,
-) -> User<MailAddr, u64>
+async fn read<Actors, Store, Index>(application: &RunningApp<Actors, Store>) -> User<MailAddr, u64>
 where
     Actors: HasActor<StopOnShutdown<Counter>, Index>,
-    Families: FamilyDeclarations,
 {
     let counter = application.actor::<StopOnShutdown<Counter>, _>();
     let target = counter

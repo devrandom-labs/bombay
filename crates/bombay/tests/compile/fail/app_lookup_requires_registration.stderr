@@ -1,7 +1,7 @@
 error[E0277]: actor `Unregistered` was not registered on this `App`
-  --> tests/compile/fail/app_lookup_requires_registration.rs:83:24
+  --> tests/compile/fail/app_lookup_requires_registration.rs:30:24
    |
-83 |     let _missing = app.actor::<Unregistered, _>();
+30 |     let _missing = app.actor::<Unregistered, _>();
    |                        ^^^^^ `Unregistered` is not among these registrations
    |
    = help: the trait `bombay::application::registration::SelectActor<Unregistered, _>` is not implemented for `(Counter, ())`
@@ -18,48 +18,15 @@ help: `(R, Older)` implements trait `bombay::application::registration::SelectAc
    | / impl<A, Index, R, Older> SelectActor<A, Inside<Index>> for (R, Older)
    | | where
    | |     A: RegisteredActor,
-   | |     R: StartRegistration,
+   | |     R: StartEntry,
    | |     Older: SelectActor<A, Index>,
    | |_________________________________^ `bombay::application::registration::SelectActor<A, Inside<Index>>`
    = note: required for `(Counter, ())` to implement `HasActor<Unregistered, _>`
-note: required by a bound in `RunningApp::<Actors, Families>::actor`
+note: required by a bound in `RunningApp::<Actors, Store>::actor`
   --> src/application/mod.rs
    |
    |     pub fn actor<A, Index>(&self) -> ActorRef<A>
    |            ----- required by a bound in this associated function
 ...
    |         Actors: HasActor<A, Index>,
-   |                 ^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Families>::actor`
-
-error[E0277]: Entity family `Accounts` was not declared on this `App`
-  --> tests/compile/fail/app_lookup_requires_registration.rs:87:24
-   |
-87 |     let _missing = app.entities::<Accounts, _>();
-   |                        ^^^^^^^^ `Accounts` is not among these families
-   |
-   = help: the trait `bombay::application::families::SelectFamily<Accounts, _>` is not implemented for `()`
-   = note: declare it with `App::new().entities(...)` before `start`
-help: the following other types implement trait `bombay::application::families::SelectFamily<D, Index>`
-  --> src/application/families.rs
-   |
-   | / impl<D, Older> SelectFamily<D, Here> for (DeclaredFamily<D>, Older)
-   | | where
-   | |     D: EntityDefinition,
-   | |     Older: InstallFamilies,
-   | |___________________________^ `(DeclaredFamily<D>, Older)` implements `bombay::application::families::SelectFamily<D, Here>`
-...
-   | / impl<D, Index, Newest, Older> SelectFamily<D, Inside<Index>> for (DeclaredFamily<Newest>, Older)
-   | | where
-   | |     D: EntityDefinition,
-   | |     Newest: EntityDefinition,
-   | |     Older: SelectFamily<D, Index>,
-   | |__________________________________^ `(DeclaredFamily<Newest>, Older)` implements `bombay::application::families::SelectFamily<D, Inside<Index>>`
-   = note: required for `()` to implement `HasFamily<Accounts, _>`
-note: required by a bound in `RunningApp::<Actors, Families>::entities`
-  --> src/application/mod.rs
-   |
-   |     pub fn entities<D, Index>(&self) -> Entities<D>
-   |            -------- required by a bound in this associated function
-...
-   |         Families: HasFamily<D, Index>,
-   |                   ^^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Families>::entities`
+   |                 ^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store>::actor`

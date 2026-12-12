@@ -4,16 +4,13 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
-use super::super::super::counter::{
-    CounterIncremented, CounterMessage, CounterProcessed, CounterValue,
-};
+use super::super::super::counter::{CounterIncremented, CounterMessage, CounterValue};
 use super::super::super::ledger::{LedgerCommand, Receipts};
-use super::super::actors::{ActorExports, Counters, Creator, Exports};
+use super::super::actors::{ActorExports, Creator, Exports};
 use super::{peer, protocol, wire};
 use bombay::RunningApp;
 use bombay::actors::ActorExt;
 use bombay::behavior::User;
-use bombay::entity::{DirectoryConfig, EntityCapacity, EntityId, EntityMetrics, EntityShutdown};
 use bombay::prelude::{App, StopOnShutdown};
 use bombay::remote::{
     Attempt, CallbackExportInputs, Export, ExportError, ExportLimits, ExportPanics, ExportRefusals,
@@ -32,7 +29,7 @@ use std::future::ready;
 use std::num::NonZeroUsize;
 use std::panic::panic_any;
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use wire::{CounterInput, LedgerInput};
@@ -220,7 +217,7 @@ async fn protection_factory_panic_preserves_the_actual_native_reply() {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one complete refusal trace preserves native, provider, family, Work and cleanup originals"
+    reason = "one complete refusal trace preserves native, provider, Work and cleanup originals"
 )]
 #[allow(
     clippy::cognitive_complexity,
@@ -228,17 +225,7 @@ async fn protection_factory_panic_preserves_the_actual_native_reply() {
 )]
 async fn refused(stage: RefusalStage) {
     let address = "tls/localhost:0".to_owned();
-    let reports = Arc::new(Mutex::new(Vec::new()));
-    let application = App::new()
-        .actor(Creator::default().stop_on_shutdown())
-        .entity_family(
-            Counters {
-                reports: Arc::clone(&reports),
-            },
-            DirectoryConfig::default(),
-            EntityCapacity::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(2).unwrap())
-                .expect("valid entity capacity"),
-        );
+    let application = App::new().actor(Creator::default().stop_on_shutdown());
     let node = application
         .open_node(configuration(&address, &EndpointRole::Receiver))
         .await
@@ -582,33 +569,12 @@ async fn refused(stage: RefusalStage) {
                 CounterInput::Increment(293),
                 &requests,
             );
-            let mut family = application
-                .interface(())
-                .client_to::<_, CounterProcessed>(
-                    application
-                        .entities::<Counters>()
-                        .expect("the application declares the Counter family")
-                        .entity(307),
-                )
-                .unwrap_or_else(|_| panic!("the same concrete family client allocates"));
-            let family_admission = family
-                .send(CounterMessage::IncrementAndReply {
-                    request_sequence: 311,
-                    reply_to: family.recipient(),
-                })
-                .await;
-            let family_reply = family.receive().await;
             let targets = (counter.clone(), ledger.clone());
             let lifecycle = application.lifecycle();
             let read_target = counter.clone();
             let ledger_target = ledger.clone();
-            *binding.borrow_mut() = Some((
-                admission,
-                actual,
-                family_admission,
-                family_reply,
-                (target, sibling_address, ledger_address),
-            ));
+            *binding.borrow_mut() =
+                Some((admission, actual, (target, sibling_address, ledger_address)));
             let sibling_request = match stage {
                 RefusalStage::VerifiedDisposal
                 | RefusalStage::RefusedDisposal
@@ -787,20 +753,8 @@ async fn refused(stage: RefusalStage) {
     assert!(polling.is_none() && kernel_disposal.is_empty());
     assert!(withdrawal_polling.is_none() && withdrawal_disposal.is_none());
     let notifications = root_actor.notifications();
-    let [family] = shutdown_report.families() else {
-        panic!("actual nonempty family cleanup result");
-    };
-    let family = family
-        .evidence::<Counters>()
-        .expect("the Counter family retains its typed shutdown evidence");
-    let (shutdown, metrics, disposal) = (
-        family.shutdown(),
-        family.metrics(),
-        family.disposal_failure(),
-    );
     let binding = binding.borrow();
-    let (admission, actual, family_admission, family_reply, addresses) =
-        binding.as_ref().expect("actual binding trace acquired");
+    let (admission, actual, addresses) = binding.as_ref().expect("actual binding trace acquired");
     let (_counter_inputs, _counter_declarations, declared, withdrawn, ingress, counter_requests) =
         counter.into_parts();
     let (
@@ -820,15 +774,7 @@ async fn refused(stage: RefusalStage) {
         .as_ref()
         .expect("actual peer connection closes independently");
     assert_eq!(peer.received(), 0);
-    assert!(admission.is_ok() && family_admission.is_ok());
-    assert_eq!(
-        family_reply
-            .as_ref()
-            .expect("actual family reply before refusal")
-            .message
-            .request_sequence,
-        311
-    );
+    assert!(admission.is_ok());
     protocol::assert_retired(&shutdown_report);
     assert_eq!(root_actor.address(), actual.from);
     notifications
@@ -839,28 +785,7 @@ async fn refused(stage: RefusalStage) {
         .retirement
         .as_ref()
         .expect("joined retirement fact survives refusal");
-    let EntityShutdown::Settled {
-        represented,
-        entities,
-    } = shutdown
-    else {
-        panic!("actual family settled");
-    };
-    assert_eq!(*represented, 1);
-    assert_eq!(entities.as_slice(), [EntityId::new(307)]);
-    assert_eq!(
-        *metrics,
-        EntityMetrics {
-            activations: 1,
-            hydration_failures: 0,
-            launch_failures: 0,
-            capacity_refusals: 0,
-            forced_retirements: 0,
-            peak_hydrations: 1,
-            residents: 0
-        }
-    );
-    assert!(disposal.is_none() && ingress.is_empty() && ledger_ingress.is_empty());
+    assert!(ingress.is_empty() && ledger_ingress.is_empty());
     match stage {
         RefusalStage::Binding => {
             let Err(refusal) = bound.expect("actual binding was attempted") else {
@@ -1361,16 +1286,4 @@ async fn refused(stage: RefusalStage) {
     }
     drop(shutdown_report);
     drop(root_handle.borrow_mut().take());
-    let reports = Arc::try_unwrap(reports)
-        .unwrap_or_else(|_| panic!("joined family releases its definition"))
-        .into_inner()
-        .unwrap();
-    let [super::super::actors::CounterReport::Retired(id, _, joined, report)] = reports.as_slice()
-    else {
-        panic!("exactly one original family native retirement after refusal");
-    };
-    assert_eq!(*id.get(), 307);
-    assert!(joined.is_ok(), "original family native task joins");
-    assert_eq!(report.retirement(), RetirementAssessment::Established);
-    assert_eq!(report.failures(), ActorFailureAssessment::NoFailuresFound);
 }

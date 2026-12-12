@@ -52,10 +52,6 @@ use zenoh::Session;
 use zenoh::query::{ConsolidationMode, Reply};
 use zenoh::sample::Locality;
 
-#[cfg(all(feature = "durable", not(bombay_layer_check)))]
-#[path = "identity/durable.rs"]
-mod durable;
-
 #[path = "../application_clients/node_exports/actors.rs"]
 #[allow(
     clippy::duplicate_mod,

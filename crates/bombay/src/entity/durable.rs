@@ -21,22 +21,19 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
-use crate::interface::{ExternalTarget, target_sealed};
 use crate::local::reply::{Reply, ReplyToCaller};
 
 use super::bombay::{HostIdentity, HydrationHost, Scans};
-use super::{
-    ActivationId, AdmissionFailure, EntityDefinition, EntityId, EntityRef, HydrationTiming,
-};
+use super::{ActivationId, EntityDefinition, EntityId, HydrationTiming};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::ActorRetirementReport;
 
 pub(crate) mod sealed {
-    pub trait Sealed {}
+    pub(crate) trait Sealed {}
 }
 
 /// The store-independent operation owned by one native durable job.
-pub trait DurablePort: sealed::Sealed + Send + Sync + 'static {
+pub(crate) trait DurablePort: sealed::Sealed + Send + Sync + 'static {
     type Id: Clone + Eq + Hash + Send + Sync + 'static;
     type Request: Send + 'static;
     type Outcome: Send + 'static;
@@ -53,7 +50,7 @@ pub trait DurablePort: sealed::Sealed + Send + Sync + 'static {
 }
 
 /// Bind a durable port to the application's native Entity host.
-pub struct DurableEntity<Port: DurablePort> {
+pub(crate) struct DurableEntity<Port: DurablePort> {
     port: Arc<Port>,
     #[cfg(all(test, not(bombay_layer_check)))]
     interrupt_fence: Option<()>,
@@ -65,13 +62,9 @@ pub struct DurableEntity<Port: DurablePort> {
 type DurableRetirement = Result<(), tokio::task::JoinError>;
 
 impl<Port: DurablePort> DurableEntity<Port> {
-    pub(crate) fn port(&self) -> &Port {
-        &self.port
-    }
-
     /// Use the native directory, mailbox and task owner for this family.
     #[must_use]
-    pub fn new(port: Port) -> Self {
+    pub(crate) fn new(port: Port) -> Self {
         Self {
             port: Arc::new(port),
             #[cfg(all(test, not(bombay_layer_check)))]
@@ -100,7 +93,7 @@ impl<Port: DurablePort> DurableEntity<Port> {
 }
 
 /// The protocol to include in the application topology.
-pub type DurableProtocol<Port> = MessageProtocol<MailAddr, DurableCall<Port>>;
+pub(crate) type DurableProtocol<Port> = MessageProtocol<MailAddr, DurableCall<Port>>;
 
 impl<Port: DurablePort> EntityDefinition for DurableEntity<Port> {
     type Id = Port::Id;
@@ -146,96 +139,16 @@ pub(crate) type ReplyOf<Port> =
     Answer<<Port as DurablePort>::Request, <Port as DurablePort>::Outcome>;
 
 /// A request and its unique publication capability, carried by the native mailbox.
-pub struct DurableCall<Port: DurablePort> {
+pub(crate) struct DurableCall<Port: DurablePort> {
     request: Port::Request,
     reply: Reply<ReplyOf<Port>>,
-    target: Option<Arc<DurableScope>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DurableScope {
-    pub(crate) placement: crate::domain::placement::PlacementScope,
-    pub(crate) family: crate::ports::identity::ProtocolName,
-    pub(crate) entity: Arc<[u8]>,
-}
-
-/// A cold protected route selection, checked against its installed family before use.
-pub struct DurableDescriptor<Port: DurablePort> {
-    pub(crate) port: Port,
-    pub(crate) id: EntityId<Port::Id>,
-    pub(crate) scope: DurableScope,
-}
-
-impl<Port: DurablePort> DurableDescriptor<Port> {
-    #[must_use]
-    pub const fn scope(&self) -> &crate::domain::placement::PlacementScope {
-        &self.scope.placement
-    }
-
-    #[must_use]
-    pub const fn protocol(&self) -> &crate::ports::identity::ProtocolName {
-        &self.scope.family
-    }
-}
-
-/// An installed durable target whose entity identity cannot change at dispatch.
-pub struct DurableTarget<Definition: EntityDefinition> {
-    pub(crate) entity: EntityRef<Definition>,
-    pub(crate) scope: Arc<DurableScope>,
-}
-
-impl<Definition: EntityDefinition> DurableTarget<Definition> {
-    #[must_use]
-    pub fn scope(&self) -> &crate::domain::placement::PlacementScope {
-        &self.scope.placement
-    }
-
-    #[must_use]
-    pub fn protocol(&self) -> &crate::ports::identity::ProtocolName {
-        &self.scope.family
-    }
-}
-
-impl<Port: DurablePort> target_sealed::Sealed for DurableTarget<DurableEntity<Port>> {}
-
-impl<Port: DurablePort> ExternalTarget for DurableTarget<DurableEntity<Port>> {
-    type Message = DurableCall<Port>;
-    type Error = AdmissionFailure<Self::Message>;
-
-    async fn send_from(&self, origin: MailAddr, message: Self::Message) -> Result<(), Self::Error> {
-        self.entity
-            .admit_from(origin, message.with_target(self.scope.clone()))
-            .await
-    }
-}
-
-#[cfg(feature = "remote")]
-impl<Port: DurablePort> DurableTarget<DurableEntity<Port>> {
-    pub(crate) fn dispatch(
-        &self,
-        origin: MailAddr,
-        message: DurableCall<Port>,
-    ) -> Result<super::EntityDispatch<DurableEntity<Port>>, AdmissionFailure<DurableCall<Port>>>
-    {
-        self.entity
-            .dispatch_from(origin, message.with_target(self.scope.clone()))
-    }
 }
 
 impl<Port: DurablePort> DurableCall<Port> {
     /// Build the owned input to `EntityRef::call`.
     #[must_use]
-    pub const fn new(request: Port::Request, reply: Reply<ReplyOf<Port>>) -> Self {
-        Self {
-            request,
-            reply,
-            target: None,
-        }
-    }
-
-    pub(crate) fn with_target(mut self, target: Arc<DurableScope>) -> Self {
-        self.target = Some(target);
-        self
+    pub(crate) const fn new(request: Port::Request, reply: Reply<ReplyOf<Port>>) -> Self {
+        Self { request, reply }
     }
 
     fn busy(self) -> ReplyToCaller<ReplyOf<Port>> {
@@ -245,7 +158,7 @@ impl<Port: DurablePort> DurableCall<Port> {
 
 /// The exact answer owned by the originating call.
 #[derive(Debug)]
-pub enum Answer<Request, Outcome> {
+pub(crate) enum Answer<Request, Outcome> {
     Outcome(Outcome),
     /// No durable job started. The original request is available for retry.
     Busy(Request),
@@ -254,7 +167,7 @@ pub enum Answer<Request, Outcome> {
 
 /// Where the job stopped when an outcome could not be established.
 #[derive(Debug)]
-pub enum Interruption {
+pub(crate) enum Interruption {
     BeforeSubmission(InterruptedBy),
     Uncertain(InterruptedBy),
 }
@@ -287,7 +200,7 @@ impl fmt::Debug for DurablePanic {
 }
 
 /// Session custody returned to the activation that started the job.
-pub enum SessionUpdate<Value> {
+pub(crate) enum SessionUpdate<Value> {
     Resume(Value),
     Drain,
 }
@@ -299,13 +212,13 @@ enum Session<Value> {
 }
 
 /// The durable behavior selected by the native Entity definition.
-pub struct DurableActor<Port: DurablePort> {
+pub(crate) struct DurableActor<Port: DurablePort> {
     port: Arc<Port>,
     session: Session<Port::Session>,
 }
 
 /// Native user input and the settlement of a registered operation.
-pub enum DurableEvent<Port: DurablePort> {
+pub(crate) enum DurableEvent<Port: DurablePort> {
     Call(User<MailAddr, DurableCall<Port>>),
     Returned(ActionItemResult<DurableEffect<Port>>),
 }
@@ -335,7 +248,7 @@ impl<Port: DurablePort> ComposedEvent for DurableEvent<Port> {
 }
 
 /// The source of a durable operation's causal settlement.
-pub struct DurableSource;
+pub(crate) struct DurableSource;
 
 impl<Port: DurablePort> EventIngress<DurableSource, ActionItemResult<DurableEffect<Port>>>
     for DurableEvent<Port>
@@ -414,17 +327,17 @@ impl<Port: DurablePort> DurableActor<Port> {
 }
 
 /// Owned source action for one request.
-pub struct DurableEffect<Port: DurablePort> {
+pub(crate) struct DurableEffect<Port: DurablePort> {
     port: Arc<Port>,
     session: Port::Session,
     call: DurableCall<Port>,
 }
 
 /// The operation was refused before consuming its request and session.
-pub struct Busy;
+pub(crate) struct Busy;
 
 /// A native operation returned session custody.
-pub struct Returned<Value> {
+pub(crate) struct Returned<Value> {
     activation: ActivationId,
     update: SessionUpdate<Value>,
 }
@@ -447,11 +360,10 @@ enum Submission<Outcome> {
 
 /// Interpreter-owned progress. The port records a definitive outcome before
 /// operating on any state that could fail to return to the actor.
-pub struct Progress<Outcome> {
+pub(crate) struct Progress<Outcome> {
     submission: Submission<Outcome>,
     pub(crate) scans: Scans,
     host: Option<Arc<HostIdentity>>,
-    target: Option<Arc<DurableScope>>,
 }
 
 impl<Outcome> Progress<Outcome> {
@@ -459,16 +371,8 @@ impl<Outcome> Progress<Outcome> {
         self.host.as_deref()
     }
 
-    pub(crate) fn target(&self) -> Option<&DurableScope> {
-        self.target.as_deref()
-    }
-
     pub(crate) fn submitted(&mut self) {
         self.submission = Submission::Submitted;
-    }
-
-    pub(crate) fn confirmed_no_effect(&mut self) {
-        self.submission = Submission::Unsubmitted;
     }
 
     pub(crate) fn settle(&mut self, outcome: Outcome) {
@@ -579,17 +483,12 @@ where
             } = input
                 .take()
                 .expect("reservation was made for the original effect");
-            let DurableCall {
-                request,
-                reply,
-                target,
-            } = call;
+            let DurableCall { request, reply } = call;
             let completion = Completion::<Port> {
                 progress: Progress {
                     submission: Submission::Unsubmitted,
                     scans: work.scans.clone(),
                     host: work.identity.clone(),
-                    target,
                 },
                 reply: Some(reply),
             };

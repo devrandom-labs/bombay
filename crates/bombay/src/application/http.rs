@@ -4,7 +4,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use super::{App, FamilyDeclarations, Registrations, RunningApp, ShutdownError, StartupError};
+use super::{App, Registrations, RunningApp, ShutdownError, StartupError};
 use crate::http::{Router, bind_listener, serve_until_shutdown};
 
 /// Why [`App::serve`] ended with an error.
@@ -30,7 +30,7 @@ pub enum ServeError {
     Shutdown(#[from] ShutdownError),
 }
 
-impl<Actors: Registrations, Families: FamilyDeclarations> App<Actors, Families> {
+impl<Actors: Registrations, Store: 'static> App<Actors, Store> {
     /// Bind `address`, start the application, and serve the router built from
     /// the running application.
     ///
@@ -48,7 +48,7 @@ impl<Actors: Registrations, Families: FamilyDeclarations> App<Actors, Families> 
     pub async fn serve(
         self,
         address: SocketAddr,
-        router: impl FnOnce(&RunningApp<Actors, Families>) -> Router,
+        router: impl FnOnce(&RunningApp<Actors, Store>) -> Router,
     ) -> Result<(), ServeError> {
         let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
         let app = self.start().await?;

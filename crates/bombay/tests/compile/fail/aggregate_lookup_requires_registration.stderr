@@ -1,0 +1,38 @@
+error[E0277]: aggregate `Unregistered` was not registered on this `App`
+  --> tests/compile/fail/aggregate_lookup_requires_registration.rs:44:24
+   |
+44 |     let _missing = app.entity::<Unregistered, _>("missing");
+   |                        ^^^^^^ `Unregistered` is not among these registrations
+   |
+   = help: the trait `bombay::application::aggregate::SelectAggregate<Unregistered, Backend, SerdeCodec<mnesis_store::Json>, Infallible, _>` is not implemented for `()`
+   = note: register it with `App::new().store(store).actor(...)` before `start`
+help: the following other types implement trait `bombay::application::aggregate::SelectAggregate<A, Backend, Codec, Authority, Index>`
+  --> src/application/aggregate.rs
+   |
+   | / impl<A, Backend, Codec, Authority, Older> SelectAggregate<A, Backend, Codec, Authority, Here>
+   | |     for (HostedAggregate<A, Backend, Codec, Authority>, Older)
+   | | where
+   | |     A: Hosted,
+...  |
+   | |     Authority: Assignments<IdOf<A>>,
+   | |     Older: StartRegistrations,
+   | |______________________________^ `(HostedAggregate<A, Backend, Codec, Authority>, Older)` implements `bombay::application::aggregate::SelectAggregate<A, Backend, Codec, Authority, Here>`
+...
+   | / impl<A, Backend, Codec, Authority, Index, Newest, Older>
+   | |     SelectAggregate<A, Backend, Codec, Authority, Inside<Index>> for (Newest, Older)
+   | | where
+   | |     A: Hosted,
+...  |
+   | |     Newest: StartEntry,
+   | |     Older: SelectAggregate<A, Backend, Codec, Authority, Index>,
+   | |________________________________________________________________^ `(Newest, Older)` implements `bombay::application::aggregate::SelectAggregate<A, Backend, Codec, Authority, Inside<Index>>`
+   = note: required for `(HostedAggregate<Counter, Backend>, ())` to implement `bombay::application::aggregate::SelectAggregate<Unregistered, Backend, SerdeCodec<mnesis_store::Json>, Infallible, Inside<_>>`
+   = note: required for `(HostedAggregate<Counter, Backend>, ())` to implement `HasAggregate<Unregistered, Backend, SerdeCodec<mnesis_store::Json>, Infallible, Inside<_>>`
+note: required by a bound in `bombay::application::aggregate::<impl RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>>>::entity`
+  --> src/application/aggregate.rs
+   |
+   |     pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A, Backend, Codec, Authority>
+   |            ------ required by a bound in this associated function
+...
+   |         Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::aggregate::<impl RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>>>::entity`

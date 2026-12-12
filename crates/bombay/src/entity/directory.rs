@@ -205,6 +205,11 @@ struct InstalledSlotEvidence {
     activation_id: Option<ActivationId>,
 }
 
+pub(super) struct RetirementStart<Id, Command, HydrationErr, Joined> {
+    pub(super) decision: InstalledSlotDecision<Id, Command, HydrationErr, Joined>,
+    pub(super) observation: Observation<RetirementMode>,
+}
+
 impl<C, E: Clone, L> SlotExecution<C, E, L> {
     fn submit(&mut self, event: SlotEvent<C, E, L>) -> InstalledSlotEvidence {
         let SlotState::Ready(state) = mem::replace(&mut self.state, SlotState::Poisoned) else {
@@ -244,6 +249,13 @@ impl<C, E: Clone, L> Slot<C, E, L> {
         execution.submit(event)
     }
 
+    #[cfg_attr(
+        not(any(feature = "durable", test)),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     fn begin_retirement(
         &self,
     ) -> Result<(InstalledSlotEvidence, Observation<RetirementMode>), EntityRetirementError> {
@@ -682,20 +694,17 @@ where
         None
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "the installed decision and its independent observation coexist without a second state or result type"
+    #[cfg_attr(
+        not(feature = "durable"),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
     )]
     pub(super) fn begin_retirement(
         &self,
         entity_id: &EntityId<I>,
-    ) -> Result<
-        (
-            InstalledSlotDecision<I, C, E, L>,
-            Observation<RetirementMode>,
-        ),
-        EntityRetirementError,
-    > {
+    ) -> Result<RetirementStart<I, C, E, L>, EntityRetirementError> {
         let slot = self.shards[self.shard_index(entity_id)]
             .lock()
             .expect("directory shard lock poisoned")
@@ -708,7 +717,10 @@ where
             installed,
             InstalledEffectSource::Mapped(slot),
         );
-        Ok((decision, observation))
+        Ok(RetirementStart {
+            decision,
+            observation,
+        })
     }
 
     pub(crate) fn current_activation(&self, entity_id: &EntityId<I>) -> Option<ActivationId> {

@@ -5,6 +5,8 @@ use core::convert::Infallible;
 use core::str;
 use std::sync::Arc;
 
+use core::marker::PhantomData;
+
 use mnesis::{Aggregate, AggregateRoot, Version};
 use mnesis_store::inbox::{
     CommandKey, CommandLookup, PolicyInbox, PolicyRevision, RecordedCommand,
@@ -13,41 +15,38 @@ use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 
 use crate::domain::durable::Horizon;
 use crate::domain::placement::{LeaseLossRestriction, PeerHealth};
-use crate::entity::durable::{DurablePort, DurableScope, Progress, SessionUpdate, sealed};
+use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
 use crate::entity::{EntityId, HostIdentity, Scans};
 use crate::ports::identity::{
     ActorName, DeploymentId, IdentityNameError, PrincipalAid, ProtocolName, ScopedActorId, TenantId,
 };
 
 use super::command::record::{self, MalformedRecord, RecordedLookup, UnreadableRecord};
-use super::command::{self, ConfirmedAnswer, Failure, FamilyDecision, ReceiptMismatch};
-use super::ledger::{self, AdoptionError, Fence, LegacyStream, Point, Submission, Window};
+use super::command::{self, Failure, ReceiptMismatch};
+use super::ledger::{self, Fence, Point, Submission, Window};
 use super::placement::{
     AdmissionRefusal, Assignment, AssignmentRequest, Assignments, FenceRefusal, Holder,
     PlacementClaim, PlacementScope,
 };
 use super::replay::{self, EventError, Quarantine, ReplayError};
 use super::{
-    AdvanceError, CommandGeneration, CommandOffer, DeduplicationStop, DurabilityMode,
-    DurableRequest, HostingEpoch, InboxViolation, IssueError, Model, OrdinaryCommandId,
-    PolicyError, Receipts, RecordedEvidence, Retry, TransferError,
+    AdvanceError, CommandGeneration, CommandOffer, ConfirmedAnswer, Decide, DeduplicationStop,
+    DurabilityMode, DurableRequest, EventCodec, Hosted, HostingEpoch, InboxViolation, IssueError,
+    OrdinaryCommandId, PolicyError, Receipts, RecordedEvidence, TransferError,
 };
 
-pub(super) type IdOf<Family, const EXTRA: usize> =
-    <<Family as Model<EXTRA>>::Aggregate as Aggregate>::Id;
+pub(crate) type IdOf<A> = <A as Aggregate>::Id;
 type PositionOf<Backend> = <Backend as RawEventStore>::AllPosition;
 type StoreErrorOf<Backend> = <Backend as RawEventStore>::Error;
-type AuthorityErrorOf<Family, Authority, const EXTRA: usize> =
-    <Authority as Assignments<IdOf<Family, EXTRA>>>::Error;
-type AnswerOf<Backend, Family, const EXTRA: usize> =
-    ConfirmedAnswer<FamilyDecision<Family, EXTRA>, PositionOf<Backend>>;
-type OutcomeOf<Backend, Family, Authority, const EXTRA: usize> =
-    Outcome<Resolution<Backend, Family, AuthorityErrorOf<Family, Authority, EXTRA>, EXTRA>>;
+type AuthorityErrorOf<A, Authority> = <Authority as Assignments<IdOf<A>>>::Error;
+type AnswerOf<Backend, A> = ConfirmedAnswer<<A as Aggregate>::State, PositionOf<Backend>>;
+pub(crate) type ResolutionOf<Backend, A, Codec, Authority> =
+    Resolution<Backend, A, Codec, AuthorityErrorOf<A, Authority>>;
 
 /// Trusted deployment configuration shared by issuance, receipt lookup and the writer.
 /// Each family uses its own protocol name within the deployment, tenant and controller.
 /// The aggregate ID's `AsRef<[u8]>` must be its stable, injective canonical representation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Namespace {
     deployment: DeploymentId,
     tenant: TenantId,
@@ -68,6 +67,17 @@ impl Namespace {
             tenant,
             family,
             controller,
+        }
+    }
+
+    /// Copy this namespace with `family` as its aggregate family name.
+    #[must_use]
+    pub fn with_family(&self, family: ProtocolName) -> Self {
+        Self {
+            deployment: self.deployment.clone(),
+            tenant: self.tenant.clone(),
+            family,
+            controller: self.controller.clone(),
         }
     }
 
@@ -153,15 +163,6 @@ pub enum ScopeError<ProviderError = Infallible> {
     },
     #[error("the placement owner refused to resolve the ID")]
     PlacementMap(#[source] ProviderError),
-    #[error("the descriptor belongs to another family")]
-    DifferentFamily,
-    #[error("the descriptor belongs to another Entity")]
-    DifferentEntity,
-    #[error("the descriptor's placement scope has changed")]
-    Changed {
-        expected: Box<PlacementScope>,
-        observed: Box<PlacementScope>,
-    },
 }
 
 /// How a configured assigned family selects its native stream key.
@@ -173,25 +174,28 @@ pub enum AssignedKeys {
     Existing,
 }
 
-pub struct Assigned<Authority> {
+/// The writer authority and stable key format of an assigned store.
+pub(crate) struct Assigned<Authority> {
     authority: Authority,
     keys: AssignedKeys,
 }
 
 impl<Authority> Assigned<Authority> {
-    /// Select the authority owner and stable native key format for this family.
-    pub const fn new(authority: Authority, keys: AssignedKeys) -> Self {
+    /// Select the authority owner and stable native key format for this store.
+    pub(crate) const fn new(authority: Authority, keys: AssignedKeys) -> Self {
         Self { authority, keys }
     }
 }
 
-struct FamilyPort<Backend, Family, Authority> {
-    store: Store<Backend>,
-    model: Family,
-    streams: Streams<Authority>,
+/// One configured event store, shared by every aggregate hosted on it.
+pub(crate) struct FamilyPort<Backend, Codec, Authority> {
+    pub(crate) store: Store<Backend>,
+    pub(crate) codec: Codec,
+    pub(crate) streams: Streams<Authority>,
 }
 
-enum Streams<Authority> {
+/// How a configured store selects each Entity's native stream key.
+pub(crate) enum Streams<Authority> {
     Dedicated,
     Shared {
         namespace: Namespace,
@@ -216,161 +220,169 @@ impl<Authority> Streams<Authority> {
     }
 }
 
-/// Driver-free durable Entity port. All admission and writes share one Mnesis inbox.
-///
-/// Give this port exclusive guarded-write access to its stream namespace. Raw appends and
-/// unguarded command writes bypass the retention and fencing checks.
-///
-/// ```
-/// use bombay::durable::{DurableRequest, Mnesis, Model};
-/// use bombay::entity::durable::DurablePort;
-/// use mnesis_store::{Store, inbox::PolicyInbox};
-///
-/// fn port<Backend, Family>(
-///     store: Store<Backend>,
-///     model: Family,
-/// ) -> impl DurablePort<Request = DurableRequest>
-/// where
-///     Backend: PolicyInbox + 'static,
-///     Family: Model,
-/// {
-///     Mnesis::local(store, model)
-/// }
-/// ```
-pub struct Mnesis<Backend, Family, Authority = Infallible, const EXTRA: usize = 0> {
-    family: Arc<FamilyPort<Backend, Family, Authority>>,
-    receipts: Receipts,
+/// How one hosted aggregate partitions keys inside its configured event store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StreamScope {
+    Dedicated,
+    DedicatedFamily(ProtocolName),
+    Namespaced(Namespace),
 }
 
-impl<Backend, Family, Authority, const EXTRA: usize> Clone
-    for Mnesis<Backend, Family, Authority, EXTRA>
-{
+/// Driver-free durable port of one hosted aggregate. All admission and writes
+/// share one Mnesis inbox.
+///
+/// The port needs exclusive guarded-write access to its stream namespace. Raw
+/// appends and unguarded command writes bypass the retention and fencing checks.
+pub(crate) struct Mnesis<Backend, A, Codec, Authority = Infallible> {
+    family: Arc<FamilyPort<Backend, Codec, Authority>>,
+    namespace: Option<Namespace>,
+    dedicated_family: Option<ProtocolName>,
+    receipts: Receipts,
+    aggregate: PhantomData<fn() -> A>,
+}
+
+impl<Backend, A, Codec, Authority> Clone for Mnesis<Backend, A, Codec, Authority> {
     fn clone(&self) -> Self {
         Self {
             family: Arc::clone(&self.family),
+            namespace: self.namespace.clone(),
+            dedicated_family: self.dedicated_family.clone(),
             receipts: self.receipts,
+            aggregate: PhantomData,
         }
     }
 }
 
-impl<Backend, Family, const EXTRA: usize> Mnesis<Backend, Family, Infallible, EXTRA> {
-    /// Use the aggregate ID's canonical bytes as the native stream key.
-    ///
-    /// The store must be dedicated to this scope, or its IDs must already include
-    /// every scope component needed for isolation. One local administrator owns
-    /// the writer namespace. Replies are recorded by default.
-    #[must_use]
-    pub fn local(store: Store<Backend>, model: Family) -> Self {
+impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority> {
+    /// Host one aggregate on a configured store; replies are recorded.
+    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec, Authority>>) -> Self {
+        Self::hosted_with(family, None, None)
+    }
+
+    /// Host one aggregate on a configured store with optional per-aggregate
+    /// family or namespace isolation.
+    pub(crate) fn hosted_with(
+        family: Arc<FamilyPort<Backend, Codec, Authority>>,
+        family_override: Option<ProtocolName>,
+        namespace_override: Option<Namespace>,
+    ) -> Self {
+        let (namespace, dedicated_family) = match (namespace_override, &family.streams) {
+            (Some(custom), _) => (
+                Some(match family_override {
+                    Some(name) => custom.with_family(name),
+                    None => custom,
+                }),
+                None,
+            ),
+            (None, Streams::Shared { namespace, .. }) => (
+                Some(match family_override {
+                    Some(name) => namespace.with_family(name),
+                    None => namespace.clone(),
+                }),
+                None,
+            ),
+            (None, Streams::Dedicated) => (None, family_override),
+        };
         Self {
-            family: Arc::new(FamilyPort {
-                store,
-                model,
-                streams: Streams::Dedicated,
-            }),
+            family,
+            namespace,
+            dedicated_family,
             receipts: Receipts::Record,
+            aggregate: PhantomData,
         }
     }
 
-    /// Partition a shared store by the explicitly configured scope.
-    #[must_use]
-    pub fn scoped_local(store: Store<Backend>, model: Family, namespace: Namespace) -> Self {
-        Self::new(
-            store,
-            model,
-            namespace,
-            DurabilityMode::Local,
-            Receipts::Record,
-        )
-    }
-}
-
-impl<Backend, Family, Authority, const EXTRA: usize> Mnesis<Backend, Family, Authority, EXTRA> {
-    /// Install the model against a scoped store and an explicit writer mode.
-    #[must_use]
-    pub fn new(
-        store: Store<Backend>,
-        model: Family,
-        namespace: Namespace,
-        mode: DurabilityMode<Assigned<Authority>>,
-        receipts: Receipts,
-    ) -> Self {
-        Self {
-            family: Arc::new(FamilyPort {
-                store,
-                model,
-                streams: Streams::Shared { namespace, mode },
-            }),
-            receipts,
+    pub(crate) fn stream_scope(&self) -> Option<StreamScope> {
+        if matches!(
+            self.family.streams,
+            Streams::Shared {
+                mode: DurabilityMode::Assigned(Assigned {
+                    keys: AssignedKeys::Existing,
+                    ..
+                }),
+                ..
+            }
+        ) {
+            return None;
         }
+        if let Some(namespace) = &self.namespace {
+            return Some(StreamScope::Namespaced(namespace.clone()));
+        }
+        if let Some(name) = &self.dedicated_family {
+            return Some(StreamScope::DedicatedFamily(name.clone()));
+        }
+        Some(StreamScope::Dedicated)
     }
 
-    /// Install a family whose writer requires the live host's authenticated identity.
-    /// Use existing keys only for injective IDs already isolated to the owning scope.
-    #[must_use]
-    pub fn assigned(
-        store: Store<Backend>,
-        model: Family,
-        namespace: Namespace,
-        authority: Authority,
-        keys: AssignedKeys,
-    ) -> Self {
-        Self::new(
-            store,
-            model,
-            namespace,
-            DurabilityMode::Assigned(Assigned::new(authority, keys)),
-            Receipts::Record,
-        )
+    fn stream_key(&self, id: &EntityId<IdOf<A>>) -> StreamKey
+    where
+        A: Hosted,
+    {
+        if matches!(
+            self.family.streams,
+            Streams::Shared {
+                mode: DurabilityMode::Assigned(Assigned {
+                    keys: AssignedKeys::Existing,
+                    ..
+                }),
+                ..
+            }
+        ) {
+            return StreamKey::from_slice(id.get().as_ref());
+        }
+        if let Some(namespace) = &self.namespace {
+            return namespace.stream(id);
+        }
+        if let Some(name) = &self.dedicated_family {
+            let family_bytes = name.as_str().as_bytes();
+            let id_bytes = id.get().as_ref();
+            let mut key = Vec::with_capacity(
+                25 + core::mem::size_of::<u64>() + family_bytes.len() + id_bytes.len(),
+            );
+            key.extend_from_slice(b"bombay/durable/family/v1\0");
+            key.extend_from_slice(&(family_bytes.len() as u64).to_be_bytes());
+            key.extend_from_slice(family_bytes);
+            key.extend_from_slice(id_bytes);
+            return StreamKey::from_bytes(key);
+        }
+        self.family.streams.key(id)
     }
 
     /// Select recording before sharing the port with the Entity host.
-    #[must_use]
-    pub fn with_receipts(mut self, receipts: Receipts) -> Self {
+    #[cfg(test)]
+    pub(crate) const fn with_receipts(mut self, receipts: Receipts) -> Self {
         self.receipts = receipts;
         self
     }
 }
 
-impl<Backend: PolicyInbox, Family: Model<EXTRA>, Authority, const EXTRA: usize>
-    Mnesis<Backend, Family, Authority, EXTRA>
+impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority>
+    Mnesis<Backend, A, Codec, Authority>
 {
-    /// Adopt the initial policy of a pre-existing native stream under exclusive maintenance.
-    ///
-    /// The migration owner must quiesce legacy and raw writers, issuers, old holders,
-    /// and queued offers. The attestation binds the native key, observed head and
-    /// epoch, and reconciled issuance and expiry. The native compare checks policy
-    /// absence only. The owner supplies exclusion over history and authority.
-    ///
-    /// # Errors
-    /// Returns exact mismatches and failures. An uncertain compare retains the
-    /// original cause and a fresh authoritative observation or its original error.
-    pub async fn adopt_existing(
-        &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
-        attested: &LegacyStream,
-    ) -> Result<PolicyRevision, AdoptionError<Backend::Error>> {
-        ledger::adopt(
-            self.family.store.raw(),
-            self.family.streams.key(id),
-            attested,
-        )
-        .await
-    }
-
     /// Install a window on a pristine stream or advance the existing window monotonically.
     ///
     /// # Errors
     /// Returns the authoritative refusal, a read error, or an uncertain compare-and-set.
     pub async fn advance(
         &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
+        id: &EntityId<IdOf<A>>,
         issued: CommandGeneration,
         expired: Option<CommandGeneration>,
     ) -> Result<PolicyRevision, AdvanceError<Backend::Error>> {
-        let stream = self.family.streams.key(id);
+        let stream = self.stream_key(id);
         let next =
             Horizon::new(stream.as_bytes(), issued, expired).map_err(AdvanceError::Invalid)?;
         ledger::advance(self.family.store.raw(), &stream, &next).await
+    }
+
+    /// Open `first` on a pristine stream without bumping an already-opened policy.
+    pub(crate) async fn open_initial(
+        &self,
+        id: &EntityId<IdOf<A>>,
+        first: CommandGeneration,
+    ) -> Result<(), AdvanceError<Backend::Error>> {
+        let stream = self.stream_key(id);
+        ledger::open_initial(self.family.store.raw(), &stream, first).await
     }
 
     /// Issue a random ordinary identity from the current durable issuance generation.
@@ -379,9 +391,9 @@ impl<Backend: PolicyInbox, Family: Model<EXTRA>, Authority, const EXTRA: usize>
     /// The current window must be readable and open. System randomness errors are retained.
     pub async fn issue(
         &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
+        id: &EntityId<IdOf<A>>,
     ) -> Result<OrdinaryCommandId, IssueError<Backend::Error>> {
-        let stream = self.family.streams.key(id);
+        let stream = self.stream_key(id);
         let read = ledger::read_policy(self.family.store.raw(), &stream, None)
             .await
             .map_err(IssueError::Read)?;
@@ -400,17 +412,6 @@ impl<Backend: PolicyInbox, Family: Model<EXTRA>, Authority, const EXTRA: usize>
     }
 }
 
-/// Result type carried by a native call to a Mnesis port.
-pub type ResultOf<Backend, Family, Authority = Infallible, const EXTRA: usize = 0> =
-    OutcomeOf<Backend, Family, Authority, EXTRA>;
-
-/// Definitive or uncertain evidence correlated with the complete original offer.
-pub struct Outcome<Result> {
-    pub offer: CommandOffer,
-    pub stream: StreamKey,
-    pub result: Result,
-}
-
 /// Exact stored outcome evidence, preserved before decoding application results.
 pub enum Evidence<Position> {
     Matching(record::MatchingRecord<Position>),
@@ -421,10 +422,11 @@ pub enum Evidence<Position> {
     },
 }
 
-pub enum RecordError<Position, DecodeError> {
+/// A matching command record that could not be read back.
+pub enum RecordError<Position> {
     Interrupted(RecordedCommand<Position>),
     Format(UnreadableRecord<Position, MalformedRecord>),
-    Result(UnreadableRecord<Position, DecodeError>),
+    Result(UnreadableRecord<Position, MalformedRecord>),
     Head {
         head: Option<Version>,
         record: RecordedCommand<Position>,
@@ -432,22 +434,23 @@ pub enum RecordError<Position, DecodeError> {
 }
 
 /// Whether the command ran, recovered an original result, or stopped with typed evidence.
-pub enum Resolution<
-    Backend: RawEventStore,
-    Family: Model<EXTRA>,
-    AuthorityCause,
-    const EXTRA: usize = 0,
-> {
+pub enum Resolution<Backend: RawEventStore, A: Hosted, Codec: EventCodec<A>, AuthorityCause> {
+    /// The guarded inbox committed the command.
     Committed {
-        answer: AnswerOf<Backend, Family, EXTRA>,
+        answer: AnswerOf<Backend, A>,
         receipt_check: Result<(), ReceiptMismatch>,
     },
-    Recovered(AnswerOf<Backend, Family, EXTRA>),
+    /// The aggregate refused the command; nothing was written.
+    Rejected(A::Error),
+    /// The current state, read under the writer's fence without writing.
+    Current(A::State),
+    /// The command was committed earlier; its recorded decision.
+    Recovered(ConfirmedAnswer<(), PositionOf<Backend>>),
     /// The point read saw no record. An overlapping write or an omitted result
     /// can still have committed.
     Missing,
     Retention(DeduplicationStop<Evidence<Backend::AllPosition>>),
-    Unreadable(RecordError<Backend::AllPosition, Family::ResultError>),
+    Unreadable(RecordError<Backend::AllPosition>),
     Read(StoreErrorOf<Backend>),
     Policy {
         cause: PolicyError,
@@ -463,7 +466,6 @@ pub enum Resolution<
     Conflict {
         expected: Option<Version>,
         actual: Option<Version>,
-        attempts: u8,
     },
     Regressed {
         floor: Option<Version>,
@@ -473,8 +475,8 @@ pub enum Resolution<
         stream: StreamKey,
         cause: Backend::Error,
     },
-    Quarantined(Arc<Quarantine<EventError<Family, EXTRA>>>),
-    Prepare(Failure<Family, EXTRA>),
+    Quarantined(Arc<Quarantine<EventError<A, Codec>>>),
+    Prepare(Failure<Codec, A>),
     /// A submission error whose precise store cause is still owned by the caller.
     Uncertain(AppendError<Backend::Error>),
 }
@@ -554,20 +556,20 @@ impl Claim {
     }
 }
 
-enum Cache<Family: Model<EXTRA>, const EXTRA: usize> {
+enum Cache<A: Hosted, Codec: EventCodec<A>> {
     Reload,
-    Ready(AggregateRoot<Family::Aggregate>),
-    Quarantined(Arc<Quarantine<EventError<Family, EXTRA>>>),
+    Ready(AggregateRoot<A>),
+    Quarantined(Arc<Quarantine<EventError<A, Codec>>>),
 }
 
-struct Writer<Family: Model<EXTRA>, const EXTRA: usize> {
+struct Writer<A: Hosted, Codec: EventCodec<A>> {
     claim: Claim,
     floor: Option<Version>,
     revision: PolicyRevision,
-    cache: Cache<Family, EXTRA>,
+    cache: Cache<A, Codec>,
 }
 
-impl<Family: Model<EXTRA>, const EXTRA: usize> Writer<Family, EXTRA> {
+impl<A: Hosted, Codec: EventCodec<A>> Writer<A, Codec> {
     fn discard_behind_floor(&mut self) {
         if matches!(&self.cache, Cache::Ready(root) if root.version() < self.floor) {
             self.cache = Cache::Reload;
@@ -576,10 +578,10 @@ impl<Family: Model<EXTRA>, const EXTRA: usize> Writer<Family, EXTRA> {
 }
 
 /// State owned by one native activation.
-pub struct Session<Family: Model<EXTRA>, const EXTRA: usize> {
-    id: EntityId<IdOf<Family, EXTRA>>,
+pub(crate) struct Session<A: Hosted, Codec: EventCodec<A>> {
+    id: EntityId<IdOf<A>>,
     stream: StreamKey,
-    writer: Option<Writer<Family, EXTRA>>,
+    writer: Option<Writer<A, Codec>>,
 }
 
 struct Offer<'offer> {
@@ -598,9 +600,8 @@ struct WriterTarget<'scope> {
     holder: &'scope Holder,
 }
 
-struct SelectedScope<'scope> {
+struct SelectedScope {
     placement: PlacementScope,
-    family: &'scope ProtocolName,
 }
 
 enum Run<Result> {
@@ -610,34 +611,26 @@ enum Run<Result> {
     SettledDrain,
 }
 
-type ResolutionOf<Backend, Family, Authority, const EXTRA: usize> =
-    Resolution<Backend, Family, AuthorityErrorOf<Family, Authority, EXTRA>, EXTRA>;
-type RunOf<Backend, Family, Authority, const EXTRA: usize> =
-    Run<ResolutionOf<Backend, Family, Authority, EXTRA>>;
-type ClaimResult<Backend, Family, Authority, const EXTRA: usize> = Result<
-    Claim,
-    AuthorityError<StoreErrorOf<Backend>, AuthorityErrorOf<Family, Authority, EXTRA>>,
->;
+type RunOf<Backend, A, Codec, Authority> = Run<ResolutionOf<Backend, A, Codec, Authority>>;
+type ClaimResult<Backend, A, Authority> =
+    Result<Claim, AuthorityError<StoreErrorOf<Backend>, AuthorityErrorOf<A, Authority>>>;
 
-impl<Backend, Family, Authority, const EXTRA: usize> sealed::Sealed
-    for Mnesis<Backend, Family, Authority, EXTRA>
-{
-}
+impl<Backend, A, Codec, Authority> sealed::Sealed for Mnesis<Backend, A, Codec, Authority> {}
 
-impl<Backend, Family, Authority, const EXTRA: usize> DurablePort
-    for Mnesis<Backend, Family, Authority, EXTRA>
+impl<Backend, A, Codec, Authority> DurablePort for Mnesis<Backend, A, Codec, Authority>
 where
     Backend: PolicyInbox + 'static,
-    Family: Model<EXTRA>,
-    Authority: Assignments<IdOf<Family, EXTRA>>,
+    A: Hosted,
+    Codec: EventCodec<A>,
+    Authority: Assignments<IdOf<A>>,
 {
-    type Id = IdOf<Family, EXTRA>;
-    type Request = DurableRequest;
-    type Outcome = OutcomeOf<Backend, Family, Authority, EXTRA>;
-    type Session = Session<Family, EXTRA>;
+    type Id = IdOf<A>;
+    type Request = DurableRequest<A>;
+    type Outcome = ResolutionOf<Backend, A, Codec, Authority>;
+    type Session = Session<A, Codec>;
 
     fn open(&self, id: EntityId<Self::Id>) -> Self::Session {
-        let stream = self.family.streams.key(&id);
+        let stream = self.stream_key(&id);
         Session {
             id,
             stream,
@@ -648,35 +641,37 @@ where
     async fn execute(
         &self,
         mut session: Self::Session,
-        request: DurableRequest,
+        request: DurableRequest<A>,
         progress: &mut Progress<Self::Outcome>,
     ) -> SessionUpdate<Self::Session> {
-        let (command, retry) = match request {
-            DurableRequest::Recover(command) => (command, None),
-            DurableRequest::Execute { offer, retry } => (offer, Some(retry)),
+        let run = match request {
+            DurableRequest::Read => self.current(&mut session, progress).await,
+            DurableRequest::Recover(offer) => {
+                let offer = Offer {
+                    key: ledger::key(&session.stream, &offer),
+                    command: &offer,
+                };
+                self.run(&mut session, &offer, None, progress).await
+            }
+            DurableRequest::Execute { offer, command } => {
+                let offer = Offer {
+                    key: ledger::key(&session.stream, &offer),
+                    command: &offer,
+                };
+                self.run(&mut session, &offer, Some(command), progress)
+                    .await
+            }
         };
-        let offer = Offer {
-            key: ledger::key(&session.stream, &command),
-            command: &command,
-        };
-        match self.run(&mut session, &offer, retry, progress).await {
+        match run {
             Run::Done(result) => {
-                progress.settle(Outcome {
-                    offer: command,
-                    stream: session.stream.clone(),
-                    result,
-                });
+                progress.settle(result);
                 if let Some(writer) = session.writer.as_mut() {
                     writer.discard_behind_floor();
                 }
                 SessionUpdate::Resume(session)
             }
             Run::Drain(result) => {
-                progress.settle(Outcome {
-                    offer: command,
-                    stream: session.stream,
-                    result,
-                });
+                progress.settle(result);
                 SessionUpdate::Drain
             }
             Run::Settled => SessionUpdate::Resume(session),
@@ -685,34 +680,30 @@ where
     }
 }
 
-impl<Backend, Family, Authority, const EXTRA: usize> Mnesis<Backend, Family, Authority, EXTRA>
+impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority>
 where
     Backend: PolicyInbox + 'static,
-    Family: Model<EXTRA>,
-    Authority: Assignments<IdOf<Family, EXTRA>>,
+    A: Hosted,
+    Codec: EventCodec<A>,
+    Authority: Assignments<IdOf<A>>,
 {
-    pub(super) fn target_scope(
-        &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
-    ) -> Result<DurableScope, ScopeError<Authority::Error>> {
-        let scope = self.select_scope(id)?;
-        Ok(DurableScope {
-            placement: scope.placement,
-            family: scope.family.clone(),
-            entity: id.get().as_ref().into(),
-        })
-    }
-
     fn select_scope(
         &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
-    ) -> Result<SelectedScope<'_>, ScopeError<Authority::Error>> {
-        let Streams::Shared { namespace, mode } = &self.family.streams else {
+        id: &EntityId<IdOf<A>>,
+    ) -> Result<SelectedScope, ScopeError<Authority::Error>> {
+        let Some(namespace) = &self.namespace else {
             return Err(ScopeError::Unscoped);
         };
-        let placement = match mode {
-            DurabilityMode::Local => namespace.textual_placement(id)?,
-            DurabilityMode::Assigned(assigned) => {
+        let placement = match &self.family.streams {
+            Streams::Dedicated
+            | Streams::Shared {
+                mode: DurabilityMode::Local,
+                ..
+            } => namespace.textual_placement(id)?,
+            Streams::Shared {
+                mode: DurabilityMode::Assigned(assigned),
+                ..
+            } => {
                 match assigned
                     .authority
                     .placement(id.get())
@@ -726,21 +717,13 @@ where
                 }
             }
         };
-        Ok(SelectedScope {
-            placement,
-            family: &namespace.family,
-        })
-    }
-
-    pub(super) fn same_family(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.family, &other.family)
+        Ok(SelectedScope { placement })
     }
 
     fn check_scope(
         &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
+        id: &EntityId<IdOf<A>>,
         host: Option<&HostIdentity>,
-        target: Option<&DurableScope>,
     ) -> Result<Option<PlacementScope>, AuthorityError<Backend::Error, Authority::Error>> {
         let assigned = matches!(
             self.family.streams,
@@ -749,10 +732,10 @@ where
                 ..
             }
         );
-        if !assigned && target.is_none() {
+        if !assigned {
             return Ok(None);
         }
-        if let Streams::Shared { namespace, .. } = &self.family.streams
+        if let Some(namespace) = &self.namespace
             && let Some(host) = host
             && host.deployment != namespace.deployment
         {
@@ -765,14 +748,6 @@ where
             ScopeError::PlacementMap(error) => AuthorityError::PlacementMap(error),
             other => AuthorityError::Scope(other),
         })?;
-        if let Some(target) = target {
-            if host.is_none() {
-                return Err(AuthorityError::MissingHostIdentity);
-            }
-            target
-                .check(&scope.placement, scope.family, id.get().as_ref())
-                .map_err(AuthorityError::Scope)?;
-        }
         Ok(Some(scope.placement))
     }
 
@@ -780,7 +755,7 @@ where
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> PointResult<Backend, Family, Authority, EXTRA> {
+    ) -> PointResult<Backend, A, Codec, Authority> {
         let read = ledger::read_policy(self.family.store.raw(), stream, Some(key))
             .await
             .map_err(Resolution::Read)?;
@@ -788,12 +763,11 @@ where
     }
 
     fn classify(
-        &self,
         stream: &StreamKey,
         offer: &Offer<'_>,
         point: Point<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> FreshResult<Backend, Family, Authority, EXTRA> {
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> FreshResult<Backend, A, Codec, Authority> {
         let Point {
             epoch,
             head,
@@ -834,7 +808,7 @@ where
                 revision: window.revision,
             }),
             Some(DeduplicationStop::DuplicateRecorded(Evidence::Matching(record))) => {
-                Err(self.decode_record(stream, offer.command, record, progress))
+                Err(Self::decode_record(record, progress))
             }
             Some(DeduplicationStop::Unreadable(Evidence::Unreadable(record))) => {
                 Err(Resolution::Unreadable(RecordError::Format(record)))
@@ -847,18 +821,13 @@ where
     }
 
     fn decode_record(
-        &self,
-        stream: &StreamKey,
-        offer: &CommandOffer,
         record: record::MatchingRecord<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> ResolutionOf<Backend, Family, Authority, EXTRA> {
-        progress.settle(Outcome {
-            offer: offer.clone(),
-            stream: stream.clone(),
-            result: Resolution::Unreadable(RecordError::Interrupted(record.recorded().clone())),
-        });
-        match record.decode(&self.family.model) {
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> ResolutionOf<Backend, A, Codec, Authority> {
+        progress.settle(Resolution::Unreadable(RecordError::Interrupted(
+            record.recorded().clone(),
+        )));
+        match record.decode() {
             Ok(answer) => Resolution::Recovered(answer),
             Err(cause) => Resolution::Unreadable(RecordError::Result(cause)),
         }
@@ -866,16 +835,19 @@ where
 
     async fn claim(
         &self,
-        id: &EntityId<IdOf<Family, EXTRA>>,
+        id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
         prior: Option<HostingEpoch>,
         target: Option<WriterTarget<'_>>,
-    ) -> ClaimResult<Backend, Family, Authority, EXTRA> {
+    ) -> ClaimResult<Backend, A, Authority> {
         let store = self.family.store.raw();
-        let Streams::Shared {
-            namespace,
-            mode: DurabilityMode::Assigned(assigned),
-        } = &self.family.streams
+        let (
+            Some(namespace),
+            Streams::Shared {
+                mode: DurabilityMode::Assigned(assigned),
+                ..
+            },
+        ) = (&self.namespace, &self.family.streams)
         else {
             return ledger::transfer(store, stream, prior)
                 .await
@@ -956,10 +928,7 @@ where
         })))
     }
 
-    async fn admit(
-        &self,
-        claim: &mut Claim,
-    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+    async fn admit(&self, claim: &mut Claim) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
         let (
             Streams::Shared {
                 mode: DurabilityMode::Assigned(assigned),
@@ -999,47 +968,37 @@ where
     }
 }
 
-type ProgressOf<Backend, Family, Authority, const EXTRA: usize> =
-    Progress<OutcomeOf<Backend, Family, Authority, EXTRA>>;
+type ProgressOf<Backend, A, Codec, Authority> =
+    Progress<ResolutionOf<Backend, A, Codec, Authority>>;
 
-enum Attempt<Result> {
-    End(Run<Result>),
-    Conflict {
-        expected: Option<Version>,
-        actual: Option<Version>,
-    },
-}
-
-type AttemptOf<Backend, Family, Authority, const EXTRA: usize> =
-    Attempt<ResolutionOf<Backend, Family, Authority, EXTRA>>;
-type FreshResult<Backend, Family, Authority, const EXTRA: usize> =
-    Result<Fresh, ResolutionOf<Backend, Family, Authority, EXTRA>>;
-type PointResult<Backend, Family, Authority, const EXTRA: usize> =
-    Result<Point<PositionOf<Backend>>, ResolutionOf<Backend, Family, Authority, EXTRA>>;
+type FreshResult<Backend, A, Codec, Authority> =
+    Result<Fresh, ResolutionOf<Backend, A, Codec, Authority>>;
+type PointResult<Backend, A, Codec, Authority> =
+    Result<Point<PositionOf<Backend>>, ResolutionOf<Backend, A, Codec, Authority>>;
 
 #[derive(Clone, Copy)]
 struct Execution<'command, 'session> {
     offer: &'command Offer<'command>,
     stream: &'session StreamKey,
     revision: PolicyRevision,
-    attempts: u8,
 }
 
-impl<Backend, Family, Authority, const EXTRA: usize> Mnesis<Backend, Family, Authority, EXTRA>
+impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority>
 where
     Backend: PolicyInbox + 'static,
-    Family: Model<EXTRA>,
-    Authority: Assignments<IdOf<Family, EXTRA>>,
+    A: Hosted,
+    Codec: EventCodec<A>,
+    Authority: Assignments<IdOf<A>>,
 {
     async fn run(
         &self,
-        session: &mut Session<Family, EXTRA>,
+        session: &mut Session<A, Codec>,
         offer: &Offer<'_>,
-        retry: Option<Retry>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> RunOf<Backend, Family, Authority, EXTRA> {
+        command: Option<Box<dyn Decide<A>>>,
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> RunOf<Backend, A, Codec, Authority> {
         let Session { id, stream, writer } = session;
-        let selected = match self.check_scope(id, progress.host(), progress.target()) {
+        let selected = match self.check_scope(id, progress.host()) {
             Ok(scope) => scope,
             Err(cause) => return Run::Done(Resolution::Authority(cause)),
         };
@@ -1047,14 +1006,14 @@ where
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };
-        if let Err(run) = Self::check_point(writer.as_mut(), &point, retry.as_ref()) {
+        if let Err(run) = Self::check_point(writer.as_mut(), &point, command.as_deref()) {
             return run;
         }
-        let mut fresh = match self.classify(stream, offer, point, progress) {
+        let mut fresh = match Self::classify(stream, offer, point, progress) {
             Ok(fresh) => fresh,
             Err(result) => return Run::Done(result),
         };
-        let Some(retry) = retry else {
+        let Some(command) = command else {
             return Run::Done(Resolution::Missing);
         };
         let writer = match writer {
@@ -1085,44 +1044,77 @@ where
                 writer
             }
         };
-        let limit = match retry {
-            Retry::Once => 1,
-            Retry::OnConflict(limit) => limit.get(),
-        };
-        for attempts in 1..=limit {
-            if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
-                return run;
-            }
-            let execution = Execution {
-                offer,
-                stream,
-                revision: fresh.revision,
-                attempts,
-            };
-            match self.attempt(writer, execution, progress).await {
-                Attempt::End(run) => return run,
-                Attempt::Conflict { actual, .. } => {
-                    if attempts == limit || actual.is_none() {
-                        return Run::Settled;
-                    }
-                    // Until this point disposal can still interrupt the finished attempt.
-                    // The next attempt starts without an outstanding submission.
-                    progress.confirmed_no_effect();
-                    fresh = match self.refresh(stream, offer, writer, progress).await {
-                        Ok(fresh) => fresh,
-                        Err(run) => return run,
-                    };
-                }
-            }
+        if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
+            return run;
         }
-        unreachable!("a positive retry limit always executes or returns")
+        let execution = Execution {
+            offer,
+            stream,
+            revision: fresh.revision,
+        };
+        self.attempt(writer, execution, command, progress).await
+    }
+
+    /// Read the current state under the loaded writer's fence, or replay a
+    /// private root when this activation has not written yet. Never writes.
+    async fn current(
+        &self,
+        session: &mut Session<A, Codec>,
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> RunOf<Backend, A, Codec, Authority> {
+        let Session { id, stream, writer } = session;
+        if let Err(cause) = self.check_scope(id, progress.host()) {
+            return Run::Done(Resolution::Authority(cause));
+        }
+        let read = match ledger::read_policy(self.family.store.raw(), stream, None).await {
+            Ok(read) => read,
+            Err(cause) => return Run::Done(Resolution::Read(cause)),
+        };
+        let Some(writer) = writer else {
+            return match replay::replay(
+                &self.family.store,
+                &self.family.codec,
+                id.get().clone(),
+                stream,
+                &progress.scans,
+            )
+            .await
+            {
+                Ok(root) => Self::state_of(&root),
+                Err(ReplayError::Read { stream, cause }) => {
+                    Run::Done(Resolution::ReplayRead { stream, cause })
+                }
+                Err(ReplayError::Quarantined(record)) => {
+                    Run::Done(Resolution::Quarantined(Arc::new(record)))
+                }
+            };
+        };
+        let fresh = Fresh {
+            epoch: read.epoch.map(HostingEpoch::new),
+            head: read.head,
+            revision: writer.revision,
+        };
+        if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
+            return run;
+        }
+        let Cache::Ready(root) = &writer.cache else {
+            unreachable!("a loaded writer holds the verified root");
+        };
+        Self::state_of(root)
+    }
+
+    fn state_of(root: &AggregateRoot<A>) -> RunOf<Backend, A, Codec, Authority> {
+        Run::Done(match root.state() {
+            Ok(state) => Resolution::Current(state.clone()),
+            Err(cause) => Resolution::Prepare(command::PrepareError::Kernel(cause)),
+        })
     }
 
     fn check_writer(
-        writer: &mut Writer<Family, EXTRA>,
+        writer: &mut Writer<A, Codec>,
         current: Option<HostingEpoch>,
         head: Option<Version>,
-    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
         Self::check_epoch(writer.claim.epoch(), current)?;
         if head < writer.floor {
             return Err(Run::Done(Resolution::Regressed {
@@ -1134,13 +1126,13 @@ where
         Ok(())
     }
 
-    fn check_point(
-        writer: Option<&mut Writer<Family, EXTRA>>,
+    fn check_point<Command: ?Sized>(
+        writer: Option<&mut Writer<A, Codec>>,
         point: &Point<Backend::AllPosition>,
-        retry: Option<&Retry>,
-    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+        command: Option<&Command>,
+    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
         if let Some(writer) = writer {
-            if retry.is_some() {
+            if command.is_some() {
                 Self::check_writer(writer, point.epoch, point.head)?;
             }
             Self::check_revision(writer, point).map_err(Run::Done)?;
@@ -1151,7 +1143,7 @@ where
     fn check_epoch(
         offered: HostingEpoch,
         current: Option<HostingEpoch>,
-    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
         match current.cmp(&Some(offered)) {
             Ordering::Greater => Err(Run::Drain(Resolution::Authority(AuthorityError::Stale {
                 offered,
@@ -1165,9 +1157,9 @@ where
     }
 
     fn check_revision(
-        writer: &mut Writer<Family, EXTRA>,
+        writer: &mut Writer<A, Codec>,
         point: &Point<Backend::AllPosition>,
-    ) -> Result<(), ResolutionOf<Backend, Family, Authority, EXTRA>> {
+    ) -> Result<(), ResolutionOf<Backend, A, Codec, Authority>> {
         if let Some(policy) = &point.policy {
             let current = policy.revision;
             if current.get() < writer.revision.get() {
@@ -1185,24 +1177,23 @@ where
         &self,
         stream: &StreamKey,
         offer: &Offer<'_>,
-        writer: &mut Writer<Family, EXTRA>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> Result<Fresh, RunOf<Backend, Family, Authority, EXTRA>> {
+        writer: &mut Writer<A, Codec>,
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> Result<Fresh, RunOf<Backend, A, Codec, Authority>> {
         let point = self.point(stream, offer.key).await.map_err(Run::Done)?;
         Self::check_writer(writer, point.epoch, point.head)?;
         Self::check_revision(writer, &point).map_err(Run::Done)?;
-        self.classify(stream, offer, point, progress)
-            .map_err(Run::Done)
+        Self::classify(stream, offer, point, progress).map_err(Run::Done)
     }
 
     async fn load(
         &self,
-        writer: &mut Writer<Family, EXTRA>,
-        id: &EntityId<IdOf<Family, EXTRA>>,
+        writer: &mut Writer<A, Codec>,
+        id: &EntityId<IdOf<A>>,
         stream: &StreamKey,
         fresh: &Fresh,
         scans: &Scans,
-    ) -> Result<(), RunOf<Backend, Family, Authority, EXTRA>> {
+    ) -> Result<(), RunOf<Backend, A, Codec, Authority>> {
         Self::check_writer(writer, fresh.epoch, fresh.head)?;
         self.admit(&mut writer.claim).await?;
         writer.discard_behind_floor();
@@ -1215,7 +1206,7 @@ where
         }
         let root = match replay::replay(
             &self.family.store,
-            &self.family.model,
+            &self.family.codec,
             id.get().clone(),
             stream,
             scans,
@@ -1247,26 +1238,32 @@ where
 
     async fn attempt(
         &self,
-        writer: &mut Writer<Family, EXTRA>,
+        writer: &mut Writer<A, Codec>,
         execution: Execution<'_, '_>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> AttemptOf<Backend, Family, Authority, EXTRA> {
+        command: Box<dyn Decide<A>>,
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> RunOf<Backend, A, Codec, Authority> {
         let Execution {
             offer,
             stream,
             revision,
-            ..
         } = execution;
         let Cache::Ready(root) = &mut writer.cache else {
             unreachable!("attempt requires the verified root");
         };
-        let prepared =
-            match command::prepare(root, &self.family.model, offer.command, self.receipts) {
-                Ok(prepared) => prepared,
-                Err(cause) => return Attempt::End(Run::Done(Resolution::Prepare(cause))),
-            };
+        let prepared = match command::prepare(
+            root,
+            &self.family.codec,
+            offer.command,
+            command,
+            self.receipts,
+        ) {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(cause)) => return Run::Done(Resolution::Rejected(cause)),
+            Err(cause) => return Run::Done(Resolution::Prepare(cause)),
+        };
         if let Err(run) = self.admit(&mut writer.claim).await {
-            return Attempt::End(run);
+            return run;
         }
         let epoch = writer.claim.epoch();
         let write = prepared.write();
@@ -1278,115 +1275,96 @@ where
         };
         progress.submitted();
         let result = ledger::submit(self.family.store.raw(), stream, fence, write).await;
-        match result {
-            Submission::Committed(receipt) => {
-                let confirmed = prepared.confirm(receipt);
-                let receipt_check = confirmed.cache.as_ref().map(drop).map_err(|cause| *cause);
-                let version = confirmed.answer.receipt.version;
-                progress.settle(Outcome {
-                    offer: offer.command.clone(),
-                    stream: stream.clone(),
-                    result: Resolution::Committed {
-                        answer: confirmed.answer,
-                        receipt_check,
-                    },
-                });
-                match confirmed.cache {
-                    Ok(cache) => {
-                        writer.floor = version;
-                        if cache.apply().is_err() {
-                            writer.cache = Cache::Reload;
-                        }
+        if let Submission::Committed(receipt) = result {
+            let confirmed = prepared.confirm(receipt);
+            let receipt_check = confirmed.cache.as_ref().map(drop).map_err(|cause| *cause);
+            let version = confirmed.answer.receipt.version;
+            progress.settle(Resolution::Committed {
+                answer: confirmed.answer,
+                receipt_check,
+            });
+            match confirmed.cache {
+                Ok(cache) => {
+                    writer.floor = version;
+                    if cache.apply().is_err() {
+                        writer.cache = Cache::Reload;
                     }
-                    Err(_) => writer.cache = Cache::Reload,
                 }
-                Attempt::End(Run::Settled)
+                Err(_) => writer.cache = Cache::Reload,
             }
-            other => {
-                let discarded = prepared.discard();
-                let replacement = match &other {
-                    Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
-                    _ => Some(Cache::Reload),
-                };
-                let attempt = self.refused(writer, execution, expected, other, progress);
-                let settled = Self::settle_refusal(execution, attempt, progress);
-                if let Some(replacement) = replacement {
-                    writer.cache = replacement;
-                } else {
-                    writer.discard_behind_floor();
-                }
-                drop(discarded);
-                settled
-            }
+            return Run::Settled;
         }
+        let discarded = prepared.discard();
+        let replacement = match &result {
+            Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
+            _ => Some(Cache::Reload),
+        };
+        let run = Self::refused(writer, execution, expected, result, progress);
+        let settled = Self::settle_refusal(run, progress);
+        if let Some(replacement) = replacement {
+            writer.cache = replacement;
+        } else {
+            writer.discard_behind_floor();
+        }
+        drop(discarded);
+        settled
     }
 
     fn settle_refusal(
-        execution: Execution<'_, '_>,
-        attempt: AttemptOf<Backend, Family, Authority, EXTRA>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> AttemptOf<Backend, Family, Authority, EXTRA> {
-        let (result, next) = match attempt {
-            Attempt::End(Run::Done(result)) => (result, Attempt::End(Run::Settled)),
-            Attempt::End(Run::Drain(result)) => (result, Attempt::End(Run::SettledDrain)),
-            Attempt::Conflict { expected, actual } => (
-                Resolution::Conflict {
-                    expected,
-                    actual,
-                    attempts: execution.attempts,
-                },
-                Attempt::Conflict { expected, actual },
-            ),
-            settled @ Attempt::End(Run::Settled | Run::SettledDrain) => return settled,
-        };
-        progress.settle(Outcome {
-            offer: execution.offer.command.clone(),
-            stream: execution.stream.clone(),
-            result,
-        });
-        next
+        run: RunOf<Backend, A, Codec, Authority>,
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> RunOf<Backend, A, Codec, Authority> {
+        match run {
+            Run::Done(result) => {
+                progress.settle(result);
+                Run::Settled
+            }
+            Run::Drain(result) => {
+                progress.settle(result);
+                Run::SettledDrain
+            }
+            settled @ (Run::Settled | Run::SettledDrain) => settled,
+        }
     }
 
     fn refused(
-        &self,
-        writer: &mut Writer<Family, EXTRA>,
+        writer: &mut Writer<A, Codec>,
         execution: Execution<'_, '_>,
         expected: Option<Version>,
         submission: Submission<Backend::AllPosition, Backend::Error>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> AttemptOf<Backend, Family, Authority, EXTRA> {
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> RunOf<Backend, A, Codec, Authority> {
         let Execution {
             offer,
             stream,
             revision,
-            ..
         } = execution;
         let result = match submission {
             Submission::Conflict { actual } => {
                 writer.floor = writer.floor.max(actual);
-                return Attempt::Conflict { expected, actual };
+                Resolution::Conflict { expected, actual }
             }
             Submission::StaleAuthority { current } => {
                 let offered = writer.claim.epoch();
                 let run = Self::check_epoch(offered, current).expect_err("native epoch differs");
-                return Attempt::End(run);
+                return run;
             }
             Submission::Regressed { actual } => Resolution::Regressed {
                 floor: expected,
                 actual,
             },
             Submission::Invalid(cause) => {
-                return Attempt::End(Run::Drain(Resolution::Inbox(cause)));
+                return Run::Drain(Resolution::Inbox(cause));
             }
             Submission::Uncertain(cause) => Resolution::Uncertain(cause),
             Submission::StalePolicy(point) => {
                 if let Err(run) = Self::check_writer(writer, point.epoch, point.head) {
-                    return Attempt::End(run);
+                    return run;
                 }
                 if let Err(result) = Self::check_revision(writer, &point) {
-                    return Attempt::End(Run::Done(result));
+                    return Run::Done(result);
                 }
-                match self.classify(stream, offer, point, progress) {
+                match Self::classify(stream, offer, point, progress) {
                     Err(result) => result,
                     Ok(fresh) => Resolution::PolicyChanged {
                         expected: revision,
@@ -1394,31 +1372,24 @@ where
                     },
                 }
             }
-            Submission::Replayed(record) => self.replayed(
-                stream,
-                offer.command,
-                CommandLookup::Recorded(record),
-                progress,
-            ),
+            Submission::Replayed(record) => {
+                Self::replayed(offer.command, CommandLookup::Recorded(record), progress)
+            }
             Submission::ConflictingPayload => {
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             }
             Submission::Committed(_) => unreachable!("confirmation consumes the prepared command"),
         };
-        Attempt::End(Run::Done(result))
+        Run::Done(result)
     }
 
     fn replayed(
-        &self,
-        stream: &StreamKey,
         command: &CommandOffer,
         lookup: CommandLookup<Backend::AllPosition>,
-        progress: &mut ProgressOf<Backend, Family, Authority, EXTRA>,
-    ) -> ResolutionOf<Backend, Family, Authority, EXTRA> {
+        progress: &mut ProgressOf<Backend, A, Codec, Authority>,
+    ) -> ResolutionOf<Backend, A, Codec, Authority> {
         match record::classify(command, lookup) {
-            RecordedLookup::Matching(record) => {
-                self.decode_record(stream, command, record, progress)
-            }
+            RecordedLookup::Matching(record) => Self::decode_record(record, progress),
             RecordedLookup::Unreadable(record) => {
                 Resolution::Unreadable(RecordError::Format(record))
             }

@@ -88,12 +88,12 @@ the message-level `LocalClient`.
 | --- | --- |
 | `App::new()` | No actors, default mailbox capacity |
 | `.mailbox_capacity(capacity)` | Bound every actor mailbox the application creates |
-| `.actor(registration)` | Register an actor, a pool or a supervised actor |
+| `.store(store)` | With `durable`: the event store every aggregate uses |
+| `.actor(registration)` | Register an actor, a pool, a supervised actor or, after `.store`, an aggregate |
 | `.external::<P>()` | Establish one external mailbox before startup |
-| `.entities(definition)` | Declare an Entity family with default limits |
-| `.start().await` | Install families, then start registrations in call order |
+| `.start().await` | Start registrations in call order |
 
-Each `.actor` and `.entities` call extends the application's type, so
+Each `.actor` call extends the application's type, so
 `RunningApp` knows every registration at compile time. Name the actor in the
 binding, `let counter: ActorRef<Counter> = app.actor();`, and the compiler
 infers the rest. The `_` in the turbofish form `app.actor::<Counter, _>()` is
@@ -102,8 +102,8 @@ the inferred position of `Counter` among the registrations.
 `start` must be awaited inside a Tokio runtime; otherwise it returns
 `StartupError::NoRuntime`. An actor type is registered at most once per
 application, in any of its forms; a second registration fails with
-`StartupError::DuplicateActor`, a second declaration of one family with
-`StartupError::DuplicateFamily`, and a pool of zero workers with
+`StartupError::DuplicateActor`, a second registration of one aggregate type
+likewise, and a pool of zero workers with
 `StartupError::NoWorkers`. These are checked before anything starts. When a
 declaration fails to start, everything already started is shut down and
 joined, newest first, before `start` returns, and the error carries that
@@ -112,10 +112,10 @@ evidence in its `started` field.
 | `RunningApp` call | Result |
 | --- | --- |
 | `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
-| `entities::<D, _>()` | `Entities<D>`; looking up an undeclared `D` does not compile |
+| `entity::<A, _>(id)` | With `durable`: `EntityRef` of aggregate `A`; looking up an unregistered `A` does not compile |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
-| `call_to(&target, build).await` | One correlated call to a recipient or Entity |
+| `call_to(&target, build).await` | One correlated call to a recipient |
 | `stop_handle()` | A cloneable `StopHandle` |
 | `stopped().await` | Resolves on a stop request or when any started actor terminates |
 | `shutdown().await` | Retire everything; `Ok(())` only when clean |
@@ -127,14 +127,15 @@ Dropping a `RunningApp` without calling a shutdown method cancels its actors
 without waiting for their retirement.
 
 Shutdown requests each actor's stop in reverse start order and joins it before
-requesting the next. Entity families retire after every actor.
+requesting the next. Aggregate families retire after every actor.
 `ShutdownReport::actors()` returns one `RetiredActor` per started actor, in
 start order, with `actor()` (the Rust type name), `address()`, `retirement()`,
 `notifications()`, `join_error()`, `unread_count()` and `unread::<Message>()`,
 the messages its mailbox still held when it retired; each row covers the
 descendants that actor created.
-`families()` returns one `RetiredFamily` per declared family, with its
-`EntityMetrics`, and `assessment()` combines every row into two answers:
+With `durable`, `families()` returns one `RetiredFamily` per registered
+aggregate, with its `EntityMetrics`. `assessment()` combines every row into two
+answers:
 `retirement()` is `Established` or `NotEstablished`, and `failures()` is
 `NoFailuresFound`, `FailuresFound` or `Incomplete`.
 
@@ -328,8 +329,7 @@ assert_eq!(retirement, bombay::RetirementAssessment::Established);
   `recipient()` serves as the reply or customer address of a raw protocol;
   `send(&target, message)` and `try_send(&recipient, message)` deliver from
   that address; `receive()` reads; `close_admission()` or a drop stops it.
-- `call_to` accepts an `EstablishedRecipient<P>` or an `EntityRef<D>` and
-  returns `Result<Value, CallError<ApplicationCallRefusal<..>>>`. The responder
+- `call_to` accepts an `EstablishedRecipient<P>` and returns `Result<Value, CallError<ApplicationCallRefusal<..>>>`. The responder
   answers by emitting `reply.respond(value)` or `reply.decline()`. A `Reply`
   that is dropped or kept unanswered never wakes the caller. `CallReply`, which
   generated method calls carry, answers `Unanswered` when dropped and `Unread`
@@ -347,34 +347,46 @@ assert_eq!(retirement, bombay::RetirementAssessment::Established);
   diagnostic, discovery, lifecycle, operations, persistence, pool, proxy,
   routing, supervisor, timing, worker, workflow}`.
 
-## Entities
+## Aggregates (`durable`)
 
-An Entity family gives stable identities to actors that are started on demand.
-Implement `bombay::entity::EntityDefinition`: the types `Id`, `Behavior` and
-`HydrationError`, and `hydrate(&self, id)`, which returns the future that
-builds the behavior for one identity. The hooks `activation_failed`,
-`admission_refused`, `forced_retirement` and `retired` have defaults that
-discard their input.
+An `#[mnesis::aggregate]` type registers on an application that has a store:
 
-`App::entities(definition)` uses `DirectoryConfig::default()` and
-`EntityCapacity::standard()` (two concurrent hydrations, 32 residents);
-`App::entity_family` takes both explicitly. Declaring one definition type
-twice fails with `StartupError::DuplicateFamily`.
-`RunningApp::entities::<D, _>()` returns the cloneable `Entities<D>`:
+```rust,ignore
+let app = App::new().store(store).actor(Counter).start().await?;
+let counter = app.entity::<Counter, _>("counter");
+let decision = counter.handle(Bump).await?;
+```
 
-- `entity(id)` binds an identity into an `EntityRef<D>`;
-- `EntityRef::call(&app, build)` is a correlated call, the same as
-  `app.call_to(&entity, build)`;
-- `EntityRef::request(command)` forms a one-way request for an actor to emit;
-- `retire_entity(&id).await` retires the live actor of that identity and
-  returns its `RetirementMode`; a later call hydrates a replacement;
-- `passivate(&id)` begins passivation of the live actor of that identity.
+`.store(store)` accepts a `PolicyInbox` backend (`mnesis_inmemory::InMemoryStore`,
+`mnesis_fjall::FjallStore`), a `mnesis_store::Store` of one, or a
+`bombay::durable::StoreConfig` that chooses the codec (`JsonCodec` by default),
+a shared namespace, or assigned authority. Registering an aggregate without
+`.store` does not compile.
 
-With `durable`, `bombay::durable::DurableEntity::new(port)` binds a durable
-port to the Entity host, and `App::entities` declares it like any other family.
-The [durable Entity example](../examples/durable-entity/src/main.rs) builds its
-port as `bombay::durable::Mnesis` over a `mnesis-fjall` store and calls the
-Entity with `DurableCall::new(request, reply)`.
+Each ID is one actor that rehydrates from the store on its first command.
+Commands to one ID run one at a time, in arrival order; different IDs run
+concurrently. `EntityRef` (in the prelude):
+
+- `handle(command)` runs any `Handle<Cmd>` of the aggregate under a fresh
+  command identity and returns `Decision::Changed(state)`, `NoOp(state)` or
+  `Rejected(error)`. A rejection writes nothing.
+- `EntityError::Uncertain` reports a write whose outcome is unknown; it is
+  never reported as a failure.
+- `state()` reads the current state without writing.
+- `issue_command_id`, `handle_with_id`, `recover` and `advance_window` expose
+  command identities: a retry with the same identity and bytes returns the
+  recorded answer instead of running again.
+- `passivate()` and `retire()` retire the ID's actor; its next command
+  rehydrates a fresh one.
+
+Aggregates that share one store with dedicated streams share one key space, so
+their IDs must not collide. The
+[durable Entity example](../examples/durable-entity/src/main.rs) hosts one
+aggregate over `mnesis-fjall`.
+
+`bombay::entity` keeps the identity, directory and lifecycle primitives
+(`EntityId`, `DirectoryConfig`, `LocalDirectory`, `EntityRuntime`, ...) that
+aggregate hosting is built on.
 
 ## HTTP (`axum`)
 
@@ -414,8 +426,9 @@ limit without waiting. Neither performs authorization or mailbox admission.
 ## Imports and sources
 
 `bombay::prelude::*` holds the names the examples above use, among them
-`App`, `ActorRef`, `ActorExt`, `LocalCallError`, `Reply`, `StopOnShutdown`, the
-Entity handles and the Behavior authoring vocabulary (`Actions`,
+`App`, `ActorRef`, `ActorExt`, `LocalCallError`, `Reply`, `StopOnShutdown`, with
+`durable` `Decision`, `EntityRef` and `StoreConfig`, and the Behavior
+authoring vocabulary (`Actions`,
 `BehaviorActed`, ...). Other names come from the crate root or
 `bombay::behavior`.
 
@@ -426,6 +439,6 @@ Entity handles and the Behavior authoring vocabulary (`Actions`,
 | Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
-| Entities | [`entity/family.rs`](../crates/bombay/src/entity/family.rs) | [entity](../examples/entity/src/main.rs) |
+| Aggregates | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
 | Remote | [`application/node.rs`](../crates/bombay/src/application/node.rs) | [remote-counter](../examples/remote-counter/src/main.rs) |

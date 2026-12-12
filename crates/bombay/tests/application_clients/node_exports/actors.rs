@@ -4,8 +4,9 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
-use super::super::counter::{Counter, CounterMessage};
+use super::super::counter::Counter;
 use super::super::ledger::MailLedger;
+use bombay::MailAddr;
 use bombay::actors::ActorExt;
 use bombay::behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Births, ChildChoice,
@@ -13,13 +14,7 @@ use bombay::behavior::{
     CreationSettlements, Creations, EstablishedActor, EstablishedDelivery, EstablishedRecipient,
     InitializationTurn, ItemSettlement, MessageProtocol, Never, Protocol, SettledItem, Step,
 };
-use bombay::entity::{
-    ActivationId, AdmissionFailure, DrainFailure, EntityActivationError, EntityDefinition, EntityId,
-};
 use bombay::prelude::StopOnShutdown;
-use bombay::{ActorRetirementReport, MailAddr};
-use std::sync::{Arc, Mutex};
-use tokio::task::JoinError;
 
 pub(super) type ManagedCounter = StopOnShutdown<Counter>;
 type Children = ChildChoice<ManagedCounter, ChildChoice<MailLedger, Never>>;
@@ -125,95 +120,5 @@ impl Behavior for Creator {
                 ))
             }
         }
-    }
-}
-
-pub(super) enum CounterReport {
-    #[expect(
-        dead_code,
-        reason = "retain complete activation failures; this successful fixture rejects that entire variant"
-    )]
-    Activation(
-        EntityId<u64>,
-        ActivationId,
-        EntityActivationError<Never, ManagedCounter>,
-    ),
-    #[expect(
-        dead_code,
-        reason = "retain complete admission failures; this successful fixture rejects that entire variant"
-    )]
-    Admission(EntityId<u64>, AdmissionFailure<CounterMessage>),
-    #[expect(
-        dead_code,
-        reason = "retain complete forced-retirement failures; this successful fixture rejects that entire variant"
-    )]
-    Forced(EntityId<u64>, ActivationId, DrainFailure),
-    Retired(
-        EntityId<u64>,
-        ActivationId,
-        Result<(), JoinError>,
-        ActorRetirementReport,
-    ),
-}
-
-pub(super) struct Counters {
-    pub(super) reports: Arc<Mutex<Vec<CounterReport>>>,
-}
-
-impl EntityDefinition for Counters {
-    type Id = u64;
-    type Behavior = ManagedCounter;
-    type HydrationError = Never;
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the owning hydration port transfers the actor only when polled"
-    )]
-    async fn hydrate(&self, _: EntityId<u64>) -> Result<ManagedCounter, Never> {
-        Ok(Counter::new().stop_on_shutdown())
-    }
-
-    fn activation_failed(
-        &self,
-        id: EntityId<u64>,
-        activation: ActivationId,
-        failure: EntityActivationError<Never, ManagedCounter>,
-    ) {
-        self.reports
-            .lock()
-            .unwrap()
-            .push(CounterReport::Activation(id, activation, failure));
-    }
-
-    fn admission_refused(&self, id: EntityId<u64>, failure: AdmissionFailure<CounterMessage>) {
-        self.reports
-            .lock()
-            .unwrap()
-            .push(CounterReport::Admission(id, failure));
-    }
-
-    fn forced_retirement(
-        &self,
-        id: &EntityId<u64>,
-        activation: ActivationId,
-        failure: DrainFailure,
-    ) {
-        self.reports
-            .lock()
-            .unwrap()
-            .push(CounterReport::Forced(*id, activation, failure));
-    }
-
-    fn retired(
-        &self,
-        id: &EntityId<u64>,
-        activation: ActivationId,
-        joined: Result<(), JoinError>,
-        report: ActorRetirementReport,
-    ) {
-        self.reports
-            .lock()
-            .unwrap()
-            .push(CounterReport::Retired(*id, activation, joined, report));
     }
 }

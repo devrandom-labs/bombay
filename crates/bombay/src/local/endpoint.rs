@@ -356,6 +356,13 @@ impl<P: Protocol> ActorRef<P> {
         }
     }
 
+    #[cfg_attr(
+        not(any(feature = "durable", test)),
+        expect(
+            dead_code,
+            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
+        )
+    )]
     pub(crate) async fn fence(&self) -> Result<(), FenceFailure> {
         let (publisher, observation) = affine_pair();
         let EndpointMailbox::Entity { mailbox, .. } = &self.endpoint else {

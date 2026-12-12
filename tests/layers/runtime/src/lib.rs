@@ -74,9 +74,10 @@ pub use local::environment::LocalActivationRejection;
 pub use local::mailbox::{MailboxCapacity, MailboxCapacityError};
 pub use local::reply::{ApplicationCallRefusal, CallError, Reply, ReplyToCaller};
 pub(crate) use retirement::Retirement;
+#[cfg(feature = "durable")]
+pub use terminal::RetiredFamily;
 pub use terminal::{
-    ActorNotificationReceipts, RetiredActor, RetiredFamily, RetirementNotificationError,
-    ShutdownReport,
+    ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
 };
 pub use termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use topology::Hosts;

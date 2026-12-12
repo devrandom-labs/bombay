@@ -137,7 +137,6 @@ dependencies = [
  "mnesis-store",
  "serde",
  "tempfile",
- "thiserror",
  "tokio",
 ]
 

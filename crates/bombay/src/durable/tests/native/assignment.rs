@@ -132,22 +132,12 @@ impl Authority {
         self.owner.lock().expect("fixture authority").gate = gate;
     }
 
-    #[cfg(feature = "remote")]
-    pub(crate) fn remap(&self, actor: ScopedActorId) {
-        self.owner.lock().expect("fixture authority").map = Some(actor);
-    }
-
     pub(crate) fn installed_holder(&self) -> Option<Holder> {
         let owner = self.owner.lock().expect("fixture authority");
         match &owner.row.ownership {
             Ownership::Held(lease) => Some(lease.holder().clone()),
             Ownership::Unassigned | Ownership::Vacant(_) => None,
         }
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) fn reservations(&self) -> usize {
-        self.owner.lock().expect("fixture authority").reservations
     }
 
     fn after_confirmation(&self, change: ObservationChange) {
@@ -353,44 +343,40 @@ impl<Id: AsRef<[u8]> + Sync> Assignments<Id> for Authority {
 
 #[cfg(test)]
 mod tests {
+    use crate::durable::mnesis_port::ResolutionOf;
     use crate::durable::placement::AdmissionRefusal;
-    use crate::durable::{
-        Answer, AssignedKeys, AuthorityError, DurableCall, DurableEntity, DurableRequest, Mnesis,
-        Resolution, ResultOf, Retry, TransferError,
-    };
+    use crate::durable::{AssignedKeys, AuthorityError, DurableRequest, Resolution, TransferError};
+    use crate::entity::durable::{Answer, DurableCall, DurableEntity};
     use crate::entity::{DirectoryConfig, EntityCapacity, HostIdentity};
     use bombay_durable_drivers::memory::InMemoryStore;
     use core::sync::atomic::Ordering;
     use mnesis_store::inbox::{AuthorityChange, CommandInbox, PolicyInbox};
     use mnesis_store::{RawEventStore, Store};
 
-    use super::super::super::{Gate as WorkGate, Live};
+    use super::super::super::{CallEntity, Codec, Gate as WorkGate, Live};
     use super::super::inbox::{Acknowledgement, Fault, Observed};
-    use super::super::{CHANGE, FIRST, WalletModel, command, offer};
+    use super::super::{CHANGE, FIRST, Observations, Wallet, WalletPort, assigned, execute, offer};
     use super::*;
 
-    type Port = Mnesis<Observed, WalletModel, Authority>;
-    type Response = ResultOf<Observed, WalletModel, Authority>;
+    type Port = WalletPort<Observed, String, Authority>;
+    type Response = ResolutionOf<Observed, Wallet<String>, Codec, Authority>;
 
-    fn request(id: u128) -> DurableRequest {
-        DurableRequest::Execute {
-            offer: offer(FIRST, id, CHANGE),
-            retry: Retry::Once,
-        }
+    fn request(id: u128, observe: &Arc<Observations>) -> DurableRequest<Wallet<String>> {
+        execute(offer(FIRST, id, CHANGE), observe)
     }
 
-    fn answer(reply: Answer<DurableRequest, Response>) -> Response {
+    fn answer(reply: Answer<DurableRequest<Wallet<String>>, Response>) -> Response {
         let Answer::Outcome(reply) = reply else {
             panic!("native assigned outcome")
         };
         reply
     }
 
-    async fn visit(port: Port) -> Response {
-        visit_on(port, Some(holder("current"))).await
+    async fn visit(port: Port, observe: &Arc<Observations>) -> Response {
+        visit_on(port, Some(holder("current")), observe).await
     }
 
-    async fn visit_on(port: Port, host: Option<Holder>) -> Response {
+    async fn visit_on(port: Port, host: Option<Holder>, observe: &Arc<Observations>) -> Response {
         let identity = host.map(|holder| HostIdentity {
             deployment: namespace()
                 .placement(&entity("wallet"))
@@ -408,7 +394,7 @@ mod tests {
         let result = answer(
             live.family()
                 .entity("wallet".to_owned())
-                .call(&live, |reply| DurableCall::new(request(8), reply))
+                .call(&live, |reply| DurableCall::new(request(8, observe), reply))
                 .await
                 .expect("assigned call"),
         );
@@ -440,20 +426,18 @@ mod tests {
             authority.after_confirmation(ObservationChange::Gate(gate));
             let observed = Observed::new(raw);
             let counts = Arc::clone(&observed.counts);
-            let model = WalletModel::default();
-            let decisions = Arc::clone(&model.observe);
+            let decisions = Arc::<Observations>::default();
             let id = entity("wallet");
-            let port = Mnesis::assigned(
+            let port = assigned(
                 Store::new(observed),
-                model,
                 namespace(),
                 authority,
                 AssignedKeys::Shared,
             );
             port.advance(&id, FIRST, None).await.expect("window");
-            let result = visit(port).await;
+            let result = visit(port, &decisions).await;
             assert!(matches!(
-                result.result,
+                result,
                 Resolution::Authority(AuthorityError::Blocked {
                     reason: AdmissionRefusal::Frozen(_) | AdmissionRefusal::Authority,
                     ..
@@ -471,11 +455,9 @@ mod tests {
         let scans = WorkGate::closed();
         observed.scans = Some(Arc::clone(&scans));
         let counts = Arc::clone(&observed.counts);
-        let model = WalletModel::default();
-        let decisions = Arc::clone(&model.observe);
-        let port = Mnesis::assigned(
+        let decisions = Arc::<Observations>::default();
+        let port = assigned(
             Store::new(observed),
-            model,
             namespace(),
             authority.clone(),
             AssignedKeys::Shared,
@@ -483,13 +465,13 @@ mod tests {
         port.advance(&entity("wallet"), FIRST, None)
             .await
             .expect("window");
-        let (result, ()) = tokio::join!(visit(port), async {
+        let (result, ()) = tokio::join!(visit(port, &decisions), async {
             scans.entered(1).await;
             authority.time(11);
             scans.release.add_permits(1);
         });
         assert!(matches!(
-            result.result,
+            result,
             Resolution::Authority(AuthorityError::Blocked {
                 reason: AdmissionRefusal::LeaseEnded,
                 authority: Err(crate::durable::placement::FenceRefusal::Expired {
@@ -518,19 +500,17 @@ mod tests {
             }
             let observed = Observed::new(raw.clone());
             let counts = Arc::clone(&observed.counts);
-            let model = WalletModel::default();
-            let decisions = Arc::clone(&model.observe);
-            let port = Mnesis::assigned(
+            let decisions = Arc::<Observations>::default();
+            let port = assigned(
                 Store::new(observed),
-                model,
                 namespace(),
                 authority.clone(),
                 AssignedKeys::Shared,
             );
             let id = entity("wallet");
             port.advance(&id, FIRST, None).await.expect("window");
-            let result = visit(port).await;
-            let Resolution::Authority(AuthorityError::Reserve(actual)) = result.result else {
+            let result = visit(port, &decisions).await;
+            let Resolution::Authority(AuthorityError::Reserve(actual)) = result else {
                 panic!("the reservation owner must deny before native transfer");
             };
             assert_eq!(
@@ -560,11 +540,9 @@ mod tests {
         let authority = Authority::new("wallet", "current", Ownership::Unassigned);
         authority.time(100);
         authority.after_confirmation(ObservationChange::Clock(AuthorityTime(99)));
-        let model = WalletModel::default();
-        let decisions = Arc::clone(&model.observe);
-        let port = Mnesis::assigned(
+        let decisions = Arc::<Observations>::default();
+        let port = assigned(
             Store::new(observed),
-            model,
             namespace(),
             authority,
             AssignedKeys::Shared,
@@ -572,9 +550,9 @@ mod tests {
         port.advance(&entity("wallet"), FIRST, None)
             .await
             .expect("window");
-        let result = visit(port).await;
+        let result = visit(port, &decisions).await;
         assert!(matches!(
-            result.result,
+            result,
             Resolution::Authority(AuthorityError::Blocked {
                 reason: AdmissionRefusal::AuthorityRegression,
                 authority: Ok(()),
@@ -608,9 +586,8 @@ mod tests {
         authority.gate(Gate::Frozen(authority.holder.clone()));
         let observed = Observed::new(raw.clone());
         let counts = Arc::clone(&observed.counts);
-        let port = Mnesis::assigned(
+        let port = assigned(
             Store::new(observed),
-            WalletModel::default(),
             namespace(),
             authority,
             AssignedKeys::Shared,
@@ -625,7 +602,7 @@ mod tests {
             mnesis_store::inbox::PolicyChange::Applied(_)
         ));
         assert!(matches!(
-            visit_on(port, Some(holder("next"))).await.result,
+            visit_on(port, Some(holder("next")), &Arc::default()).await,
             Resolution::Committed { .. }
         ));
         assert_eq!(counts.transfers.load(Ordering::Relaxed), 1);
@@ -650,9 +627,8 @@ mod tests {
         let fifth = HostingEpoch::new(NonZeroU64::new(5).expect("fifth epoch"));
         let sixth = fifth.checked_next().expect("successor");
         let authority = Authority::new("wallet", "sixth", Ownership::Vacant(fifth));
-        let port = Mnesis::assigned(
+        let port = assigned(
             Store::new(observed),
-            WalletModel::default(),
             namespace(),
             authority.clone(),
             AssignedKeys::Shared,
@@ -671,12 +647,12 @@ mod tests {
             previous = Some(next);
         }
 
-        let result = visit_on(port, Some(holder("sixth"))).await;
+        let result = visit_on(port, Some(holder("sixth")), &Arc::default()).await;
         let Resolution::Authority(AuthorityError::Transfer {
             prior: Some(prior),
             reservation: Some(reservation),
             cause: TransferError::Uncertain(Fault::LostTransfer),
-        }) = result.result
+        }) = result
         else {
             panic!("the lost acknowledgement retains the exact pending reservation")
         };
@@ -729,9 +705,8 @@ mod tests {
         let observed = Observed::new(raw);
         let counts = Arc::clone(&observed.counts);
         let authority = Authority::new("wallet", "another-runtime", Ownership::Unassigned);
-        let port = Mnesis::assigned(
+        let port = assigned(
             Store::new(observed),
-            WalletModel::default(),
             namespace(),
             authority,
             AssignedKeys::Shared,
@@ -739,15 +714,14 @@ mod tests {
         port.advance(&entity("wallet"), FIRST, None)
             .await
             .expect("window");
-        let result = visit(port).await;
+        let result = visit(port, &Arc::default()).await;
         assert!(matches!(
-            result.result,
+            result,
             Resolution::Authority(AuthorityError::WrongTarget { .. })
         ));
         assert_eq!(counts.transfers.load(Ordering::Relaxed), 0);
         assert_eq!(counts.scans.load(Ordering::Relaxed), 0);
         assert_eq!(counts.submits.load(Ordering::Relaxed), 0);
-        assert_eq!(result.offer.original(), command(CHANGE).original());
     }
 
     #[tokio::test]
@@ -755,9 +729,8 @@ mod tests {
         let observed = Observed::new(InMemoryStore::new().into_store());
         let counts = Arc::clone(&observed.counts);
         let authority = Authority::new("wallet", "current", Ownership::Unassigned).live();
-        let port = Mnesis::assigned(
+        let port = assigned(
             Store::new(observed),
-            WalletModel::default(),
             namespace(),
             authority.clone(),
             AssignedKeys::Shared,
@@ -765,9 +738,9 @@ mod tests {
         port.advance(&entity("wallet"), FIRST, None)
             .await
             .expect("window");
-        let outcome = visit_on(port, None).await;
+        let outcome = visit_on(port, None, &Arc::default()).await;
         assert!(matches!(
-            outcome.result,
+            outcome,
             Resolution::Authority(AuthorityError::MissingHostIdentity)
         ));
         assert_eq!(counts.reads.load(Ordering::Relaxed), 1);
@@ -804,19 +777,18 @@ mod tests {
             let raw = InMemoryStore::new().into_store();
             let observed = Observed::new(raw.clone());
             let counts = Arc::clone(&observed.counts);
-            let port = Mnesis::assigned(
+            let port = assigned(
                 Store::new(observed),
-                WalletModel::default(),
                 namespace.clone(),
                 authority.clone(),
                 AssignedKeys::Shared,
             );
             port.advance(&id, FIRST, None).await.expect("window");
-            let result = visit(port).await;
+            let result = visit(port, &Arc::default()).await;
             let pending = authority
                 .pending()
                 .expect("the owner returned a reservation");
-            match result.result {
+            match result {
                 Resolution::Authority(AuthorityError::WrongScope {
                     expected,
                     reservation,
@@ -867,24 +839,17 @@ mod binary {
     use mnesis_store::inbox::PolicyInbox;
     use mnesis_store::{PendingBatch, RawEventStore, Store, StreamKey, pending_envelope};
 
-    use crate::durable::{
-        Answer, AssignedKeys, AuthorityError, Decision, DurableCall, DurableEntity, DurableRequest,
-        Mnesis, Resolution, ScopeError,
-    };
+    use crate::durable::{Accepted, AssignedKeys, Resolution};
+    use crate::entity::durable::{Answer, DurableCall, DurableEntity};
     use crate::entity::{DirectoryConfig, EntityCapacity, HostIdentity};
-    use crate::ports::identity::ActorName;
 
-    use super::super::super::Live;
+    use super::super::super::{CallEntity, Counter, Live};
     use super::super::inbox::Observed;
-    use super::super::{CHANGE, FIRST, WalletFamily, command};
+    use super::super::{CHANGE, FIRST, WalletPort, assigned, command, execute};
     use super::*;
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one trace keeps the bound placement refusal, the native write and the confirmed owner together"
-    )]
-    async fn assigned_binary_stream_keeps_native_key_and_checks_bound_placement_before_read() {
+    async fn assigned_binary_stream_keeps_native_key_and_writes_under_the_mapped_placement() {
         let raw = InMemoryStore::new().into_store();
         let observed = Observed::new(raw.clone());
         let counts = Arc::clone(&observed.counts);
@@ -903,10 +868,8 @@ mod binary {
             Ownership::Unassigned,
         )
         .live();
-        let model = WalletFamily::default();
-        let port = Mnesis::assigned(
+        let port: WalletPort<Observed, StreamKey, Authority> = assigned(
             Store::new(observed),
-            model,
             namespace,
             authority.clone(),
             AssignedKeys::Existing,
@@ -924,9 +887,6 @@ mod binary {
             .append(&stream, None, PendingBatch::of(&first))
             .await
             .expect("existing binary history");
-        let descriptor = port
-            .describe_target(stream.clone())
-            .expect("opaque declaration descriptor");
         let host = HostIdentity {
             deployment: scope.deployment.clone(),
             holder: holder("native-binary"),
@@ -938,64 +898,40 @@ mod binary {
             Some(host.clone()),
         )
         .await;
+        let result = live
+            .family()
+            .entity(stream.clone())
+            .call(&live, |reply| {
+                DurableCall::new(execute(command(CHANGE), &Arc::default()), reply)
+            })
+            .await
+            .expect("native binary write");
+        let Answer::Outcome(Resolution::Committed {
+            answer,
+            receipt_check: Ok(()),
+        }) = result
+        else {
+            panic!("the binary-keyed write commits")
+        };
+        assert_eq!(answer.receipt.version, Version::new(2));
+        assert_eq!(answer.accepted, Accepted::Changed(Counter(2)));
+        assert_eq!(counts.transfers.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.submits.load(Ordering::Relaxed), 1);
         {
-            let stable = live
-                .family()
-                .bind_target(&descriptor)
-                .expect("exact installed family");
-            assert_eq!(stable.scope(), &scope);
-            let mut moved = scope.actor.clone();
-            moved.name =
-                ActorName::try_from(Box::<str>::from("new-actor")).expect("changed mapping");
-            authority.owner.lock().expect("owner").map = Some(moved);
-            let refused = stable
-                .call(&live, |reply| {
-                    DurableCall::new(DurableRequest::Recover(command(CHANGE)), reply)
-                })
-                .await
-                .expect("native route refusal");
-            let Answer::Outcome(refused) = refused else {
-                panic!("same-ID remap returns a typed outcome")
-            };
-            assert!(matches!(
-                refused.result,
-                Resolution::Authority(AuthorityError::Scope(ScopeError::Changed { .. }))
-            ));
-            assert_eq!(counts.reads.load(Ordering::Relaxed), 0);
-            assert_eq!(counts.transfers.load(Ordering::Relaxed), 0);
-            assert_eq!(counts.submits.load(Ordering::Relaxed), 0);
-            authority.owner.lock().expect("owner").map = Some(scope.actor.clone());
-            let result = stable
-                .call(&live, |reply| {
-                    DurableCall::new(DurableRequest::execute(command(CHANGE)), reply)
-                })
-                .await
-                .expect("native binary write");
-            let Answer::Outcome(outcome) = result else {
-                panic!("binary outcome")
-            };
-            assert_eq!(outcome.stream, stream);
+            let owner = authority.owner.lock().expect("confirmed owner");
             assert!(
-                matches!(outcome.result, Resolution::Committed { answer, receipt_check: Ok(()) }
-                if answer.receipt.version == Version::new(2) && matches!(&answer.decision, Decision::Changed(reply) if reply.get() == 20))
+                matches!(&owner.row.ownership, Ownership::Held(lease) if lease.holder() == &host.holder)
             );
-            assert_eq!(counts.transfers.load(Ordering::Relaxed), 1);
-            assert_eq!(counts.submits.load(Ordering::Relaxed), 1);
-            {
-                let owner = authority.owner.lock().expect("confirmed owner");
-                assert!(
-                    matches!(&owner.row.ownership, Ownership::Held(lease) if lease.holder() == &host.holder)
-                );
-            }
-            assert_eq!(
-                raw.raw()
-                    .read_policy(&stream, None)
-                    .await
-                    .expect("exact native head")
-                    .head,
-                Version::new(2)
-            );
+            assert_eq!(&owner.row.scope, &scope);
         }
+        assert_eq!(
+            raw.raw()
+                .read_policy(&stream, None)
+                .await
+                .expect("exact native head")
+                .head,
+            Version::new(2)
+        );
         live.shut_down().await;
     }
 }

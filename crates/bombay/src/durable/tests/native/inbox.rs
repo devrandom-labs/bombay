@@ -41,8 +41,6 @@ pub(crate) enum Fault {
 pub(crate) enum ReadReply {
     Failed(Fault),
     Restored(Store<InMemoryStore>),
-    #[cfg(feature = "remote")]
-    Held(Arc<Gate>),
 }
 
 #[derive(Default)]
@@ -329,8 +327,6 @@ impl PolicyInbox for Observed {
                     restored = previous;
                     store = &restored;
                 }
-                #[cfg(feature = "remote")]
-                Some(ReadReply::Held(gate)) => gate.wait().await,
                 None => {}
             }
         }

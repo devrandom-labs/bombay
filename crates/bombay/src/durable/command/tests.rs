@@ -1,7 +1,5 @@
 use core::cell::Cell;
-use core::convert::Infallible;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroU128};
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use bombay_durable_drivers::fjall::FjallStore;
@@ -18,17 +16,19 @@ use mnesis_store::inbox::{
 };
 use mnesis_store::wire;
 use mnesis_store::{
-    Decode, Encode, EventMorsel, Metadata, MetadataProvider, Payload, PersistedEnvelope,
-    RawEventStore, SchemaVersion, StreamKey,
+    Decode, Encode, Payload, PersistedEnvelope, RawEventStore, SchemaVersion, StreamKey,
 };
 
 use crate::durable::replay::lookup;
 use crate::durable::{
-    CommandGeneration, CommandId, CommandOffer, Decision, Model, OrdinaryCommandId, Receipts,
+    Accepted, CommandGeneration, CommandId, CommandOffer, Decide, OrdinaryCommandId, Receipts,
+    Typed,
 };
 
 use super::record::{self, MalformedRecord, RecordedLookup};
-use super::{PrepareError, PreparedWrite, ReceiptMismatch, prepare};
+use super::{
+    Failure, Preparation, PrepareError, Prepared, PreparedWrite, ReceiptMismatch, prepare,
+};
 
 #[derive(Debug)]
 struct Credit(u8);
@@ -41,7 +41,11 @@ impl DomainEvent for Credit {
     }
 }
 
-#[derive(Debug)]
+thread_local! {
+    static APPLY_PANIC: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Balance(u32);
 
 impl AggregateState for Balance {
@@ -52,7 +56,12 @@ impl AggregateState for Balance {
     }
 
     fn apply(self, event: &Credit) -> Self {
-        assert_ne!(event.0, u8::MAX, "fixture apply fails after persistence");
+        APPLY_PANIC.with(|armed| {
+            if armed.get() == Some(event.0) {
+                armed.set(None);
+                panic!("fixture apply fails after persistence");
+            }
+        });
         Self(self.0 + u32::from(event.0))
     }
 }
@@ -88,54 +97,14 @@ impl Handle<AccountCommand, 1> for Wallet {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("invalid command tag {0:?}")]
-struct InvalidCommand(Option<u8>);
-
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("credit payload was refused")]
 struct InvalidEvent;
 
-#[derive(Debug, thiserror::Error)]
-enum InvalidResult {
-    #[error("fixture refuses to encode outcomes")]
-    Encoding,
-    #[error("unsupported fixture result schema {0}")]
-    Schema(u32),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-}
+/// One byte per credit; a zero credit cannot be encoded.
+struct CreditCodec;
 
-enum ResultEncoding {
-    Available,
-    Refused,
-}
-
-const RESULT_SCHEMA: SchemaVersion = SchemaVersion::new(NonZeroU32::new(3).expect("result schema"));
-
-struct WalletModel {
-    encoding: ResultEncoding,
-    result_decodes: AtomicUsize,
-}
-
-impl WalletModel {
-    fn new(encoding: ResultEncoding) -> Self {
-        Self {
-            encoding,
-            result_decodes: AtomicUsize::new(0),
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SavedResult {
-    Changed(u32),
-    Balance(u32),
-    Declined(u8),
-}
-
-impl Encode<Credit> for WalletModel {
+impl Encode<Credit> for CreditCodec {
     type Error = InvalidEvent;
 
     fn encode(&self, event: &Credit) -> Result<Bytes, InvalidEvent> {
@@ -146,7 +115,7 @@ impl Encode<Credit> for WalletModel {
     }
 }
 
-impl Decode<Credit> for WalletModel {
+impl Decode<Credit> for CreditCodec {
     type Output<'event> = Credit;
     type Error = InvalidEvent;
 
@@ -161,99 +130,29 @@ impl Decode<Credit> for WalletModel {
     }
 }
 
-impl MetadataProvider<Credit> for WalletModel {
-    fn metadata(&self, version: Version, _: &Credit, payload: &Payload) -> Option<Metadata> {
-        let version = version.as_u64().to_be_bytes();
-        let metadata = [version.as_slice(), payload.as_slice()].concat();
-        Some(Metadata::from_bytes(Bytes::from(metadata)).expect("valid test metadata"))
-    }
+const RESULT_SCHEMA: SchemaVersion = SchemaVersion::new(NonZeroU32::new(3).expect("result schema"));
+
+fn credit(first: u8, second: u8) -> Box<dyn Decide<Wallet>> {
+    Box::new(Typed::<AccountCommand, 1>(AccountCommand::Credit(
+        Box::new([first, second]),
+    )))
 }
 
-impl Model<1> for WalletModel {
-    type Aggregate = Wallet;
-    type Command = AccountCommand;
-    type Reply = Cell<u32>;
-    type Codec = Self;
-    type Metadata = Self;
-    type VerifyError = Infallible;
-    type UpcastError = Infallible;
-    type CommandError = InvalidCommand;
-    type ResultError = InvalidResult;
+fn read() -> Box<dyn Decide<Wallet>> {
+    Box::new(Typed::<AccountCommand, 1>(AccountCommand::Read))
+}
 
-    fn codec(&self) -> &Self {
-        self
-    }
+fn decline(code: u8) -> Box<dyn Decide<Wallet>> {
+    Box::new(Typed::<AccountCommand, 1>(AccountCommand::Decline(code)))
+}
 
-    fn metadata(&self) -> &Self {
-        self
-    }
-
-    fn event_schema(&self, _: &str) -> SchemaVersion {
-        SchemaVersion::new(NonZeroU32::new(2).expect("event schema"))
-    }
-
-    fn verify(&self, _: &PersistedEnvelope) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    fn upcast<'event>(
-        &self,
-        event: EventMorsel<'event>,
-    ) -> Result<EventMorsel<'event>, Infallible> {
-        Ok(event)
-    }
-
-    fn decode_command(&self, original: &[u8]) -> Result<AccountCommand, InvalidCommand> {
-        match original {
-            [1 | 2, 1, first, second] => Ok(AccountCommand::Credit(Box::new([*first, *second]))),
-            [1, 2] => Ok(AccountCommand::Read),
-            [1, 3, code] => Ok(AccountCommand::Decline(*code)),
-            _ => Err(InvalidCommand(original.first().copied())),
-        }
-    }
-
-    fn reply(&self, prior: &Balance, _: &[u8], events: Option<&Events<Credit, 1>>) -> Cell<u32> {
-        let added = events.map_or(0, |events| {
-            events.iter().map(|event| u32::from(event.0)).sum()
-        });
-        Cell::new(prior.0 + added)
-    }
-
-    fn encode_result(
-        &self,
-        decision: &Decision<Cell<u32>, Declined>,
-    ) -> Result<CommandOutcome, InvalidResult> {
-        if matches!(self.encoding, ResultEncoding::Refused) {
-            return Err(InvalidResult::Encoding);
-        }
-        let encoded = match decision {
-            Decision::Changed(reply) => serde_json::json!({ "changed": reply.get() }),
-            Decision::NoOp(reply) => serde_json::json!({ "balance": reply.get() }),
-            Decision::Rejected(Declined(code)) => serde_json::json!({ "declined": code }),
-        };
-        Ok(CommandOutcome {
-            schema: RESULT_SCHEMA,
-            payload: Payload::from_bytes(Bytes::from(
-                serde_json::to_vec(&encoded).expect("fixture result"),
-            ))
-            .expect("bounded result"),
-        })
-    }
-
-    fn decode_result(
-        &self,
-        result: &CommandOutcome,
-    ) -> Result<Decision<Cell<u32>, Declined>, InvalidResult> {
-        self.result_decodes.fetch_add(1, Ordering::Relaxed);
-        if result.schema != RESULT_SCHEMA {
-            return Err(InvalidResult::Schema(result.schema.get()));
-        }
-        let saved = serde_json::from_slice(result.payload.as_slice())?;
-        Ok(match saved {
-            SavedResult::Changed(balance) => Decision::Changed(Cell::new(balance)),
-            SavedResult::Balance(balance) => Decision::NoOp(Cell::new(balance)),
-            SavedResult::Declined(code) => Decision::Rejected(Declined(code)),
-        })
+fn written(
+    prepared: Result<Preparation<'_, Wallet>, Failure<CreditCodec, Wallet>>,
+) -> Prepared<'_, Wallet> {
+    match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(cause)) => panic!("the fixture command was refused: {cause}"),
+        Err(cause) => panic!("the fixture command was not prepared: {cause}"),
     }
 }
 
@@ -278,8 +177,8 @@ async fn store(stream: &StreamKey) -> InMemoryStore {
     store
 }
 
-// Submit the production batch through Mnesis 0.6.0 only in this test. No
-// recording here can stand in for the released policy transaction.
+// Submit the production batch through the unguarded native inbox only in this
+// test. No recording here can stand in for the released policy transaction.
 async fn submit(
     store: &InMemoryStore,
     stream: &StreamKey,
@@ -319,10 +218,15 @@ async fn native_receipt_precedes_single_application_of_the_prepared_events() {
     let stream = StreamKey::from_slice(b"wallet");
     let store = store(&stream).await;
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let model = WalletModel::new(ResultEncoding::Refused);
 
     let seed = offer(&[1, 1, 7, 8]);
-    let first = prepare(&mut root, &model, &seed, Receipts::Omit).expect("prepare initial credit");
+    let first = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &seed,
+        credit(7, 8),
+        Receipts::Omit,
+    ));
     let seed_receipt = submit(&store, &stream, first.write()).await;
     first
         .confirm(seed_receipt)
@@ -332,15 +236,20 @@ async fn native_receipt_precedes_single_application_of_the_prepared_events() {
         .expect("initial credit");
     let warm_version = Version::new(2).expect("second event");
     assert_eq!(root.version(), Some(warm_version));
-    assert_eq!(root.state().expect("warm state").0, 15);
+    assert_eq!(root.state().expect("warm state"), &Balance(15));
 
     let original = offer(&[2, 1, 2, 3]);
-    let next =
-        prepare(&mut root, &model, &original, Receipts::Omit).expect("prepare the next credit");
+    let next = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &original,
+        credit(2, 3),
+        Receipts::Omit,
+    ));
     assert_eq!(next.write().expected, Some(warm_version));
     assert_eq!(
-        next.root.state().expect("unchanged before submission").0,
-        15
+        next.root.state().expect("unchanged before submission"),
+        &Balance(15)
     );
     let batch = next.write().events.expect("two proposed events");
     let versions: Vec<_> = batch.iter().map(|event| event.version().as_u64()).collect();
@@ -349,19 +258,19 @@ async fn native_receipt_precedes_single_application_of_the_prepared_events() {
     let native = submit(&store, &stream, next.write()).await;
     assert_eq!(next.root.version(), Some(warm_version));
     assert_eq!(
-        next.root.state().expect("unchanged before confirmation").0,
-        15
+        next.root.state().expect("unchanged before confirmation"),
+        &Balance(15)
     );
     let confirmed = next.confirm(native);
     assert_eq!(confirmed.answer.receipt, native);
-    assert!(matches!(confirmed.answer.decision, Decision::Changed(reply) if reply.get() == 20));
+    assert_eq!(confirmed.answer.accepted, Accepted::Changed(Balance(20)));
     confirmed
         .cache
         .expect("native receipt matches the proposal")
         .apply()
         .expect("apply once");
     assert_eq!(root.version(), Version::new(4));
-    assert_eq!(root.state().expect("confirmed state").0, 20);
+    assert_eq!(root.state().expect("confirmed state"), &Balance(20));
 
     let persisted: Vec<_> = store
         .read_all(seed_receipt.position)
@@ -379,25 +288,29 @@ async fn native_receipt_precedes_single_application_of_the_prepared_events() {
     assert_eq!(Some(*last_position), native.position);
     assert_eq!(Some(last.version()), native.version);
     assert_eq!(first.version(), Version::new(3).expect("third event"));
-    assert_eq!(first.schema_version(), 2);
-    assert_eq!(last.schema_version(), 2);
+    assert_eq!(first.schema_version_value(), SchemaVersion::INITIAL);
+    assert_eq!(last.schema_version_value(), SchemaVersion::INITIAL);
     assert_eq!(first.event_type(), "credit");
     assert_eq!(last.event_type(), "credit");
     assert_eq!(first.payload(), &[2]);
     assert_eq!(last.payload(), &[3]);
-    assert_eq!(first.metadata(), Some(&[0, 0, 0, 0, 0, 0, 0, 3, 2][..]));
-    assert_eq!(last.metadata(), Some(&[0, 0, 0, 0, 0, 0, 0, 4, 3][..]));
+    assert_eq!(first.metadata(), None);
+    assert_eq!(last.metadata(), None);
 }
 
 #[tokio::test]
-async fn no_op_and_domain_refusal_confirm_without_events_or_encoding() {
+async fn a_no_op_confirms_without_events_and_a_domain_refusal_prepares_no_write() {
     let stream = StreamKey::from_slice(b"wallet");
     let store = store(&stream).await;
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let model = WalletModel::new(ResultEncoding::Refused);
     let original = offer(&[1, 1, 4, 5]);
-    let initial =
-        prepare(&mut root, &model, &original, Receipts::Omit).expect("prepare an eventful command");
+    let initial = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &original,
+        credit(4, 5),
+        Receipts::Omit,
+    ));
     let native = submit(&store, &stream, initial.write()).await;
     initial
         .confirm(native)
@@ -406,9 +319,14 @@ async fn no_op_and_domain_refusal_confirm_without_events_or_encoding() {
         .apply()
         .expect("persisted state");
 
-    let read = offer(&[1, 2]);
-    let no_op = prepare(&mut root, &model, &read, Receipts::Omit)
-        .expect("prepare the no-op without encoding");
+    let reading = offer(&[1, 2]);
+    let no_op = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &reading,
+        read(),
+        Receipts::Omit,
+    ));
     assert!(no_op.write().events.is_none());
     assert_eq!(no_op.write().expected, native.version);
     let receipt = submit(&store, &stream, no_op.write()).await;
@@ -416,54 +334,45 @@ async fn no_op_and_domain_refusal_confirm_without_events_or_encoding() {
     assert_eq!(receipt.position, None);
     let confirm = no_op.confirm(receipt);
     assert_eq!(confirm.answer.receipt, receipt);
-    assert!(matches!(confirm.answer.decision, Decision::NoOp(reply) if reply.get() == 9));
+    assert_eq!(confirm.answer.accepted, Accepted::NoOp(Balance(9)));
     confirm
         .cache
         .expect("valid eventless receipt")
         .apply()
         .expect("no state update");
 
-    let rejected = offer(&[1, 3, 29]);
-    let rejected = prepare(&mut root, &model, &rejected, Receipts::Omit)
-        .expect("prepare the rejection without encoding");
-    assert!(rejected.write().events.is_none());
-    assert_eq!(rejected.write().expected, native.version);
-    let receipt = submit(&store, &stream, rejected.write()).await;
-    assert_eq!(receipt.version, native.version);
-    assert_eq!(receipt.position, None);
-    let confirm = rejected.confirm(receipt);
-    assert_eq!(confirm.answer.receipt, receipt);
-    assert!(matches!(
-        confirm.answer.decision,
-        Decision::Rejected(Declined(29))
-    ));
-    confirm
-        .cache
-        .expect("valid eventless receipt")
-        .apply()
-        .expect("no state update");
+    let refused = offer(&[1, 3, 29]);
+    let rejected = prepare(
+        &mut root,
+        &CreditCodec,
+        &refused,
+        decline(29),
+        Receipts::Record,
+    );
+    assert!(matches!(rejected, Ok(Err(Declined(29)))));
+    drop(rejected);
     assert_eq!(root.version(), native.version);
-    assert_eq!(root.state().expect("unchanged warm root").0, 9);
+    assert_eq!(root.state().expect("unchanged warm root"), &Balance(9));
 }
 
 #[test]
-fn recording_lends_original_command_bytes_and_versioned_result_together() {
-    let model = WalletModel::new(ResultEncoding::Available);
+fn recording_lends_original_command_bytes_and_the_engine_decision_together() {
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
     let first = offer(&[1, 1, 2, 3]);
     let second = offer(&[2, 1, 2, 3]);
-    let changed = offer(&[2, 1, 2, 4]);
-    let read = offer(&[1, 2]);
-    let rejected = offer(&[1, 3, 29]);
-    for (command, expected) in [
-        (&first, &b"{\"changed\":5}"[..]),
-        (&second, &b"{\"changed\":5}"[..]),
-        (&changed, &b"{\"changed\":6}"[..]),
-        (&read, &b"{\"balance\":0}"[..]),
-        (&rejected, &b"{\"declined\":29}"[..]),
+    let reading = offer(&[1, 2]);
+    for (command, decide, expected) in [
+        (&first, credit(2, 3), Accepted::Changed(())),
+        (&second, credit(2, 3), Accepted::Changed(())),
+        (&reading, read(), Accepted::NoOp(())),
     ] {
-        let prepared =
-            prepare(&mut root, &model, command, Receipts::Record).expect("prepare recording");
+        let prepared = written(prepare(
+            &mut root,
+            &CreditCodec,
+            command,
+            decide,
+            Receipts::Record,
+        ));
         let write = prepared.write();
         let outcome = write.result.expect("recording retains encoded result");
         assert!(core::ptr::eq(write.offer, command));
@@ -472,20 +381,16 @@ fn recording_lends_original_command_bytes_and_versioned_result_together() {
         let result = record::inspect(outcome, command.original())
             .expect("valid command record")
             .expect("record contains the exact offered bytes");
-        assert_eq!(result.schema.get(), 3);
-        assert_eq!(result.payload.as_slice(), expected);
+        assert!(result == record::outcome(expected));
     }
     assert_eq!(first.id(), second.id());
-    assert_eq!(second.id(), changed.id());
     assert_ne!(first.original(), second.original());
-    assert_ne!(second.original(), changed.original());
     assert_eq!(root.version(), None);
-    assert_eq!(root.state().expect("unsubmitted preparations").0, 0);
+    assert_eq!(root.state().expect("unsubmitted preparations"), &Balance(0));
 }
 
 #[tokio::test]
 async fn recorded_lookup_checks_the_original_even_when_mnesis_matches_the_fingerprint() {
-    let model = WalletModel::new(ResultEncoding::Available);
     let stream = StreamKey::from_slice(b"wallet");
     let store = store(&stream).await.into_store();
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
@@ -493,12 +398,14 @@ async fn recorded_lookup_checks_the_original_even_when_mnesis_matches_the_finger
     let other = offer(&[2, 1, 2, 3]);
     assert_eq!(original.id(), other.id());
     assert_ne!(original.original(), other.original());
-    for command in [&original, &other] {
-        let decoded = model.decode_command(command.original()).expect("credit");
-        assert!(matches!(decoded, AccountCommand::Credit(amounts) if *amounts == [2, 3]));
-    }
 
-    let prepared = prepare(&mut root, &model, &original, Receipts::Record).expect("prepare credit");
+    let prepared = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &original,
+        credit(2, 3),
+        Receipts::Record,
+    ));
     let write = prepared.write();
     let encoded = write.result.expect("prepared record");
     let key = CommandKey {
@@ -530,7 +437,6 @@ async fn recorded_lookup_checks_the_original_even_when_mnesis_matches_the_finger
     assert!(retained.outcome == *encoded);
     let refused = record::classify(&other, observed);
     assert!(matches!(refused, RecordedLookup::ConflictingPayload));
-    assert_eq!(model.result_decodes.load(Ordering::Relaxed), 0);
 
     let observed = lookup(&store, &stream, key)
         .await
@@ -538,12 +444,11 @@ async fn recorded_lookup_checks_the_original_even_when_mnesis_matches_the_finger
     let RecordedLookup::Matching(found) = record::classify(&original, observed) else {
         panic!("the exact original still matches");
     };
-    let Ok(answer) = found.decode(&model) else {
-        panic!("the application's versioned result decodes");
+    let Ok(answer) = found.decode() else {
+        panic!("the engine's recorded decision decodes");
     };
     assert_eq!(answer.receipt, receipt);
-    assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 5));
-    assert_eq!(model.result_decodes.load(Ordering::Relaxed), 1);
+    assert_eq!(answer.accepted, Accepted::Changed(()));
     let subsequent: Vec<_> = store
         .raw()
         .read_all(receipt.position)
@@ -576,10 +481,14 @@ async fn fjall_reopens_the_original_answer_and_its_last_event_cursor() {
             .await
             .expect("initial authority");
         assert_eq!(authority, AuthorityChange::Advanced(NonZeroU64::MIN));
-        let model = WalletModel::new(ResultEncoding::Available);
         let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-        let prepared =
-            prepare(&mut root, &model, &original, Receipts::Record).expect("prepare two credits");
+        let prepared = written(prepare(
+            &mut root,
+            &CreditCodec,
+            &original,
+            credit(2, 3),
+            Receipts::Record,
+        ));
         let write = prepared.write();
         let encoded = write.result.expect("recorded answer").clone();
         let receipt = commit(
@@ -615,12 +524,11 @@ async fn fjall_reopens_the_original_answer_and_its_last_event_cursor() {
     let RecordedLookup::Matching(found) = record::classify(&original, observed) else {
         panic!("the original offer must match its stored answer");
     };
-    let model = WalletModel::new(ResultEncoding::Available);
-    let Ok(answer) = found.decode(&model) else {
-        panic!("the reopened answer must decode at its original schema");
+    let Ok(answer) = found.decode() else {
+        panic!("the reopened decision must decode");
     };
     assert_eq!(answer.receipt, receipt);
-    assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 5));
+    assert_eq!(answer.accepted, Accepted::Changed(()));
     let events: Vec<_> = reopened
         .read_all(None)
         .await
@@ -644,30 +552,28 @@ async fn fjall_reopens_the_original_answer_and_its_last_event_cursor() {
 
 #[tokio::test]
 async fn unreadable_stored_records_keep_the_native_receipt_and_exact_outcome() {
-    let model = WalletModel::new(ResultEncoding::Available);
     let stream = StreamKey::from_slice(b"wallet");
     let store = store(&stream).await.into_store();
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let credit = offer(&[1, 1, 2, 3]);
-    let prepared = prepare(&mut root, &model, &credit, Receipts::Omit).expect("prepare credit");
+    let changed = offer(&[1, 1, 2, 3]);
+    let prepared = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &changed,
+        credit(2, 3),
+        Receipts::Omit,
+    ));
     let write = prepared.write();
-    let read = offer(&[1, 2]);
     let corrupt = CommandOutcome {
         schema: SchemaVersion::INITIAL,
         payload: Payload::from_bytes(Bytes::new()).expect("legal but corrupt outcome"),
     };
-    let foreign_schema = CommandOutcome {
-        schema: SchemaVersion::new(NonZeroU32::MAX),
-        payload: Payload::from_bytes(Bytes::from_static(b"{\"balance\":0}"))
-            .expect("application bytes"),
-    };
-    let undecodable = record::encode(&read, &foreign_schema).expect("valid framing");
 
     let key = CommandKey {
         id: [1; 32],
         fingerprint: [2; 32],
     };
-    let receipt = commit(
+    let mut receipt = commit(
         store.raw(),
         &stream,
         CommandWrite {
@@ -686,42 +592,62 @@ async fn unreadable_stored_records_keep_the_native_receipt_and_exact_outcome() {
     let observed = lookup(&store, &stream, key)
         .await
         .expect("lookup corrupted record");
-    let RecordedLookup::Unreadable(failure) = record::classify(&credit, observed) else {
-        panic!("a missing frame is malformed before application decode");
+    let RecordedLookup::Unreadable(failure) = record::classify(&changed, observed) else {
+        panic!("a missing frame is malformed before the decision is read");
     };
     assert!(matches!(failure.cause, MalformedRecord::Frame(_)));
     assert!(failure.record.outcome == corrupt);
     assert_eq!(failure.record.receipt, receipt);
-    assert_eq!(model.result_decodes.load(Ordering::Relaxed), 0);
 
-    let key = CommandKey { id: [3; 32], ..key };
-    let receipt = commit(
-        store.raw(),
-        &stream,
-        CommandWrite {
-            epoch: NonZeroU64::MIN,
-            expected: receipt.version,
-            events: None,
-            recording: Recording::Record {
-                key,
-                outcome: undecodable.clone(),
+    let reading = offer(&[1, 2]);
+    for (marker, decision) in [
+        (
+            3,
+            CommandOutcome {
+                schema: SchemaVersion::new(NonZeroU32::MAX),
+                payload: Payload::from_bytes(Bytes::from_static(&[2])).expect("decision byte"),
             },
-        },
-    )
-    .await;
-    let observed = lookup(&store, &stream, key)
-        .await
-        .expect("lookup undecodable result");
-    let RecordedLookup::Matching(found) = record::classify(&read, observed) else {
-        panic!("the exact original is readable before result decoding");
-    };
-    let Err(failure) = found.decode(&model) else {
-        panic!("the application rejects an unsupported schema");
-    };
-    assert!(matches!(failure.cause, InvalidResult::Schema(u32::MAX)));
-    assert!(failure.record.outcome == undecodable);
-    assert_eq!(failure.record.receipt, receipt);
-    assert_eq!(model.result_decodes.load(Ordering::Relaxed), 1);
+        ),
+        (
+            4,
+            CommandOutcome {
+                schema: SchemaVersion::INITIAL,
+                payload: Payload::from_bytes(Bytes::from_static(&[9])).expect("unknown decision"),
+            },
+        ),
+    ] {
+        let undecodable = record::encode(&reading, &decision).expect("valid framing");
+        let key = CommandKey {
+            id: [marker; 32],
+            ..key
+        };
+        receipt = commit(
+            store.raw(),
+            &stream,
+            CommandWrite {
+                epoch: NonZeroU64::MIN,
+                expected: receipt.version,
+                events: None,
+                recording: Recording::Record {
+                    key,
+                    outcome: undecodable.clone(),
+                },
+            },
+        )
+        .await;
+        let observed = lookup(&store, &stream, key)
+            .await
+            .expect("lookup undecodable result");
+        let RecordedLookup::Matching(found) = record::classify(&reading, observed) else {
+            panic!("the exact original is readable before its decision is read");
+        };
+        let Err(failure) = found.decode() else {
+            panic!("an unknown decision schema or tag is unreadable");
+        };
+        assert!(matches!(failure.cause, MalformedRecord::Decision));
+        assert!(failure.record.outcome == undecodable);
+        assert_eq!(failure.record.receipt, receipt);
+    }
 }
 
 #[test]
@@ -768,38 +694,42 @@ fn command_frame_round_trips_empty_originals_and_independent_result_schemas() {
 #[test]
 fn preparation_keeps_codec_and_kernel_errors_distinct() {
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let model = WalletModel::new(ResultEncoding::Refused);
-    let malformed = offer(&[9]);
-    let decode = prepare(&mut root, &model, &malformed, Receipts::Omit);
-    assert!(matches!(
-        decode,
-        Err(PrepareError::Command(InvalidCommand(Some(9))))
-    ));
-    drop(decode);
     let unencodable = offer(&[1, 1, 2, 0]);
-    let encode = prepare(&mut root, &model, &unencodable, Receipts::Omit);
+    let encode = prepare(
+        &mut root,
+        &CreditCodec,
+        &unencodable,
+        credit(2, 0),
+        Receipts::Omit,
+    );
     assert!(matches!(encode, Err(PrepareError::Event(InvalidEvent))));
     drop(encode);
-    let original = offer(&[1, 1, 2, 3]);
-    let record = prepare(&mut root, &model, &original, Receipts::Record);
-    assert!(matches!(
-        record,
-        Err(PrepareError::Result(InvalidResult::Encoding))
-    ));
-    drop(record);
     assert_eq!(root.version(), None);
-    assert_eq!(root.state().expect("failed preparations kept state").0, 0);
+    assert_eq!(
+        root.state().expect("failed preparations kept state"),
+        &Balance(0)
+    );
 
+    let original = offer(&[1, 1, 2, 3]);
     let maximum = Version::new(u64::MAX).expect("exhausted stream version");
     let mut exhausted = AggregateRoot::<Wallet>::restore("wallet".to_owned(), Balance(9), maximum);
-    let rejected = prepare(&mut exhausted, &model, &original, Receipts::Omit);
+    let rejected = prepare(
+        &mut exhausted,
+        &CreditCodec,
+        &original,
+        credit(2, 3),
+        Receipts::Omit,
+    );
     assert!(matches!(
         rejected,
         Err(PrepareError::Kernel(KernelError::VersionOverflow))
     ));
     drop(rejected);
     assert_eq!(exhausted.version(), Some(maximum));
-    assert_eq!(exhausted.state().expect("kernel refusal kept state").0, 9);
+    assert_eq!(
+        exhausted.state().expect("kernel refusal kept state"),
+        &Balance(9)
+    );
 }
 
 #[tokio::test]
@@ -807,9 +737,14 @@ async fn the_native_receipt_survives_failure_to_apply_confirmed_events() {
     let stream = StreamKey::from_slice(b"wallet");
     let store = store(&stream).await;
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let model = WalletModel::new(ResultEncoding::Refused);
-    let original = offer(&[1, 1, 1, u8::MAX]);
-    let prepared = prepare(&mut root, &model, &original, Receipts::Omit).expect("prepare events");
+    let original = offer(&[1, 1, 1, 2]);
+    let prepared = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &original,
+        credit(1, 2),
+        Receipts::Omit,
+    ));
     let native = submit(&store, &stream, prepared.write()).await;
 
     let confirmed = prepared.confirm(native);
@@ -817,10 +752,11 @@ async fn the_native_receipt_survives_failure_to_apply_confirmed_events() {
     let apply = confirmed
         .cache
         .expect("store acknowledged the exact proposed write");
+    APPLY_PANIC.with(|armed| armed.set(Some(2)));
     let failed = catch_unwind(AssertUnwindSafe(|| apply.apply()));
     assert!(failed.is_err());
     assert_eq!(answer.receipt, native);
-    assert!(matches!(answer.decision, Decision::Changed(reply) if reply.get() == 256));
+    assert_eq!(answer.accepted, Accepted::Changed(Balance(3)));
     assert_eq!(root.version(), native.version);
     assert!(matches!(root.state(), Err(KernelError::PoisonedAggregate)));
 }
@@ -830,10 +766,14 @@ async fn an_old_native_receipt_cannot_apply_a_new_proposal() {
     let stream = StreamKey::from_slice(b"wallet");
     let store = store(&stream).await;
     let mut root = AggregateRoot::<Wallet>::new("wallet".to_owned());
-    let model = WalletModel::new(ResultEncoding::Refused);
     let original = offer(&[1, 1, 2, 3]);
-    let prepared =
-        prepare(&mut root, &model, &original, Receipts::Omit).expect("prepare first command");
+    let prepared = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &original,
+        credit(2, 3),
+        Receipts::Omit,
+    ));
     let native = submit(&store, &stream, prepared.write()).await;
     prepared
         .confirm(native)
@@ -842,7 +782,13 @@ async fn an_old_native_receipt_cannot_apply_a_new_proposal() {
         .apply()
         .expect("persisted first command");
 
-    let prepared = prepare(&mut root, &model, &original, Receipts::Omit).expect("prepare again");
+    let prepared = written(prepare(
+        &mut root,
+        &CreditCodec,
+        &original,
+        credit(2, 3),
+        Receipts::Omit,
+    ));
     let confirmed = prepared.confirm(native);
     assert_eq!(confirmed.answer.receipt, native);
     assert!(
@@ -851,7 +797,7 @@ async fn an_old_native_receipt_cannot_apply_a_new_proposal() {
     drop(confirmed);
     assert_eq!(root.version(), native.version);
     assert_eq!(
-        root.state().expect("no events from the second proposal").0,
-        5
+        root.state().expect("no events from the second proposal"),
+        &Balance(5)
     );
 }

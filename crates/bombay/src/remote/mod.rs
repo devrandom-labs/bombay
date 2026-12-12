@@ -18,8 +18,6 @@ pub use client::{
     IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
 };
 
-#[cfg(feature = "durable")]
-pub(crate) use export::BindDurable;
 pub(crate) use export::Exports;
 pub use export::{
     Attempt, CallbackExportInputs, Export, ExportClientError, ExportError, ExportLimits,
@@ -27,10 +25,6 @@ pub use export::{
     IdentityExportConfig, IdentityExportInputs, OperationDeclaration, ReceivedPair,
     RefusalRetention, Reply, ReplyOriginal, RequestKey, RequestParts, Stop, StopOriginal,
     Submission, SubmissionOriginal, reply, stop, submission,
-};
-#[cfg(feature = "durable")]
-pub use export::{
-    DurableEntry, DurableExport, DurableExportMismatch, DurableOutcome, DurableReply, durable_reply,
 };
 
 /// Select Send or Administer for a Submission declaration.

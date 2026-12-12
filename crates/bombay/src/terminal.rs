@@ -1,5 +1,6 @@
 //! Joined retirement evidence of local actors and of one running application.
 
+#[cfg(feature = "durable")]
 use core::any::TypeId;
 use core::fmt;
 use std::any::Any;
@@ -13,10 +14,13 @@ use tokio::task::JoinError;
 
 use crate::ActorExecutionOutcome;
 use crate::address::MailAddr;
-use crate::entity::{EntityDefinition, EntityMetrics, EntityShutdown, FamilyRetirement};
+#[cfg(feature = "durable")]
+use crate::entity::{EntityMetrics, EntityShutdown, FamilyRetirement};
 use crate::local::environment::{LocalActivationRejection, LocalResidual};
 use crate::local::execution::LocalRetirementRequest;
 use crate::observe::Publisher;
+#[cfg(feature = "durable")]
+use mnesis::Aggregate;
 
 pub use crate::termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 
@@ -291,7 +295,8 @@ impl RetiredActor {
     }
 }
 
-/// Joined retirement evidence of one Entity family the application installed.
+/// Joined retirement evidence of one aggregate family the application hosted.
+#[cfg(feature = "durable")]
 pub struct RetiredFamily {
     family: &'static str,
     definition: TypeId,
@@ -300,10 +305,11 @@ pub struct RetiredFamily {
     evidence: Box<dyn Any + Send>,
 }
 
+#[cfg(feature = "durable")]
 impl RetiredFamily {
-    pub(crate) fn new<D: EntityDefinition>(
+    pub(crate) fn new<Key: 'static, Id: Send + 'static>(
         family: &'static str,
-        evidence: FamilyRetirement<D::Id>,
+        evidence: FamilyRetirement<Id>,
     ) -> Self {
         let settled = match evidence.shutdown() {
             EntityShutdown::Settled { .. } => ActorRetirementReport::new(
@@ -325,7 +331,7 @@ impl RetiredFamily {
         };
         Self {
             family,
-            definition: TypeId::of::<D>(),
+            definition: TypeId::of::<Key>(),
             metrics: *evidence.metrics(),
             retirement: settled.with_failures(disposal),
             evidence: Box::new(evidence),
@@ -349,10 +355,10 @@ impl RetiredFamily {
         self.retirement
     }
 
-    /// The complete typed shutdown evidence, when `D` is this family's definition.
+    /// The complete typed shutdown evidence, when `A` is this family's aggregate.
     #[must_use]
-    pub fn evidence<D: EntityDefinition>(&self) -> Option<&FamilyRetirement<D::Id>> {
-        if self.definition == TypeId::of::<D>() {
+    pub fn evidence<A: Aggregate + 'static>(&self) -> Option<&FamilyRetirement<A::Id>> {
+        if self.definition == TypeId::of::<A>() {
             self.evidence.downcast_ref()
         } else {
             None
@@ -360,6 +366,7 @@ impl RetiredFamily {
     }
 }
 
+#[cfg(feature = "durable")]
 impl fmt::Debug for RetiredFamily {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -380,12 +387,23 @@ impl fmt::Debug for RetiredFamily {
 #[derive(Debug, Default)]
 pub struct ShutdownReport {
     actors: Vec<RetiredActor>,
+    #[cfg(feature = "durable")]
     families: Vec<RetiredFamily>,
 }
 
 impl ShutdownReport {
-    pub(crate) const fn new(actors: Vec<RetiredActor>, families: Vec<RetiredFamily>) -> Self {
-        Self { actors, families }
+    pub(crate) fn new(actors: Vec<RetiredActor>) -> Self {
+        Self {
+            actors,
+            #[cfg(feature = "durable")]
+            families: Vec::new(),
+        }
+    }
+
+    /// Attach every hosted aggregate family's joined evidence.
+    #[cfg(feature = "durable")]
+    pub(crate) fn with_families(self, families: Vec<RetiredFamily>) -> Self {
+        Self { families, ..self }
     }
 
     /// Return a join failure to the row of the actor at `address`.
@@ -405,7 +423,8 @@ impl ShutdownReport {
         &self.actors
     }
 
-    /// Every installed Entity family's joined evidence, in declaration order.
+    /// Every hosted aggregate family's joined evidence, in registration order.
+    #[cfg(feature = "durable")]
     #[must_use]
     pub fn families(&self) -> &[RetiredFamily] {
         &self.families
@@ -421,8 +440,9 @@ impl ShutdownReport {
             };
             actor.retirement.with_failures(notifications)
         });
-        let families = self.families.iter().map(|family| family.retirement);
-        actors.chain(families).fold(
+        #[cfg(feature = "durable")]
+        let actors = actors.chain(self.families.iter().map(|family| family.retirement));
+        actors.fold(
             ActorRetirementReport::new(
                 RetirementAssessment::Established,
                 ActorFailureAssessment::NoFailuresFound,
@@ -547,7 +567,7 @@ mod tests {
                 retirement: Ok(()),
             },
         )];
-        let report = ShutdownReport::new(actors, Vec::new());
+        let report = ShutdownReport::new(actors);
         assert_eq!(report.assessment(), clean);
         actors = report.actors;
 
@@ -560,7 +580,7 @@ mod tests {
                 }),
             },
         ));
-        let report = ShutdownReport::new(actors, Vec::new());
+        let report = ShutdownReport::new(actors);
         assert_eq!(
             report.assessment(),
             ActorRetirementReport::new(
@@ -580,7 +600,7 @@ mod tests {
                 retirement: Ok(()),
             },
         ));
-        let report = ShutdownReport::new(actors, Vec::new());
+        let report = ShutdownReport::new(actors);
         assert_eq!(
             report.assessment(),
             ActorRetirementReport::new(

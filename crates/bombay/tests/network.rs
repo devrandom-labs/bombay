@@ -18,8 +18,7 @@ use bombay::remote::{
     NodeStartupRefusal, NodeWork,
 };
 use bombay::{
-    ActorFailureAssessment, App, FamilyDeclarations, HasActor, RetirementAssessment, RunningApp,
-    ShutdownReport,
+    ActorFailureAssessment, App, HasActor, RetirementAssessment, RunningApp, ShutdownReport,
 };
 use counter::{Counter, CounterMessage, CounterValue};
 use network_support::certificates::Holder;
@@ -31,10 +30,9 @@ use tokio::runtime::RuntimeFlavor;
 use tokio::time::timeout;
 
 /// Read the registered Counter through its exported read command.
-async fn read<Actors, Families, Index>(application: &RunningApp<Actors, Families>) -> u64
+async fn read<Actors, Store, Index>(application: &RunningApp<Actors, Store>) -> u64
 where
     Actors: HasActor<StopOnShutdown<Counter>, Index>,
-    Families: FamilyDeclarations,
 {
     let counter = application.actor::<StopOnShutdown<Counter>, _>();
     let target = counter

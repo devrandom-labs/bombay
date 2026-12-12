@@ -18,14 +18,14 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
-note: required by a bound in `bombay::RunningApp::<Actors, Families>::launch`
+note: required by a bound in `bombay::RunningApp::<Actors, Store>::launch`
   --> src/application/mod.rs
    |
    |     pub async fn launch<Launched, B, Path>(
    |                  ------ required by a bound in this associated function
 ...
    |         Launched: Launch<B, Path>,
-   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Families>::launch`
+   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store>::launch`
 
 error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEvent<behavior_actors::protocol::ShutdownRequested, _>` is not satisfied
   --> tests/compile/fail/app_launch_requires_a_shutdown_lane.rs:13:20
@@ -45,14 +45,14 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
-note: required by a bound in `bombay::RunningApp::<Actors, Families>::launch`
+note: required by a bound in `bombay::RunningApp::<Actors, Store>::launch`
   --> src/application/mod.rs
    |
    |     pub async fn launch<Launched, B, Path>(
    |                  ------ required by a bound in this associated function
 ...
    |         Launched: Launch<B, Path>,
-   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Families>::launch`
+   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store>::launch`
 
 error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEvent<behavior_actors::protocol::ShutdownRequested, _>` is not satisfied
   --> tests/compile/fail/app_launch_requires_a_shutdown_lane.rs:13:48
@@ -72,11 +72,11 @@ error[E0277]: the trait bound `behavior::User<bombay::MailAddr, u64>: InjectEven
            and $N others
    = note: required for `Counter` to implement `bombay::application::root::ShutdownLane<_>`
    = note: required for `Counter` to implement `bombay::application::registration::Launch<Counter, _>`
-note: required by a bound in `bombay::RunningApp::<Actors, Families>::launch`
+note: required by a bound in `bombay::RunningApp::<Actors, Store>::launch`
   --> src/application/mod.rs
    |
    |     pub async fn launch<Launched, B, Path>(
    |                  ------ required by a bound in this associated function
 ...
    |         Launched: Launch<B, Path>,
-   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Families>::launch`
+   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store>::launch`

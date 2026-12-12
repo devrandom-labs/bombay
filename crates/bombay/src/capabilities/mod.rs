@@ -121,10 +121,6 @@ where
         }
     }
 
-    pub(crate) const fn address(&self) -> MailAddr {
-        self.address
-    }
-
     /// Dispose separately owned services before their native construction owner.
     fn dispose(self, failures: &mut Vec<Box<dyn Any + Send>>) {
         let ApplicationCapabilities {

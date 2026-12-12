@@ -18,6 +18,8 @@ use super::node::ExportRoot;
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::{Custody, JoinAfter, Retired, RunningActor, actor_name};
 use crate::capabilities::interpreters::{Interpreted, InterpreterFactory, Runtime};
+#[cfg(feature = "durable")]
+use crate::durable::mnesis_port::StreamScope;
 use crate::launch::{
     LaunchPhase, LaunchRefusal, ReportedTask, RootActor, SettleUnread, SpawnError, keep_unread,
 };
@@ -26,18 +28,41 @@ use crate::terminal::ShutdownReport;
 use crate::termination::{ActorFailureAssessment, ActorRetirementReport};
 use crate::topology::AppSpaces;
 
-/// A value [`App::actor`](crate::App::actor) can start.
+/// A value [`App::actor`](crate::App::actor) registers on an application
+/// whose store is `Store`.
 ///
 /// Implemented for every [`RegisteredActor`], which runs as a single actor,
-/// and for the [`Pooled`](crate::Pooled) and [`Supervised`](crate::Supervised)
-/// forms of a method actor.
+/// for the [`Pooled`](crate::Pooled) and [`Supervised`](crate::Supervised)
+/// forms of a method actor, and, with the `durable` feature, for every
+/// `#[mnesis::aggregate]` once the application has a store. `Kind` is always
+/// inferred.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be registered on this `App`",
+    label = "not an actor registration, or an aggregate on an `App` without a store",
+    note = "an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`"
+)]
 #[allow(
     private_bounds,
     reason = "only the runtime starts registrations; applications choose among the provided registration kinds"
 )]
-pub trait Registration: StartRegistration {}
+pub trait Registration<Store, Kind> {
+    /// What the application keeps until it starts.
+    type Entry: StartEntry;
 
-impl<R: StartRegistration> Registration for R {}
+    /// Bind this registration to the application's store.
+    fn entry(self, store: &Store) -> Self::Entry;
+}
+
+/// [`Registration`] kind of an actor, pool or supervised actor.
+pub enum ActorRegistration {}
+
+impl<R: StartRegistration, Store> Registration<Store, ActorRegistration> for R {
+    type Entry = Self;
+
+    fn entry(self, _store: &Store) -> Self {
+        self
+    }
+}
 
 /// Every registration of one [`App`](crate::App), newest first: `()` when
 /// empty, `(Registration, Registrations)` after each
@@ -72,12 +97,61 @@ pub(crate) trait StartRegistration: Send + 'static {
     ) -> impl Future<Output = Result<Started<Self::Actor>, StartupRefusal>> + Send + '_;
 }
 
+/// The stream scope claimed by one hosted aggregate registration.
+#[cfg(feature = "durable")]
+pub(crate) struct RegisteredStreamScope {
+    pub(crate) aggregate: &'static str,
+    pub(crate) scope: StreamScope,
+}
+
+/// One element of the registration list: an actor registration or a hosted
+/// aggregate.
+pub(crate) trait StartEntry: Send + 'static {
+    /// The type this entry is looked up and deduplicated by.
+    type Key: 'static;
+    /// What the started entry keeps for lookups.
+    type Started: Send + Sync + 'static;
+
+    /// Refuse an entry that cannot start, before anything starts.
+    fn check(&self) -> Result<(), StartupRefusal>;
+
+    #[cfg(feature = "durable")]
+    fn stream_scope(&self) -> Option<RegisteredStreamScope> {
+        None
+    }
+
+    fn start(
+        self,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_;
+}
+
+impl<R: StartRegistration> StartEntry for R {
+    type Key = R::Actor;
+    type Started = Started<R::Actor>;
+
+    fn check(&self) -> Result<(), StartupRefusal> {
+        StartRegistration::check(self)
+    }
+
+    fn start(
+        self,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_ {
+        StartRegistration::start(self, custody)
+    }
+}
+
 pub(crate) trait StartRegistrations: Send + 'static {
     /// The started clients, in the same newest-first order.
     type Running: Send + Sync + 'static;
 
     /// Whether any of these registrations is looked up by `actor`.
     fn contains(actor: TypeId) -> bool;
+
+    /// The first aggregate among these registrations that already holds `scope`.
+    #[cfg(feature = "durable")]
+    fn conflicting_stream_scope(&self, scope: &StreamScope) -> Option<&'static str>;
 
     /// Refuse the first registration, oldest first, that repeats an actor
     /// type or cannot start, before anything starts.
@@ -97,6 +171,11 @@ impl StartRegistrations for () {
         false
     }
 
+    #[cfg(feature = "durable")]
+    fn conflicting_stream_scope(&self, _scope: &StreamScope) -> Option<&'static str> {
+        None
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
         Ok(())
     }
@@ -111,21 +190,41 @@ impl StartRegistrations for () {
 
 impl<R, Older> StartRegistrations for (R, Older)
 where
-    R: StartRegistration,
+    R: StartEntry,
     Older: StartRegistrations,
 {
-    type Running = (Started<R::Actor>, Older::Running);
+    type Running = (R::Started, Older::Running);
 
     fn contains(actor: TypeId) -> bool {
-        actor == TypeId::of::<R::Actor>() || Older::contains(actor)
+        actor == TypeId::of::<R::Key>() || Older::contains(actor)
+    }
+
+    #[cfg(feature = "durable")]
+    fn conflicting_stream_scope(&self, scope: &StreamScope) -> Option<&'static str> {
+        let (newest, older) = self;
+        older.conflicting_stream_scope(scope).or_else(|| {
+            newest
+                .stream_scope()
+                .filter(|claimed| &claimed.scope == scope)
+                .map(|claimed| claimed.aggregate)
+        })
     }
 
     fn check(&self) -> Result<(), StartupRefusal> {
         let (newest, older) = self;
         older.check()?;
-        if Older::contains(TypeId::of::<R::Actor>()) {
+        if Older::contains(TypeId::of::<R::Key>()) {
             return Err(StartupRefusal::Duplicate {
-                actor: actor_name::<R::Actor>(),
+                actor: actor_name::<R::Key>(),
+            });
+        }
+        #[cfg(feature = "durable")]
+        if let Some(claimed) = newest.stream_scope()
+            && let Some(first) = older.conflicting_stream_scope(&claimed.scope)
+        {
+            return Err(StartupRefusal::SharedStreamSpace {
+                first,
+                second: claimed.aggregate,
             });
         }
         newest.check()
@@ -183,7 +282,7 @@ where
 impl<A, Index, R, Older> SelectActor<A, Inside<Index>> for (R, Older)
 where
     A: RegisteredActor,
-    R: StartRegistration,
+    R: StartEntry,
     Older: SelectActor<A, Index>,
 {
     fn started(running: &Self::Running) -> &Started<A> {
@@ -450,8 +549,10 @@ pub(crate) enum StartupRefusal {
     Duplicate {
         actor: &'static str,
     },
-    DuplicateFamily {
-        family: &'static str,
+    #[cfg(feature = "durable")]
+    SharedStreamSpace {
+        first: &'static str,
+        second: &'static str,
     },
     Allocation {
         actor: &'static str,
@@ -475,7 +576,12 @@ impl StartupRefusal {
         let started = retired.into_report();
         match self {
             Self::Duplicate { actor } => StartupError::DuplicateActor { actor, started },
-            Self::DuplicateFamily { family } => StartupError::DuplicateFamily { family, started },
+            #[cfg(feature = "durable")]
+            Self::SharedStreamSpace { first, second } => StartupError::SharedStreamSpace {
+                first,
+                second,
+                started,
+            },
             Self::Allocation { actor, rejection } => StartupError::Allocation {
                 actor,
                 rejection,
@@ -508,20 +614,26 @@ pub enum StartupError {
     /// `App::start` was awaited outside a Tokio runtime; nothing was started.
     #[error("the application was started outside a Tokio runtime")]
     NoRuntime(#[source] TryCurrentError),
-    /// The same Entity family definition was declared twice; nothing was
+    /// The same actor or aggregate type was registered twice; nothing was
     /// started.
-    #[error("Entity family `{family}` is declared more than once")]
-    DuplicateFamily {
-        /// The family definition's type name.
-        family: &'static str,
-        /// Empty: the declarations are checked before anything starts.
-        started: ShutdownReport,
-    },
-    /// The same actor type was registered twice; nothing was started.
     #[error("actor `{actor}` is registered more than once")]
     DuplicateActor {
         /// The registered actor's type name.
         actor: &'static str,
+        /// Empty: the registrations are checked before anything starts.
+        started: ShutdownReport,
+    },
+    /// Two aggregates registered on the same store share one stream key space;
+    /// nothing was started.
+    #[cfg(feature = "durable")]
+    #[error(
+        "aggregates `{first}` and `{second}` share one stream key space; isolate each with `.family(..)` or `.namespace(..)`"
+    )]
+    SharedStreamSpace {
+        /// The earlier aggregate's type name.
+        first: &'static str,
+        /// The conflicting aggregate's type name.
+        second: &'static str,
         /// Empty: the registrations are checked before anything starts.
         started: ShutdownReport,
     },
