@@ -185,7 +185,7 @@ domain tests/layers/domain-auth/Cargo.toml
 domain .cargo/domain-mutants-baseline.json
 adapters crates/bombay/src/remote/mod.rs
 adapters crates/bombay/src/http.rs
-adapters crates/bombay/src/application/node/startup.rs
+adapters crates/bombay/src/application/remote.rs
 adapters crates/bombay/src/application/http.rs
 adapters crates/bombay/tests/remote.rs
 adapters crates/bombay/tests/node.rs
@@ -193,6 +193,7 @@ adapters crates/bombay/tests/axum.rs
 adapters crates/bombay/tests/network.rs
 adapters crates/bombay/tests/protected_counter.rs
 adapters crates/bombay/tests/application_clients.rs
+adapters crates/bombay/tests/application_remote_whitebox/mod.rs
 adapters tests/layers/remote/Cargo.toml
 adapters tests/layers/axum/Cargo.toml
 adapters tests/transport-custody/Cargo.toml

@@ -9,11 +9,11 @@ def lane($p):
       if $entry == "src" then
         if ($module | IN("observe", "observe.rs", "domain", "domain.rs")) then "domain"
         elif ($module | IN("remote", "remote.rs", "http", "http.rs")) or
-             ($module == "application" and (($child // "") | test("^(node|http)"))) then "adapters"
+             ($module == "application" and (($child // "") | test("^(remote|http)"))) then "adapters"
         elif $module == "lib.rs" then "shared"
         else "runtime" end
       elif $entry == "tests" then
-        if (($module // "") | test("^(remote|node|axum|network|protected_counter|application_clients)")) then "adapters"
+        if (($module // "") | test("^(remote|node|axum|network|protected_counter|application_clients|application_remote)")) then "adapters"
         else "runtime" end
       elif $entry == "benches" then "runtime"
       else "shared" end

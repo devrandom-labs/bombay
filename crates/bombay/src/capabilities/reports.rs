@@ -208,7 +208,7 @@ mod parent_conversion_custody {
     use crate::capabilities::ActionInterpreter;
     use crate::capabilities::children::{ChildBindings, ChildBindingsIn};
     use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
-    use crate::launch::spawn_local_execution;
+    use crate::launch::{LocalExecution, spawn_local_execution};
     use crate::local::endpoint::ActorRef;
     use crate::local::endpoint::ExtractLocalEndpoint;
     use crate::local::environment::{LocalResidual, RetirementResources};
@@ -479,64 +479,67 @@ mod parent_conversion_custody {
                 turns: 0,
                 returned: Vec::new(),
             };
-            let (authority, startup, (), task, termination_notification) =
-                spawn_local_execution::<Parent, _, StandardIngress, _, _, _>(
-                    roots,
-                    Config::new(1),
-                    MailAddr::APPLICATION_ROOT,
-                    parent,
-                    #[cfg(feature = "remote")]
-                    None,
-                    move |control, terminal_reports, timers, observations| {
-                        let mut capabilities = ApplicationCapabilities::<
-                            Parent,
-                            AppSpaces,
-                            NoParent,
-                            ChildBindings<Parent>,
-                        >::new_with_bindings(
-                            ApplicationCapabilityInputs {
-                                address: MailAddr::APPLICATION_ROOT,
-                                actor_spaces: actor_spaces.clone(),
-                                allocations: addresses,
-                                mailbox_capacity: MailboxCapacity::default(),
-                                control,
-                                timers,
-                                observations,
-                                terminal_reports,
-                            },
-                            ChildBindingsIn::<Parent, AppSpaces>::new_in(actor_spaces.as_ref()),
-                        );
-                        // Advanced runtime/test-host admission only. The exact
-                        // existing ActivationTasks owner, not a new work service,
-                        // owns this original gate and immutable returned value.
-                        capabilities
-                            .activation_tasks
-                            .as_mut()
-                            .expect("live activation tasks remain installed")
-                            .spawn(async move {
-                                let admitted = capability_ready.send(());
-                                match admitted {
-                                    Ok(()) | Err(()) => {}
-                                }
-                                let permission = capability_permission.await;
-                                match permission {
-                                    Ok(()) | Err(_) => {}
-                                }
-                                Err(ParentEvent::CapabilityReturned(original_capability))
-                            });
-                        ActionInterpreter::new(capabilities)
-                    },
-                    |environment| {
-                        let (publication, startup) = oneshot::channel();
-                        let environment = environment.publish_with(move |actor| {
-                            let admitted = publication.send(actor);
+            let LocalExecution {
+                cancellation: authority,
+                startup,
+                control: (),
+                task,
+                termination_notification,
+            } = spawn_local_execution::<Parent, _, StandardIngress, _, _, _>(
+                roots,
+                Config::new(1),
+                MailAddr::APPLICATION_ROOT,
+                parent,
+                move |control, terminal_reports, timers, observations| {
+                    let mut capabilities = ApplicationCapabilities::<
+                        Parent,
+                        AppSpaces,
+                        NoParent,
+                        ChildBindings<Parent>,
+                    >::new_with_bindings(
+                        ApplicationCapabilityInputs {
+                            address: MailAddr::APPLICATION_ROOT,
+                            actor_spaces: actor_spaces.clone(),
+                            allocations: addresses,
+                            mailbox_capacity: MailboxCapacity::default(),
+                            control,
+                            timers,
+                            observations,
+                            terminal_reports,
+                        },
+                        ChildBindingsIn::<Parent, AppSpaces>::new_in(actor_spaces.as_ref()),
+                    );
+                    // Advanced runtime/test-host admission only. The exact
+                    // existing ActivationTasks owner, not a new work service,
+                    // owns this original gate and immutable returned value.
+                    capabilities
+                        .activation_tasks
+                        .as_mut()
+                        .expect("live activation tasks remain installed")
+                        .spawn(async move {
+                            let admitted = capability_ready.send(());
                             match admitted {
+                                Ok(()) | Err(()) => {}
+                            }
+                            let permission = capability_permission.await;
+                            match permission {
                                 Ok(()) | Err(_) => {}
                             }
+                            Err(ParentEvent::CapabilityReturned(original_capability))
                         });
-                        (environment, startup, ())
-                    },
-                );
+                    ActionInterpreter::new(capabilities)
+                },
+                |environment| {
+                    let (publication, startup) = oneshot::channel();
+                    let environment = environment.publish_with(move |actor| {
+                        let admitted = publication.send(actor);
+                        match admitted {
+                            Ok(()) | Err(_) => {}
+                        }
+                    });
+                    (environment, startup, ())
+                },
+            );
             let task_id = task.id();
             let started = capability_started.await;
             let first = receiver.recv().await;

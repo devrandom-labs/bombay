@@ -1,41 +1,27 @@
-//! Remote declarations, verification and ingress retention, with `remote`.
+//! The automatic mTLS mesh, with `remote`.
 //!
-//! The provider owns authentication policy. Network connections, authorization
-//! and actor-mailbox admission retain their separate contracts.
+//! The identity provider owns keys and proofs. The mesh owns route keys, the
+//! protected envelope, replay windows and the classification of every call
+//! outcome, keeping uncertainty explicit.
 
-mod export;
-pub(crate) mod identity;
+mod envelope;
 mod ingress;
+mod mesh;
 mod network;
 mod session;
-pub(crate) mod startup;
-mod verification;
+mod startup;
 
-mod client;
-pub use client::{
-    CallbackClientInputs, Client, ClientError, ClientLimits, ClientProtocol,
-    ClientResponse as Response, IdentityClient, IdentityClientConfig, IdentityClientInputs,
-    IdentityReplyRefusal, IdentityRequestRefusal, OutgoingOperation,
-};
-
-pub(crate) use export::Exports;
-pub use export::{
-    Attempt, CallbackExportInputs, Export, ExportClientError, ExportError, ExportLimits,
-    ExportPanics, ExportProtocol, ExportRefusals, ExportRequest as Request, IdentityExport,
-    IdentityExportConfig, IdentityExportInputs, OperationDeclaration, ReceivedPair,
-    RefusalRetention, Reply, ReplyOriginal, RequestKey, RequestParts, Stop, StopOriginal,
-    Submission, SubmissionOriginal, reply, stop, submission,
-};
-
-/// Select Send or Administer for a Submission declaration.
-pub type SubmissionPermission = export::SubmissionPermission;
-
-pub use identity::IdentityDeployment;
+pub use envelope::{EnvelopeError, request_binding};
 pub use ingress::{IngressError, try_retain};
+pub use mesh::{
+    CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, InboundCall, MeshCloseError,
+    MeshIdentity, MeshStartupError, RemoteCallError, RemoteCaller, RemoteRefusal,
+    RemoteUncertainty,
+};
+pub(crate) use mesh::{Exposure, Mesh, Responder};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
-pub(crate) use session::{RemoteRuntimeId, TransportSession};
-pub use startup::{NodeCloseError, NodeStartupRefusal};
-pub use verification::{ProducerPanics, verify};
+pub(crate) use session::TransportSession;
+pub use startup::NodeStartupRefusal;
 
 pub use crate::domain::wire::{Metadata, json, key};
 

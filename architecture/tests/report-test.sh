@@ -109,7 +109,7 @@ cat > "$work/prs.json" << 'JSON'
   {"number": 13, "body": "Review rounds: 2", "files": [
     {"path": "crates/bombay-engine/src/lib.rs"}, {"path": "crates/bombay-engine/build.rs"}]},
   {"number": 14, "body": "", "files": [
-    {"path": "crates/bombay/src/application/node.rs"}, {"path": "crates/bombay/tests/network_roundtrip.rs"},
+    {"path": "crates/bombay/src/application/remote.rs"}, {"path": "crates/bombay/tests/network_roundtrip.rs"},
     {"path": "tests/layers/remote/Cargo.toml"}, {"path": "examples/axum/src/main.rs"}]},
   {"number": 15, "body": "", "files": [{"path": "justfile"}, {"path": "tools/mutants-gate/src/main.rs"}]}
 ]
@@ -126,7 +126,7 @@ printf '%s\t%s\t%s\0' 40 10 crates/bombay/src/local/engine/café.rs 5 5 crates/b
   300 0 crates/bombay/tests/local_engine.rs - - crates/bombay/tests/fixture.bin 7 0 crates/bombay-macros/src/lib.rs \
   3 1 crates/bombay/src/launch.rs 2 0 crates/bombay/src/application/mod.rs 20 0 examples/cache/src/lib.rs \
   90 0 examples/cache/tests/a.rs 500 0 examples/local-counter/Cargo.toml 9 0 crates/bombay/src/domain/wire/frame.rs \
-  600 0 tests/layers/domain-wire/fixtures/a.html 30 0 crates/bombay/src/application/node.rs \
+  600 0 tests/layers/domain-wire/fixtures/a.html 30 0 crates/bombay/src/application/remote.rs \
   31 0 crates/bombay/tests/network_roundtrip.rs 8 0 examples/axum/src/main.rs \
   12 0 tools/mutants-gate/src/main.rs 20 0 justfile 800 0 crates/bombay/src/lib.rs > "$work/numstat"
 # Checks runs, newest first: a cancelled run, a skipped night, a green manual
@@ -194,7 +194,7 @@ runtime_numbers() {
 
 cd "$work"
 name="the Runtime lane"
-printf '{"file":"%s"}\n' crates/bombay/src/local.rs crates/bombay/src/ports.rs crates/bombay/src/application/node.rs > scan
+printf '{"file":"%s"}\n' crates/bombay/src/local.rs crates/bombay/src/ports.rs crates/bombay/src/application/remote.rs > scan
 echo 1 > scan.code
 run runtime; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
 expect "sessions " 8
@@ -343,12 +343,12 @@ run_tools domain answer
 expect "override trailers Lanes" 1
 asked git "log origin/main --since=2026-11-05 00:00 --format=format:%B%x00 --name-only --no-renames -z -- crates/bombay/src tests .cargo/domain-mutants-baseline.json"
 
-name="the Adapters lane owns the node module, adapter tests and the Axum example"
+name="the Adapters lane owns the remote module, adapter tests and the Axum example"
 run adapters; [ "$got" -eq 0 ] || fail "$name: the report returned $got"
 expect "pull requests merged" 1
 expect "files for each pull request (median)" 4
 expect "pull requests that touch several scopes" 1
-[ "$(ranked)" = "crates/bombay/src/application/node:30 examples/axum:8 " ] || fail "$name: scope ranking: $(ranked)"
+[ "$(ranked)" = "crates/bombay/src/application/remote:30 examples/axum:8 " ] || fail "$name: scope ranking: $(ranked)"
 if command -v fd > /dev/null; then
   expect "tests in lane test suites" 1
 fi

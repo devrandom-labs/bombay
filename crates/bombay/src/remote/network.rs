@@ -17,6 +17,11 @@ const MIN_BATCH_BYTES: u16 = 4_096;
 // Allow three reply fragments and their final marker behind a batch held by the writer.
 const DATA_BATCHES: usize = 5;
 const MAX_CREDENTIAL_FILE_BYTES: NonZeroU32 = NonZeroU32::new(65_536).unwrap();
+const DEFAULT_RETAINED_QUERIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+const DEFAULT_LINKS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+const DEFAULT_BATCH_BYTES: NonZeroU16 = NonZeroU16::new(8_192).unwrap();
+const DEFAULT_RECEIVE_BUFFER_BYTES: NonZeroU32 = NonZeroU32::new(1 << 20).unwrap();
+const DEFAULT_REASSEMBLY_BYTES: NonZeroUsize = NonZeroUsize::new(1 << 16).unwrap();
 
 /// Explicit addresses, identities and native capacity for one Application.
 #[derive(Debug)]
@@ -66,6 +71,49 @@ pub enum CredentialSource {
     /// The private TLS reader accepts at most 64 KiB per file, including PEM framing.
     File(PathBuf),
     Base64(Box<str>),
+}
+
+impl Network {
+    /// A peer that listens on and connects to explicit TLS endpoints, with
+    /// the bounded defaults of [`Self::with_defaults`].
+    ///
+    /// Give at least one direction; startup refuses a peer with neither.
+    #[must_use]
+    pub const fn peer(
+        listen: Option<ConnectionEndpoints>,
+        connect: Option<ConnectionEndpoints>,
+        deployment_roots: CredentialSource,
+    ) -> Self {
+        Self::with_defaults(NetworkLayout::Peer { connect, listen }, deployment_roots)
+    }
+
+    /// A client of external routers, with the bounded defaults of
+    /// [`Self::with_defaults`].
+    #[must_use]
+    pub const fn router_client(
+        connect: ConnectionEndpoints,
+        deployment_roots: CredentialSource,
+    ) -> Self {
+        Self::with_defaults(NetworkLayout::RouterClient { connect }, deployment_roots)
+    }
+
+    /// `layout` with bounded native capacity: 64 retained queries, 16
+    /// sessions, pending links and TLS connections, an 8 KiB batch offer,
+    /// a 1 MiB receive buffer and 64 KiB reassembly. Every field stays public.
+    #[must_use]
+    pub const fn with_defaults(layout: NetworkLayout, deployment_roots: CredentialSource) -> Self {
+        Self {
+            layout,
+            deployment_roots,
+            max_retained_queries: DEFAULT_RETAINED_QUERIES,
+            max_sessions: DEFAULT_LINKS,
+            max_pending_links: DEFAULT_LINKS,
+            max_tls_connections: DEFAULT_LINKS,
+            batch_bytes: DEFAULT_BATCH_BYTES,
+            receive_buffer_bytes: DEFAULT_RECEIVE_BUFFER_BYTES,
+            reassembly_bytes: DEFAULT_REASSEMBLY_BYTES,
+        }
+    }
 }
 
 impl Network {
@@ -285,11 +333,6 @@ impl Network {
             )?;
         }
         Ok(config)
-    }
-
-    #[cfg(all(test, not(bombay_layer_check)))]
-    pub(crate) fn raw_configuration(&self) -> Result<Config, NodeStartupRefusal> {
-        self.to_configuration()
     }
 }
 

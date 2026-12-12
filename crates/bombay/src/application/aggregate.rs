@@ -14,7 +14,7 @@ use mnesis_store::inbox::PolicyInbox;
 #[cfg(feature = "durable")]
 use super::registration::RegisteredStreamScope;
 use super::registration::{Registration, StartEntry, StartRegistrations, StartupRefusal};
-use super::{Custody, Registrations, RunningApp};
+use super::{AppIdentity, Custody, Registrations, RunningApp};
 use crate::domain::auth::ProtocolName;
 use crate::durable::mnesis_port::{IdOf, Mnesis};
 use crate::durable::placement::Assignments;
@@ -98,8 +98,8 @@ pub struct HostedAggregate<A, Backend, Codec = JsonCodec, Authority = Infallible
     capacity: EntityCapacity,
 }
 
-impl<A, Backend, Codec, Authority>
-    Registration<ConfiguredStore<Backend, Codec, Authority>, AggregateRegistration> for A
+impl<A, Backend, Codec, Authority, Identity>
+    Registration<ConfiguredStore<Backend, Codec, Authority>, Identity, AggregateRegistration> for A
 where
     A: Hosted,
     Backend: PolicyInbox + 'static,
@@ -117,8 +117,8 @@ where
     }
 }
 
-impl<A, Backend, Codec, Authority>
-    Registration<ConfiguredStore<Backend, Codec, Authority>, AggregateRegistration>
+impl<A, Backend, Codec, Authority, Identity>
+    Registration<ConfiguredStore<Backend, Codec, Authority>, Identity, AggregateRegistration>
     for AggregateHosting<A>
 where
     A: Hosted,
@@ -273,10 +273,15 @@ where
     }
 }
 
-impl<Actors, Backend, Codec, Authority>
-    RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>>
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Actors, Backend, Codec, Authority, Identity>
+    RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>
 where
     Actors: Registrations,
+    Identity: AppIdentity,
 {
     /// The Entity of registered aggregate `A` with this ID.
     ///

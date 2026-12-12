@@ -16,13 +16,7 @@ use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested};
 use communication::{Consumer, ControlSender, Received, TrySendError, mailbox_channel};
 use core::fmt;
 use core::future::Future;
-#[cfg(feature = "remote")]
-use core::sync::atomic::AtomicU64;
-#[cfg(feature = "remote")]
-use futures_util::future::Shared;
 use std::sync::{Arc, Weak};
-#[cfg(feature = "remote")]
-use tokio::sync::oneshot;
 
 impl<P, Event, Families> fmt::Debug for ApplicationHandle<P, Event, Families>
 where
@@ -47,40 +41,11 @@ impl<P: Protocol, Event, Families: Clone> Clone for ApplicationHandle<P, Event, 
             allocations: self.allocations.clone(),
             client_capacity: self.client_capacity,
             families: self.families.clone(),
-            #[cfg(feature = "remote")]
-            cleanup: self.cleanup.clone(),
         }
     }
 }
 
 impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
-    #[cfg(feature = "remote")]
-    pub(crate) fn new(
-        root: ActorRef<P>,
-        shutdown_control: Weak<ControlSender<Event>>,
-        retirement: Observation<ActorRetirementReport>,
-        allocations: ApplicationAddresses,
-        client_capacity: MailboxCapacity,
-        families: Families,
-        #[cfg(feature = "remote")] cleanup: Option<Shared<oneshot::Receiver<()>>>,
-    ) -> Self {
-        Self {
-            root,
-            shutdown_control,
-            retirement,
-            allocations,
-            client_capacity,
-            families,
-            #[cfg(feature = "remote")]
-            cleanup,
-        }
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) fn cleanup(&self) -> Option<Shared<oneshot::Receiver<()>>> {
-        self.cleanup.clone()
-    }
-
     /// Borrow the exact live root's delivery reference.
     #[must_use]
     pub const fn root(&self) -> &ActorRef<P> {
@@ -120,29 +85,6 @@ impl<P: Protocol, Event, Families> ApplicationHandle<P, Event, Families> {
         Replies::Msg: Send,
     {
         ApplicationClient::establish(target, &self.allocations, self.client_capacity)
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) fn owned_actor_address<TargetProtocol>(
-        &self,
-        target: &EstablishedRecipient<TargetProtocol>,
-    ) -> Option<MailAddr>
-    where
-        TargetProtocol: Protocol<Addr = MailAddr>,
-    {
-        let mut interpreter = ExtractLocalEndpoint;
-        let endpoint = target.clone().interpret(&mut interpreter);
-        endpoint
-            .belongs_to(&self.allocations)
-            .then(|| endpoint.address())
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) fn owns_external<Requests>(&self, source: &ExternalActor<Requests>) -> bool
-    where
-        Requests: Protocol<Addr = MailAddr>,
-    {
-        self.allocations.downgrade().ptr_eq(&source.application)
     }
 
     /// Bind one exact actor recipient or stable Entity reference to a one-way sender.
@@ -740,8 +682,6 @@ where
         let recipient = endpoint.established_recipient();
         Ok(Self {
             address,
-            #[cfg(feature = "remote")]
-            application: allocations.downgrade(),
             recipient,
             admission,
             _control_liveness: control_liveness,
@@ -857,14 +797,7 @@ pub struct ApplicationHandle<P: Protocol, Event, Families = ()> {
     allocations: ApplicationAddresses,
     client_capacity: MailboxCapacity,
     families: Families,
-    #[cfg(feature = "remote")]
-    cleanup: Option<Shared<oneshot::Receiver<()>>>,
 }
-
-/// The marker a Node handle carries in place of installed Entity families.
-#[cfg(feature = "remote")]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct InstalledFamilies;
 
 /// Explicit application lifecycle authority, separate from actor messaging.
 pub struct ApplicationLifecycle<P: Protocol, Event> {
@@ -921,8 +854,6 @@ where
     P: Protocol<Addr = MailAddr>,
 {
     address: MailAddr,
-    #[cfg(feature = "remote")]
-    application: Weak<AtomicU64>,
     recipient: EstablishedRecipient<P>,
     admission: Arc<Admission<User<MailAddr, P::Msg>>>,
     _control_liveness: ControlSender<Never>,

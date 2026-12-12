@@ -35,15 +35,11 @@ pub use crate::domain::auth::{
     VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::error::Error;
-use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
-#[cfg(feature = "remote")]
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 impl AuthorizationDenial {
@@ -61,28 +57,6 @@ pub type Operation = crate::domain::auth::Operation;
 
 /// The native permission required by a selected operation.
 pub type OperationPermission = crate::domain::auth::OperationPermission;
-
-/// What prevented native verification from yielding a receipt.
-#[must_use]
-pub enum IdentityVerificationFailure<Cause> {
-    /// The verifier returned its original typed failure.
-    Provider(VerificationFailure<Cause>),
-    /// The verifier returned these claims before receipt issuance failed.
-    Unissued {
-        /// The exact provider claims remain available for local custody.
-        claims: Arc<EvidenceClaims>,
-        /// The receipt issuance outcome, independent of provider disposal.
-        issuance: EvidenceIssuance,
-    },
-}
-
-/// Why the receiving Identity could not issue an authorizable receipt.
-pub enum EvidenceIssuance {
-    /// The receiving Identity refused the claims' context or assurance.
-    Refused(IssuanceRefusal),
-    /// Receipt issuance unwound with this exact cause.
-    Panicked(Box<dyn Any + Send>),
-}
 
 /// The receiving Identity's checks before it issues a receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,27 +76,6 @@ impl IssuanceRefusal {
             Self::Binding => InvalidEvidence::Binding,
             Self::Purpose => InvalidEvidence::Purpose,
         })
-    }
-}
-
-impl<Cause> fmt::Debug for IdentityVerificationFailure<Cause> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Provider(cause) => formatter.debug_tuple("Provider").field(cause).finish(),
-            Self::Unissued { issuance, .. } => formatter
-                .debug_struct("Unissued")
-                .field("issuance", issuance)
-                .finish_non_exhaustive(),
-        }
-    }
-}
-
-impl fmt::Debug for EvidenceIssuance {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Refused(cause) => formatter.debug_tuple("Refused").field(cause).finish(),
-            Self::Panicked(_) => formatter.debug_struct("Panicked").finish_non_exhaustive(),
-        }
     }
 }
 
@@ -317,22 +270,6 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.provider.verify(input)
     }
 
-    #[cfg(feature = "remote")]
-    pub(crate) fn record_verification(
-        &self,
-        observed: Result<Arc<EvidenceClaims>, VerificationFailure<Provider::Error>>,
-        context: VerificationContext<'_>,
-    ) -> Result<VerifiedEvidence, IdentityVerificationFailure<Provider::Error>> {
-        let claims = observed.map_err(IdentityVerificationFailure::Provider)?;
-        let issuance = match catch_unwind(AssertUnwindSafe(|| self.check_claims(&claims, context)))
-        {
-            Ok(Ok(())) => return Ok(self.issuer.issue(claims)),
-            Ok(Err(cause)) => EvidenceIssuance::Refused(cause),
-            Err(cause) => EvidenceIssuance::Panicked(cause),
-        };
-        Err(IdentityVerificationFailure::Unissued { claims, issuance })
-    }
-
     fn check_claims(
         &self,
         claims: &EvidenceClaims,
@@ -425,7 +362,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         Ok(guard)
     }
 
-    #[cfg(any(feature = "remote", feature = "conformance"))]
+    #[cfg(feature = "conformance")]
     pub(crate) fn authorize_denial_publication<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -440,7 +377,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         )
     }
 
-    #[cfg(any(feature = "remote", feature = "conformance"))]
+    #[cfg(feature = "conformance")]
     pub(crate) fn authorize_received_denial<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -455,7 +392,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         )
     }
 
-    #[cfg(any(feature = "remote", feature = "conformance"))]
+    #[cfg(feature = "conformance")]
     fn authorize_host<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -508,7 +445,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
     }
 }
 
-fn check_assurance(
+pub(crate) fn check_assurance(
     mode: DeploymentMode,
     assurance: IdentityAssurance,
 ) -> Result<(), IdentityStartupError> {

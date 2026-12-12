@@ -303,6 +303,20 @@ impl NodeAid {
     }
 }
 
+/// A node principal acts as the principal its identifier names.
+impl From<NodeAid> for PrincipalAid {
+    fn from(node: NodeAid) -> Self {
+        Self(node.0)
+    }
+}
+
+impl Default for TenantId {
+    /// The single tenant of a deployment that does not partition tenants.
+    fn default() -> Self {
+        Self(Box::from("default"))
+    }
+}
+
 /// The self-addressing identifier of a delegation grant.
 ///
 /// Accepts a digest. Text must be exactly one qualified Base64 CESR frame of

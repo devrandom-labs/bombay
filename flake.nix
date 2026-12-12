@@ -84,8 +84,6 @@
               ./.cargo/mutants.toml
               ./.config/nextest.toml
               ./tests/transport-custody/certificates
-              (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/remote_export_whitebox/schedule.proptest-regressions)
-              (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/application_clients/outbound/overlap.proptest-regressions)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay-engine/tests/driver-law-evidence.sh)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/actor-execution-law-evidence.sh)
               ./nix/references.sh
@@ -164,46 +162,6 @@
           '';
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-        counter050Source = pkgs.fetchFromGitHub {
-          owner = "devrandom-labs";
-          repo = "bombay";
-          rev = "940f77eb4674592b80e9987f8e2c008d35b47128";
-          hash = "sha256-cWAVcCz1XuoN/9vZqBvFp9DOHIZ3GudB4JtVhamPuDQ=";
-        };
-        counter050 =
-          profile:
-          let
-            arguments = {
-              src = counter050Source;
-              pname = "bombay-remote-counter-runtime-0.5";
-              version = "0.5.0";
-              strictDeps = true;
-              CARGO_PROFILE = profile;
-              cargoExtraArgs = "--locked -p bombay-example-remote-counter --bin bombay-example-remote-counter";
-              doCheck = false;
-              env = {
-                CARGO_PROFILE_DEV_DEBUG = "0";
-                CARGO_PROFILE_TEST_DEBUG = "0";
-                CARGO_INCREMENTAL = "0";
-              };
-            };
-          in
-          craneLib.buildPackage (
-            arguments
-            // {
-              cargoArtifacts = craneLib.buildDepsOnly arguments;
-              doInstallCargoArtifacts = false;
-              postInstall = ''
-                mkdir -p "$out/share/runtime-0.5"
-                cp "$cargoBuildLog" "$out/share/runtime-0.5/build.jsonl"
-                cargo metadata --locked --format-version 1 > "$out/share/runtime-0.5/metadata.json"
-                rustc --version --verbose > "$out/share/runtime-0.5/rustc.txt"
-                cargo --version > "$out/share/runtime-0.5/cargo.txt"
-              '';
-            }
-          );
-        counter050Debug = counter050 "dev";
-        counter050Release = counter050 "release";
         harnessTools = [
           pkgs.ast-grep
           pkgs.oxigraph
@@ -213,10 +171,6 @@
           pkgs.git
         ]
         ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.util-linux;
-        counter050Paths = {
-          BOMBAY_REMOTE_COUNTER_050_DEBUG = "${counter050Debug}/bin/bombay-example-remote-counter";
-          BOMBAY_REMOTE_COUNTER_050_RELEASE = "${counter050Release}/bin/bombay-example-remote-counter";
-        };
         workspaceTests =
           partition:
           craneLib.mkCargoDerivation (
@@ -225,9 +179,6 @@
               inherit src cargoArtifacts;
               pnameSuffix = "-test-${toString partition}";
               nativeBuildInputs = [ pkgs.cargo-nextest ];
-              env = commonArgs.env // {
-                inherit (counter050Paths) BOMBAY_REMOTE_COUNTER_050_RELEASE;
-              };
               buildPhaseCargoCommand = ''
                 cargo nextest run --locked --workspace --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
                   --partition hash:${toString partition}/3 -E 'not kind(bench)'
@@ -413,7 +364,7 @@
             // {
               cargoArtifacts = minimumRemoteCargoArtifacts;
               patches = [ ./crates/bombay/tests/compile/diagnostics/minimum.patch ];
-              cargoTestExtraArgs = "${minimumRemoteCargoArgs} --test remote_surface";
+              cargoTestExtraArgs = "${minimumRemoteCargoArgs} --test remote_app";
               preCheck = ''
                 rustc --version --verbose
                 cargo --version
@@ -429,21 +380,10 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                cargo test --locked -p bombay-rs --features remote --lib --test remote_verification --test remote_ingress --test remote_metadata --test remote_json --test remote_surface --test remote_node --test remote_startup_baseline --test application_clients --test node_outcome --test node_borrowing --test actor_interface --test fixed_supervisor_recovery -- --nocapture > "remote-debug.stdout.log" 2> "remote-debug.stderr.log" || {
-                  cargo_status=$?
-                  cat "remote-debug.stdout.log"
-                  cat "remote-debug.stderr.log"
-                  exit "$cargo_status"
-                }
-                cat "remote-debug.stdout.log"
-                cat "remote-debug.stderr.log"
-                grep -Fx 'test application::node::tests::requests::recorded_live_requester_stores_checked_read_reply ... ok' "remote-debug.stdout.log"
-                grep -Fx 'test application::node::tests::requests::scheduled_live_requester_stores_checked_read_reply ... ok' "remote-debug.stdout.log"
-                grep -Fx 'test application::node::tests::requests::recorded_cold_protection_preserves_requests_and_replay ... ok' "remote-debug.stdout.log"
-                grep -Fx 'test application::node::tests::requests::scheduled_cold_protection_preserves_requests_and_replay ... ok' "remote-debug.stdout.log"
-                grep -Fx 'test application::node::tests::protection::recorded_outbound_request_protection_refuses_untrusted_declarations ... ok' "remote-debug.stdout.log"
-                grep -Fx 'test application::node::tests::protection::scheduled_outbound_request_protection_refuses_untrusted_declarations ... ok' "remote-debug.stdout.log"
+                cargo test --locked -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test actor_interface --test fixed_supervisor_recovery -- --nocapture
+                cargo test --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
+                cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
                 cargo doc --locked -p bombay-rs --features remote --no-deps
               '';
             }
@@ -453,18 +393,8 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                cargo test --locked --release -p bombay-rs --features remote --lib --test remote_verification --test remote_ingress --test remote_metadata --test remote_json --test remote_surface --test remote_node --test remote_startup_baseline --test application_clients --test node_outcome --test node_borrowing --test actor_interface --test fixed_supervisor_recovery > "remote-release.log" 2>&1 || {
-                  cargo_status=$?
-                  cat "remote-release.log"
-                  exit "$cargo_status"
-                }
-                cat "remote-release.log"
-                grep -Fx 'test application::node::tests::requests::recorded_live_requester_stores_checked_read_reply ... ok' "remote-release.log"
-                grep -Fx 'test application::node::tests::requests::scheduled_live_requester_stores_checked_read_reply ... ok' "remote-release.log"
-                grep -Fx 'test application::node::tests::requests::recorded_cold_protection_preserves_requests_and_replay ... ok' "remote-release.log"
-                grep -Fx 'test application::node::tests::requests::scheduled_cold_protection_preserves_requests_and_replay ... ok' "remote-release.log"
-                grep -Fx 'test application::node::tests::protection::recorded_outbound_request_protection_refuses_untrusted_declarations ... ok' "remote-release.log"
-                grep -Fx 'test application::node::tests::protection::scheduled_outbound_request_protection_refuses_untrusted_declarations ... ok' "remote-release.log"
+                cargo test --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test actor_interface --test fixed_supervisor_recovery
+                cargo test --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
               '';
             }
           );
@@ -498,9 +428,6 @@
             // {
               inherit src;
               inherit cargoArtifacts;
-              env = commonArgs.env // {
-                inherit (counter050Paths) BOMBAY_REMOTE_COUNTER_050_DEBUG;
-              };
               nativeBuildInputs = [
                 pkgs.cargo-llvm-cov
                 pkgs.jq
@@ -674,9 +601,6 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              env = commonArgs.env // counter050Paths;
-              # Both roles require an assignment operator; package tests own
-              # their real subprocess exchange and cleanup.
               buildPhaseCargoCommand = ''
                 cargo test --locked -p bombay-example-remote-counter
                 cargo test --locked --release -p bombay-example-remote-counter
@@ -689,31 +613,9 @@
               cargoArtifacts = null;
               cargoVendorDir = protectedCounterVendor;
               buildPhaseCargoCommand = ''
-                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --test protected_counter -- --nocapture
-                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --release --test protected_counter -- --nocapture
-                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter public_node_
-                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter public_node_
-                for profile in debug release; do
-                  profile_arguments=()
-                  if [[ "$profile" == release ]]; then profile_arguments+=(--release); fi
-                  cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" public_node::hosting::same_address_foreign_child_keeps_its_owning_application -- --exact > "hosting-$profile.log" 2>&1
-                  cat "hosting-$profile.log"
-                  grep -F 'test public_node::hosting::same_address_foreign_child_keeps_its_owning_application ... ok' "hosting-$profile.log"
-                  grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "hosting-$profile.log"
-                  cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" public_node::hosting::unhosted_export_clients_preserve_exact_application_ownership -- --exact > "unhosted-$profile.log" 2>&1
-                  cat "unhosted-$profile.log"
-                  grep -F 'test public_node::hosting::unhosted_export_clients_preserve_exact_application_ownership ... ok' "unhosted-$profile.log"
-                  grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "unhosted-$profile.log"
-                  cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter "''${profile_arguments[@]}" sharing:: > "sharing-$profile.log" 2>&1
-                  cat "sharing-$profile.log"
-                  grep -Fx 'test sharing::recorded_receipt_sharing_preserves_originals ... ok' "sharing-$profile.log"
-                  grep -Fx 'test sharing::scheduled_receipt_sharing_preserves_originals ... ok' "sharing-$profile.log"
-                  grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' "sharing-$profile.log"
-                done
-                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter remote_counter::native_ -- --test-threads=1
-                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter remote_counter::native_ -- --test-threads=1
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter -- --nocapture
+                cargo test --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --release --test protected_counter -- --nocapture
                 cargo fmt --manifest-path tests/transport-custody/Cargo.toml --all -- --check
-                cargo clippy --manifest-path tests/transport-custody/Cargo.toml --locked --test protected_counter -- --deny warnings
                 cargo clippy --manifest-path tests/transport-custody/Cargo.toml --locked --features protected-transport --test protected_counter -- --deny warnings
               '';
             }
@@ -867,7 +769,6 @@
 
         devShells.default = craneLib.devShell {
           checks = self.checks.${system};
-          env = counter050Paths;
           packages = with pkgs; [
             toolchain
             fenix.packages.${system}.rust-analyzer

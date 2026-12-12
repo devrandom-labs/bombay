@@ -4,9 +4,10 @@ use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::{
-    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, Pat,
+    Attribute, Error, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Pat,
     PathArguments, ReceiverKind, Result, ReturnType, Safety, Token, Type, Visibility, braced,
     parse_macro_input, parse_quote,
 };
@@ -48,6 +49,13 @@ fn bombay_crate() -> syn::Result<TokenStream2> {
 struct ActorArgs {
     message: Option<Type>,
     forwarded: Vec<TokenStream2>,
+    remote: Option<RemoteArg>,
+}
+
+/// `remote` or `remote = "protocol"`: peers on the mesh may call the actor.
+struct RemoteArg {
+    key: Ident,
+    protocol: Option<LitStr>,
 }
 
 impl ActorArgs {
@@ -60,6 +68,7 @@ impl Parse for ActorArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut message = None;
         let mut forwarded = Vec::new();
+        let mut remote = None;
         let mut keys = std::collections::BTreeSet::new();
 
         while !input.is_empty() {
@@ -67,6 +76,21 @@ impl Parse for ActorArgs {
             let key_name = key.to_string();
             if !keys.insert(key_name.clone()) {
                 return Err(Error::new_spanned(key, "duplicate actor argument"));
+            }
+            if key_name == "remote" {
+                let protocol = if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    Some(input.parse()?)
+                } else {
+                    None
+                };
+                remote = Some(RemoteArg { key, protocol });
+                if input.peek(Token![,]) {
+                    input.parse::<Token![,]>()?;
+                } else if !input.is_empty() {
+                    return Err(input.error("expected `,` between actor arguments"));
+                }
+                continue;
             }
             input.parse::<Token![=]>()?;
 
@@ -122,7 +146,11 @@ impl Parse for ActorArgs {
             }
         }
 
-        Ok(Self { message, forwarded })
+        Ok(Self {
+            message,
+            forwarded,
+            remote,
+        })
     }
 }
 
@@ -169,7 +197,13 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
         .iter()
         .any(|item| matches!(item, ImplItem::Fn(method) if method.sig.ident == "receive"));
     if !defines_receive && arguments.is_empty() {
-        return expand_method_calls(&implementation, &bombay);
+        return expand_method_calls(&implementation, arguments.remote.as_ref(), &bombay);
+    }
+    if let Some(remote) = &arguments.remote {
+        return Err(Error::new_spanned(
+            &remote.key,
+            "`remote` applies to a method actor; remove `receive` and the other actor arguments",
+        ));
     }
     let (addr, message) = actor_signature(&arguments, &mut implementation, &bombay)?;
     allow_structural_init_lints(&mut implementation);
@@ -489,7 +523,11 @@ fn positions(call: &CallMethod<'_>) -> Vec<Ident> {
 
 /// Project every `&self` / `&mut self` method into one call, leaving the
 /// authored `impl` untouched.
-fn expand_method_calls(implementation: &ItemImpl, bombay: &TokenStream2) -> Result<TokenStream2> {
+fn expand_method_calls(
+    implementation: &ItemImpl,
+    remote: Option<&RemoteArg>,
+    bombay: &TokenStream2,
+) -> Result<TokenStream2> {
     if !implementation.generics.params.is_empty() {
         return Err(Error::new_spanned(
             &implementation.generics,
@@ -514,6 +552,9 @@ fn expand_method_calls(implementation: &ItemImpl, bombay: &TokenStream2) -> Resu
     let reply = Ident::new("__bombay_reply_token", Span::mixed_site());
     let call_type = call_type(&calls, actor, bombay, &reply);
     let client = client(&calls, actor, bombay, &reply);
+    let remote = remote
+        .map(|remote| remote_actor(&calls, actor, remote, bombay))
+        .transpose()?;
 
     Ok(quote! {
         #implementation
@@ -521,6 +562,7 @@ fn expand_method_calls(implementation: &ItemImpl, bombay: &TokenStream2) -> Resu
         const _: () = {
             #call_type
             #client
+            #remote
 
             impl #bombay::RegisteredActor for #actor {
                 type Behavior = #bombay::prelude::StopOnShutdown<#bombay::MethodActor<#actor>>;
@@ -673,6 +715,208 @@ fn client(
             #(#methods)*
         }
     }
+}
+
+/// The most bytes a protocol or method name may carry on the wire.
+const MAX_WIRE_NAME_BYTES: usize = 256;
+
+/// Whether `name` is one routable wire name: non-empty, at most
+/// [`MAX_WIRE_NAME_BYTES`], ASCII letters, digits, `_`, `-` or `.`, and not
+/// the traversal segments `.` or `..`.
+fn routable(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_WIRE_NAME_BYTES
+        && !matches!(name, "." | "..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// The name a method is called by on the wire: its identifier without `r#`.
+fn wire_name(call: &CallMethod<'_>) -> String {
+    call.method.sig.ident.unraw().to_string()
+}
+
+/// The protocol name a remote actor is addressed by: the explicit name or the
+/// actor type's own name. It is one key-expression chunk.
+fn protocol_name(actor: &Type, remote: &RemoteArg) -> Result<LitStr> {
+    let protocol = match (&remote.protocol, actor) {
+        (Some(protocol), _) => protocol.clone(),
+        (None, Type::Path(path)) => match path.path.segments.last() {
+            Some(segment) => LitStr::new(&segment.ident.unraw().to_string(), segment.ident.span()),
+            None => {
+                return Err(Error::new_spanned(
+                    actor,
+                    "name the remote protocol: `remote = \"name\"`",
+                ));
+            }
+        },
+        (None, _) => {
+            return Err(Error::new_spanned(
+                actor,
+                "name the remote protocol: `remote = \"name\"`",
+            ));
+        }
+    };
+    if !routable(&protocol.value()) {
+        return Err(Error::new_spanned(
+            &protocol,
+            "a remote protocol name is 1 to 256 ASCII letters, digits, `_`, `-` or `.`, and not `.` or `..`",
+        ));
+    }
+    Ok(protocol)
+}
+
+/// The typed client `RemoteRef` dereferences to, one method per actor method.
+fn remote_client(
+    calls: &[CallMethod<'_>],
+    bombay: &TokenStream2,
+    identity: &Ident,
+    caller: &Ident,
+) -> TokenStream2 {
+    let methods = calls.iter().map(|call| {
+        let name = &call.method.sig.ident;
+        let method = wire_name(call);
+        let visibility = &call.method.vis;
+        let conditions = &call.conditions;
+        let documentation = documentation(&call.method.attrs);
+        let arguments = &call.arguments;
+        let argument_types = &call.argument_types;
+        let output = &call.output;
+        quote! {
+            #(#conditions)*
+            #(#documentation)*
+            ///
+            /// # Errors
+            /// Returns `Protection`, `Refused` or `Denied` when the call
+            /// provably did not run, and `Uncertain` when it may have run.
+            #[allow(dead_code, reason = "the remote client mirrors every actor method")]
+            #visibility async fn #name(
+                &self
+                #(, #arguments: #argument_types)*
+            ) -> ::core::result::Result<
+                #output,
+                #bombay::remote::RemoteCallError<
+                    <#identity as #bombay::remote::MeshIdentity>::Error,
+                >,
+            > {
+                self.#caller.call(#method, (#(#arguments,)*)).await
+            }
+        }
+    });
+    quote! {
+        #[doc(hidden)]
+        #[allow(missing_docs, reason = "generated remote client reached through `RemoteRef`")]
+        pub struct RemoteClient<#identity: #bombay::remote::MeshIdentity> {
+            #caller: #bombay::remote::RemoteCaller<#identity>,
+        }
+
+        impl<#identity: #bombay::remote::MeshIdentity> ::core::clone::Clone
+            for RemoteClient<#identity>
+        {
+            fn clone(&self) -> Self {
+                Self {
+                    #caller: ::core::clone::Clone::clone(&self.#caller),
+                }
+            }
+        }
+
+        impl<#identity: #bombay::remote::MeshIdentity>
+            ::core::convert::From<#bombay::remote::RemoteCaller<#identity>>
+            for RemoteClient<#identity>
+        {
+            fn from(#caller: #bombay::remote::RemoteCaller<#identity>) -> Self {
+                Self { #caller }
+            }
+        }
+
+        impl<#identity: #bombay::remote::MeshIdentity> RemoteClient<#identity> {
+            #(#methods)*
+        }
+    }
+}
+
+/// `RemoteActor`: the dispatch of verified calls and the typed remote client.
+fn remote_actor(
+    calls: &[CallMethod<'_>],
+    actor: &Type,
+    remote: &RemoteArg,
+    bombay: &TokenStream2,
+) -> Result<TokenStream2> {
+    if let Some(call) = calls
+        .iter()
+        .find(|call| call.method.sig.ident == "with_timeout")
+    {
+        return Err(Error::new_spanned(
+            &call.method.sig.ident,
+            "`RemoteRef` has its own `with_timeout`, which would shadow this remote actor method; rename this method",
+        ));
+    }
+    // A private helper beside public methods would be callable by every peer
+    // while it looks private; one visibility per impl makes the exposure plain.
+    if calls
+        .iter()
+        .any(|call| matches!(call.method.vis, Visibility::Public(_)))
+        && let Some(call) = calls
+            .iter()
+            .find(|call| !matches!(call.method.vis, Visibility::Public(_)))
+    {
+        return Err(Error::new_spanned(
+            &call.method.sig.ident,
+            "every method in a `#[bombay::actor(remote)]` impl is callable by peers on the mesh; move private helper methods to a separate `impl` block",
+        ));
+    }
+    if let Some(call) = calls.iter().find(|call| !routable(&wire_name(call))) {
+        return Err(Error::new_spanned(
+            &call.method.sig.ident,
+            "a remote method name is 1 to 256 ASCII letters, digits or `_`",
+        ));
+    }
+    let protocol = protocol_name(actor, remote)?;
+    let identity = Ident::new("__BombayMeshIdentity", Span::mixed_site());
+    let caller = Ident::new("__bombay_caller", Span::mixed_site());
+    let dispatched = calls.iter().map(|call| {
+        let name = &call.method.sig.ident;
+        let method = wire_name(call);
+        let conditions = &call.conditions;
+        let positions = positions(call);
+        let argument_types = &call.argument_types;
+        quote! {
+            #(#conditions)*
+            #method => {
+                let (#(#positions,)*) = call
+                    .arguments::<(#(#argument_types,)*)>()
+                    .map_err(#bombay::remote::DispatchError::Arguments)?;
+                let output = Client::#name(::core::ops::Deref::deref(actor) #(, #positions)*).await?;
+                #bombay::remote::CallOutput::encode(&output)
+                    .map_err(#bombay::remote::DispatchError::Output)
+            }
+        }
+    });
+    let client = remote_client(calls, bombay, &identity, &caller);
+    Ok(quote! {
+        #client
+
+        impl #bombay::remote::RemoteActor for #actor {
+            const PROTOCOL: &'static str = #protocol;
+            type RemoteClient<#identity: #bombay::remote::MeshIdentity> = RemoteClient<#identity>;
+
+            async fn dispatch(
+                actor: &#bombay::ActorRef<Self>,
+                call: #bombay::remote::InboundCall,
+            ) -> ::core::result::Result<
+                #bombay::remote::CallOutput,
+                #bombay::remote::DispatchError,
+            > {
+                match call.method() {
+                    #(#dispatched)*
+                    other => ::core::result::Result::Err(
+                        #bombay::remote::DispatchError::UnknownMethod(::core::convert::From::from(other)),
+                    ),
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]

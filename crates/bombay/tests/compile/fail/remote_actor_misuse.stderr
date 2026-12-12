@@ -1,0 +1,23 @@
+error: `RemoteRef` has its own `with_timeout`, which would shadow this remote actor method; rename this method
+ --> tests/compile/fail/remote_actor_misuse.rs:6:8
+  |
+6 |     fn with_timeout(&self) {}
+  |        ^^^^^^^^^^^^
+
+error: a remote protocol name is 1 to 256 ASCII letters, digits, `_`, `-` or `.`, and not `.` or `..`
+  --> tests/compile/fail/remote_actor_misuse.rs:12:26
+   |
+12 | #[bombay::actor(remote = "bad/name")]
+   |                          ^^^^^^^^^^
+
+error: every method in a `#[bombay::actor(remote)]` impl is callable by peers on the mesh; move private helper methods to a separate `impl` block
+  --> tests/compile/fail/remote_actor_misuse.rs:24:8
+   |
+24 |     fn helper(&self) {}
+   |        ^^^^^^
+
+error: a remote protocol name is 1 to 256 ASCII letters, digits, `_`, `-` or `.`, and not `.` or `..`
+  --> tests/compile/fail/remote_actor_misuse.rs:30:26
+   |
+30 | #[bombay::actor(remote = "..")]
+   |                          ^^^^

@@ -1,8 +1,6 @@
 //! One concrete task-launch boundary for local actors.
 
 use core::fmt;
-#[cfg(feature = "remote")]
-use core::sync::atomic::AtomicU64;
 use std::any::Any;
 use std::error::Error;
 use std::future::{Future, poll_fn};
@@ -1100,8 +1098,6 @@ where
         config,
         address,
         behavior,
-        #[cfg(feature = "remote")]
-        None,
         make_interpreter,
     )
     .await
@@ -1122,7 +1118,6 @@ pub(crate) fn spawn_owned_execution<B, I>(
     config: Config,
     address: MailAddr,
     behavior: B,
-    #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
         communication::ControlSender<B::Event>,
         LocalTerminalReports,
@@ -1143,25 +1138,28 @@ where
     crate::local::settlement::ActionSettlementOf<B>: ClassifySettlement + Send,
     I::Retired: Send + 'static,
 {
-    let (cancellation, startup, control, task, termination_notification) =
-        spawn_local_execution::<B, I, StandardIngress, _, _, _>(
-            addresses,
-            config,
-            address,
-            behavior,
-            #[cfg(feature = "remote")]
-            application,
-            make_interpreter,
-            |environment| {
-                let (commitment, committed) = oneshot::channel();
-                let control = environment.control();
-                (
-                    environment.with_private_commitment(commitment),
-                    committed,
-                    control,
-                )
-            },
-        );
+    let LocalExecution {
+        cancellation,
+        startup,
+        control,
+        task,
+        termination_notification,
+    } = spawn_local_execution::<B, I, StandardIngress, _, _, _>(
+        addresses,
+        config,
+        address,
+        behavior,
+        make_interpreter,
+        |environment| {
+            let (commitment, committed) = oneshot::channel();
+            let control = environment.control();
+            (
+                environment.with_private_commitment(commitment),
+                committed,
+                control,
+            )
+        },
+    );
     StartingActor {
         startup,
         control,
@@ -1208,8 +1206,6 @@ where
         config,
         address,
         behavior,
-        #[cfg(feature = "remote")]
-        None,
         make_interpreter,
         |environment| {
             let (publication, activation) = oneshot::channel();
@@ -1244,7 +1240,6 @@ pub(crate) async fn spawn_owned_entity_with<B, I>(
     config: Config,
     address: MailAddr,
     behavior: B,
-    #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
         communication::ControlSender<B::Event>,
         LocalTerminalReports,
@@ -1270,8 +1265,6 @@ where
         config,
         address,
         behavior,
-        #[cfg(feature = "remote")]
-        application,
         make_interpreter,
     )
     .await
@@ -1293,7 +1286,6 @@ async fn spawn_owned_with_mode<Actor, Interpreter, Ingress>(
     config: Config,
     address: MailAddr,
     behavior: Actor,
-    #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
         communication::ControlSender<Actor::Event>,
         LocalTerminalReports,
@@ -1321,8 +1313,6 @@ where
             config,
             address,
             behavior,
-            #[cfg(feature = "remote")]
-            application,
             make_interpreter,
             |environment| {
                 let (commitment, committed) = oneshot::channel();
@@ -1350,7 +1340,6 @@ pub(crate) async fn spawn_registered_with<B, I>(
     config: Config,
     address: MailAddr,
     behavior: B,
-    #[cfg(feature = "remote")] application: Weak<AtomicU64>,
     make_interpreter: impl FnOnce(
         communication::ControlSender<B::Event>,
         LocalTerminalReports,
@@ -1376,8 +1365,6 @@ where
         config,
         address,
         behavior,
-        #[cfg(feature = "remote")]
-        Some(application),
         make_interpreter,
         |environment| {
             let (publication, activation) = oneshot::channel();
@@ -1405,7 +1392,6 @@ async fn spawn_local_with<Actor, Interpreter, Ingress, Publication, Start, Contr
     config: Config,
     address: MailAddr,
     behavior: Actor,
-    #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
         communication::ControlSender<Actor::Event>,
         LocalTerminalReports,
@@ -1440,13 +1426,17 @@ where
     Start: Send,
     Control: Send,
 {
-    let (cancellation, startup, control, task, termination_notification) = spawn_local_execution(
+    let LocalExecution {
+        cancellation,
+        startup,
+        control,
+        task,
+        termination_notification,
+    } = spawn_local_execution(
         addresses,
         config,
         address,
         behavior,
-        #[cfg(feature = "remote")]
-        application,
         make_interpreter,
         publish,
     );
@@ -1466,17 +1456,25 @@ where
     }
 }
 
+/// One launched local actor before activation: its owner authority, startup receipt, control,
+/// join, and retirement notice, each independently owned.
+pub(crate) struct LocalExecution<Actor, Retired, Start, Control>
+where
+    Actor: BehaviorSettlements,
+{
+    pub(crate) cancellation: OwnerCancellationAuthority,
+    pub(crate) startup: oneshot::Receiver<Start>,
+    pub(crate) control: Control,
+    pub(crate) task: JoinHandle<LocalOutcome<Actor, Retired>>,
+    pub(crate) termination_notification: oneshot::Receiver<Result<(), RetirementNotificationError>>,
+}
+
 /// Transfer the original startup authority, receipt, control, and actor join before awaiting activation.
-#[expect(
-    clippy::type_complexity,
-    reason = "five independently owned actor startup values"
-)]
 pub(crate) fn spawn_local_execution<Actor, Interpreter, Ingress, Publication, Start, Control>(
     addresses: ActorSpace<Actor::Protocol>,
     config: Config,
     address: MailAddr,
     behavior: Actor,
-    #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     make_interpreter: impl FnOnce(
         communication::ControlSender<Actor::Event>,
         LocalTerminalReports,
@@ -1490,13 +1488,7 @@ pub(crate) fn spawn_local_execution<Actor, Interpreter, Ingress, Publication, St
         oneshot::Receiver<Start>,
         Control,
     ),
-) -> (
-    OwnerCancellationAuthority,
-    oneshot::Receiver<Start>,
-    Control,
-    JoinHandle<LocalOutcome<Actor, Interpreter::Retired>>,
-    oneshot::Receiver<Result<(), RetirementNotificationError>>,
-)
+) -> LocalExecution<Actor, Interpreter::Retired, Start, Control>
 where
     Actor: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
     Ingress: IngressMode<Actor, Retired = User<MailAddr, BehaviorMessage<Actor>>> + 'static,
@@ -1522,8 +1514,6 @@ where
         config,
         termination,
         cancellation_request,
-        #[cfg(feature = "remote")]
-        application,
         move |control, timers, observations| {
             make_interpreter(
                 control,
@@ -1547,13 +1537,13 @@ where
         drop(refused_notification);
         outcome
     });
-    (
+    LocalExecution {
         cancellation,
         startup,
         control,
         task,
         termination_notification,
-    )
+    }
 }
 
 /// Launch one local actor in a focused lower-layer test.
@@ -1637,15 +1627,9 @@ where
         SourceSettlementCustody<InertCapabilities, B::Event, Custody = B::SourceCustody> + Send,
     F: FnMut(&ActionsOf<B>) + Send + 'static,
 {
-    spawn_owned_entity_with(
-        addresses,
-        config,
-        address,
-        behavior,
-        #[cfg(feature = "remote")]
-        None,
-        move |_, _, _, _| ObserveInertActions(commit),
-    )
+    spawn_owned_entity_with(addresses, config, address, behavior, move |_, _, _, _| {
+        ObserveInertActions(commit)
+    })
     .await
     .map(|mut owned| {
         owned.acknowledge_binding();
@@ -2596,8 +2580,6 @@ mod tests {
             Config::new(2),
             termination,
             cancellation,
-            #[cfg(feature = "remote")]
-            None,
             |_, _, _| ObserveActionsWithRetirement {
                 observe: move |_: &ActionsOf<RootProbe>| {
                     let _cleanup = &cleanup;
@@ -2800,8 +2782,6 @@ mod ordinary_owner_retirement {
             Config::new(2),
             observation,
             cancellation,
-            #[cfg(feature = "remote")]
-            None,
             |_, _, _| ObserveInertActions(|_: &ActionsOf<WaitingActor>| {}),
         );
         let control = environment.control();
@@ -3181,8 +3161,6 @@ mod transitive_source_cancellation {
             Config::new(2),
             termination,
             cancellation,
-            #[cfg(feature = "remote")]
-            None,
             move |control, timers, observations| {
                 let capabilities =
                     ApplicationCapabilities::<SourceCycleActor, ()>::new_with_bindings(
@@ -3295,8 +3273,6 @@ mod transitive_source_cancellation {
             Config::new(2),
             termination,
             cancellation,
-            #[cfg(feature = "remote")]
-            None,
             move |control, timers, observations| {
                 let capabilities =
                     ApplicationCapabilities::<SourceCycleActor, ()>::new_with_bindings(
@@ -4883,9 +4859,9 @@ pub(crate) mod independent_actor_execution {
 mod root_join_custody {
     use crate::address::MailAddr;
     use crate::launch::{
-        InertCapabilities, LocalRetirement, ObserveActionsWithRetirement, ObserveInertActions,
-        OwnedTask, ReportedTask, SpawnError, keep_unread, spawn_local_execution, spawn_owned_with,
-        spawn_root_with,
+        InertCapabilities, LocalExecution, LocalRetirement, ObserveActionsWithRetirement,
+        ObserveInertActions, OwnedTask, ReportedTask, SpawnError, keep_unread,
+        spawn_local_execution, spawn_owned_with, spawn_root_with,
     };
     use crate::local::environment::{LocalEnvironment, LocalResidual, RetirementResources};
     use crate::local::execution::{ActivationTasks, LocalRetirementRequest, OwnerCancellation};
@@ -5200,35 +5176,38 @@ mod root_join_custody {
                 let (admit, admitted) = oneshot::channel();
                 let (retiring, retirement) = oneshot::channel();
                 let (release, released) = oneshot::channel();
-                let (authority, startup, control, task, termination_notification) =
-                    spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
-                        addresses.clone(),
-                        Config::new(2),
-                        MailAddr::APPLICATION_ROOT,
-                        RootState { values, finish },
-                        #[cfg(feature = "remote")]
-                        None,
-                        |_, _, _, _| RootCleanup {
-                            decisions: interpreted,
-                            initializing: Some((Some(initializing), admitted)),
-                            retiring: Some(retiring),
-                            release: released,
-                            activation_tasks: ActivationTasks::new(),
-                            descendants: (),
-                            descendant_report: ActorRetirementReport::new(
-                                RetirementAssessment::Established,
-                                ActorFailureAssessment::NoFailuresFound,
-                            ),
-                        },
-                        |environment| {
-                            let (publication, startup) = oneshot::channel();
-                            let control = environment.shutdown_control();
-                            let environment = environment.publish_with(move |actor| {
-                                drop(publication.send(actor));
-                            });
-                            (environment, startup, control)
-                        },
-                    );
+                let LocalExecution {
+                    cancellation: authority,
+                    startup,
+                    control,
+                    task,
+                    termination_notification,
+                } = spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
+                    addresses.clone(),
+                    Config::new(2),
+                    MailAddr::APPLICATION_ROOT,
+                    RootState { values, finish },
+                    |_, _, _, _| RootCleanup {
+                        decisions: interpreted,
+                        initializing: Some((Some(initializing), admitted)),
+                        retiring: Some(retiring),
+                        release: released,
+                        activation_tasks: ActivationTasks::new(),
+                        descendants: (),
+                        descendant_report: ActorRetirementReport::new(
+                            RetirementAssessment::Established,
+                            ActorFailureAssessment::NoFailuresFound,
+                        ),
+                    },
+                    |environment| {
+                        let (publication, startup) = oneshot::channel();
+                        let control = environment.shutdown_control();
+                        let environment = environment.publish_with(move |actor| {
+                            drop(publication.send(actor));
+                        });
+                        (environment, startup, control)
+                    },
+                );
                 let authority = match finish {
                     RootFinish::Cancel => {
                         drop(authority);
@@ -5341,38 +5320,41 @@ mod root_join_custody {
             let interpreted = decisions.clone();
             let (admit, admitted) = oneshot::channel();
             let (release, released) = oneshot::channel();
-            let (authority, startup, control, task, termination_notification) =
-                spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
-                    addresses.clone(),
-                    Config::new(2),
-                    MailAddr::APPLICATION_ROOT,
-                    RootState {
-                        values,
-                        finish: RootFinish::Stop,
-                    },
-                    #[cfg(feature = "remote")]
-                    None,
-                    |_, _, _, _| RootCleanup {
-                        decisions: interpreted,
-                        initializing: Some((None, admitted)),
-                        retiring: None,
-                        release: released,
-                        activation_tasks: ActivationTasks::new(),
-                        descendants: (),
-                        descendant_report: ActorRetirementReport::new(
-                            RetirementAssessment::Established,
-                            ActorFailureAssessment::NoFailuresFound,
-                        ),
-                    },
-                    |environment| {
-                        let (publication, startup) = oneshot::channel();
-                        let control = environment.shutdown_control();
-                        let environment = environment.publish_with(move |actor| {
-                            drop(publication.send(actor));
-                        });
-                        (environment, startup, control)
-                    },
-                );
+            let LocalExecution {
+                cancellation: authority,
+                startup,
+                control,
+                task,
+                termination_notification,
+            } = spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
+                addresses.clone(),
+                Config::new(2),
+                MailAddr::APPLICATION_ROOT,
+                RootState {
+                    values,
+                    finish: RootFinish::Stop,
+                },
+                |_, _, _, _| RootCleanup {
+                    decisions: interpreted,
+                    initializing: Some((None, admitted)),
+                    retiring: None,
+                    release: released,
+                    activation_tasks: ActivationTasks::new(),
+                    descendants: (),
+                    descendant_report: ActorRetirementReport::new(
+                        RetirementAssessment::Established,
+                        ActorFailureAssessment::NoFailuresFound,
+                    ),
+                },
+                |environment| {
+                    let (publication, startup) = oneshot::channel();
+                    let control = environment.shutdown_control();
+                    let environment = environment.publish_with(move |actor| {
+                        drop(publication.send(actor));
+                    });
+                    (environment, startup, control)
+                },
+            );
             let sent = admit.send(());
             sent.expect("the original startup remains owned");
             let actor = startup.await.expect("the root is active");
@@ -5476,38 +5458,41 @@ mod root_join_custody {
         let interpreted = decisions.clone();
         let (admit, admitted) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        let (authority, startup, control, task, termination_notification) =
-            spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
-                ActorSpace::new(),
-                Config::new(2),
-                MailAddr::APPLICATION_ROOT,
-                RootState {
-                    values,
-                    finish: RootFinish::Stop,
-                },
-                #[cfg(feature = "remote")]
-                None,
-                |_, _, _, _| RootCleanup {
-                    decisions: interpreted,
-                    initializing: Some((None, admitted)),
-                    retiring: None,
-                    release: released,
-                    activation_tasks,
-                    descendants: (),
-                    descendant_report: ActorRetirementReport::new(
-                        RetirementAssessment::Established,
-                        ActorFailureAssessment::NoFailuresFound,
-                    ),
-                },
-                |environment| {
-                    let (publication, startup) = oneshot::channel();
-                    let control = environment.shutdown_control();
-                    let environment = environment.publish_with(move |actor| {
-                        drop(publication.send(actor));
-                    });
-                    (environment, startup, control)
-                },
-            );
+        let LocalExecution {
+            cancellation: authority,
+            startup,
+            control,
+            task,
+            termination_notification,
+        } = spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
+            ActorSpace::new(),
+            Config::new(2),
+            MailAddr::APPLICATION_ROOT,
+            RootState {
+                values,
+                finish: RootFinish::Stop,
+            },
+            |_, _, _, _| RootCleanup {
+                decisions: interpreted,
+                initializing: Some((None, admitted)),
+                retiring: None,
+                release: released,
+                activation_tasks,
+                descendants: (),
+                descendant_report: ActorRetirementReport::new(
+                    RetirementAssessment::Established,
+                    ActorFailureAssessment::NoFailuresFound,
+                ),
+            },
+            |environment| {
+                let (publication, startup) = oneshot::channel();
+                let control = environment.shutdown_control();
+                let environment = environment.publish_with(move |actor| {
+                    drop(publication.send(actor));
+                });
+                (environment, startup, control)
+            },
+        );
         let admitted = admit.send(());
         admitted.expect("startup remains owned");
         let actor = startup.await.expect("the exact root is active");
@@ -5622,8 +5607,6 @@ mod root_join_custody {
                 Config::new(2),
                 termination,
                 cancellation,
-                #[cfg(feature = "remote")]
-                None,
                 |_, _, _| {
                     ObserveInertActions(move |actions: &ActionsOf<RootState>| {
                         assert_eq!(actions.sends, NoSends);
@@ -5780,38 +5763,41 @@ mod root_join_custody {
         let interpreted = decisions.clone();
         let (admit, admitted) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        let (authority, startup, control, mut task, termination_notification) =
-            spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
-                ActorSpace::new(),
-                Config::new(2),
-                MailAddr::APPLICATION_ROOT,
-                RootState {
-                    values,
-                    finish: RootFinish::Stop,
-                },
-                #[cfg(feature = "remote")]
-                None,
-                |_, _, _, _| RootCleanup {
-                    decisions: interpreted,
-                    initializing: Some((None, admitted)),
-                    retiring: None,
-                    release: released,
-                    activation_tasks,
-                    descendants: (),
-                    descendant_report: ActorRetirementReport::new(
-                        RetirementAssessment::Established,
-                        ActorFailureAssessment::NoFailuresFound,
-                    ),
-                },
-                |environment| {
-                    let (publication, startup) = oneshot::channel();
-                    let control = environment.shutdown_control();
-                    let environment = environment.publish_with(move |actor| {
-                        drop(publication.send(actor));
-                    });
-                    (environment, startup, control)
-                },
-            );
+        let LocalExecution {
+            cancellation: authority,
+            startup,
+            control,
+            mut task,
+            termination_notification,
+        } = spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
+            ActorSpace::new(),
+            Config::new(2),
+            MailAddr::APPLICATION_ROOT,
+            RootState {
+                values,
+                finish: RootFinish::Stop,
+            },
+            |_, _, _, _| RootCleanup {
+                decisions: interpreted,
+                initializing: Some((None, admitted)),
+                retiring: None,
+                release: released,
+                activation_tasks,
+                descendants: (),
+                descendant_report: ActorRetirementReport::new(
+                    RetirementAssessment::Established,
+                    ActorFailureAssessment::NoFailuresFound,
+                ),
+            },
+            |environment| {
+                let (publication, startup) = oneshot::channel();
+                let control = environment.shutdown_control();
+                let environment = environment.publish_with(move |actor| {
+                    drop(publication.send(actor));
+                });
+                (environment, startup, control)
+            },
+        );
         let sent = admit.send(());
         sent.expect("startup remains owned");
         let actor = startup.await.expect("the original actor is active");
@@ -5971,38 +5957,41 @@ mod root_join_custody {
             let interpreted = decisions.clone();
             let (admit, admitted) = oneshot::channel();
             let (release, released) = oneshot::channel();
-            let (authority, startup, control, task, termination_notification) =
-                spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
-                    ActorSpace::new(),
-                    Config::new(2),
-                    MailAddr::APPLICATION_ROOT,
-                    RootState {
-                        values,
-                        finish: RootFinish::Stop,
-                    },
-                    #[cfg(feature = "remote")]
-                    None,
-                    |_, _, _, _| RootCleanup {
-                        decisions: interpreted,
-                        initializing: Some((None, admitted)),
-                        retiring: None,
-                        release: released,
-                        activation_tasks: ActivationTasks::new(),
-                        descendants: (),
-                        descendant_report: ActorRetirementReport::new(
-                            RetirementAssessment::Established,
-                            ActorFailureAssessment::NoFailuresFound,
-                        ),
-                    },
-                    |environment| {
-                        let (publication, startup) = oneshot::channel();
-                        let control = environment.shutdown_control();
-                        let environment = environment.publish_with(move |actor| {
-                            drop(publication.send(actor));
-                        });
-                        (environment, startup, control)
-                    },
-                );
+            let LocalExecution {
+                cancellation: authority,
+                startup,
+                control,
+                task,
+                termination_notification,
+            } = spawn_local_execution::<RootState, _, StandardIngress, _, _, _>(
+                ActorSpace::new(),
+                Config::new(2),
+                MailAddr::APPLICATION_ROOT,
+                RootState {
+                    values,
+                    finish: RootFinish::Stop,
+                },
+                |_, _, _, _| RootCleanup {
+                    decisions: interpreted,
+                    initializing: Some((None, admitted)),
+                    retiring: None,
+                    release: released,
+                    activation_tasks: ActivationTasks::new(),
+                    descendants: (),
+                    descendant_report: ActorRetirementReport::new(
+                        RetirementAssessment::Established,
+                        ActorFailureAssessment::NoFailuresFound,
+                    ),
+                },
+                |environment| {
+                    let (publication, startup) = oneshot::channel();
+                    let control = environment.shutdown_control();
+                    let environment = environment.publish_with(move |actor| {
+                        drop(publication.send(actor));
+                    });
+                    (environment, startup, control)
+                },
+            );
             let admitted = admit.send(());
             admitted.expect("the real actor startup remains owned");
             let actor = startup.await.expect("the exact producer is active");

@@ -11,7 +11,7 @@
       "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)"
     }
   },
-  "patch_sha256": "515d3dbbbdfc0b99f7553f8fc25d856ea897da847e8d430ef0fe568471202fad",
+  "patch_sha256": "15d4d9c91caaf5849258bfb6bd915d42d8421d0b6f627a68155cc1af5f5e5ce3",
   "snapshots": {
     "crates/bombay-engine/tests/compile/fail/no_lifecycle_controls.stderr": {
       "canonical_sha256": "5d145eae289ac35d7f1b4eeb9739cfcfc8b263ebdc13222ba8365ea59f591afc",
@@ -28,15 +28,15 @@
       "minimum_sha256": "fe1a489d3a19b4f1c51a811bf02c82c8a2c45e5b60213278d37981f258e0651a",
       "fixture_sha256": "d01e2a73da8f8ee2d86b6483aed12903e266e02a28a7709a094888fc18c2a689"
     },
-    "crates/bombay/tests/compile/fail/interpreter_owner.stderr": {
-      "canonical_sha256": "42e64e92be620b3409e590b87873a58acc7b9e366fed55a38dc0db6633de67e9",
-      "minimum_sha256": "2eb9c44f692b288f17be78a6268a09ad6a1048d57f6aa836a55ea8d40e940c41",
-      "fixture_sha256": "d1e591b230d1937bf190a7dd598388e98ce8527c18843f4a098766a85c72e563"
+    "crates/bombay/tests/compile/fail/expose_requires_identity.stderr": {
+      "canonical_sha256": "55639b7dae0a037905e4459e2129555c4042883fdabd5f41137c2d33f841aaf1",
+      "minimum_sha256": "606fabf53cbaa0c2109364917af8ee26b861443dfa0888a1555ad32504e6799c",
+      "fixture_sha256": "cdc18f6b3bde38d9d8c0ea1996d8cde5a924ea2bac171c1b53c76bc4bf76de40"
     },
-    "crates/bombay/tests/compile/fail/remote_export_withdrawal_reuse.stderr": {
-      "canonical_sha256": "c7e6d14f312f0cbe6514fa7d5aa0191561eea0402a819e8dab0b1c9e44c13ea7",
-      "minimum_sha256": "c1653cbebbf60fc29741ed2900c756a595741d28c065f058e597d795aaa88e88",
-      "fixture_sha256": "3076cb1473e123f518d7a092a49a9eb299c5dfa645ba7d339e07a61cb7f28d8a"
+    "crates/bombay/tests/compile/fail/interpreter_owner.stderr": {
+      "canonical_sha256": "c56b0bc265877321a4034ce4656fd042c7dc7a80f2b0770069b1394825a14039",
+      "minimum_sha256": "09bb4304cf7e82a87e516f288bd2f764b3ee496ea025094f1ae880719398eed2",
+      "fixture_sha256": "d1e591b230d1937bf190a7dd598388e98ce8527c18843f4a098766a85c72e563"
     },
     "crates/bombay/tests/compile/fail/worker_factory_not_callable.stderr": {
       "canonical_sha256": "df0f015bb3e2c67168334356bab6488d7cdc9f0a6daddbf4f112c62d4f7b0109",
@@ -160,7 +160,7 @@
     "app": 1,
     "actor_interface": 4,
     "actor_ref_authoring": 1,
-    "application_clients": 7,
+    "application_client_authoring": 7,
     "application_shutdown": 7,
     "entity_authoring": 0,
     "entity_configuration": 4,
@@ -169,7 +169,6 @@
     "infallible_testing": 1,
     "interpreter_selection": 2,
     "macro_last_authoring": 5,
-    "node_borrowing": 0,
     "outer_authoring": 2,
     "prelude_levels": 1,
     "template_authoring": 1,

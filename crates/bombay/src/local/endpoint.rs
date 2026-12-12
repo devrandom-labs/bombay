@@ -1,5 +1,3 @@
-#[cfg(feature = "remote")]
-use crate::address::ApplicationAddresses;
 use crate::address::MailAddr;
 use crate::local::ingress::{
     Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress,
@@ -8,22 +6,16 @@ use crate::local::reply::{CallError, Reply, correlate};
 use crate::observe::{Observation, affine_pair};
 use crate::termination::ActorRetirementReport;
 use crate::termination::Termination;
-#[cfg(feature = "remote")]
-use behavior::InterpretInstalledActor;
 use behavior::{
     Behavior, EndpointAddress, EstablishedRecipient, Ingress, InjectEvent, InterpretEstablished,
     Protocol, User,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use bombay_address::AddressSpace;
-#[cfg(feature = "remote")]
-use communication::Capacity;
 use communication::{ControlClosed, ControlSender, MailboxRef, TrySendError, UserClosed};
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
-#[cfg(feature = "remote")]
-use core::sync::atomic::AtomicU64;
 use std::sync::Weak;
 
 /// The exact live actor references indexed by a protocol's address.
@@ -158,8 +150,6 @@ impl<P: Protocol> Clone for ActorRef<P> {
             address: self.address,
             endpoint: self.endpoint.clone(),
             termination: self.termination.clone(),
-            #[cfg(feature = "remote")]
-            application: self.application.clone(),
             protocol: PhantomData,
         }
     }
@@ -197,14 +187,11 @@ impl<P: Protocol> ActorRef<P> {
         address: P::Addr,
         endpoint: EndpointMailbox<P::Addr, P::Msg>,
         termination: Observation<Termination<P::Addr>>,
-        #[cfg(feature = "remote")] application: Option<Weak<AtomicU64>>,
     ) -> Self {
         Self {
             address,
             endpoint,
             termination,
-            #[cfg(feature = "remote")]
-            application,
             protocol: PhantomData,
         }
     }
@@ -219,17 +206,8 @@ impl<P: Protocol> ActorRef<P> {
             address,
             endpoint: EndpointMailbox::Standard { mailbox, admission },
             termination,
-            #[cfg(feature = "remote")]
-            application: None,
             protocol: PhantomData,
         }
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) fn belongs_to(&self, allocations: &ApplicationAddresses) -> bool {
-        self.application
-            .as_ref()
-            .is_some_and(|application| application.ptr_eq(&allocations.downgrade()))
     }
 
     /// Observe the retained terminal result of this exact incarnation.
@@ -317,14 +295,6 @@ impl<P: Protocol> ActorRef<P> {
             .await
             .map_err(CallError::Refused)?;
         awaited.answer().await
-    }
-
-    #[cfg(feature = "remote")]
-    pub(crate) async fn wait_for_capacity(&self) -> Capacity {
-        match &self.endpoint {
-            EndpointMailbox::Standard { mailbox, .. } => mailbox.wait_for_capacity().await,
-            EndpointMailbox::Entity { mailbox, .. } => mailbox.wait_for_capacity().await,
-        }
     }
 
     pub(crate) fn try_send_from(
@@ -452,8 +422,6 @@ pub struct ActorRef<P: Protocol> {
     address: P::Addr,
     endpoint: EndpointMailbox<P::Addr, P::Msg>,
     termination: Observation<Termination<P::Addr>>,
-    #[cfg(feature = "remote")]
-    application: Option<Weak<AtomicU64>>,
     protocol: PhantomData<fn() -> P>,
 }
 
@@ -497,17 +465,6 @@ pub struct SendError<M>(M);
 
 pub(crate) struct ExtractLocalEndpoint;
 
-#[cfg(feature = "remote")]
-impl<B> InterpretInstalledActor<B> for ExtractLocalEndpoint
-where
-    B: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-{
-    type Output = InstalledActor<B>;
-    fn interpret_actor(&mut self, installed: InstalledActor<B>) -> Self::Output {
-        installed
-    }
-}
-
 #[cfg(test)]
 mod delivery_rejection {
     use crate::address::MailAddr;
@@ -532,8 +489,6 @@ mod delivery_rejection {
                 admission: Arc::downgrade(&admission),
             },
             termination,
-            #[cfg(feature = "remote")]
-            None,
         );
         let origin = MailAddr(223);
         let first = vec![11, 13].into_boxed_slice();

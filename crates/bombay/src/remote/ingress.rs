@@ -81,6 +81,7 @@ pub fn try_retain<Original: 'static>(
         .map_err(|cause| IngressError::Queue { cause })
 }
 
+/// One retained original with the count charge it holds until disposed.
 pub(super) struct Charged<Original> {
     // Field order keeps the charge through disposal of the original.
     pub(super) original: Original,
@@ -97,6 +98,7 @@ fn charge<Original: 'static>(
     }
 }
 
+/// [`try_retain`] into a queue of named [`Charged`] originals.
 pub(super) fn try_retain_charged<Original: 'static>(
     ingress: &Sender<Charged<Original>>,
     capacity: &Arc<Semaphore>,

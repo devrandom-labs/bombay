@@ -24,5 +24,5 @@ help: the following other types implement trait `RegisteredActor`
    | |     Self: RootBehavior,
    | |_______________________^ `FinalizeOnShutdown<B>`
    = note: required for `Counter` to implement `bombay::application::registration::StartRegistration`
-   = note: required for `Counter` to implement `Registration<(), ActorRegistration>`
+   = note: required for `Counter` to implement `Registration<(), (), ActorRegistration>`
    = note: this error originates in the attribute macro `mnesis::aggregate` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -450,11 +450,7 @@ name = "bombay-example-remote-counter"
 version = "0.1.0"
 dependencies = [
  "bombay-rs",
- "futures-util",
- "serde",
- "serde_json",
  "tempfile",
- "thiserror",
  "tokio",
 ]
 

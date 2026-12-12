@@ -5,10 +5,11 @@ mod actor;
 mod aggregate;
 #[cfg(feature = "axum")]
 mod http;
-#[cfg(feature = "remote")]
-pub(crate) mod node;
+mod identity;
 mod pool;
 mod registration;
+#[cfg(feature = "remote")]
+mod remote;
 mod root;
 mod supervision;
 
@@ -28,6 +29,10 @@ pub use http::ServeError;
 pub use pool::Pooled;
 pub use registration::{
     ActorRegistration, HasActor, LaunchError, Registration, Registrations, StartupError,
+};
+#[cfg(feature = "remote")]
+pub use remote::{
+    ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor, RemoteRef,
 };
 pub use supervision::Supervised;
 
@@ -51,8 +56,6 @@ use crate::address::{ApplicationAddresses, MailAddr};
 use crate::durable::{IntoEventStore, StoreOf};
 #[cfg(feature = "durable")]
 use crate::entity::EntityHost;
-#[cfg(feature = "durable")]
-use crate::entity::HostIdentity;
 use crate::interface::call_target;
 use crate::launch::ReportedJoin;
 use crate::local::endpoint::ActorRef as Endpoint;
@@ -68,6 +71,7 @@ use crate::termination::{
     ActorFailureAssessment, ActorRetirementReport, RetirementAssessment, Termination,
 };
 use crate::topology::AppSpaces;
+use identity::{AppIdentity, CloseFailure, exposure_refused};
 use registration::{Launch, SelectActor, StartRegistrations};
 use root::{RootBehavior, RootHost};
 
@@ -75,7 +79,9 @@ use root::{RootBehavior, RootHost};
 /// and, with the `durable` feature, the store its aggregates live in.
 ///
 /// Each [`actor`](Self::actor) call extends the type, so the started
-/// [`RunningApp`] looks every registration up at compile time.
+/// [`RunningApp`] looks every registration up at compile time. With the
+/// `remote` feature, [`identity`](Self::identity) joins the application to
+/// its deployment's mTLS mesh.
 ///
 /// ```
 /// # #[tokio::main(flavor = "current_thread")]
@@ -86,13 +92,12 @@ use root::{RootBehavior, RootHost};
 /// # }
 /// ```
 #[must_use = "an application runs nothing until it is started"]
-pub struct App<Actors = (), Store = ()> {
+pub struct App<Actors = (), Store = (), Identity = ()> {
     actors: Actors,
     store: Store,
+    identity: Identity,
     allocations: ApplicationAddresses,
     mailbox_capacity: MailboxCapacity,
-    #[cfg(feature = "durable")]
-    host_identity: Option<Arc<HostIdentity>>,
 }
 
 impl App {
@@ -101,16 +106,15 @@ impl App {
         Self {
             actors: (),
             store: (),
+            identity: (),
             allocations: ApplicationAddresses::new(),
             mailbox_capacity: MailboxCapacity::default(),
-            #[cfg(feature = "durable")]
-            host_identity: None,
         }
     }
 }
 
 #[cfg(feature = "durable")]
-impl<Actors> App<Actors> {
+impl<Actors, Identity> App<Actors, (), Identity> {
     /// Host this application's aggregates on one Mnesis event store.
     ///
     /// Accepts a raw backend such as `InMemoryStore`, a `mnesis_store::Store`,
@@ -120,21 +124,21 @@ impl<Actors> App<Actors> {
     /// family name with [`Hosted::family`](crate::durable::Hosted::family) (or
     /// its own [`Hosted::namespace`](crate::durable::Hosted::namespace)).
     /// `Kind` is always inferred.
-    pub fn store<S, Kind>(self, store: S) -> App<Actors, StoreOf<S, Kind>>
+    pub fn store<S, Kind>(self, store: S) -> App<Actors, StoreOf<S, Kind>, Identity>
     where
         S: IntoEventStore<Kind>,
     {
         App {
             actors: self.actors,
             store: store.into_config().configure(),
+            identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
-            host_identity: self.host_identity,
         }
     }
 }
 
-impl<Actors, Store> App<Actors, Store> {
+impl<Actors, Store, Identity> App<Actors, Store, Identity> {
     /// Bound every actor mailbox this application creates.
     pub const fn mailbox_capacity(mut self, capacity: MailboxCapacity) -> Self {
         self.mailbox_capacity = capacity;
@@ -164,23 +168,29 @@ impl<Actors, Store> App<Actors, Store> {
     /// Registrations start in call order and retire in reverse order. An
     /// aggregate is hosted as one serialized actor per ID, activated on its
     /// first call. `Kind` is always inferred.
-    pub fn actor<R, Kind>(self, registration: R) -> App<(R::Entry, Actors), Store>
+    pub fn actor<R, Kind>(self, registration: R) -> App<(R::Entry, Actors), Store, Identity>
     where
-        R: Registration<Store, Kind>,
+        R: Registration<Store, Identity, Kind>,
     {
         App {
             actors: (registration.entry(&self.store), self.actors),
             store: self.store,
+            identity: self.identity,
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
-            #[cfg(feature = "durable")]
-            host_identity: self.host_identity,
         }
     }
 }
 
-impl<Actors: Registrations, Store> App<Actors, Store> {
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Actors: Registrations, Store, Identity: AppIdentity> App<Actors, Store, Identity> {
     /// Start every registration in order on the current Tokio runtime.
+    ///
+    /// With an [`identity`](Self::identity), the mesh session opens first and
+    /// every exposed actor's route is declared once all actors started.
     ///
     /// # Errors
     /// Returns [`StartupError::NoRuntime`] outside a Tokio runtime, or the
@@ -188,7 +198,7 @@ impl<Actors: Registrations, Store> App<Actors, Store> {
     /// type, or a pool of zero workers, is refused before anything starts.
     /// Otherwise everything that had already started is shut down and joined
     /// before this returns; its evidence travels in the error.
-    pub async fn start(self) -> Result<RunningApp<Actors, Store>, StartupError> {
+    pub async fn start(self) -> Result<RunningApp<Actors, Store, Identity>, StartupError> {
         #[cfg_attr(
             not(feature = "durable"),
             expect(
@@ -197,6 +207,10 @@ impl<Actors: Registrations, Store> App<Actors, Store> {
             )
         )]
         let executor = Handle::try_current().map_err(StartupError::NoRuntime)?;
+        if let Err(refusal) = self.actors.check() {
+            return Err(refusal.after_retiring(Retired::empty()));
+        }
+        let mut mesh = self.identity.open().await?;
         let (stop, _unobserved) = watch::channel(false);
         let mut custody = Custody {
             #[cfg(feature = "durable")]
@@ -204,8 +218,7 @@ impl<Actors: Registrations, Store> App<Actors, Store> {
                 allocations: self.allocations.clone(),
                 executor,
                 mailbox_capacity: self.mailbox_capacity,
-                #[cfg(feature = "durable")]
-                identity: self.host_identity,
+                identity: Identity::host_identity(&mesh),
             },
             host: RootHost {
                 spaces: Arc::new(AppSpaces::default()),
@@ -217,16 +230,22 @@ impl<Actors: Registrations, Store> App<Actors, Store> {
             families: Vec::new(),
             stop,
         };
-        if let Err(refusal) = self.actors.check() {
-            return Err(refusal.after_retiring(custody.retire().await));
-        }
         let actors = match self.actors.start(&mut custody).await {
             Ok(actors) => actors,
             Err(refusal) => return Err(refusal.after_retiring(custody.retire().await)),
         };
+        if let Err(refusal) = Identity::expose::<Actors>(&mut mesh, &actors).await {
+            // Every route declared so far is withdrawn and its accepted calls
+            // answered before any actor retires. The startup error reports
+            // the refusal; a close failure after it changes nothing the
+            // caller can act on.
+            let _closed = Identity::close(mesh).await;
+            return Err(exposure_refused(refusal, custody.retire().await));
+        }
         Ok(RunningApp {
             custody,
             actors,
+            mesh,
             store: PhantomData,
         })
     }
@@ -238,12 +257,13 @@ impl Default for App {
     }
 }
 
-impl<Actors, Store> fmt::Debug for App<Actors, Store> {
+impl<Actors, Store, Identity> fmt::Debug for App<Actors, Store, Identity> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("App")
             .field("actors", &type_name::<Actors>())
             .field("store", &type_name::<Store>())
+            .field("identity", &type_name::<Identity>())
             .field("mailbox_capacity", &self.mailbox_capacity)
             .finish_non_exhaustive()
     }
@@ -310,30 +330,6 @@ impl Custody {
     #[cfg(feature = "durable")]
     pub(crate) fn retire_family(&mut self, retire: FamilyRetiring) {
         self.families.push(retire);
-    }
-
-    /// Cancel every actor, as dropping the application does, then wait until
-    /// each published its retirement and every family retired.
-    #[cfg(feature = "remote")]
-    fn surrender(self) -> impl Future<Output = ()> + Send + 'static {
-        #[cfg(feature = "durable")]
-        let families = self.families;
-        let actors = self.actors;
-        let retirements: Vec<_> = actors
-            .iter()
-            .map(|running| running.retirement.clone())
-            .collect();
-        // Dropping an actor's join requests its owner cancellation.
-        drop(actors);
-        async move {
-            for retirement in retirements {
-                let _retired: ActorRetirementReport = retirement.await;
-            }
-            #[cfg(feature = "durable")]
-            for retire in families.into_iter().rev() {
-                drop(retire().await);
-            }
-        }
     }
 
     async fn retire(self) -> Retired {
@@ -418,9 +414,16 @@ impl Custody {
 /// Dropping this value without [`shutdown`](Self::shutdown) cancels every
 /// actor without waiting for retirement.
 #[must_use = "a running application retires its actors only through shutdown"]
-pub struct RunningApp<Actors: Registrations = (), Store = ()> {
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+pub struct RunningApp<Actors: Registrations = (), Store = (), Identity: AppIdentity = ()> {
     custody: Custody,
     actors: <Actors as StartRegistrations>::Running,
+    /// [`shutdown`](RunningApp::shutdown) withdraws every route, answering
+    /// accepted calls, and closes the mesh session before any actor retires.
+    mesh: Identity::Running,
     store: PhantomData<fn() -> Store>,
 }
 
@@ -441,7 +444,11 @@ impl StopHandle {
     }
 }
 
-impl<Actors: Registrations, Store> RunningApp<Actors, Store> {
+#[allow(
+    private_bounds,
+    reason = "the runtime alone opens and closes an application's identity"
+)]
+impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
     /// The typed reference of registered actor `A`.
     ///
     /// Name the actor in the binding and the compiler infers the rest:
@@ -502,7 +509,7 @@ impl<Actors: Registrations, Store> RunningApp<Actors, Store> {
         build: Build,
     ) -> impl Future<Output = ApplicationCallResult<Value, Build, Target::Error>>
     + Send
-    + use<'call, Actors, Store, Target, Value, Build>
+    + use<'call, Actors, Store, Identity, Target, Value, Build>
     where
         Target: ExternalTarget + Sync,
         Value: Send,
@@ -524,7 +531,7 @@ impl<Actors: Registrations, Store> RunningApp<Actors, Store> {
     ///
     /// The owner of this application then calls [`shutdown`](Self::shutdown).
     /// Any number of waiters, before or after the stop request, all resolve.
-    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store> {
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<Actors, Store, Identity> {
         let mut requested = self.custody.stop.subscribe();
         let mut terminations: Vec<_> = self
             .custody
@@ -572,6 +579,9 @@ impl<Actors: Registrations, Store> RunningApp<Actors, Store> {
     /// Request shutdown of every actor in reverse registration order and
     /// join each before requesting the next.
     ///
+    /// With an identity, every exposed route is withdrawn and its accepted
+    /// calls answered, and the mesh session closed, before any actor retires.
+    ///
     /// # Errors
     /// Returns [`ShutdownError::Unjoined`] when the runtime lost an actor's
     /// join before any retirement evidence existed, or
@@ -596,27 +606,23 @@ impl<Actors: Registrations, Store> RunningApp<Actors, Store> {
     /// Returns [`ShutdownError::Unjoined`] when the runtime lost an actor's
     /// join before any retirement evidence existed.
     pub async fn shutdown_with_report(self) -> Result<ShutdownReport, ShutdownError> {
-        let Retired { report, unjoined } = self.custody.retire().await;
-        match unjoined {
-            None => Ok(report),
-            Some(Unjoined { actor, error, .. }) => Err(ShutdownError::Unjoined {
+        let Self { custody, mesh, .. } = self;
+        let closed = Identity::close(mesh).await;
+        let Retired { report, unjoined } = custody.retire().await;
+        match (unjoined, closed) {
+            (Some(Unjoined { actor, error, .. }), _) => Err(ShutdownError::Unjoined {
                 actor,
                 error,
                 report,
             }),
+            (None, Err(error)) => Err(ShutdownError::mesh(error, report)),
+            (None, Ok(())) => Ok(report),
         }
     }
 
-    #[cfg(any(feature = "remote", all(test, feature = "durable")))]
+    #[cfg(all(test, feature = "durable"))]
     pub(crate) const fn host(&self) -> &RootHost {
         &self.custody.host
-    }
-
-    /// Surrender this application: cancel its actors and join them without a
-    /// shutdown request.
-    #[cfg(feature = "remote")]
-    pub(crate) fn surrender(self) -> impl Future<Output = ()> + Send + 'static {
-        self.custody.surrender()
     }
 
     /// Start one more behavior on the running application.
@@ -649,7 +655,9 @@ impl<Actors: Registrations, Store> RunningApp<Actors, Store> {
     }
 }
 
-impl<Actors: Registrations, Store> fmt::Debug for RunningApp<Actors, Store> {
+impl<Actors: Registrations, Store, Identity: AppIdentity> fmt::Debug
+    for RunningApp<Actors, Store, Identity>
+{
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_list()
@@ -671,6 +679,14 @@ pub(crate) struct Retired {
 }
 
 impl Retired {
+    /// Nothing started, so nothing retired.
+    pub(crate) fn empty() -> Self {
+        Self {
+            report: ShutdownReport::new(Vec::new()),
+            unjoined: None,
+        }
+    }
+
     /// The report with every join failure on its actor's row.
     pub(crate) fn into_report(self) -> ShutdownReport {
         let Self {
@@ -704,6 +720,43 @@ pub enum ShutdownError {
         /// Every actor's joined evidence.
         report: ShutdownReport,
     },
+    /// The mesh did not withdraw an exposed route or close its session; every
+    /// actor still retired.
+    #[cfg(feature = "remote")]
+    #[error("the mesh did not withdraw or close cleanly")]
+    Mesh {
+        /// The first withdrawal or close failure.
+        #[source]
+        error: crate::remote_adapter::MeshCloseError,
+        /// Every actor's joined evidence.
+        report: ShutdownReport,
+    },
+}
+
+impl ShutdownError {
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "without `remote` no mesh can fail to close"
+        )
+    )]
+    fn mesh(
+        error: CloseFailure,
+        #[cfg_attr(
+            not(feature = "remote"),
+            expect(
+                unused_variables,
+                reason = "without `remote` no mesh can fail to close"
+            )
+        )]
+        report: ShutdownReport,
+    ) -> Self {
+        #[cfg(feature = "remote")]
+        return Self::Mesh { error, report };
+        #[cfg(not(feature = "remote"))]
+        match error {}
+    }
 }
 
 pub(crate) fn actor_name<A>() -> &'static str {

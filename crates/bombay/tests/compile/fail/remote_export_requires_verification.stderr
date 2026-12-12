@@ -1,5 +1,0 @@
-error[E0063]: missing field `verify` in initializer of `CallbackExportInputs<_, _, _, _, _, _>`
-  --> tests/compile/fail/remote_export_requires_verification.rs:54:9
-   |
-54 |         CallbackExportInputs {
-   |         ^^^^^^^^^^^^^^^^^^^^ missing `verify`
