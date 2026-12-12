@@ -464,12 +464,24 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let session = TransportSession::open(identity.network())
             .await
             .map_err(MeshStartupError::Transport)?;
-        let runtime = RuntimeSessionId::try_from(Box::<str>::from(session.runtime().as_str()))
-            .map_err(|cause| MeshStartupError::Name {
-                field: "runtime",
-                cause,
-            })?;
-        let discovery = answer_discovery(&session, discovered, &runtime).await?;
+        let runtime = match RuntimeSessionId::try_from(Box::<str>::from(session.runtime().as_str()))
+        {
+            Ok(runtime) => runtime,
+            Err(cause) => {
+                let _closed = session.close().await;
+                return Err(MeshStartupError::Name {
+                    field: "runtime",
+                    cause,
+                });
+            }
+        };
+        let discovery = match answer_discovery(&session, discovered, &runtime).await {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                let _closed = session.close().await;
+                return Err(error);
+            }
+        };
         Ok(Self {
             caller: CallerSession {
                 principal: identity.principal(),
