@@ -57,7 +57,9 @@ jq -n --arg assignee "$HARNESS_ASSIGNEE" '
     (card(13; "Adapters") | dep(2)),
     (card(14; "Adapters") | .sequence = -1),
     (card(15; "DevOps") | dep(6)),
-    (card(16; "Runtime") | .phase = "Phase 2" | .sequence = -1)
+    (card(16; "Runtime") | .phase = "Phase 2" | .sequence = -1),
+    (card(15; "DevOps") | .content.repository = "devrandom-labs/other" | .sequence = -2 | dep(6)),
+    (card(17; "DevOps") | .content.repository = "devrandom-labs/other" | .sequence = -3)
   ]}' > "$BOARD"
 
 bash "$tree/graph/build.sh" "$data" > /dev/null

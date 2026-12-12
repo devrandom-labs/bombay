@@ -4913,6 +4913,13 @@ sessions "$name" 3; order 1 1 2
 [ "$(sort -u "$dir/edit.calls")" = "$EDIT_CALL" ] || fail "$name: wrong label calls: $(sort -u "$dir/edit.calls")"
 grep -Fxq '  #1 T1 card 1: failed two' "$dir/out" || fail "$name: parked card left the summary"
 
+name="the label ready-again on an issue of another repository does not return a parked card"
+before 3 'jq '\''.items += [{content: {number: 1, repository: "Other/Upstream"}, labels: ["ready-again"]}]'\'' items.json > items.new; mv items.new items.json'
+run_case "$name" 1 'failed one|failed two|blocked other' RUN_ITEMS=items.json
+sessions "$name" 3; order 1 1 2
+[ ! -e "$dir/edit.calls" ] || fail "$name: label removed for an issue of another repository: $(cat "$dir/edit.calls")"
+! grep -q 'returned #' "$dir/out" || fail "$name: card returned by an issue of another repository"
+
 name="the label ready-again on a card that is not parked is not touched"
 before 2 'jq '\''.items[1].labels=["ready-again"] | .items[1].status="Merged"'\'' items.json > items.new; mv items.new items.json'
 run_case "$name" 1 'blocked one|merged pr 2' RUN_ITEMS=items.json

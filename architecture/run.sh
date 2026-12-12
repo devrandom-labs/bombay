@@ -249,7 +249,11 @@ select_card() {
   else items=$(bash "$root/architecture/board.sh" 2> /dev/null) || return 1; fi
   # The label is removed before any later read, so a failure after it keeps the return.
   if [ -n "$parked" ]; then
-    labelled=$(jq -r --arg label "$ready_label" '.items[] | select((.labels // []) | index($label)) | .content.number' <<< "$items") || return 1
+    # The board also holds issues of other repositories, and GitHub compares repository names without case.
+    labelled=$(jq -r --arg label "$ready_label" --arg repo "$repo" '
+      .items[] | select((.labels // []) | index($label))
+      | select(((.content.repository // $repo) | ascii_downcase) == ($repo | ascii_downcase))
+      | .content.number' <<< "$items") || return 1
   fi
   for number in ${parked//,/ }; do
     [[ $'\n'$labelled$'\n' == *$'\n'"$number"$'\n'* ]] || continue

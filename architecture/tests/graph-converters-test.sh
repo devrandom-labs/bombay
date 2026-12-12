@@ -7,7 +7,7 @@ export HOME=$work/home XDG_STATE_HOME=$work/xdg
 mkdir -p "$HOME" "$XDG_STATE_HOME"
 graph=${1:-architecture/graph}
 
-jq -r --arg project fixture -f "$graph/board.jq" <<'INPUT' | diff -u /dev/fd/3 - 3<<'EXPECTED'
+jq -r --arg project fixture --arg repository devrandom-labs/fixture -f "$graph/board.jq" <<'INPUT' | diff -u /dev/fd/3 - 3<<'EXPECTED'
 {"items":[
   {"content":{"number":1,"title":"A \"title\" with \\","body":"## Dependencies\n/issues/2 /issues/2 /issues/3 /issues/4 /issues/99\n## Notes\n/issues/5"},
    "status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","task ID":"T1","sequence":0.5,
@@ -62,7 +62,47 @@ INPUT
 <urn:harness:fixture:card:5> <urn:harness:v0:state> "open" <urn:harness:fixture:derived:board> .
 EXPECTED
 
-jq -r --arg project fixture -f "$graph/board.jq" 2> "$work/warning" <<'INPUT' > "$work/board"
+# An issue of another repository keeps a node of its own, even with the number of a card.
+jq -r --arg project fixture --arg repository devrandom-labs/fixture -f "$graph/board.jq" <<'INPUT' | diff -u /dev/fd/3 - 3<<'EXPECTED'
+{"items":[
+  {"content":{"number":7,"repository":"devrandom-labs/fixture"},"title":"Card","status":"Active","kind":"Task","workstream":"DevOps","assignees":["one"]},
+  {"content":{"number":7,"repository":"Devrandom-Labs/Other"},"title":"Upstream","status":"Active","kind":"Task","workstream":"DevOps","assignees":["one"],"labels":["tag"]},
+  {"content":{"number":8,"repository":"devrandom-labs/fixture","body":"## Dependencies\nhttps://github.com/devrandom-labs/other/issues/7\n/issues/7"},"title":"Waits"},
+  {"content":{"number":9,"repository":"devrandom-labs/fixture","body":"## Dependencies\nhttps://github.com/devrandom-labs/other/issues/70"},"title":"Missing"}
+]}
+INPUT
+<urn:harness:fixture:card:7> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:harness:v0:WorkItem> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:number> "7"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:title> "Card" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:status> "Active" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:kind> "Task" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:workstream> "DevOps" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:assignee> "one" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:7> <urn:harness:v0:state> "open" <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:harness:v0:WorkItem> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:v0:number> "7"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:v0:title> "Upstream" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:v0:repository> "devrandom-labs/other" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:v0:status> "Active" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:v0:label> "tag" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:v0:state> "open" <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:card:8> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:harness:v0:WorkItem> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:number> "8"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:title> "Waits" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:card:7> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:state> "open" <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:waitsFor> <urn:harness:fixture:card:7> <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:waitsFor> <urn:harness:fixture:issue:devrandom-labs/other:7> <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:card:9> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:harness:v0:WorkItem> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:9> <urn:harness:v0:number> "9"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:9> <urn:harness:v0:title> "Missing" <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:9> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:devrandom-labs/other:70> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:9> <urn:harness:v0:state> "open" <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:card:9> <urn:harness:v0:missingDependency> <urn:harness:fixture:issue:devrandom-labs/other:70> <urn:harness:fixture:derived:board> .
+EXPECTED
+
+jq -r --arg project fixture --arg repository devrandom-labs/fixture -f "$graph/board.jq" 2> "$work/warning" <<'INPUT' > "$work/board"
 {"items":[{"content":{"number":31},"sequence":"bad"},{"content":{"number":32},"sequence":1e-7}]}
 INPUT
 awk '/<urn:harness:v0:sequence>/' "$work/board" | diff -u - 3<<'EXPECTED' /dev/fd/3
