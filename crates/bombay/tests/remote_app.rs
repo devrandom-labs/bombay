@@ -414,10 +414,6 @@ async fn two_actors_exposed_under_one_protocol_are_refused_before_anything_start
 }
 
 #[test]
-#[cfg_attr(
-    feature = "durable",
-    ignore = "these snapshots are recorded for the workspace features; durable adds crates that change the paths and impl lists rustc prints (#779)"
-)]
 fn remote_actors_require_an_identity_and_a_routable_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/expose_requires_identity.rs");
