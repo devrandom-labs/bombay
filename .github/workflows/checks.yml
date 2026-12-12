@@ -30,6 +30,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The squash copies every commit message of the pull request onto main (#785).
+      - name: Refuse Claude attribution lines in the pull request commits
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          found=$(bash architecture/attribution.sh --commits HEAD^1..HEAD^2) || status=$?
+          if [[ "$status" -eq 1 ]]; then
+            echo "::error::commit(s) carry a Claude co-author or generated-by line: ${found//$'\n'/ }"
+          fi
+          exit "$status"
+
       - name: Classify changed paths
         id: classify
         shell: bash

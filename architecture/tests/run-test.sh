@@ -724,7 +724,12 @@ STUB
 chmod +x "$work/claude-bin/claude"
 fable_lead='claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto'
 opus_flags='-p --model opus --effort high --strict-mcp-config --permission-mode auto'
-claude_flags() { sed 's/ -- .*//' "$dir/claude.args"; }
+# Each launch also carries the lead settings that stop the Claude attribution lines (#785).
+lead_settings=${supervisor%/run.sh}/lead-settings.json
+claude_flags() {
+  local line
+  while IFS= read -r line; do printf '%s\n' "${line%% --settings "$lead_settings" -- *}"; done < "$dir/claude.args"
+}
 
 for lead in "$fable_lead" 'claude -p --model=fable --effort=xhigh --strict-mcp-config --permission-mode auto'; do
   name="a claude lead at the Fable limit goes on with Opus in the same session, with no strike and no cooldown: $lead"
@@ -1328,9 +1333,10 @@ if command -v git > /dev/null; then
     echo base > step
     cp "$supervisor" architecture/run.sh
     cp "$backlog" architecture/backlog.jq
+    cp "${supervisor%/run.sh}/attribution.sh" architecture/attribution.sh
     # Cases edit these copies even when the source is a read-only Nix store path.
     chmod u+w architecture/run.sh architecture/backlog.jq
-    git add -f architecture/run.sh architecture/backlog.jq step
+    git add -f architecture/run.sh architecture/backlog.jq architecture/attribution.sh step
     git -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -qm base
     git clone -q . origin
     # Cloning does not copy the local identity; never guess it from the host.
@@ -1609,7 +1615,7 @@ TEXT
   [ "$(cat "$dir/sleeps")" = "$(printf '7\n55')" ] || fail "$name: the confirmations did not wait between stale reads"
   expect "$name" '#1 STEP merged 42 \(the run\)$'
 
-  for invalid in missing stale title text separator main detached unreadable; do
+  for invalid in missing stale title text separator attribution unchecked main detached unreadable; do
     name="a $invalid landing file or branch stops all landing calls and saves its reason"
     landing_fixture
     case "$invalid" in
@@ -1618,6 +1624,13 @@ TEXT
       title) action='sed "2s/.*/   /" .cache/pr.md > bad; mv bad .cache/pr.md'; reason='.cache/pr.md has no title' ;;
       text) action='head -n 3 .cache/pr.md > bad; printf "  \n" >> bad; mv bad .cache/pr.md'; reason='.cache/pr.md has no text' ;;
       separator) action='sed "3s/^/text/" .cache/pr.md > bad; mv bad .cache/pr.md'; reason='.cache/pr.md needs an empty third line' ;;
+      attribution) action='printf "\\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\\n" >> .cache/pr.md'; reason='.cache/pr.md carries a Claude attribution line' ;;
+      unchecked)
+        # A grep that fails only for the attribution pattern: the check cannot run.
+        mkdir branch-bin
+        printf '#!/bin/sh\ncase "$*" in *"claude code"*) exit 3 ;; esac\nexec %s "$@"\n' "$(type -P grep)" > branch-bin/grep
+        chmod +x branch-bin/grep
+        action=':'; reason='architecture/attribution.sh could not read .cache/pr.md (exit 3)' ;;
       main) action='git branch -f main HEAD; git switch -q main'; reason='the branch is main' ;;
       detached) action='git checkout -q --detach'; reason='the branch has no readable name' ;;
       unreadable)

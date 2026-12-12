@@ -3,6 +3,7 @@
 # shellcheck disable=SC2034 # The runner reads suites.
 suites=(
   step
+  attribution
   board
   lookup
   own-processes

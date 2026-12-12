@@ -945,8 +945,9 @@ session() { # card line or a label, note for the lead, prompt
       claude)
         # Print mode stops background tasks 10 minutes after the last turn, and
         # the card then parks with its change not committed. STEP_LIMIT bounds it.
+        # The lead settings stop the Claude co-author trailer and PR line (#785).
         # shellcheck disable=SC2086
-        CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 ${cap[@]+"${cap[@]}"} $STEP_LEAD -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
+        CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 ${cap[@]+"${cap[@]}"} $STEP_LEAD --settings "$root/architecture/lead-settings.json" -- "$prompt" < /dev/null > .cache/step.log 2>&1 7>&-
         code=$?
         cp .cache/step.log .cache/step 2> /dev/null || true
         ;;
@@ -1189,16 +1190,19 @@ gate_wait() {
 }
 # Only a fresh gate pass starts a landing; a failed act is left for the lead.
 land_step() {
-  local reviewed title body land_branch land_pr="" pr_json pr_list changes code
+  local reviewed title body land_branch land_pr="" pr_json pr_list changes code attributed
   land_reason=""
   land_branch=$(git branch --show-current 2> /dev/null) || land_branch=""
   if [ ! -f .cache/pr.md ]; then land_reason=".cache/pr.md is missing"
   else
     reviewed=$(sed -n '1p' .cache/pr.md); title=$(sed -n '2p' .cache/pr.md); body=$(sed -n '4,$p' .cache/pr.md)
+    attributed=0; bash "$root/architecture/attribution.sh" <<< "$body" > /dev/null 2>&1 7>&- || attributed=$?
     if ! [[ "$reviewed" =~ ^Reviewed-head:\ ([0-9a-f]{40})$ ]] || ! main_merges "${BASH_REMATCH[1]:-}" "${gate_requests[number]}"; then land_reason=".cache/pr.md does not name a reviewed ancestor with only clean merges of main"
     elif ! [[ "$title" =~ [^[:space:]] ]]; then land_reason=".cache/pr.md has no title"
     elif [ -n "$(sed -n '3p' .cache/pr.md)" ]; then land_reason=".cache/pr.md needs an empty third line"
     elif ! [[ "$body" =~ [^[:space:]] ]]; then land_reason=".cache/pr.md has no text"
+    elif [ "$attributed" = 1 ]; then land_reason=".cache/pr.md carries a Claude attribution line"
+    elif [ "$attributed" != 0 ]; then land_reason="architecture/attribution.sh could not read .cache/pr.md (exit $attributed)"
     elif [ -z "$land_branch" ]; then land_reason="the branch has no readable name"
     elif [ "$land_branch" = main ]; then land_reason="the branch is main"
     elif [ "$land_branch" != "${gate_branches[number]:-}" ]; then land_reason="the branch changed after the request"

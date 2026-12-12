@@ -1744,4 +1744,28 @@ git add . && git commit --quiet --message 'Allow non-expression punctuation toke
 expect_exact 0 "macro with non-expression punctuation token (~) in Result error type keeps paired execution exemption" \
   'step: 21 changed Rust lines, 21 added production lines'
 
+branch; lines 10 test >> app/tests/attributed.rs
+git add . && git commit --quiet --message $'attributed\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>'
+trailer=$(git rev-parse --short HEAD)
+git commit --quiet --allow-empty --message $'human\n\nCo-Authored-By: Ann Example <ann@example.invalid>'
+git commit --quiet --allow-empty --message $'generated\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)'
+generated=$(git rev-parse --short HEAD)
+expect 1 "commits with a Claude co-author or generated-by line fail and are named" \
+  "^error\[claude-attribution\]: commit(s) carry a Claude co-author or generated-by line: $generated $trailer$"
+branch; lines 10 test >> app/tests/attributed.rs
+git add . && git commit --quiet --message $'human\n\nCo-Authored-By: Ann Example <ann@example.invalid>'
+expect 0 "a human co-author passes" '' 'claude-attribution'
+# Commits already on main stay as they are; only the branch's own commits are checked.
+git checkout --quiet main
+git commit --quiet --allow-empty --message $'on main\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>'
+branch; lines 10 test >> app/tests/attributed.rs
+git add . && git commit --quiet --message clean
+expect 0 "a Claude trailer already on main does not fail a clean branch" '' 'claude-attribution'
+# An attribution check that cannot run is a failure, never a clean branch.
+mkdir "$work/grep-bin"
+printf '#!/bin/sh\ncase "$*" in *"claude code"*) exit 3 ;; esac\nexec %s "$@"\n' "$(type -P grep)" > "$work/grep-bin/grep"
+chmod +x "$work/grep-bin/grep"
+PATH="$work/grep-bin:$PATH" expect 1 "an attribution check that cannot run fails the gate" \
+  '^error\[claude-attribution\]: architecture/attribution.sh could not check main..HEAD (exit 3)$'
+
 echo "step-test: all cases pass"

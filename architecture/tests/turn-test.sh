@@ -3,6 +3,7 @@
 set -euo pipefail
 supervisor=${TURN_SUPERVISOR:-$PWD/architecture/run.sh}
 backlog=$PWD/architecture/backlog.jq
+attribution=$PWD/architecture/attribution.sh
 landing=$PWD/architecture/tests/run-test.sh
 gate_script=${TURN_GATE_SCRIPT:-$PWD/architecture/gate.sh}
 event_limit=${TURN_TEST_LIMIT:-120}
@@ -501,6 +502,7 @@ new_case() {
   echo 1000 > "$TEST_ROOT/clock"
   cp "$supervisor" "$TEST_ROOT/origin/architecture/run.sh"
   cp "$backlog" "$TEST_ROOT/origin/architecture/backlog.jq"
+  cp "$attribution" "$TEST_ROOT/origin/architecture/attribution.sh"
   chmod u+w "$TEST_ROOT/origin/architecture/"*
   echo '*' > "$TEST_ROOT/origin/.gitignore"
   "$real_git" -C "$TEST_ROOT/origin" init -q -b main

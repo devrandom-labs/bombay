@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Step gate: keep rule changes separate from code, stay in one lane, check
-# routed boundary Skills trailers, changed signatures, test unreachable!()
+# routed boundary Skills trailers, Claude attribution lines, changed signatures, test unreachable!()
 # counts, and AST fitness non-regression ratchets, and require reasons for
 # large additions and removed or changed test assertions.
 set -euo pipefail
@@ -78,6 +78,19 @@ if [ "$lanes" -gt 1 ] && ! grep -qE '^Lanes: .+' <<< "$trailers"; then
   echo "note: Source: AGENTS.md, Workflow, Lanes."
   echo "      Fix: make the other lane's change a card for that lane."
   echo "      If one shared change needs multiple lanes, add a commit trailer: Lanes: <reason>"
+  failed=1
+fi
+
+attributed_status=0
+attributed=$(bash "$here/attribution.sh" --commits "$base..HEAD") || attributed_status=$?
+if [ "$attributed_status" -eq 1 ]; then
+  echo "error[claude-attribution]: commit(s) carry a Claude co-author or generated-by line: ${attributed//$'\n'/ }"
+  echo "note: Source: AGENTS.md, Steps, Reviews & Merge; card #785. The squash copies every commit message to main."
+  echo "      Fix: reword those commit messages without the line; run.sh starts a Claude lead with"
+  echo "      --settings architecture/lead-settings.json, which stops it."
+  failed=1
+elif [ "$attributed_status" -ne 0 ]; then
+  echo "error[claude-attribution]: architecture/attribution.sh could not check $base..HEAD (exit $attributed_status)"
   failed=1
 fi
 
