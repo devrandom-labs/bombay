@@ -36,6 +36,6 @@ bounded_run 5 "$BASH" "$dir/quick.sh" > "$dir/out" 2> "$dir/err" || code=$?
 code=0
 OWNER_SESSION_TEST_LIMIT=3 "$BASH" "$(dirname -- "$0")/owner-session-test.sh" > "$dir/out" 2> "$dir/err" || code=$?
 [ "$code" = 124 ]
-rg -q '^owner-session-test.sh: ended by its 3 s limit at line [0-9]+: .+$' "$dir/err"
+grep -Eq '^owner-session-test.sh: ended by its 3 s limit at line [0-9]+: .+$' "$dir/err"
 
 echo 'bounded-test: a run ended by its limit names the case it was in, a run that ends first keeps its code'
