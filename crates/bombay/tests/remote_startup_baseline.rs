@@ -11,7 +11,7 @@ use bombay::remote::{
     NetworkLayout, NodeAid, NodeStartupRefusal, RemoteActor, RemoteCaller, key,
 };
 use bombay::testing::SimulatedMeshIdentity;
-use bombay::{ActorRef, App, StartupError};
+use bombay::{ActorFailureAssessment, ActorRef, App, RetirementAssessment, StartupError};
 use core::cell::{Cell, RefCell};
 use core::future::{Future, ready};
 use core::mem;
@@ -340,7 +340,8 @@ async fn cancelled_listening_peer() -> CancelledPeer {
         _ = &mut opening => panic!("the opening finished before it was dropped"),
         stream = peer.accept_client_hello() => stream,
     };
-    rebind(listen).expect_err("the pending opening holds its listener");
+    let held_port = rebind(listen).expect_err("the pending opening holds its listener");
+    assert_eq!(held_port.kind(), io::ErrorKind::AddrInUse);
     tokio::select! {
         biased;
         _ = &mut opening => panic!("the opening finished before it was dropped"),
@@ -397,6 +398,17 @@ async fn partial_exposure_rollback() {
         started.actors().len(),
         2,
         "both started actors retired during rollback"
+    );
+    let assessment = started.assessment();
+    assert_eq!(
+        assessment.retirement(),
+        RetirementAssessment::Established,
+        "rolled-back actors established clean retirement"
+    );
+    assert_eq!(
+        assessment.failures(),
+        ActorFailureAssessment::NoFailuresFound,
+        "rolled-back actors retired without failure"
     );
     rebind(address).expect("the rolled-back mesh released its listener port");
 }
@@ -475,6 +487,11 @@ async fn the_batch_rule_separates_leaks_from_one_allocation() {
     })
     .await
     .expect_err("a descriptor held per round");
+    assert_eq!(
+        held.borrow().len(),
+        WARM_UP_ROUNDS + 1,
+        "a held descriptor is never rechecked"
+    );
 
     // Round 40 falls in the last batch, as the Linux observation did.
     let completed = Cell::new(0);
@@ -501,13 +518,19 @@ async fn the_batch_rule_separates_leaks_from_one_allocation() {
 
 fn native_listener(listen: SocketAddr) -> zenoh::Config {
     let directory = certificates::directory();
-    let file = |name: &str| format!("\"{}\"", directory.join(name).display());
+    let file = |name: &str| {
+        let path = directory.join(name);
+        let text = path.to_str().expect("UTF-8 fixture certificate path");
+        serde_json::to_string(text).expect("JSON-encoded fixture certificate path")
+    };
     let mut config = zenoh::Config::default();
     for (path, value) in [
         ("mode", "\"peer\"".to_owned()),
         ("scouting/multicast/enabled", "false".to_owned()),
+        ("scouting/gossip/enabled", "false".to_owned()),
         ("listen/endpoints", format!("[\"tls/{listen}\"]")),
         ("transport/link/tls/enable_mtls", "true".to_owned()),
+        ("transport/link/tls/use_public_pki", "false".to_owned()),
         (
             "transport/link/tls/root_ca_certificate",
             file("root-ca.pem"),
@@ -531,7 +554,13 @@ fn native_listener(listen: SocketAddr) -> zenoh::Config {
 async fn bound(listen: SocketAddr) {
     let started = Instant::now();
     // Probe by connecting: binding would race the SDK's single bind attempt.
-    while TcpStream::connect(listen).is_err() {
+    loop {
+        let connected = task::spawn_blocking(move || TcpStream::connect(listen).is_ok())
+            .await
+            .expect("the bind probe task joins");
+        if connected {
+            return;
+        }
         assert!(
             started.elapsed() < QUIESCENCE_DEADLINE,
             "the opening never bound its listener"

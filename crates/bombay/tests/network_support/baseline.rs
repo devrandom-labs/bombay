@@ -8,12 +8,12 @@ use core::time::Duration;
 use std::env::{self, VarError};
 use std::fs;
 use std::process::Command;
+use tokio::task;
 use tokio::time::{Instant, sleep};
 
 pub(crate) const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
 const ROLE: &str = "BOMBAY_BASELINE_ROLE";
-const ISOLATED: &str = "isolated";
 pub(crate) const COMPLETED: &str = "isolated baseline completed";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,22 +76,32 @@ pub(crate) async fn quiesce(
     }
 }
 
-/// The post-warm-up baseline, once both counts stop moving.
-pub(crate) async fn settled(deadline: Duration) -> Baseline {
+/// Wait until both descriptor and live heap counts stop moving, or return the last sample on timeout.
+async fn try_settled(baseline: Baseline, deadline: Duration) -> Result<Baseline, Residue> {
     let started = Instant::now();
     let mut previous = sample();
     let mut steady = 0;
     while steady < STEADY_POLLS {
-        assert!(
-            started.elapsed() < deadline,
-            "the warm-up round never settled"
-        );
+        if started.elapsed() >= deadline {
+            return Err(Residue {
+                baseline,
+                observed: previous,
+            });
+        }
         sleep(QUIESCENCE_POLL).await;
         let current = sample();
         steady = if current == previous { steady + 1 } else { 0 };
         previous = current;
     }
-    previous
+    Ok(previous)
+}
+
+/// The post-warm-up baseline, once both counts stop moving.
+pub(crate) async fn settled(deadline: Duration) -> Baseline {
+    let initial = sample();
+    try_settled(initial, deadline)
+        .await
+        .unwrap_or_else(|residue| panic!("the warm-up round never settled: {residue:?}"))
 }
 
 async fn recheck(
@@ -104,10 +114,13 @@ async fn recheck(
     if residue.observed.open_fds > baseline.open_fds {
         return Err(residue);
     }
-    let anchor = settled(schedule.deadline).await;
+    let anchor = try_settled(baseline, schedule.deadline).await?;
     let growth = anchor.heap_bytes.saturating_sub(baseline.heap_bytes);
     if anchor.open_fds > baseline.open_fds || growth > schedule.rechecked_growth_bytes {
-        return Err(residue);
+        return Err(Residue {
+            baseline,
+            observed: anchor,
+        });
     }
     println!("rechecking {residue:?} over {completed} rounds from {anchor:?}");
     for _ in 0..completed.div_ceil(schedule.warm_up_rounds) {
@@ -152,17 +165,22 @@ pub(crate) async fn batches(schedule: &Schedule, run: impl AsyncFn(usize)) -> Re
 }
 
 /// Descriptor and heap counts are process-wide, so each measurement owns a process.
-pub(crate) fn isolate(test: &str) -> IsolationRole {
+pub(crate) async fn isolate(test: &'static str) -> IsolationRole {
     match env::var(ROLE) {
-        Ok(value) if value == ISOLATED => return IsolationRole::Isolated,
+        Ok(value) if value == test => return IsolationRole::Isolated,
         Err(VarError::NotPresent) => {}
-        other => panic!("unknown baseline process role: {other:?}"),
+        other => panic!("unexpected baseline process role for {test}: {other:?}"),
     }
-    let output = Command::new(env::current_exe().expect("the owning test executable"))
-        .args([test, "--exact", "--test-threads=1", "--nocapture"])
-        .env(ROLE, ISOLATED)
-        .output()
-        .expect("the isolated measurement runs");
+    let executable = env::current_exe().expect("the owning test executable");
+    let output = task::spawn_blocking(move || {
+        Command::new(executable)
+            .args([test, "--exact", "--test-threads=1", "--nocapture"])
+            .env(ROLE, test)
+            .output()
+            .expect("the isolated measurement runs")
+    })
+    .await
+    .expect("the isolated launcher task joins");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     print!("{stdout}");
@@ -177,7 +195,7 @@ macro_rules! isolated_baseline {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $name() {
-            match $crate::baseline::isolate(stringify!($name)) {
+            match $crate::baseline::isolate(stringify!($name)).await {
                 $crate::baseline::IsolationRole::Launcher => {}
                 $crate::baseline::IsolationRole::Isolated => {
                     $body.await;

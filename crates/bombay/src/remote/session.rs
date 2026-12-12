@@ -21,7 +21,7 @@ impl RemoteRuntimeId {
 pub(crate) struct TransportSession(Session);
 
 impl TransportSession {
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "the remote adapter owns native session startup"
     )]
