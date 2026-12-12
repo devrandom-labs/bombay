@@ -21,7 +21,7 @@ impl RemoteRuntimeId {
 pub(crate) struct TransportSession(Session);
 
 impl TransportSession {
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "the remote adapter owns native session startup"
     )]
@@ -33,6 +33,7 @@ impl TransportSession {
             return Err(NodeStartupRefusal::HostFlavor { flavor });
         }
         zenoh::open(config)
+            .start()
             .await
             .map(Self)
             .map_err(|cause| NodeStartupRefusal::Open { cause })
