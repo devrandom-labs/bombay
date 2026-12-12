@@ -90,10 +90,14 @@ claim_once() {
 }
 
 # A check stage leads its own group. A talk runner, or the sleep of a waiting
-# talk, shares the group of the session, so signal its tree.
+# talk, shares the group of the session, so signal its tree. If a check stage's
+# group signal misses (e.g. not yet in its group, #720 / #790), fall back to
+# signalling its tree directly.
 signal_child() { # signal
   if [ -n "$active_log" ]; then
-    kill -s "$1" -- "-$child" 2>/dev/null || true
+    if ! kill -s "$1" -- "-$child" 2>/dev/null && process_alive "$child"; then
+      kill_tree "$child" "$1"
+    fi
   else
     kill_tree "$child" "$1"
   fi
@@ -103,23 +107,26 @@ signal_child() { # signal
 # group it leads: a check tool runs in a group of its own, and its members
 # outlive it once reparented.
 tree_pids() { # pid
-  local child
+  local child list
+  list=$(pgrep -P "$1" 2>/dev/null) || true
   while IFS= read -r child; do
     [ -n "$child" ] || continue
     tree_pids "$child"
     printf '%s\n' "$child"
     pgrep -g "$child" 2>/dev/null || true
-  done < <(pgrep -P "$1" 2>/dev/null)
+  done <<< "$list"
 }
 
 # Remember each process of the tree of the child once, with its start time.
 record_descendants() {
-  local pid started
+  local pid started list
+  list=$(tree_pids "$child") || true
   while IFS= read -r pid; do
+    [ -n "$pid" ] || continue
     case $'\n'$descendants in *$'\n'"$pid|"*) continue ;; esac
     started=$(process_started "$pid") && [ -n "$started" ] || continue
     descendants+="$pid|$started"$'\n'
-  done < <(tree_pids "$child")
+  done <<< "$list"
 }
 
 # KILL a child that outlives its first signal by 100 polls. loop_stop gives
@@ -143,7 +150,12 @@ end_child() {
     signal_child KILL
   fi
   # Before the wait, which frees the pid that names the group.
-  if [ -n "$active_log" ]; then kill -s KILL -- "-$child" 2>/dev/null || true; fi
+  if [ -n "$active_log" ]; then
+    if ! kill -s KILL -- "-$child" 2>/dev/null && process_alive "$child"; then
+      kill -STOP "$child" 2>/dev/null || true
+      kill_tree "$child" KILL
+    fi
+  fi
   wait "$child" 2>/dev/null || true
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
@@ -152,6 +164,22 @@ end_child() {
       [ "$started" = "${entry#*|}" ] && kill_tree "$pid" KILL || true
   done <<< "$descendants"
   return 0
+}
+
+# Run the watchdog as a fresh process with stdin/stdout closed (keeping stderr
+# on $starts) so it never inherits session.sh's EXIT trap or job table, never
+# holds a caller's command-substitution pipe, and retries ALRM in case a single
+# signal races with wait (#790).
+start_watch() { # seconds
+  "$BASH" -c '
+    sleep "$1" || exit 1
+    : > "$2"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -ALRM "$3" 2>/dev/null || exit 0
+      sleep 0.2 || exit 0
+    done
+  ' watch "$1" "$timeout_note" "$$" </dev/null >/dev/null &
+  watch=$!
 }
 
 # A group KILL fails while the watchdog is not yet in its group (#720); end
@@ -517,12 +545,7 @@ check() {
   {
     "$BASH" "$harness_main/architecture/owner/check.sh" </dev/null > "$HARNESS_OWNER_REPORT" 2>&1 &
     child=$!
-    (
-      sleep "$seconds" || exit 1
-      : > "$timeout_note"
-      kill -ALRM "$$"
-    ) &
-    watch=$!
+    start_watch "$seconds"
   } 2>> "$starts"
   release_signals
   set +m
@@ -555,14 +578,11 @@ check() {
             if env LC_ALL=C awk -v minutes="$minutes" 'BEGIN { exit !(minutes >= 15) }'; then
               end_watch
               set -m
+              hold_signals
               {
-                (
-                  sleep 900 || exit 1
-                  : > "$timeout_note"
-                  kill -ALRM "$$"
-                ) &
-                watch=$!
+                start_watch 900
               } 2>> "$starts"
+              release_signals
               set +m
             fi
           else

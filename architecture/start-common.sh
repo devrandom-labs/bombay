@@ -130,10 +130,12 @@ agent_in_checkout() {
 }
 
 kill_tree() { # pid, signal (TERM)
-  local child
+  local child list
+  list=$(pgrep -P "$1" 2>/dev/null) || true
   while IFS= read -r child; do
-    [ -n "$child" ] && kill_tree "$child" "${2:-TERM}"
-  done < <(pgrep -P "$1" 2>/dev/null)
+    [ -n "$child" ] || continue
+    kill_tree "$child" "${2:-TERM}"
+  done <<< "$list"
   kill -s "${2:-TERM}" "$1" 2>/dev/null || true
 }
 
