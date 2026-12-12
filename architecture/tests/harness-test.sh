@@ -264,7 +264,7 @@ FAILED_PART=github-login missing 1 "$expected" probe doctor
 expect $'repo\nboard' "$(cat "$fixture/api")"
 [ ! -e "$fixture/sleeps" ]
 lead_ok='ok       lead: bash fixture lead (from STEP_LEAD)'
-lead_default='ok       lead: claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto (from architecture/project.env)'
+lead_default='ok       lead: claude -p --model opus --effort high --strict-mcp-config --permission-mode auto (from architecture/project.env)'
 unset STEP_LEAD
 invoke 0 probe doctor
 expected=${ready/$lead_ok/"$lead_default"}

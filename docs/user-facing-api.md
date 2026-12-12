@@ -89,9 +89,12 @@ the message-level `LocalClient`.
 | `App::new()` | No actors, default mailbox capacity |
 | `.mailbox_capacity(capacity)` | Bound every actor mailbox the application creates |
 | `.store(store)` | With `durable`: the event store every aggregate uses |
-| `.actor(registration)` | Register an actor, a pool, a supervised actor or, after `.store`, an aggregate |
+| `.identity(identity)` | With `remote`: join the deployment's mTLS mesh in production mode |
+| `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
+| `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
 | `.external::<P>()` | Establish one external mailbox before startup |
 | `.start().await` | Start registrations in call order |
+| `.serve(address, router).await` | With `axum`: bind, start actors, serve HTTP until stop, and shut down |
 
 Each `.actor` call extends the application's type, so
 `RunningApp` knows every registration at compile time. Name the actor in the
@@ -113,6 +116,7 @@ evidence in its `started` field.
 | --- | --- |
 | `actor::<A, _>()` | `ActorRef<A>`; looking up an unregistered `A` does not compile |
 | `entity::<A, _>(id)` | With `durable`: `EntityRef` of aggregate `A`; looking up an unregistered `A` does not compile |
+| `remote::<A>(peer_aid)` | With `remote`: `RemoteRef<A, Id>` for actor `A` on peer `peer_aid`; requires `.identity(...)` |
 | `launch(behavior).await` | Start one more raw behavior; returns its `ActorEndpoint` |
 | `external::<P>()` | One external mailbox that receives protocol `P` |
 | `call_to(&target, build).await` | One correlated call to a recipient |
@@ -351,10 +355,63 @@ assert_eq!(retirement, bombay::RetirementAssessment::Established);
 
 An `#[mnesis::aggregate]` type registers on an application that has a store:
 
-```rust,ignore
-let app = App::new().store(store).actor(Counter).start().await?;
-let counter = app.entity::<Counter, _>("counter");
-let decision = counter.handle(Bump).await?;
+```rust
+# #[cfg(feature = "durable")]
+# mod durable_example {
+# use bombay_durable_drivers::memory as mnesis_inmemory;
+use core::convert::Infallible;
+
+use bombay::prelude::*;
+use mnesis::{AggregateState, DomainEvent, Events, Handle};
+use mnesis_inmemory::InMemoryStore;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, DomainEvent)]
+enum Movement {
+    Deposited(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Balance(u64);
+
+impl AggregateState for Balance {
+    type Event = Movement;
+
+    fn initial() -> Self {
+        Self(0)
+    }
+
+    fn apply(self, Movement::Deposited(amount): &Movement) -> Self {
+        Self(self.0 + amount)
+    }
+}
+
+#[mnesis::aggregate(state = Balance, error = Infallible, id = String)]
+struct Account;
+
+struct Deposit(u64);
+
+impl Handle<Deposit> for Account {
+    fn handle(_: &Balance, Deposit(amount): Deposit) -> Result<Option<Events<Movement>>, Infallible> {
+        Ok(Some(Events::new(Movement::Deposited(amount))))
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().store(InMemoryStore::new()).actor(Account).start().await?;
+let alice = app.entity::<Account, _>("alice");
+assert_eq!(alice.handle(Deposit(5)).await?, Decision::Changed(Balance(5)));
+assert_eq!(alice.handle(Deposit(2)).await?, Decision::Changed(Balance(7)));
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# #[cfg(feature = "durable")]
+# durable_example::run().await?;
+# Ok(())
+# }
 ```
 
 `.store(store)` accepts a `PolicyInbox` backend (`mnesis_inmemory::InMemoryStore`,
@@ -370,8 +427,10 @@ concurrently. `EntityRef` (in the prelude):
 - `handle(command)` runs any `Handle<Cmd>` of the aggregate under a fresh
   command identity and returns `Decision::Changed(state)`, `NoOp(state)` or
   `Rejected(error)`. A rejection writes nothing.
-- `EntityError::Uncertain` reports a write whose outcome is unknown; it is
-  never reported as a failure.
+- `EntityError::Uncertain { command, cause }` reports a write whose outcome is
+  unknown; it is never reported as a failure. `recover(command, &[])` reads
+  back the recorded answer of a `handle` call, or `None` when no record was
+  seen.
 - `state()` reads the current state without writing.
 - `issue_command_id`, `handle_with_id`, `recover` and `advance_window` expose
   command identities: a retry with the same identity and bytes returns the
@@ -380,7 +439,9 @@ concurrently. `EntityRef` (in the prelude):
   rehydrates a fresh one.
 
 Aggregates that share one store with dedicated streams share one key space, so
-their IDs must not collide. The
+their IDs must not collide. `Hosted` (in the prelude) gives one aggregate its
+own family on the shared store, `.actor(Account.family(name))`, and also offers
+`namespace`, `capacity` and `directory` overrides. The
 [durable Entity example](../examples/durable-entity/src/main.rs) hosts one
 aggregate over `mnesis-fjall`.
 
@@ -390,6 +451,48 @@ aggregate hosting is built on.
 
 ## HTTP (`axum`)
 
+```rust,no_run
+# #[cfg(feature = "axum")]
+# mod http_example {
+use std::net::SocketAddr;
+
+use bombay::http::{Router, extract::State, routing::post, types::StatusCode};
+use bombay::prelude::*;
+
+#[derive(Default)]
+struct Counter {
+    value: u64,
+}
+
+#[bombay::actor]
+impl Counter {
+    fn increment(&mut self, by: u64) -> u64 {
+        self.value += by;
+        self.value
+    }
+}
+
+async fn increment(State(counter): State<ActorRef<Counter>>) -> Result<String, StatusCode> {
+    match counter.increment(1).await {
+        Ok(value) => Ok(value.to_string()),
+        Err(_not_answered) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+# pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let address = SocketAddr::from(([127, 0, 0, 1], 3000));
+App::new()
+    .actor(Counter::default())
+    .serve(address, |app| {
+        Router::new().route("/increment", post(increment)).with_state(app.actor())
+    })
+    .await?;
+# Ok(())
+# }
+# }
+# fn main() {}
+```
+
 `App::serve(address, |app| router)` binds the listener before any actor
 starts, starts the application, builds the `bombay::http::Router` from the
 running application, and serves until `stopped()` resolves. It then shuts the
@@ -398,6 +501,39 @@ application down. `ServeError` distinguishes `Bind`, `Startup`, `Serve` and
 that result.
 
 ## Remote actors (`remote`)
+
+```rust,no_run
+# #[cfg(feature = "remote")]
+# mod remote_example {
+use bombay::prelude::*;
+use bombay::remote::NodeAid;
+
+#[derive(Default)]
+struct Counter {
+    value: u64,
+}
+
+#[bombay::actor(remote)]
+impl Counter {
+    fn increment(&mut self, by: u64) -> u64 {
+        self.value += by;
+        self.value
+    }
+}
+
+# pub async fn run(identity: impl MeshIdentity, peer: NodeAid) -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new().identity(identity).actor(Counter::default().expose()).start().await?;
+match app.remote::<Counter>(peer).increment(1).await {
+    Ok(value) => println!("the peer's counter is {value}"),
+    Err(RemoteCallError::Uncertain(_)) => println!("the call may have run"),
+    Err(_) => println!("the call did not run"),
+}
+app.shutdown().await?;
+# Ok(())
+# }
+# }
+# fn main() {}
+```
 
 `App::new().identity(identity)` joins the application to its deployment's
 mTLS Zenoh mesh as one node. `identity` implements `bombay::remote::MeshIdentity`:
@@ -421,7 +557,9 @@ actors sharing one protocol name are refused at start
 (`StartupError::DuplicateProtocol`). The exposed actor stays reachable locally
 through `app.actor::<A, _>()`.
 
-`app.remote::<A>(peer_aid)` returns a cloneable `RemoteRef` that dereferences
+`app.remote::<A>(peer_aid)`, where `peer_aid` is a `bombay::remote::NodeAid`
+(re-exported with `DeploymentId` from `bombay::ports::identity`), returns a
+cloneable `RemoteRef` that dereferences
 to a typed client with one async method per actor method. Each returns
 `Result<Output, RemoteCallError<_>>`:
 
@@ -447,8 +585,9 @@ proves with a keyed SHA-256 digest for tests and examples.
 
 `bombay::prelude::*` holds the names the examples above use, among them
 `App`, `ActorRef`, `ActorExt`, `LocalCallError`, `Reply`, `StopOnShutdown`, with
-`durable` `Decision`, `EntityRef` and `StoreConfig`, and the Behavior
-authoring vocabulary (`Actions`,
+`durable` `Decision`, `EntityRef`, `Hosted` and `StoreConfig`, with `remote`
+`MeshIdentity`, `RemoteActor`, `RemoteCallError` and `RemoteRef`, and the
+Behavior authoring vocabulary (`Actions`,
 `BehaviorActed`, ...). Other names come from the crate root or
 `bombay::behavior`.
 

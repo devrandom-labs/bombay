@@ -20,6 +20,7 @@ pub use crate::domain::durable::{
     HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedReminderCommand,
 };
 pub use crate::entity::durable::{DurablePanic, InterruptedBy};
+pub use crate::ports::identity::ProtocolName;
 pub use aggregate::{EntityError, EntityRef, Handled, Recorded, Uncertainty};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};

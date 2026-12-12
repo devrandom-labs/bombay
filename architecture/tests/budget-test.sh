@@ -30,8 +30,8 @@ expect_code() {
 }
 
 # 1. Status on an absent state directory writes nothing and reports defaults.
-unset HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT
-expect $'claude: 0/800 in 24h (ok)\nagy: 0/300 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
+unset HARNESS_CLAUDE_DAILY_LIMIT HARNESS_AGY_DAILY_LIMIT HARNESS_FABLE_DAILY_LIMIT HARNESS_FABLE_COOLDOWN_SECONDS
+expect $'claude: 0/800 in 24h (ok)\nagy: 0/300 in 24h (ok)\nclaude-fable: 0/15 in 24h (ok)' "$("$BASH" "$budget" status "$state")"
 [ ! -e "$state" ]
 
 # 2. Rolling 24-hour reservation limits and expiry.
@@ -44,12 +44,12 @@ BUDGET_NOW=1000020 expect_code 0 "$BASH" "$budget" reserve claude lane:runtime s
 BUDGET_NOW=1000030 expect_code 0 "$BASH" "$budget" reserve claude lane:adapters sonnet
 BUDGET_NOW=1000040 expect_code 75 "$BASH" "$budget" reserve claude lane:domain sonnet
 expect 'budget: claude reached rolling 24h limit (2/2)' "$REPLY"
-expect $'claude: 2/2 in 24h (limit reached)\nagy: 1/1 in 24h (limit reached)' \
+expect $'claude: 2/2 in 24h (limit reached)\nagy: 1/1 in 24h (limit reached)\nclaude-fable: 0/15 in 24h (ok)' \
   "$(BUDGET_NOW=1000040 "$BASH" "$budget" status "$state")"
 
 # After 24 hours + 1 second, the first agy reservation ages out and reopens.
 BUDGET_NOW=1086401 expect_code 0 "$BASH" "$budget" reserve agy design-review gemini-4-carbon-high
-expect $'claude: 2/2 in 24h (limit reached)\nagy: 1/1 in 24h (limit reached)' \
+expect $'claude: 2/2 in 24h (limit reached)\nagy: 1/1 in 24h (limit reached)\nclaude-fable: 0/15 in 24h (ok)' \
   "$(BUDGET_NOW=1086401 "$BASH" "$budget" status "$state")"
 
 # Disabled provider (limit 0) refuses immediately.
@@ -89,14 +89,34 @@ expect 'provider quota or rate limit reached' "$REPLY"
 printf 'ordinary compile error in cargo test\nHTTP/1.1 429 Too Many Requests\nchecking usage limit in axum handler\nuser is not logged in to application\n' > "$work/normal.log"
 expect_code 1 "$BASH" "$budget" detect-quota claude "$work/normal.log"
 
-# A model-scoped Fable limit names its model and records no cooldown; the
-# account-wide limits name no model (#800).
+# A model-scoped Fable limit names its model and records the Fable cooldown
+# alone: Opus still reserves while Fable waits out HARNESS_FABLE_COOLDOWN_SECONDS.
+# The account-wide limits name no model (#800).
 printf '%s\n' "You've hit your Fable limit · resets Dec 14 at 5pm (Europe/Oslo). Switch to another model, or manage usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message, to continue." \
   > "$work/claude-fable-limit.log"
-expect_code 0 "$BASH" "$budget" detect-model-limit claude "$work/claude-fable-limit.log"
+BUDGET_NOW=2000500 HARNESS_FABLE_COOLDOWN_SECONDS=600 \
+  expect_code 0 "$BASH" "$budget" detect-model-limit claude "$work/claude-fable-limit.log"
 expect fable "$REPLY"
 expect_code 1 "$BASH" "$budget" detect-quota claude "$work/claude-fable-limit.log"
 [ ! -e "$state/budget-claude.cooldown" ]
+expect "$((2000500 + 600))"$'\tFable model limit reached' "$(cat "$state/budget-claude-fable.cooldown")"
+BUDGET_NOW=2000510 expect_code 75 "$BASH" "$budget" reserve claude r3-council fable
+[[ $REPLY == 'budget: claude (fable) cooling down until '*': Fable model limit reached' ]]
+BUDGET_NOW=2000510 expect_code 75 "$BASH" "$budget" reserve claude r3-council claude-fable-5-2
+BUDGET_NOW=2000510 expect_code 0 "$BASH" "$budget" reserve claude r3-council opus
+BUDGET_NOW=2000510 expect_code 0 "$BASH" "$budget" reserve claude lane:runtime
+[[ $(BUDGET_NOW=2000510 "$BASH" "$budget" status "$state" | tail -n 1) == 'claude-fable: 0/15 in 24h (cooldown until '*': Fable model limit reached)' ]]
+# The cooldown expires on its own; `clear claude-fable` clears it alone, and
+# `clear claude` clears it with the account cooldown.
+BUDGET_NOW=2001101 expect_code 0 "$BASH" "$budget" reserve claude r3-council fable
+[ ! -e "$state/budget-claude-fable.cooldown" ]
+BUDGET_NOW=2001102 expect_code 0 "$BASH" "$budget" detect-model-limit claude "$work/claude-fable-limit.log"
+BUDGET_NOW=2001102 expect_code 0 "$BASH" "$budget" cooldown claude 600 'account limit'
+"$BASH" "$budget" clear claude-fable
+[ ! -e "$state/budget-claude-fable.cooldown" ] && [ -s "$state/budget-claude.cooldown" ]
+BUDGET_NOW=2001102 expect_code 0 "$BASH" "$budget" detect-model-limit claude "$work/claude-fable-limit.log"
+"$BASH" "$budget" clear claude
+[ ! -e "$state/budget-claude-fable.cooldown" ] && [ ! -e "$state/budget-claude.cooldown" ]
 expect_code 1 "$BASH" "$budget" detect-model-limit agy "$work/claude-fable-limit.log"
 printf '%s\n' "You've hit your limit · resets 5pm (Europe/Oslo)" > "$work/claude-account-limit.log"
 printf '%s\n' "You've hit your usage limit" > "$work/claude-usage-limit.log"
@@ -113,6 +133,38 @@ for log in claude-account-limit claude-usage-limit; do
   [ -s "$state/budget-claude.cooldown" ]
   "$BASH" "$budget" clear claude
 done
+
+# 3b. The Fable sub-cap counts `fable` and `claude-fable-*` reservations of
+# claude inside the claude cap; 0 disables Fable; other models never wait on it.
+fable_state=$work/fable-state
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3000000 \
+  expect_code 0 "$BASH" "$budget" reserve claude design-review fable
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3000001 \
+  expect_code 0 "$BASH" "$budget" reserve claude r3-council Claude-Fable-5-2
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3000002 \
+  expect_code 75 "$BASH" "$budget" reserve claude r3-council FABLE
+expect 'budget: claude (fable) reached rolling 24h limit (2/2)' "$REPLY"
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3000003 \
+  expect_code 0 "$BASH" "$budget" reserve claude r2-review opus
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3000004 \
+  expect_code 0 "$BASH" "$budget" reserve agy r2-review fable
+expect $'claude: 3/10 in 24h (ok)\nagy: 1/10 in 24h (ok)\nclaude-fable: 2/2 in 24h (limit reached)' \
+  "$(HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3000004 "$BASH" "$budget" status "$fable_state")"
+# A Fable reservation ages out of the sub-cap with the rolling window.
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=2 BUDGET_NOW=3086401 \
+  expect_code 0 "$BASH" "$budget" reserve claude r3-council fable
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=0 BUDGET_NOW=3086402 \
+  expect_code 75 "$BASH" "$budget" reserve claude r3-council fable
+expect 'budget: claude (fable) is disabled (daily limit 0)' "$REPLY"
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=0 BUDGET_NOW=3086403 \
+  expect_code 0 "$BASH" "$budget" reserve claude r2-review sonnet
+HARNESS_STATE=$fable_state HARNESS_FABLE_DAILY_LIMIT=x BUDGET_NOW=3086404 \
+  expect_code 2 "$BASH" "$budget" reserve claude r3-council fable
+expect 'budget: daily limit for claude (fable) must be a nonnegative integer (got x)' "$REPLY"
+# The account limit still refuses Fable first, under its own message.
+HARNESS_STATE=$fable_state HARNESS_CLAUDE_DAILY_LIMIT=0 BUDGET_NOW=3086405 \
+  expect_code 75 "$BASH" "$budget" reserve claude r3-council fable
+expect 'budget: claude is disabled (daily limit 0)' "$REPLY"
 
 # 4. End-to-end run.sh verification: claude lead, agy lead, --max-steps cap, and quota stop.
 repo_dir=$work/repo
