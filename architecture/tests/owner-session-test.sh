@@ -149,6 +149,10 @@ kill() {
   if [ "${FIXTURE_MISS_GROUP_KILL:-0}" = 1 ]; then
     case "$*" in *' -- -'*) return 1 ;; esac
   fi
+  if [ "${FIXTURE_DROP_FIRST_ALRM:-0}" = 1 ] && [ "$1" = -ALRM ] && [ ! -e "$FIXTURE/dropped-alrm" ]; then
+    : > "$FIXTURE/dropped-alrm"
+    return 0
+  fi
   builtin kill "$@"
 }
 ENV
@@ -1239,5 +1243,68 @@ wait "$checking"
 await fixture_dead "$(cat "$fixture/watch-sleep")"
 expect 'owner check (0-token bash): check: measure ok; tools == tools run: 12 of 12; passed: 12; failed: 0; absent: 0 ==' "$(sed -n 's/^owner check/owner check/p' "$sealed.log")"
 rm "$fixture/check.parent" "$fixture/watch-sleep" "$fixture/watch-parent"
+
+# A group KILL that misses the measure stage (e.g. not yet in its group, #790)
+# still falls back to direct PID/tree KILL instead of hanging in wait "$child".
+cat > "$checkout/architecture/owner/check.sh" <<'DEAF_STAGE'
+trap '' TERM
+echo "$$" > "$FIXTURE/deaf-measure"
+exec 7<> "$FIXTURE/hold"
+read -r unused <&7
+exit 1
+DEAF_STAGE
+sealed_check 1796800100
+FIXTURE_MISS_GROUP_KILL=1 OWNER_CHECK_MINUTES=0.02 HARNESS_OWNER_CLI=bash \
+  "$BASH" "$session" check > "$fixture/check.out" 2>&1 &
+checking=$!
+echo "$checking" > "$fixture/check.parent"
+code=0
+ends 'the check whose group KILL of its measure stage misses' "$checking"
+wait "$checking" || code=$?
+[ "$code" = 124 ]
+[ ! -e "$state/owner.lock" ]
+await fixture_dead "$(cat "$fixture/deaf-measure")"
+rm -f "$fixture/check.parent" "$fixture/deaf-measure" "$fixture/watch-sleep" "$fixture/watch-parent"
+
+# A dropped first ALRM does not strand wait "$child" forever: the watchdog
+# retries ALRM until the session exits (#790).
+rm -f "$fixture/dropped-alrm"
+sealed_check 1796800200
+FIXTURE_DROP_FIRST_ALRM=1 OWNER_CHECK_MINUTES=0.02 HARNESS_OWNER_CLI=bash \
+  invoke 124 "$BASH" "$session" check
+[ -f "$fixture/dropped-alrm" ]
+[ ! -e "$state/owner.lock" ]
+await fixture_dead "$(cat "$fixture/deaf-measure")"
+rm -f "$fixture/dropped-alrm" "$fixture/deaf-measure"
+
+# kill_tree survives an empty line from pgrep -P under set -e (#790).
+(
+  trap '' TERM
+  exec 6<> "$fixture/hold"
+  read -r _ <&6
+) &
+empty_pgrep_target=$!
+echo "$empty_pgrep_target" > "$fixture/empty-start"
+"$BASH" -euo pipefail -c '
+  architecture=$1
+  . "$architecture/start-common.sh"
+  pgrep() { printf "\n"; }
+  kill_tree "$2" KILL
+' _ "$checkout/architecture" "$empty_pgrep_target"
+await fixture_dead "$empty_pgrep_target"
+wait "$empty_pgrep_target" 2>/dev/null || true
+rm -f "$fixture/empty-start"
+
+# Without real ps (Linux Nix sandbox), the ps stub reads /proc/<pid>/stat so a
+# zombie is reported as Z instead of keeping end_child spinning as S, and a
+# disappeared /proc/<pid>/stat exits non-zero instead of reporting S (#790).
+mkdir -p "$fixture/fake-proc/$$"
+printf '%s (cmd (parens)) Z 1 1 1 0\n' "$$" > "$fixture/fake-proc/$$/stat"
+expect Z "$(FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" ps -p "$$" -o stat=)"
+FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" fixture_dead "$$"
+rm "$fixture/fake-proc/$$/stat"
+FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" invoke 1 ps -p "$$" -o stat=
+rm -rf "$fixture/fake-proc"
+
 rm -f "$fixture/clock"
 echo 'owner-session-test: automatic budget and runner selection, talk, check, concurrent plain sessions and loop pass'
