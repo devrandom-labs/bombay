@@ -3735,7 +3735,7 @@ done
 RUN_OPEN=false run_case "$name" 1 "$script" RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json \
   RUN_NOW="bash $work/now.sh" RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
 sessions "$name" 4
-expect "$name" 'parked #1: waited 2 Checks runs without reproduction: qualification$'
+expect "$name" 'parked #1: waited 2 times for a Checks run without reproduction: qualification$'
 [ "$(grep -c 'set aside #1 until the next Checks run' "$dir/.cache/run.history")" -eq 2 ] || fail "$name: did not park on the third Checks wait"
 
 name="seven Checks waits do not park when RUN_MAX_CHECKS_WAITS=0"
@@ -3958,7 +3958,7 @@ checks_fixture
 RUN_OPEN=false run_case "$name" 1 'later checks r|blocked b|later checks r|later checks r' \
   RUN_CHECKS="bash $work/gh.sh" STUB_RUNS=runs.json RUN_NOW="bash $work/now.sh" RUN_RETRY_WAIT=600 PATH="$work/sleep:$PATH"
 sessions "$name" 4; order 1 2 1 1
-expect "$name" 'parked #1: waited 2 Checks runs without reproduction: r$'
+expect "$name" 'parked #1: waited 2 times for a Checks run without reproduction: r$'
 [ "$(grep -c '#1 waited 2160 minutes for a Checks run; none ended' "$dir/.cache/run.history")" -eq 2 ] || fail "$name: not both returns by deadline"
 
 for ending in run deadline; do
