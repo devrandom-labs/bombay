@@ -1,7 +1,7 @@
 # Lessons for the next harness
 
 Joel plans a harness in Rust that works for any project. This file collects what
-the Labcast harness taught, as requirements that do not depend on Labcast. Each
+the earlier harness taught, as requirements that do not depend on one project. Each
 row names what a harness must do, what happened when this one did not, and
 where the evidence is. Add a row when a problem of a new kind is solved. Do not
 add a row without a measured incident.
