@@ -39,17 +39,23 @@ def done:
   elif (.labels // []) | index("linux-owed") then "linux-owed"
   else null end;
 # A link is a run of characters with no space and none of the characters that
-# wrap a link in Markdown or HTML, and it ends in /issues/<number>. With nothing
-# before /issues/ it is a card of the project. Else the last two path parts
-# before /issues/ name its repository, so a host alone or one path part is
-# never a card. The host is not compared: the board gives a repository as
-# "owner/name" only.
+# wrap a link in Markdown or HTML, and it ends in /issues/<number>. It starts
+# at the start of the text, after white space, or after a character that opens
+# a link ( [ < " ' or the backtick, so no text left of a closing character or
+# of a number is a link. With nothing before /issues/ it is a card of the
+# project. Else the text before /issues/ loses a scheme and host if it has
+# them, and its last two path parts name the repository. A host is not a part
+# of that name. Fewer than two path parts name no repository; the link keeps
+# its own text as the key, so it blocks the card and shows in the status.
 def link($prefix; $number):
   if $prefix == "" then $number
-  else issue($prefix | split("/")[-2:] | join("/"); $number) end;
+  else ($prefix | sub("^[A-Za-z][A-Za-z0-9+.-]*://[^/]*/?"; "") | split("/")) as $path
+    | if ($path | length) < 2 then "\($prefix)#\($number)"
+      else issue($path[-2:] | join("/"); $number) end
+  end;
 def dependencies:
   (.content.body // "") | (split("## Dependencies")[1] // "") | (split("\n## ")[0] // "")
-  | [scan("([^\\s()\\[\\]<>\"'`]*?)/issues/([0-9]+)") | link(.[0]; .[1] | tonumber)];
+  | [scan("(?<![^\\s(\\[<\"'`])([^\\s()\\[\\]<>\"'`]*?)/issues/([0-9]+)") | link(.[0]; .[1] | tonumber)];
 def line: "#\(.content.number)\t\(.["task ID"] // "-")\t\(.title)";
 
 # The conditions under which a lane run can pick a card; `$owned` is the workstreams to accept.
