@@ -131,7 +131,7 @@ FIXTURE
 # Feed a GraphQL page to the real board reader, as a runner does.
 jq '{data: {organization: {projectV2: {items: {totalCount: length, nodes: map({
   id: (.n | tostring),
-  content: {number: .n, title, body, assignees: {nodes: (if .assignee then [{login: .assignee}] else [] end)},
+  content: {number: .n, repository: {nameWithOwner: "devrandom-labs/bombay"}, title, body, assignees: {nodes: (if .assignee then [{login: .assignee}] else [] end)},
     labels: {nodes: [(.labels // [])[] | {name: .}]}},
   kind: {name: .kind}, phase: {name: .phase}, workstream: {name: .workstream}, status: {name: .status},
   taskId: {text: .task}
@@ -318,23 +318,23 @@ diff -u <(printf '%s\n' domain fixture nix) <(lanes) || fail 'wrong project lane
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
   --arg repository fixture/measure -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'loop report failed'
 {"items":[
-  {"content":{"number":27,"body":"## Dependencies\n/issues/17"}},
-  {"content":{"number":9,"body":"## Dependencies\n/issues/11\n/issues/90\n/issues/91"}},
-  {"content":{"number":11,"body":"## Dependencies\n/issues/9\n/issues/15"}},
-  {"content":{"number":17,"body":"## Dependencies\n/issues/18"}},
-  {"content":{"number":18,"body":"## Dependencies\n/issues/27"}},
-  {"content":{"number":15,"body":"## Dependencies\n/issues/17"}},
-  {"content":{"number":3,"body":"## Dependencies\n/issues/3"}},
-  {"content":{"number":6,"body":"## Dependencies\n/issues/7"}},
-  {"content":{"number":7,"body":"## Dependencies\n/issues/9"}},
-  {"content":{"number":90,"body":"## Dependencies\n/issues/92"}},
-  {"content":{"number":91}},
-  {"content":{"number":92}},
-  {"content":{"number":36,"body":"## Dependencies\n/issues/37"}},
-  {"content":{"number":37,"body":"## Dependencies\n/issues/36"},"status":"Merged"},
-  {"content":{"number":46,"body":"## Dependencies\n/issues/47"}},
-  {"content":{"number":47,"body":"## Dependencies\n/issues/46"},"labels":["linux-owed"]},
-  {"content":{"number":50,"body":"## Dependencies\n/issues/999\n\n## Notes\n/issues/50"}}
+  {"content":{"repository":"fixture/measure","number":27,"body":"## Dependencies\n/issues/17"}},
+  {"content":{"repository":"fixture/measure","number":9,"body":"## Dependencies\n/issues/11\n/issues/90\n/issues/91"}},
+  {"content":{"repository":"fixture/measure","number":11,"body":"## Dependencies\n/issues/9\n/issues/15"}},
+  {"content":{"repository":"fixture/measure","number":17,"body":"## Dependencies\n/issues/18"}},
+  {"content":{"repository":"fixture/measure","number":18,"body":"## Dependencies\n/issues/27"}},
+  {"content":{"repository":"fixture/measure","number":15,"body":"## Dependencies\n/issues/17"}},
+  {"content":{"repository":"fixture/measure","number":3,"body":"## Dependencies\n/issues/3"}},
+  {"content":{"repository":"fixture/measure","number":6,"body":"## Dependencies\n/issues/7"}},
+  {"content":{"repository":"fixture/measure","number":7,"body":"## Dependencies\n/issues/9"}},
+  {"content":{"repository":"fixture/measure","number":90,"body":"## Dependencies\n/issues/92"}},
+  {"content":{"repository":"fixture/measure","number":91}},
+  {"content":{"repository":"fixture/measure","number":92}},
+  {"content":{"repository":"fixture/measure","number":36,"body":"## Dependencies\n/issues/37"}},
+  {"content":{"repository":"fixture/measure","number":37,"body":"## Dependencies\n/issues/36"},"status":"Merged"},
+  {"content":{"repository":"fixture/measure","number":46,"body":"## Dependencies\n/issues/47"}},
+  {"content":{"repository":"fixture/measure","number":47,"body":"## Dependencies\n/issues/46"},"labels":["linux-owed"]},
+  {"content":{"repository":"fixture/measure","number":50,"body":"## Dependencies\n/issues/999\n\n## Notes\n/issues/50"}}
 ]}
 FIXTURE
 diff -u - <(sed -n '/^open cards in a dependency loop:$/,$p' "$work/out") <<'EXPECTED' || fail 'wrong cards in dependency loops'
@@ -348,28 +348,28 @@ EXPECTED
 jq -er --arg mode measure --arg lane '' --arg skip '' --arg assignee fixture-owner \
   --arg repository fixture/measure -f architecture/backlog.jq > "$work/out" <<'FIXTURE' || fail 'unselectable blocker report failed'
 {"items":[
-  {"content":{"number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
-  {"content":{"number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
-  {"content":{"number":103},"title":"Nobody waits","kind":"Task","status":"Candidate","assignees":["fixture-owner"]},
-  {"content":{"number":104},"title":"No kind","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":105},"title":"No phase","kind":"Task","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":106},"title":"No workstream, a title that runs past the sixty character limit of a line","kind":"Task","phase":"Phase 1","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":107},"title":"Selectable","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":108},"title":"Merged","status":"Merged"},
-  {"content":{"number":109},"title":"Linux owed","status":"Candidate","labels":["linux-owed"]},
-  {"content":{"number":110},"title":"Only closed or non-task cards wait","status":"Candidate"},
-  {"content":{"number":111},"title":"Decision blocker","kind":"Decision","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":112},"title":"Phase outside the run","kind":"Task","phase":"Phase 4","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":113},"title":"Workstream outside every lane","kind":"Task","phase":"Phase 1","workstream":"Elsewhere","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":114},"title":"Another assignee","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["someone"]},
-  {"content":{"number":115},"title":"Waited for by a Candidate task only","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
-  {"content":{"number":201,"body":"## Dependencies\n/issues/101\n/issues/101\n/issues/102\n/issues/104\n/issues/105\n/issues/106\n/issues/107\n/issues/108\n/issues/109\n/issues/111\n/issues/112\n/issues/113\n/issues/114\n/issues/116\n/issues/999\n\n## Notes\n/issues/103"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":116},"title":"Unassigned","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
-  {"content":{"number":202,"body":"## Dependencies\n/issues/102\n/issues/115"},"kind":"Task","phase":"Phase 2","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
-  {"content":{"number":203,"body":"## Dependencies\n/issues/110"},"kind":"Task","status":"Merged"},
-  {"content":{"number":204,"body":"## Dependencies\n/issues/110"},"kind":"Track","status":"Active"},
-  {"content":{"number":206,"body":"## Dependencies\n/issues/102"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
-  {"content":{"number":205,"body":"## Dependencies\n/issues/110"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["someone"]}
+  {"content":{"repository":"fixture/measure","number":101},"title":"Candidate, no phase","kind":"Task","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":102},"title":"Candidate with a phase","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":103},"title":"Nobody waits","kind":"Task","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":104},"title":"No kind","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":105},"title":"No phase","kind":"Task","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":106},"title":"No workstream, a title that runs past the sixty character limit of a line","kind":"Task","phase":"Phase 1","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":107},"title":"Selectable","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":108},"title":"Merged","status":"Merged"},
+  {"content":{"repository":"fixture/measure","number":109},"title":"Linux owed","status":"Candidate","labels":["linux-owed"]},
+  {"content":{"repository":"fixture/measure","number":110},"title":"Only closed or non-task cards wait","status":"Candidate"},
+  {"content":{"repository":"fixture/measure","number":111},"title":"Decision blocker","kind":"Decision","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":112},"title":"Phase outside the run","kind":"Task","phase":"Phase 4","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":113},"title":"Workstream outside every lane","kind":"Task","phase":"Phase 1","workstream":"Elsewhere","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":114},"title":"Another assignee","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["someone"]},
+  {"content":{"repository":"fixture/measure","number":115},"title":"Waited for by a Candidate task only","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":201,"body":"## Dependencies\n/issues/101\n/issues/101\n/issues/102\n/issues/104\n/issues/105\n/issues/106\n/issues/107\n/issues/108\n/issues/109\n/issues/111\n/issues/112\n/issues/113\n/issues/114\n/issues/116\n/issues/999\n\n## Notes\n/issues/103"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":116},"title":"Unassigned","kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active"},
+  {"content":{"repository":"fixture/measure","number":202,"body":"## Dependencies\n/issues/102\n/issues/115"},"kind":"Task","phase":"Phase 2","workstream":"Shared","status":"Candidate","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":203,"body":"## Dependencies\n/issues/110"},"kind":"Task","status":"Merged"},
+  {"content":{"repository":"fixture/measure","number":204,"body":"## Dependencies\n/issues/110"},"kind":"Track","status":"Active"},
+  {"content":{"repository":"fixture/measure","number":206,"body":"## Dependencies\n/issues/102"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["fixture-owner"]},
+  {"content":{"repository":"fixture/measure","number":205,"body":"## Dependencies\n/issues/110"},"kind":"Task","phase":"Phase 1","workstream":"Shared","status":"Active","assignees":["someone"]}
 ]}
 FIXTURE
 diff -u - <(sed -n '/^cards that open tasks wait for and no run can select:$/,/^cards that block the most/p' "$work/out") <<'EXPECTED' || fail 'wrong unselectable blockers'

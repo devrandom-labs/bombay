@@ -104,6 +104,7 @@ if [ "${STUB_PROJECT:-0}" = 1 ]; then
           status:{name:.status}, kind:{name:.kind}, phase:{name:.phase},
           workstream:{name:.workstream}, sequence:{number:.sequence}, taskId:{text:.["task ID"]},
           content: (.content + {__typename:"Issue", title:.title,
+            repository: (if .content.repository then {nameWithOwner: .content.repository} else null end),
             assignees:{nodes:[(.assignees // [])[] | {login:.}]},
             labels:{nodes:[(.labels // [])[] | {name:.}]}})
         }]
@@ -562,7 +563,7 @@ if [ "$probes" -gt 60 ]; then touch gave-up; echo 100; else cat free; fi
 STUB
 
 # Two ready cards of the Studio lane.
-card() { printf '{"content":{"number":%s,"body":""},"title":"card %s","task ID":"T%s","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":%s,"assignees":["fixture-assignee"]}' "$1" "$1" "$1" "$1"; }
+card() { printf '{"content":{"number":%s,"repository":"labcast/labcast-server","body":""},"title":"card %s","task ID":"T%s","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":%s,"assignees":["fixture-assignee"]}' "$1" "$1" "$1" "$1"; }
 printf '{"items":[%s,%s]}' "$(card 1)" "$(card 2)" > "$work/items.json"
 
 # Runs one case in a fresh directory. Arguments: name, wanted exit code, the
@@ -4684,7 +4685,7 @@ for done in merged linux-owed; do
   name="an unboarded blocker returns its card only after reaching $done"
   dir=$work/case$((case_number + 1)); mkdir -p "$dir"
   printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" > "$dir/initial.json"
-  before 2 'jq '\''.items += [{content:{number:9},kind:"Milestone",status:"Active"}]'\'' items.json > items.new; mv items.new items.json'
+  before 2 'jq '\''.items += [{content:{number:9,repository:"labcast/labcast-server"},kind:"Milestone",status:"Active"}]'\'' items.json > items.new; mv items.new items.json'
   if [ "$done" = merged ]; then
     before 3 'jq '\''(.items[3].status)="Merged"'\'' items.json > items.new; mv items.new items.json'
     message='returned #1: #9 is merged'
@@ -4735,7 +4736,7 @@ done
 
 for reason in 'no card' 'no #2 x' '#2x' '2 x' '#1 x' '#001 x' '#9 x'; do
   name="a park with reason $reason cannot return the card"
-  before 2 'jq '\''(.items[].status)="Merged" | .items += [{content:{number:9},status:"Merged"}]'\'' items.json > items.new; mv items.new items.json'
+  before 2 'jq '\''(.items[].status)="Merged" | .items += [{content:{number:9,repository:"labcast/labcast-server"},status:"Merged"}]'\'' items.json > items.new; mv items.new items.json'
   run_case "$name" 1 "blocked $reason|blocked other" RUN_ITEMS=items.json
   sessions "$name" 2; order 1 2
   ! grep -q 'returned #' "$dir/out" || fail "$name: ineligible reason returned a card"
@@ -4804,7 +4805,7 @@ parked_behind[3]=''
 parked_lines="${parked_text[1]}${parked_text[3]}"
 STATE
 printf '{"items":[%s,%s,%s]}' "$(card 1)" "$(card 2)" "$(card 3)" > "$dir/initial.json"
-before 1 'jq '\''.items += [{content:{number:9},status:"Merged"}]'\'' items.json > items.new; mv items.new items.json'
+before 1 'jq '\''.items += [{content:{number:9,repository:"labcast/labcast-server"},status:"Merged"}]'\'' items.json > items.new; mv items.new items.json'
 ITEMS="$dir/initial.json" run_case "$name" 1 'blocked other|blocked done' RUN_ITEMS=items.json RUN_STATE=.cache/old
 sessions "$name" 2; order 2 1
 expect "$name" '^run: returned #1: #9 is merged$'

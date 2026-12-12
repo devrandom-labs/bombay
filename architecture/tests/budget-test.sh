@@ -126,9 +126,9 @@ git -C "$repo_dir" commit -qm base
 cat > "$work/items.json" <<'JSON'
 {
   "items": [
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":1,"title":"Card one","assignees":["joeldsouzax"],"labels":[],"content":{"number":101,"body":""}},
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":2,"title":"Card two","assignees":["joeldsouzax"],"labels":[],"content":{"number":102,"body":""}},
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":3,"title":"Card three","assignees":["joeldsouzax"],"labels":[],"content":{"number":103,"body":""}}
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":1,"title":"Card one","assignees":["joeldsouzax"],"labels":[],"content":{"number":101,"repository":"devrandom-labs/bombay","body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":2,"title":"Card two","assignees":["joeldsouzax"],"labels":[],"content":{"number":102,"repository":"devrandom-labs/bombay","body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":3,"title":"Card three","assignees":["joeldsouzax"],"labels":[],"content":{"number":103,"repository":"devrandom-labs/bombay","body":""}}
   ]
 }
 JSON
@@ -231,10 +231,10 @@ grep -Fq 'cooling down until' "$work/run4.out"
 cat > "$work/four-items.json" <<'JSON'
 {
   "items": [
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":1,"title":"Card 1","assignees":["joeldsouzax"],"labels":[],"content":{"number":201,"body":""}},
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":2,"title":"Card 2","assignees":["joeldsouzax"],"labels":[],"content":{"number":202,"body":""}},
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":3,"title":"Card 3","assignees":["joeldsouzax"],"labels":[],"content":{"number":203,"body":""}},
-    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":4,"title":"Card 4","assignees":["joeldsouzax"],"labels":[],"content":{"number":204,"body":""}}
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":1,"title":"Card 1","assignees":["joeldsouzax"],"labels":[],"content":{"number":201,"repository":"devrandom-labs/bombay","body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":2,"title":"Card 2","assignees":["joeldsouzax"],"labels":[],"content":{"number":202,"repository":"devrandom-labs/bombay","body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":3,"title":"Card 3","assignees":["joeldsouzax"],"labels":[],"content":{"number":203,"repository":"devrandom-labs/bombay","body":""}},
+    {"status":"Active","kind":"Task","phase":"Phase 1","workstream":"Runtime","sequence":4,"title":"Card 4","assignees":["joeldsouzax"],"labels":[],"content":{"number":204,"repository":"devrandom-labs/bombay","body":""}}
   ]
 }
 JSON

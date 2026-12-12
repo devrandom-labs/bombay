@@ -531,7 +531,7 @@ clone() {
   echo "$1" > "$TEST_ROOT/$1/$1"
   "$real_git" -C "$TEST_ROOT/$1" add -f "$1"
   "$real_git" -C "$TEST_ROOT/$1" commit -qm "$1"
-  printf '{"items":[{"content":{"number":1,"body":""},"title":"turn","task ID":"T1","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":1,"assignees":["fixture-assignee"]}]}' > "$TEST_ROOT/$1/items.json"
+  printf '{"items":[{"content":{"number":1,"repository":"labcast/labcast-server","body":""},"title":"turn","task ID":"T1","kind":"Task","phase":"Phase 1","workstream":"Studio","status":"Blocked","sequence":1,"assignees":["fixture-assignee"]}]}' > "$TEST_ROOT/$1/items.json"
 }
 start() {
   local id=$1; shift
@@ -836,7 +836,7 @@ dependent_card() {
   local id=$1 number=$2 status=$3 stream=$4 body=$5
   local board=$TEST_ROOT/$id/items.json
   jq --arg status "$status" --arg stream "$stream" --arg body "$body" --argjson number "$number" '
-    .items += [{content: {number: $number, body: $body}, kind: "Task",
+    .items += [{content: {number: $number, repository: "labcast/labcast-server", body: $body}, kind: "Task",
       workstream: $stream, status: $status}]
   ' "$board" > "$board.next"
   mv "$board.next" "$board"
