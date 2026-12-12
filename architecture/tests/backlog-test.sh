@@ -152,7 +152,8 @@ cat > "$work/links.json" <<'BOARD'
 ]}
 BOARD
 named() { # body of the dependencies of the card 210, and what stands between the heading and it
-  jq --arg body "## Dependencies${2-$'\n'}$1" '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
+  local newline=$'\n'
+  jq --arg body "## Dependencies${2-$newline}$1" '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
     "$work/links.json" > "$work/named.json"
   jq -r --arg lane nix --arg mode status --arg skip '' --arg assignee fixture-owner \
     --arg repository fixture/home -f "$architecture/backlog.jq" "$work/named.json" | sed -n '1p;/^cards outside/,$p'
@@ -188,6 +189,8 @@ text before a scheme|**https://fixture/home/issues/140**|**https://fixture/home#
 no scheme and a host|//fixture/home/issues/140|//fixture/home#140
 an empty path part after a host|https://fixture//home/issues/140|https://fixture//home#140
 an empty path part at the start|/Home/issues/140|/Home#140
+a host after a path part|/https://fixture/home/issues/140|/https://fixture/home#140
+a host after a host|https://proxy.example/https://fixture/home/issues/140|https://proxy.example/https://fixture/home#140
 a comma ends no link|/issues/140,/issues/141|card
 a semicolon is link text|a;/issues/140|a;#140
 CASES
