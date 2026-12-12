@@ -7,6 +7,7 @@ suites=(
   board
   lookup
   own-processes
+  bounded
   report
   space
   gate

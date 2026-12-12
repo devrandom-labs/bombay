@@ -3,14 +3,14 @@ set -euo pipefail
 # No process of this suite may hold the caller's output: one that outlives its
 # case would keep the gate open. The limit covers a block that no `ends` does.
 if [ "${1:-}" != bounded ]; then
-  output=$(mktemp)
-  code=0
-  timeout -k 10 900 "$BASH" "$0" bounded > "$output" 2>&1 || code=$?
-  cat "$output"
-  rm -f -- "$output"
-  case $code in 124|137) echo 'owner-session-test: ended by its 900 s limit' >&2 ;; esac
-  exit "$code"
+  # shellcheck source=architecture/tests/bounded.sh
+  . "$(dirname -- "$0")/bounded.sh"
+  bounded_run "${OWNER_SESSION_TEST_LIMIT:-900}" "$BASH" "$0" bounded
+  exit
 fi
+# shellcheck source=architecture/tests/bounded.sh
+. "$(dirname -- "$0")/bounded.sh"
+bounded_track
 # shellcheck source=architecture/tests/start-fixture.sh
 . "$(dirname -- "$0")/start-fixture.sh"
 fixture_init
