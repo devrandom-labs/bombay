@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.10.0...bombay-rs-v0.11.0) - 2026-12-12
+
+### Added
+
+- *(durable)* [**breaking**] host #[mnesis::aggregate] directly on bombay::App ([#621](https://github.com/devrandom-labs/bombay/pull/621)) ([#809](https://github.com/devrandom-labs/bombay/pull/809))
+- *(application)* [**breaking**] replace Application and topology! with static App and method #[bombay::actor] ([#621](https://github.com/devrandom-labs/bombay/pull/621)) ([#802](https://github.com/devrandom-labs/bombay/pull/802))
+
 ## [0.10.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.9.4...bombay-rs-v0.10.0) - 2026-12-10
 
 ### Other
