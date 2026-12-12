@@ -232,7 +232,13 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> App<Actors, Store, Ide
         };
         let actors = match self.actors.start(&mut custody).await {
             Ok(actors) => actors,
-            Err(refusal) => return Err(refusal.after_retiring(custody.retire().await)),
+            Err(refusal) => {
+                // Close the opened mesh before any started actor retires. The
+                // startup error reports the actor refusal; a close failure
+                // after it changes nothing the caller can act on.
+                let _closed = Identity::close(mesh).await;
+                return Err(refusal.after_retiring(custody.retire().await));
+            }
         };
         if let Err(refusal) = Identity::expose::<Actors>(&mut mesh, &actors).await {
             // Every route declared so far is withdrawn and its accepted calls
@@ -761,4 +767,155 @@ impl ShutdownError {
 
 pub(crate) fn actor_name<A>() -> &'static str {
     type_name::<A>()
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::{Future, ready};
+    use std::sync::{Arc, Mutex};
+
+    use behavior::Never;
+    use behavior_actors::lifecycle::StopOnShutdown;
+    use tokio::task::yield_now;
+
+    #[cfg(feature = "durable")]
+    use crate::entity::HostIdentity;
+    use crate::launch::LaunchPhase;
+    use crate::prelude::*;
+    use crate::termination::RetirementAssessment;
+
+    use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
+    use super::registration::StartRegistrations;
+    use super::{App, ApplicationAddresses, MailboxCapacity, StartupError};
+
+    type EventLog = Arc<Mutex<Vec<&'static str>>>;
+
+    struct RecordingIdentity {
+        events: EventLog,
+    }
+
+    struct RecordingMesh {
+        events: EventLog,
+    }
+
+    impl AppIdentity for RecordingIdentity {
+        type Running = RecordingMesh;
+
+        fn open(self) -> impl Future<Output = Result<RecordingMesh, StartupError>> + Send {
+            self.events
+                .lock()
+                .expect("no event writer panicked")
+                .push("mesh-open");
+            ready(Ok(RecordingMesh {
+                events: self.events,
+            }))
+        }
+
+        #[cfg(feature = "durable")]
+        fn host_identity(_running: &RecordingMesh) -> Option<Arc<HostIdentity>> {
+            None
+        }
+
+        fn expose<'a, Actors: StartRegistrations>(
+            running: &'a mut RecordingMesh,
+            _actors: &'a Actors::Running,
+        ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a {
+            running
+                .events
+                .lock()
+                .expect("no event writer panicked")
+                .push("mesh-expose");
+            ready(Ok(()))
+        }
+
+        async fn close(running: RecordingMesh) -> Result<(), CloseFailure> {
+            // Yield so the recording proves the close future was actually
+            // awaited to completion before actor retirement began.
+            yield_now().await;
+            running
+                .events
+                .lock()
+                .expect("no event writer panicked")
+                .push("mesh-close");
+            Ok(())
+        }
+    }
+
+    struct StartedActor {
+        events: EventLog,
+    }
+
+    #[bombay::actor]
+    impl StartedActor {
+        fn recorded(&self) -> usize {
+            self.events.lock().expect("no event writer panicked").len()
+        }
+    }
+
+    impl Drop for StartedActor {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .expect("no event writer panicked")
+                .push("actor-retire");
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("refused to initialize")]
+    struct InitRefusal;
+
+    struct RefusingActor;
+
+    #[bombay::actor(message = Never, error = InitRefusal)]
+    impl RefusingActor {
+        fn init(&mut self) -> BehaviorActed<Self> {
+            Err(InitRefusal)
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_startup_refusal_closes_opened_identity_before_retiring_actors() {
+        let events = EventLog::default();
+        let app = App {
+            actors: (),
+            store: (),
+            identity: RecordingIdentity {
+                events: Arc::clone(&events),
+            },
+            allocations: ApplicationAddresses::new(),
+            mailbox_capacity: MailboxCapacity::default(),
+        };
+        let refused = app
+            .actor(StartedActor {
+                events: Arc::clone(&events),
+            })
+            .actor(RefusingActor.stop_on_shutdown())
+            .start()
+            .await
+            .expect_err("the second actor refuses to initialize");
+        let StartupError::Actor {
+            actor,
+            phase,
+            started,
+            ..
+        } = refused
+        else {
+            panic!("expected an actor startup refusal, got {refused:?}");
+        };
+        assert_eq!(
+            actor,
+            core::any::type_name::<StopOnShutdown<RefusingActor>>()
+        );
+        assert_eq!(phase, LaunchPhase::InitializationRejected);
+        assert_eq!(started.actors().len(), 1);
+        assert_eq!(
+            started.assessment().retirement(),
+            RetirementAssessment::Established
+        );
+        assert_eq!(
+            *events.lock().expect("no event writer panicked"),
+            ["mesh-open", "mesh-close", "actor-retire"]
+        );
+    }
 }

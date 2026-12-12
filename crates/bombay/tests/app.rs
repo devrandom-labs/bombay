@@ -1,12 +1,25 @@
 //! `bombay::App`: method actors, pools, supervised actors and raw behaviors
 //! on one running application.
 
+#[cfg(feature = "remote")]
+mod network_support;
+
+#[cfg(feature = "remote")]
+use std::io::ErrorKind;
+#[cfg(feature = "remote")]
+use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use bombay::behavior::{InterpreterRequests, MessageProtocol};
 use bombay::pool::queue::{AdmissionRejection, QueuedReturnReason};
+#[cfg(feature = "remote")]
+use bombay::ports::identity::{DeploymentId, NodeAid};
 use bombay::prelude::*;
+#[cfg(feature = "remote")]
+use bombay::remote::Network;
+#[cfg(feature = "remote")]
+use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
     ActorFailureAssessment, Answer, LaunchPhase, LocalClient, MessageOf, RetiredActor,
     RetirementAssessment,
@@ -16,6 +29,10 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
+#[cfg(feature = "remote")]
+use network_support::certificates::{Holder, deployment_roots, endpoints};
+#[cfg(feature = "remote")]
+use network_support::network::reserve_listener;
 use tokio::sync::mpsc::{Receiver as AsyncReceiver, Sender as AsyncSender, channel};
 use tokio::task::JoinError;
 use tokio::time::timeout;
@@ -945,4 +962,152 @@ async fn a_mailbox_established_before_start_belongs_to_the_started_application()
     app.shutdown()
         .await
         .expect("the application retires cleanly");
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PortObservation {
+    Listening,
+    Closed,
+}
+
+#[cfg(feature = "remote")]
+fn observe_port(port: u16) -> PortObservation {
+    match TcpStream::connect(("localhost", port)) {
+        Ok(connection) => {
+            drop(connection);
+            PortObservation::Listening
+        }
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => PortObservation::Closed,
+        Err(error) => panic!("unexpected error probing localhost:{port}: {error}"),
+    }
+}
+
+#[cfg(feature = "remote")]
+struct MeshPortProbe {
+    port: u16,
+    observations: Arc<Mutex<Vec<PortObservation>>>,
+}
+
+#[cfg(feature = "remote")]
+#[bombay::actor(message = Never)]
+impl MeshPortProbe {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "an initializer returns the behavior's fallible result"
+    )]
+    fn init(&mut self) -> BehaviorActed<Self> {
+        self.observations
+            .lock()
+            .expect("no observation writer panicked")
+            .push(observe_port(self.port));
+        Ok(Actions::cont())
+    }
+}
+
+#[cfg(feature = "remote")]
+impl Drop for MeshPortProbe {
+    fn drop(&mut self) {
+        self.observations
+            .lock()
+            .expect("no observation writer panicked")
+            .push(observe_port(self.port));
+    }
+}
+
+#[cfg(feature = "remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_startup_refusal_closes_the_opened_mesh_and_releases_its_tls_port() {
+    const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const SECRET: u64 = 0x5eed;
+
+    timeout(Duration::from_secs(30), async {
+        let reserved = reserve_listener();
+        let port = reserved.local_addr().expect("the port is bound").port();
+        let address = format!("localhost:{port}");
+        drop(reserved);
+
+        let host_aid: NodeAid = HOST.parse().expect("a valid test node AID");
+        let deployment =
+            DeploymentId::try_from(Box::<str>::from("startup-refusal")).expect("valid deployment");
+        let listening = Network::peer(
+            Some(endpoints(&Holder::Recipient, vec![address.clone()])),
+            None,
+            deployment_roots(),
+        );
+        let observations = Arc::new(Mutex::new(Vec::new()));
+
+        let refused = App::new()
+            .test_identity(SimulatedMeshIdentity::new(
+                host_aid.clone(),
+                deployment.clone(),
+                listening,
+                SECRET,
+            ))
+            .actor(
+                MeshPortProbe {
+                    port,
+                    observations: Arc::clone(&observations),
+                }
+                .stop_on_shutdown(),
+            )
+            .actor(Refuser.stop_on_shutdown())
+            .start()
+            .await
+            .expect_err("the second actor refuses to initialize");
+        let StartupError::Actor {
+            actor,
+            phase,
+            started,
+            ..
+        } = refused
+        else {
+            panic!("expected an actor startup failure, got {refused:?}");
+        };
+        assert_eq!(actor, type_name::<StopOnShutdown<Refuser>>());
+        assert_eq!(phase, LaunchPhase::InitializationRejected);
+        let retired: Vec<_> = started.actors().iter().map(RetiredActor::actor).collect();
+        assert_eq!(retired, [type_name::<StopOnShutdown<MeshPortProbe>>()]);
+        assert_eq!(
+            started.assessment().retirement(),
+            RetirementAssessment::Established
+        );
+        // The mesh TLS listener was open during startup and already closed
+        // before earlier actors retired.
+        assert_eq!(
+            *observations.lock().expect("no observation writer panicked"),
+            [PortObservation::Listening, PortObservation::Closed]
+        );
+        assert_eq!(observe_port(port), PortObservation::Closed);
+
+        // The first mesh's TLS listener port must already be released when
+        // App::start returns, so a fresh application can immediately bind it.
+        let rebound = Network::peer(
+            Some(endpoints(&Holder::Recipient, vec![address])),
+            None,
+            deployment_roots(),
+        );
+        let successor = App::new()
+            .test_identity(SimulatedMeshIdentity::new(
+                host_aid, deployment, rebound, SECRET,
+            ))
+            .actor(Counter::default())
+            .start()
+            .await
+            .expect("the released TLS listener port is immediately reusable");
+        assert_eq!(
+            successor
+                .actor::<Counter, _>()
+                .increment(1)
+                .await
+                .expect("successor actor answers"),
+            1
+        );
+        successor
+            .shutdown()
+            .await
+            .expect("the successor application retires cleanly");
+    })
+    .await
+    .expect("startup refusal mesh close finishes in bound");
 }
