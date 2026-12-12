@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.11.0...bombay-rs-v0.12.0) - 2026-12-12
+
+### Added
+
+- *(remote)* [**breaking**] automatic mTLS mesh via App::identity, #[bombay::actor(remote)], expose and app.remote ([#621](https://github.com/devrandom-labs/bombay/pull/621)) ([#815](https://github.com/devrandom-labs/bombay/pull/815))
+
 ## [0.11.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.10.0...bombay-rs-v0.11.0) - 2026-12-12
 
 ### Added
