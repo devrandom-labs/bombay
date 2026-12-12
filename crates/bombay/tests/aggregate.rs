@@ -643,6 +643,10 @@ async fn concurrent_first_commands_on_a_pristine_stream_open_once_and_all_commit
 }
 
 #[test]
+#[cfg_attr(
+    not(feature = "axum"),
+    ignore = "these snapshots are recorded with axum enabled (--all-features); without axum rustc prints Json instead of mnesis_store::Json (#779)"
+)]
 fn aggregates_need_a_store_and_a_registration() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/aggregate_requires_store.rs");

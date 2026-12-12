@@ -261,7 +261,8 @@ Roadmap execution is tracked on
 
 ```console
 nix develop -c cargo build --workspace
-nix develop -c cargo test --workspace --all-features
+nix develop -c cargo test --workspace
+nix develop -c cargo test --locked -p bombay-rs --all-features
 nix develop -c cargo clippy --workspace --all-targets --all-features -- -D warnings
 nix develop -c just local-gate
 nix flake check
@@ -271,6 +272,27 @@ The toolchain is pinned in `rust-toolchain.toml`, and `nix develop` provides
 every tool. `just local-gate` runs the architecture rules, the step checks,
 `cargo deny` and the format check; `nix flake check` is the gate every pull
 request must pass.
+
+### Compile-fail snapshot feature sets
+
+`trybuild` `.stderr` snapshots depend on the enabled feature set because
+additional crates and feature-gated trait implementations change the paths and
+impl lists `rustc` prints:
+
+- **Workspace feature set (without `durable`):** authoritative for every
+  non-durable compile-fail suite (`cargo test --workspace`, which unifies
+  `remote` and `axum`, as well as default features and the Rust 1.96 MSRV
+  checks in `flake.nix`). `examples/durable-entity` stays in its own workspace
+  so `durable` does not unify into the root graph. Five targets
+  (`application_client_authoring`, `application_shutdown`,
+  `infallible_testing`, `interpreter_selection`, `worker_factory`) ignore their
+  compile-fail tests when `durable` is enabled because `durable` adds
+  feature-gated impls (`ExternalTarget` for `EntityRef`, `InterpretItem` for
+  `DurableEffect`) and crates exporting `Result` and `Protocol`.
+- **`--all-features` (`durable` + `axum`):** authoritative for the `durable`
+  compile-fail suite in `crates/bombay/tests/aggregate.rs` (`axum::Json`
+  disambiguates `mnesis_store::Json`), which is ignored when `axum` is absent.
+  `remote_app` compile-fail snapshots hold both with and without `durable`.
 
 ## License
 
