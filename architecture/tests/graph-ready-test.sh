@@ -11,7 +11,7 @@ data=$work/data
 mkdir -p "$tree" "$work/bin"
 cp -R "$architecture/graph" "$architecture/backlog.jq" "$architecture/project.env" "$architecture/read-retry.sh" "$tree/"
 chmod -R u+w "$tree/"
-unset HARNESS_ASSIGNEE GRAPH_PULLS
+unset HARNESS_ASSIGNEE HARNESS_REPO GRAPH_PULLS
 # shellcheck source=architecture/project.env
 source "$tree/project.env"
 export BOARD=$work/board.json
@@ -57,7 +57,9 @@ jq -n --arg assignee "$HARNESS_ASSIGNEE" '
     (card(13; "Adapters") | dep(2)),
     (card(14; "Adapters") | .sequence = -1),
     (card(15; "DevOps") | dep(6)),
-    (card(16; "Runtime") | .phase = "Phase 2" | .sequence = -1)
+    (card(16; "Runtime") | .phase = "Phase 2" | .sequence = -1),
+    (card(15; "DevOps") | .content.repository = "devrandom-labs/other" | .sequence = -2 | dep(6)),
+    (card(17; "DevOps") | .content.repository = "devrandom-labs/other" | .sequence = -3)
   ]}' > "$BOARD"
 
 bash "$tree/graph/build.sh" "$data" > /dev/null

@@ -175,7 +175,7 @@ while :; do
 done
 jq -s '.' "$work/pull-rows.json" > "$work/pulls.json"
 pulls=$((limit - remaining))
-jq -r --arg project "$project" -f "$here/board.jq" "$work/board.json" > "$work/board.nq"
+jq -r --arg project "$project" --arg repository "$HARNESS_REPO" -f "$here/board.jq" "$work/board.json" > "$work/board.nq"
 jq -r -L "$here" --arg project "$project" -f "$here/changes.jq" "$work/pulls.json" > "$work/changes.nq"
 
 files=("$work/board.nq" "$work/changes.nq")
