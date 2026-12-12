@@ -1296,11 +1296,14 @@ wait "$empty_pgrep_target" 2>/dev/null || true
 rm -f "$fixture/empty-start"
 
 # Without real ps (Linux Nix sandbox), the ps stub reads /proc/<pid>/stat so a
-# zombie is reported as Z instead of keeping end_child spinning as S (#790).
+# zombie is reported as Z instead of keeping end_child spinning as S, and a
+# disappeared /proc/<pid>/stat exits non-zero instead of reporting S (#790).
 mkdir -p "$fixture/fake-proc/$$"
 printf '%s (cmd (parens)) Z 1 1 1 0\n' "$$" > "$fixture/fake-proc/$$/stat"
 expect Z "$(FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" ps -p "$$" -o stat=)"
 FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" fixture_dead "$$"
+rm "$fixture/fake-proc/$$/stat"
+FIXTURE_REAL_PS='' FIXTURE_PROC="$fixture/fake-proc" invoke 1 ps -p "$$" -o stat=
 rm -rf "$fixture/fake-proc"
 
 rm -f "$fixture/clock"

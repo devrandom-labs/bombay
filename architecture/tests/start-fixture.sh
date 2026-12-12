@@ -65,8 +65,9 @@ case "$*" in
     case "$4" in
       stat=)
         if [ -n "$FIXTURE_REAL_PS" ]; then "$FIXTURE_REAL_PS" "$@" 2>/dev/null || echo S
-        elif [ -r "${FIXTURE_PROC:-/proc}/$2/stat" ]; then
-          if IFS= read -r _stat < "${FIXTURE_PROC:-/proc}/$2/stat" 2>/dev/null; then
+        elif [ -n "${FIXTURE_PROC:-}" ] || [ -r /proc/$$/stat ]; then
+          _stat=''
+          if IFS= read -r _stat < "${FIXTURE_PROC:-/proc}/$2/stat" 2>/dev/null || [ -n "$_stat" ]; then
             _rest=${_stat##*) }
             printf '%s\n' "${_rest%% *}"
           else

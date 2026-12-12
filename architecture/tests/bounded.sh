@@ -5,7 +5,7 @@
 # A suite calls `bounded_run <seconds> "$BASH" "$0"` before its own work and
 # `bounded_track` once inside the bounded run.
 
-BOUNDED_SELF=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/${BASH_SOURCE[0]##*/}
+BOUNDED_SELF=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/${BASH_SOURCE[0]##*/}
 
 bounded_track() {
   [ -n "${BOUNDED_PROGRESS:-}" ] || return 0
@@ -35,17 +35,21 @@ bounded_snapshot() { # root_pid, out_file
       for dir in "$proc"/[0-9]*; do
         [ -r "$dir/stat" ] || continue
         pid=${dir##*/}
-        IFS= read -r stat < "$dir/stat" 2>/dev/null || continue
+        stat=''
+        IFS= read -r stat < "$dir/stat" 2>/dev/null || [ -n "$stat" ] || continue
         rest=${stat##*) }
-        read -r state ppid pgrp _ <<< "$rest"
+        read -r state ppid pgrp _ <<< "$rest" || continue
         wchan='-'
         if [ -r "$dir/wchan" ]; then
-          IFS= read -r wchan < "$dir/wchan" 2>/dev/null || wchan='-'
+          wchan=''
+          # Linux /proc/<pid>/wchan has no trailing newline, so read exits 1 on EOF.
+          IFS= read -r wchan < "$dir/wchan" 2>/dev/null || true
           [ -n "$wchan" ] || wchan='-'
         fi
         cmd=''
         if [ -r "$dir/cmdline" ]; then
           cmd=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null || true)
+          cmd=${cmd%" "}
         fi
         if [ -z "$cmd" ]; then
           cmd=${stat#*(}
@@ -126,12 +130,18 @@ bounded_run() { # limit, shell, script, args...
     progress=$work/progress
     snapshot=$work/snapshot
     timed_out=$work/timed_out
+    : > "$output"
+    : > "$progress"
     suite=''
     watcher=''
+    held=''
     stop_watcher() {
       [ -n "$watcher" ] || return 0
-      kill -TERM -- "-$watcher" 2>/dev/null || true
-      kill -TERM "$watcher" 2>/dev/null || true
+      if ! kill -KILL -- "-$watcher" 2>/dev/null; then
+        kill -TERM "$watcher" 2>/dev/null || true
+        sleep 0.05
+        kill -KILL "$watcher" 2>/dev/null || true
+      fi
       wait "$watcher" 2>/dev/null || true
       watcher=''
     }
@@ -146,33 +156,39 @@ bounded_run() { # limit, shell, script, args...
       rm -rf -- "$work"
     }
     trap cleanup_bounded EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'held=130' INT
+    trap 'held=143' TERM
     set -m
     {
-      BOUNDED_PROGRESS=$progress "$shell" "$script" "$@" > "$output" 2>&1 &
+      BOUNDED_PROGRESS=$progress "$shell" "$script" "$@" </dev/null > "$output" 2>&1 &
       suite=$!
-      "$BASH" -c '
+      BASH_ENV='' "$BASH" -c '
         spid=""
         trap '\''if [ -n "$spid" ]; then kill -KILL "$spid" 2>/dev/null || true; fi; exit 0'\'' TERM
         sleep "$1" &
         spid=$!
         wait "$spid" 2>/dev/null || exit 0
-        : > "$3"
+        spid=""
         # shellcheck disable=SC1090
         . "$5"
-        bounded_snapshot "$2" "$4"
+        bounded_snapshot "$2" "$4.tmp"
+        mv -f -- "$4.tmp" "$4" 2>/dev/null || true
+        : > "$3"
         kill -TERM -- "-$2" 2>/dev/null || true
         kill -TERM "$2" 2>/dev/null || true
         sleep 10 &
         spid=$!
         wait "$spid" 2>/dev/null || exit 0
+        spid=""
         kill -KILL -- "-$2" 2>/dev/null || true
         kill -KILL "$2" 2>/dev/null || true
       ' bounded-watch "$limit" "$suite" "$timed_out" "$snapshot" "$BOUNDED_SELF" </dev/null >/dev/null 2>&1 &
       watcher=$!
     } 2>/dev/null
     set +m
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ -n "$held" ]; then exit "$held"; fi
     wait "$suite" 2>/dev/null || code=$?
     suite=''
     stop_watcher
@@ -180,7 +196,7 @@ bounded_run() { # limit, shell, script, args...
       if [ "$code" != 137 ]; then code=124; fi
     fi
     cat "$output"
-    if [ -s "$snapshot" ]; then cat "$snapshot"; fi
+    if [ -f "$timed_out" ] && [ -s "$snapshot" ]; then cat "$snapshot"; fi
     if [ -f "$timed_out" ]; then
       line=$(tail -n 1 "$progress")
       printf '%s: ended by its %s s limit at line %s: %s\n' \

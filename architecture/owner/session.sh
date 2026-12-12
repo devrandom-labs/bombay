@@ -96,6 +96,7 @@ claim_once() {
 signal_child() { # signal
   if [ -n "$active_log" ]; then
     if ! kill -s "$1" -- "-$child" 2>/dev/null && process_alive "$child"; then
+      if [ "$1" = KILL ]; then kill -STOP "$child" 2>/dev/null || true; fi
       kill_tree "$child" "$1"
     fi
   else
@@ -166,10 +167,10 @@ end_child() {
   return 0
 }
 
-# Run the watchdog as a fresh process with stdin/stdout closed (keeping stderr
-# on $starts) so it never inherits session.sh's EXIT trap or job table, never
-# holds a caller's command-substitution pipe, and retries ALRM in case a single
-# signal races with wait (#790).
+# Run the watchdog as a fresh process with stdin/stdout redirected to /dev/null
+# (keeping stderr on $starts) so it never inherits session.sh's EXIT trap or
+# job table, never holds a caller's command-substitution pipe, and retries ALRM
+# in case a single signal races with wait (#790).
 start_watch() { # seconds
   "$BASH" -c '
     sleep "$1" || exit 1
@@ -324,7 +325,7 @@ release_signals() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP
-  if [ -n "$active_log" ]; then trap 'exit 124' ALRM; fi
+  if [ -n "$active_log" ]; then trap 'trap "" ALRM; exit 124' ALRM; fi
   if [ -n "$held_signal" ]; then exit "$held_signal"; fi
 }
 
