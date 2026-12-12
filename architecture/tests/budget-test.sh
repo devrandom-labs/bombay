@@ -9,7 +9,7 @@ work=$(cd -- "$work" && pwd -P)
 export HOME=$work/home XDG_STATE_HOME=$work/xdg XDG_CACHE_HOME=$work/cache
 mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$work/bin"
 state=$work/state
-export HARNESS_STATE=$state
+export HARNESS_STATE=$state HARNESS_REPO=devrandom-labs/bombay
 
 budget=$root/architecture/budget.sh
 supervisor=$root/architecture/run.sh
