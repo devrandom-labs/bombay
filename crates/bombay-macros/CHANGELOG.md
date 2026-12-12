@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.3.0...bombay-macros-v0.4.0) - 2026-12-12
+
+### Added
+
+- *(application)* [**breaking**] replace Application and topology! with static App and method #[bombay::actor] ([#621](https://github.com/devrandom-labs/bombay/pull/621)) ([#802](https://github.com/devrandom-labs/bombay/pull/802))
+
 ## [0.3.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.2.1...bombay-macros-v0.3.0) - 2026-12-04
 
 ### Added
