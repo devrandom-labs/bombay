@@ -35,9 +35,9 @@ awk '
   { print }
 ' "$tree/backlog.jq" > "$work/backlog.jq"
 mv -- "$work/backlog.jq" "$tree/backlog.jq"
-jq -n --arg assignee "$HARNESS_ASSIGNEE" '
+jq -n --arg assignee "$HARNESS_ASSIGNEE" --arg repository "$HARNESS_REPO" '
   def card($n; $stream): {
-    content: {number: $n}, title: "Card \($n)", workstream: $stream,
+    content: {number: $n, repository: $repository}, title: "Card \($n)", workstream: $stream,
     assignees: [$assignee], phase: "Phase 1", sequence: 1, kind: "Task", status: "Active"
   };
   def dep($n): .content.body = "## Dependencies\n/issues/\($n)";

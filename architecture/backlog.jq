@@ -22,9 +22,12 @@ def target_repository:
   ($ARGS.named.repository // $ENV.HARNESS_REPO // "")
   | if . == "" then error("backlog: the repository of the project is not set; pass --arg repository")
     else ascii_downcase end;
-# board.sh gives every issue its repository. An item with a number and no
-# repository is a card of the project.
-def home($repository): ($repository // target_repository | ascii_downcase) == target_repository;
+# board.sh gives every issue its repository, so an item with a number and no
+# repository is refused, not taken as a card of the project.
+def home($repository): ($repository | ascii_downcase) == target_repository;
+def numbered:
+  .items[] | select(.content.number != null)
+  | if (.content.repository // "") == "" then error("backlog: item #\(.content.number) has a number and no repository") else . end;
 # A card goes by its number. An issue of another repository goes by
 # "owner/name#number", so it never takes the place of the card with its number.
 def issue($repository; $number):
@@ -154,7 +157,7 @@ def backlog($cards; $by):
 
 # A board with no issue must fail too when the repository is not set.
 target_repository as $project
-| [.items[] | select(.content.number != null)] as $issues
+| [numbered] as $issues
 | [$issues[] | select(card)] as $cards
 | ($issues | map({key: (issue(.content.repository; .content.number) | tostring), value: .}) | from_entries) as $by
 | if $mode == "measure" then measure($cards; $by; target_assignee)

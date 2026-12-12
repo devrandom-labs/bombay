@@ -124,4 +124,18 @@ for board in board empty; do
   done
 done
 
+# An item with a number and no repository is refused, and the error names it.
+# A draft item with no number is no issue and stays unread.
+jq '.items += [{"content":{"number":301},"title":"No repository","kind":"Task"},{"content":{"number":302,"repository":""},"title":"Empty repository"},{"title":"Draft"}]' \
+  "$work/board.json" > "$work/unowned.json"
+for mode in next status; do
+  status=0
+  jq -r --arg lane nix --arg mode "$mode" --arg skip '' --arg assignee fixture-owner \
+    --arg repository fixture/home -f "$architecture/backlog.jq" "$work/unowned.json" > "$work/out" 2> "$work/error" || status=$?
+  [ "$status" = 5 ] || fail "an item with no repository returned $status in mode $mode"
+  [ ! -s "$work/out" ] || fail "an item with no repository gave output in mode $mode"
+  diff -u <(echo 'jq: error: backlog: item #301 has a number and no repository') \
+    <(sed -E 's/ \(at [^)]*\)//' "$work/error") || fail "wrong error for an item with no repository in mode $mode"
+done
+
 echo 'backlog-test: only an issue of the project repository is a card, and a link names a card only with no repository or that of the project'
