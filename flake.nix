@@ -162,6 +162,20 @@
           '';
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        remoteTests = pkgs.writeShellScript "remote-tests" ''
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          cargo test "$@" | tee "$log"
+          status=0
+          grep -aFxq 'running 0 tests' "$log" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "error: a named test target ran no test" >&2
+            exit 1
+          elif [ "$status" -ne 1 ]; then
+            exit "$status"
+          fi
+        '';
         harnessTools = [
           pkgs.ast-grep
           pkgs.oxigraph
@@ -380,8 +394,8 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                cargo test --locked -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test actor_interface --test fixed_supervisor_recovery -- --nocapture
-                cargo test --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test actor_interface --test fixed_supervisor_recovery -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
                 cargo doc --locked -p bombay-rs --features remote --no-deps
@@ -393,8 +407,8 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                cargo test --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test actor_interface --test fixed_supervisor_recovery
-                cargo test --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test actor_interface --test fixed_supervisor_recovery
+                ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
               '';
             }
           );
