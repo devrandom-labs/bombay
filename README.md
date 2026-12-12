@@ -1,10 +1,43 @@
 # Bombay
 
-Bombay runs statically typed Behavior actors on Tokio. The runtime owns each
-actor's mailbox, address and task. An application registers its actors on one
-`bombay::App` and reaches them through typed references.
+**A statically typed, local-first-to-cloud actor and event-sourced entity
+runtime for Rust.**
 
-The crate is `bombay-rs`; its library name is `bombay`.
+Bombay (crate `bombay-rs`, library `bombay`) runs actors whose every
+transition is a pure, synchronous value step from the
+[`bombay-behavior`](https://crates.io/crates/bombay-behavior) algebra
+(`State × Message → State × Actions`), executed on Tokio. One builder,
+`bombay::App`, registers plain Rust types as actors, hosts
+[`mnesis`](https://crates.io/crates/mnesis) aggregates as event-sourced
+entities, joins a mutual-TLS [Zenoh](https://zenoh.io) mesh addressed by
+cryptographic identity, and serves HTTP through `axum`.
+
+## Why Bombay exists
+
+Many actor runtimes were shaped around one kind of deployment: a homogeneous
+cluster in a data center, where nodes share a trusted network, actors are
+found by host/port or string paths, and messages are checked at run time.
+
+Bombay is built for software services and autonomous agents that run
+everywhere at once (local processes, desktop apps, phones, edge and robot
+nodes, cloud clusters) and must still talk to each other quickly, with static
+types, and without trusting the network in between:
+
+- **Identity is cryptographic.** A node is addressed by its KERI
+  [autonomic identifier](https://trustoverip.github.io/tswg-keri-specification/)
+  (`NodeAid`), principals by `PrincipalAid`, and the identity provider
+  (`MeshIdentity`, built on the `IdentityPort` contract) owns keys and proofs.
+  A remote actor is addressed by its node's AID, not by host and port.
+- **Transport is mutual TLS by default.** `App::identity(..)` starts a
+  Zenoh session over mTLS; every request and reply carries a proof the other
+  side verifies.
+- **Types are static end to end.** The application's actors, store and
+  identity are part of `App`'s type; a call to an actor that was never
+  registered does not compile.
+- **Uncertainty is never hidden.** A call whose outcome is unknown says so
+  (`Uncertain`); it is never reported as "did not run".
+
+## Quickstart
 
 ```rust
 use bombay::prelude::*;
@@ -26,111 +59,219 @@ impl Counter {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new().actor(Counter::default()).start().await?;
     let counter: ActorRef<Counter> = app.actor();
-    assert_eq!(counter.increment(2).await?, 2);
+    assert_eq!(counter.increment(1).await?, 1);
     app.shutdown().await?;
     Ok(())
 }
 ```
 
-The [API guide](docs/user-facing-api.md) is the crate's rustdoc front page, and
-its code blocks compile and run as doctests.
+`#[bombay::actor]` leaves `impl Counter` as written and generates a typed
+client with one `async` method per actor method. The method itself is still an
+ordinary synchronous `&mut self` function, so a unit test needs no runtime:
 
-## What an application uses
+```rust,ignore
+#[test]
+fn increments() {
+    assert_eq!(Counter::default().increment(1), 1);
+}
+```
 
-- **Method actors.** `#[bombay::actor]` on an `impl` of ordinary synchronous
-  methods generates a typed client with one `async` method per actor method.
-  The methods remain callable directly, without a runtime.
-- **Pools.** `actor.workers(n)` runs `n` clones of a method actor behind one
-  bounded queue.
-- **Supervision.** `actor.supervise()` restarts a method actor from a clone of
-  its registered state when a method panics, up to a restart limit.
-- **Raw behaviors.** An `impl` with a `receive` method, or any behavior from
-  `bombay::behavior` and the Behavior Actors templates, registers as
-  `behavior.stop_on_shutdown()` or starts on a running application with
-  `app.launch(behavior)`.
-- **Aggregates.** With `durable`, `App::new().store(store).actor(Aggregate)`
-  hosts an `#[mnesis::aggregate]` as one actor per ID, started on demand.
-- **Optional features.** `durable` adds `mnesis` aggregate hosting,
-  `axum` adds `App::serve`, and `remote` adds mutual-TLS Zenoh nodes with
-  remote exports and clients. The default feature set is empty.
+## One builder, two concepts, progressive scaling
 
-`App::start` uses the Tokio runtime it is awaited in and returns
-`StartupError::NoRuntime` without one. Registrations start in call order and
-retire in reverse order.
+An application grows by adding calls to the same `App`. Each call extends
+`App<Actors, Store, Identity>`, so a missing registration, a missing
+`.store(..)` or a missing `.identity(..)` is a `cargo check` error with a
+tailored `#[diagnostic::on_unimplemented]` message, not a runtime failure.
+
+### 1. Pools, supervision and behavior templates
+
+```rust,ignore
+let app = App::new()
+    .actor(Hasher.workers(4))          // four clones behind one bounded FIFO queue
+    .actor(Worker::default().supervise()) // restarted from its registered state on panic
+    .start()
+    .await?;
+```
+
+`.workers(n)` builds on the `FifoPool` template and `.supervise()` on
+`FixedSupervisor` with a `StableProxy`, so the same `ActorRef` reaches each
+replacement. Every template of
+[`bombay-behavior-actors`](https://crates.io/crates/bombay-behavior-actors)
+(`Machine`, `Stash`, `KeyedPool`, `DynamicSupervisor`, timers, workflows, ...)
+and any `#[bombay::actor]` with a raw `fn receive(&mut self, ..)` registers as
+`behavior.stop_on_shutdown()` or starts later with `app.launch(behavior)`.
+
+### 2. Event-sourced entities (`feature = "durable"`)
+
+```rust,ignore
+#[mnesis::aggregate(state = Balance, error = Infallible, id = String)]
+struct Account;
+
+impl Handle<Deposit> for Account {
+    fn handle(_: &Balance, Deposit(amount): Deposit) -> Result<Option<Events<Movement>>, Infallible> {
+        Ok(Some(Events::new(Movement::Deposited(amount))))
+    }
+}
+
+let app = App::new().store(store).actor(Account).start().await?;
+let decision = app.entity::<Account, _>("alice").handle(Deposit(5)).await?;
+```
+
+`.store(..)` takes any `mnesis-store` `PolicyInbox` backend, such as
+`mnesis_inmemory::InMemoryStore` or the embedded `mnesis_fjall::FjallStore`;
+database drivers stay outside `bombay-rs`. Each entity ID is one actor,
+activated on its first command and rehydrated from its events. Commands to one
+ID run in arrival order through an epoch-fenced guarded commit. A write whose
+outcome is unknown returns `EntityError::Uncertain { command, cause }`, and
+`recover(command, &[])` reads back what was recorded. `Account.family(name)`
+(from `Hosted`) isolates one aggregate's streams on a shared store.
+
+### 3. Cryptographic mesh (`feature = "remote"`)
+
+```rust,ignore
+#[bombay::actor(remote)]
+impl Counter {
+    fn increment(&mut self, by: u64) -> u64 { self.value += by; self.value }
+}
+
+let app = App::new().identity(identity).actor(Counter::default().expose()).start().await?;
+match app.remote::<Counter>(peer_aid).increment(1).await {
+    Ok(value) => println!("the peer's counter is {value}"),
+    Err(RemoteCallError::Uncertain(_)) => println!("the call may have run"),
+    Err(_) => println!("the call did not run"),
+}
+```
+
+`.identity(..)` starts the mTLS Zenoh session automatically; peers address
+exposed actors by their `NodeAid`. `.expose()` and `app.remote` do not
+compile on an `App` without an identity. Every remote call ends in a value,
+a proof that the method did not run (`Protection`, `Refused`, or the host's
+authenticated `Denied`), or explicit `Uncertain`. Tests opt in to simulated
+proofs with `.test_identity(..)`.
+
+### 4. HTTP (`feature = "axum"`)
+
+```rust,ignore
+App::new()
+    .actor(Counter::default())
+    .serve(address, |app| Router::new().route("/increment", post(increment)).with_state(app.actor()))
+    .await?;
+```
+
+`serve` binds before any actor starts, serves until the application is asked
+to stop or an actor terminates, then shuts every actor down and reports both
+results.
 
 ## Outcomes stay explicit
 
-- A call that returns `LocalCallError::Unanswered` reached the actor, which
-  ended it without a value; it proves nothing about whether the method ran.
-  The other variants, `Unread` included, prove the method never ran.
-- A call has no deadline of its own. A `tokio::time::timeout` around it
-  proves nothing about execution when it expires.
-- `RunningApp::shutdown` returns `Ok(())` only when every actor's retirement
-  is established and no failure was found. `shutdown_with_report` returns the
-  `ShutdownReport` for the caller to judge.
-- Dropping a `RunningApp` without calling a shutdown method cancels its actors
-  without waiting for their retirement.
+| Boundary | "Did not commit / run" is proven by | "May have run" is reported as |
+| --- | --- | --- |
+| Local call | `Allocation`, `Closed`, `Refused`, `Returned`, `Unread` | `LocalCallError::Unanswered` |
+| Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }` |
+| Remote call | `Protection`, `Refused`, `Denied` | `RemoteCallError::Uncertain` |
+
+A call has no deadline of its own; an expired `tokio::time::timeout` around
+it proves nothing about execution. `RunningApp::shutdown` returns `Ok(())`
+only when every actor's retirement is established and no failure was found;
+`shutdown_with_report` returns the `ShutdownReport` for the caller to judge.
+
+## How Bombay compares
+
+Bombay sits alongside Erlang/OTP, Akka/Pekko, Orleans and the Rust actor
+crates (Actix, Kameo, Ractor). Its trade-offs are deliberate:
+
+- **Pure `sans-IO` fold core.** Every actor transition is a synchronous value
+  step returning typed `Actions`; I/O, clocks and spawning happen outside it.
+  Transitions are testable deterministically with no async runtime, lock or
+  timer.
+- **Static wiring.** Messages travel as each actor's own typed protocol, and
+  lookups, stores and identities are checked at compile time. Bombay does not
+  dispatch messages through `Box<dyn Any>`; type erasure appears only where
+  Rust hands over an erased value (caught panic payloads, unread-mailbox
+  evidence in a shutdown report) and in one per-protocol namespace map keyed by
+  `TypeId`.
+- **Identity-addressed, mutually authenticated transport.** Peers are KERI
+  AIDs over mTLS Zenoh, so heterogeneous local, mobile, edge and cloud nodes
+  share one addressing model instead of a data-center membership ring.
+- **Authoritative-fact conservation.** Disconnects, timeouts and unverified
+  replies after transmission are never reclassified as "did not run".
+
+What Bombay does not offer: it is pre-1.0 (`0.x`) and its public API still
+changes; it has no hot code upgrade; `app.entity` reaches only the entities its
+own node hosts, and remote calls reach exposed actors, not entities; its
+ecosystem is Rust-only and far smaller than OTP's, Akka's or Orleans'.
+
+## Architecture
+
+Bombay is a five-layer pyramid ([ADR 0001](docs/adr/0001-layer-bombay-crates.md)),
+each layer depending only on the layers below it:
+
+| Layer | Contents |
+| --- | --- |
+| 0 | `bombay-behavior`: the pure `Behavior → Actions` algebra |
+| 1 | `bombay-behavior-actors`, `bombay-engine` (the causal-turn `Driver`), address, communication, timers, observe |
+| 2a | Pure `sans-IO` domains: auth, wire, placement, durable |
+| 2b | Local runtime, entity directory, narrow ports (`IdentityPort`, `TransportPort`), deterministic cluster simulation |
+| 3 | Adapters: Zenoh (`remote`) and Axum (`http`) |
+| 4 | `bombay-rs`: `App`, conformance suites, examples |
+
+Layer boundaries are enforced by standalone manifests under `tests/layers/`.
+The [architecture overview](docs/arch/architecture.md) describes the layers
+and the repository layout. The crate requires `panic = "unwind"`.
 
 ## Examples
 
 Each example is a separate program; [`examples/README.md`](examples/README.md)
 describes them and how to run them.
 
-- [counter](examples/counter/src/main.rs): a method actor.
-- [worker-pool](examples/worker-pool/src/main.rs): a pooled method actor.
-- [supervision](examples/supervision/src/main.rs): a supervised method actor.
-- [actor-templates](examples/actor-templates/src/main.rs): launched template
-  behaviors with a receive timeout and a shutdown policy.
-- [axum](examples/axum/src/main.rs): HTTP routes over a method actor.
-- [durable-entity](examples/durable-entity/src/main.rs): an `mnesis`
-  aggregate hosted on `App` over an embedded store.
-- [remote-counter](examples/remote-counter/README.md): two programs that
-  call an exposed actor over the mTLS mesh.
+| Example | Shows | Feature |
+| --- | --- | --- |
+| [`counter`](examples/counter/src/main.rs) | A method actor, tested without a runtime | none |
+| [`worker-pool`](examples/worker-pool/src/main.rs) | `actor.workers(n)` | none |
+| [`supervision`](examples/supervision/src/main.rs) | `actor.supervise()` and a restart | none |
+| [`actor-templates`](examples/actor-templates/src/main.rs) | `app.launch` with `Machine` and `ActorExt` policies | none |
+| [`axum`](examples/axum/src/main.rs) | `App::serve` | `axum` |
+| [`durable-entity`](examples/durable-entity/src/main.rs) | An `mnesis` aggregate over embedded Fjall, surviving `SIGKILL` | `durable` |
+| [`remote-counter`](examples/remote-counter/README.md) | Two processes over the mTLS mesh | `remote` |
 
-## Architecture
+## Cargo features
 
-```text
-Behavior + bombay-engine::Driver
-  inside Environment / ActiveEnvironment
-    + Bombay Communication mailbox
-    + Bombay Address lease
-    + Bombay Observe termination and retirement observations
-    + actor-owned Bombay Timers queue
-    + typed capability-lane interpreters
-    + Bombay-owned task hierarchy
-```
+| Feature | Adds |
+| --- | --- |
+| `durable` | `bombay::durable`: `App::store`, `mnesis` aggregate hosting, `EntityRef` |
+| `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote` |
+| `axum` | `bombay::http` and `App::serve` |
+| `conformance` | Portable conformance suites for identity-port implementations |
 
-`bombay_engine::Driver` executes Behavior turns. An application does not
-construct a Driver, mailbox, timer queue or interpreter; it registers actors
-on `App`. The crate requires `panic = "unwind"`. The
-[architecture overview](docs/arch/architecture.md) describes the layers and
-the repository layout.
-
-Roadmap execution is tracked on
-[Bombay Project #6](https://github.com/orgs/devrandom-labs/projects/6).
+The default feature set is empty.
 
 ## Documentation
 
-- [Documentation Index](docs/README.md)
-- [User-Facing API Guide](docs/user-facing-api.md)
-- [Architecture Overview](docs/arch/architecture.md)
-- [ADR 0001: Segregate Publishable `crates/` and Enforce 5-Layer Boundaries](docs/adr/0001-layer-bombay-crates.md)
-- [Driver Law](docs/driver-law.md)
+- [User-facing API guide](docs/user-facing-api.md), the crate's rustdoc front
+  page; its code blocks run as doctests.
+- [Documentation index](docs/README.md)
+- [Architecture overview](docs/arch/architecture.md)
+- [ADR 0001: layered crates and boundaries](docs/adr/0001-layer-bombay-crates.md)
+- [Driver law](docs/driver-law.md)
+
+Roadmap execution is tracked on
+[Bombay Project #6](https://github.com/orgs/devrandom-labs/projects/6).
 
 ## Development
 
 ```console
 nix develop -c cargo build --workspace
-nix develop -c cargo test --workspace
-nix develop -c cargo fmt --all -- --check
-nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+nix develop -c cargo test --workspace --all-features
+nix develop -c cargo clippy --workspace --all-targets --all-features -- -D warnings
 nix develop -c just local-gate
+nix flake check
 ```
 
-The toolchain is pinned in `rust-toolchain.toml`; `nix develop` provides the
-repository development shell. `just local-gate` runs the architecture rules,
-the step checks, `cargo deny` and the format check. `nix flake check` is the
-gate that pull requests must pass.
+The toolchain is pinned in `rust-toolchain.toml`, and `nix develop` provides
+every tool. `just local-gate` runs the architecture rules, the step checks,
+`cargo deny` and the format check; `nix flake check` is the gate every pull
+request must pass.
 
-Nix checks omit debug symbols and incremental artifacts to limit build-disk
-use.
+## License
+
+Licensed under either of MIT or Apache-2.0, at your option.

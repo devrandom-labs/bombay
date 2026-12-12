@@ -181,7 +181,7 @@ if [ "$lane" != turn ]; then
   fi
   if [ -z "${STEP_LEAD:-}" ]; then
     say "STEP_LEAD is not set. Set the lead command first, for example:"
-    say '  export STEP_LEAD="claude -p --model fable --effort xhigh --strict-mcp-config --permission-mode auto"'
+    say '  export STEP_LEAD="claude -p --model opus --effort high --strict-mcp-config --permission-mode auto"'
     exit 2
   fi
   if [ -z "${RUN_ITEMS:-}" ]; then
@@ -895,21 +895,48 @@ limit_pr() { # card number
   echo "$pr"
 }
 
-# A Fable lead whose own pool is spent, while the Claude account still serves
-# other models, goes on with Opus for the rest of this run (#800). The ended
-# launch is not a lead that cannot start, and it records no cooldown.
-fable_fallback() {
-  local IFS=$' \t\n' model words=() lead=() index=0 fable=0
-  [ -f "$root/architecture/budget.sh" ] || return 1
-  model=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-model-limit claude .cache/step.log 2> /dev/null 7>&-) || return 1
-  [ "$model" = fable ] || return 1
+# The model that STEP_LEAD names with `--model <name>` or `--model=<name>`, in
+# lower case, or `-` when it names none. budget.sh counts Fable by this name.
+lead_model() {
+  local IFS=$' \t\n' words=() index=0 model=-
   read -ra words <<< "$STEP_LEAD"
   while [ "$index" -lt "${#words[@]}" ]; do
     case "${words[index]}" in
+      --model) model=${words[index + 1]:--} index=$((index + 2)) ;;
+      --model=*) model=${words[index]#--model=} index=$((index + 1)) ;;
+      *) index=$((index + 1)) ;;
+    esac
+  done
+  printf '%s\n' "$model" | env LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# A Fable lead whose own pool is spent, while the Claude account still serves
+# other models, goes on with Opus for the rest of this run (#800). The ended
+# launch is not a lead that cannot start, and it records no claude cooldown;
+# budget.sh records the Fable cooldown that later reservations read.
+fable_fallback() {
+  local model
+  [ -f "$root/architecture/budget.sh" ] || return 1
+  model=$(HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" detect-model-limit claude .cache/step.log 2> /dev/null 7>&-) || return 1
+  [ "$model" = fable ] || return 1
+  lead_as_opus || return 1
+  say "the Fable limit is reached; the lead goes on as: $STEP_LEAD"
+  note "the Fable limit is reached; the lead goes on with Opus" || true
+}
+
+# Rewrites a STEP_LEAD that names Fable to `--model opus --effort high`, for
+# the rest of this run. Fails, leaving STEP_LEAD as it was, for any other lead.
+lead_as_opus() {
+  local IFS=$' \t\n' words=() lead=() index=0 fable=0 lowered=''
+  read -ra words <<< "$STEP_LEAD"
+  while [ "$index" -lt "${#words[@]}" ]; do
+    lowered=$(printf '%s' "${words[index]}" | env LC_ALL=C tr '[:upper:]' '[:lower:]')
+    case "$lowered" in
       --model)
-        [ "${words[index + 1]:-}" = fable ] || return 1
+        lowered=$(printf '%s' "${words[index + 1]:-}" | env LC_ALL=C tr '[:upper:]' '[:lower:]')
+        case "$lowered" in fable|claude-fable*) ;; *) return 1 ;; esac
         fable=1 lead+=(--model opus --effort high) index=$((index + 2)) ;;
-      --model=fable) fable=1 lead+=(--model opus --effort high) index=$((index + 1)) ;;
+      --model=fable|--model=claude-fable*) fable=1 lead+=(--model opus --effort high) index=$((index + 1)) ;;
       --model=*) return 1 ;;
       --effort) index=$((index + 2)) ;;
       --effort=*) index=$((index + 1)) ;;
@@ -918,8 +945,22 @@ fable_fallback() {
   done
   [ "$fable" = 1 ] || return 1
   STEP_LEAD=${lead[*]}
-  say "the Fable limit is reached; the lead goes on as: $STEP_LEAD"
-  note "the Fable limit is reached; the lead goes on with Opus" || true
+}
+
+# Reserves the lead's budget slot under the model it names. A Fable lead that
+# only the Fable sub-cap or Fable cooldown refuses goes on with Opus for the
+# rest of this run and reserves again; any other refusal stands.
+reserve_lead() { # provider, card
+  local code=0 refusal
+  HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$1" "lane:$lane:$2" "$(lead_model)" 2> .cache/budget.err 7>&- || code=$?
+  refusal=$(tail -n 1 .cache/budget.err 2> /dev/null) || true
+  if [ "$code" -eq 75 ] && [ "$1" = claude ] && [[ $refusal == 'budget: claude (fable) '* ]] && lead_as_opus; then
+    say "${refusal#budget: }; the lead goes on as: $STEP_LEAD"
+    note "the Fable budget is spent; the lead goes on with Opus" || true
+    code=0
+    HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$1" "lane:$lane:$2" "$(lead_model)" 2> .cache/budget.err 7>&- || code=$?
+  fi
+  return "$code"
 }
 
 # One session of the lead on a card. Sets `result` and `seconds`.
@@ -933,7 +974,7 @@ session() { # card line or a label, note for the lead, prompt
   acquire_active_lane
   if [ "$provider" != custom ] && [ -f "$root/architecture/budget.sh" ]; then
     code=0
-    HARNESS_STATE="${HARNESS_STATE:-}" bash "$root/architecture/budget.sh" reserve "$provider" "lane:$lane:$number" 2> .cache/budget.err 7>&- || code=$?
+    reserve_lead "$provider" "$number" || code=$?
     if [ "$code" -ne 0 ]; then
       release_active_lane
       stop "$(tail -n 1 .cache/budget.err 2> /dev/null || echo "daily $provider budget or cooldown active")" "$([ "$code" -eq 75 ] && echo 0 || echo "$code")"

@@ -733,7 +733,7 @@ claude_flags() {
 }
 
 for lead in "$fable_lead" 'claude -p --model=fable --effort=xhigh --strict-mcp-config --permission-mode auto'; do
-  name="a claude lead at the Fable limit goes on with Opus in the same session, with no strike and no cooldown: $lead"
+  name="a claude lead at the Fable limit goes on with Opus in the same session, with no strike and no claude cooldown: $lead"
   dir=$work/case$((case_number + 1))
   run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
     HARNESS_CLAUDE_DAILY_LIMIT=2 HARNESS_MAX_ACTIVE_LANES=1 \
@@ -747,8 +747,31 @@ for lead in "$fable_lead" 'claude -p --model=fable --effort=xhigh --strict-mcp-c
   [ "$(grep -c '^run: session on' "$dir/out")" -eq 2 ] || fail "$name: the fallback did not stay in its session"
   [ "$(wc -l < "$dir/state/budget.tsv" | tr -d ' ')" -eq 2 ] || fail "$name: wrong budget slots: $(cat "$dir/state/budget.tsv")"
   [ ! -e "$dir/state/budget-claude.cooldown" ] || fail "$name: the Fable limit recorded a cooldown of claude"
+  [ -s "$dir/state/budget-claude-fable.cooldown" ] || fail "$name: the Fable limit recorded no Fable cooldown"
+  [ "$(cut -f 4 "$dir/state/budget.tsv")" = $'fable\nopus' ] || fail "$name: wrong reserved models: $(cat "$dir/state/budget.tsv")"
   expect "$name" '^run: parked #2: blocked y$'
 done
+
+name="a claude lead whose Fable budget is spent goes on with Opus before it launches"
+dir=$work/case$((case_number + 1))
+run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
+  HARNESS_FABLE_DAILY_LIMIT=0 HARNESS_MAX_ACTIVE_LANES=1 \
+  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+sessions "$name" 2; order 1 2
+[ "$(claude_flags)" = "$(printf '%s\n' "$opus_flags" "$opus_flags")" ] || fail "$name: wrong claude calls: $(claude_flags)"
+[ "$(grep -c 'the lead goes on as' "$dir/out")" -eq 1 ] || fail "$name: the fallback was not reported once"
+expect "$name" "^run: claude \\(fable\\) is disabled \\(daily limit 0\\); the lead goes on as: claude $opus_flags\$"
+[ "$(cut -f 4 "$dir/state/budget.tsv")" = $'opus\nopus' ] || fail "$name: wrong reserved models: $(cat "$dir/state/budget.tsv")"
+[ ! -e "$dir/state/budget-claude.cooldown" ] || fail "$name: the Fable budget recorded a cooldown of claude"
+
+name="a claude lead that the account budget refuses stops and does not go on with Opus"
+dir=$work/case$((case_number + 1))
+run_case "$name" 0 'blocked x' RUN_QUICK=999 HARNESS_STATE="$dir/state" HARNESS_CLAUDE_DAILY_LIMIT=0 \
+  STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
+sessions "$name" 0
+[ ! -e "$dir/claude.args" ] || fail "$name: claude was launched: $(claude_flags)"
+expect "$name" '^run: budget: claude is disabled \(daily limit 0\)$'
+! grep -q 'goes on as' "$dir/out" || fail "$name: the account refusal was taken for the Fable budget"
 
 name="a claude lead at the account limit cools down and does not go on with Opus"
 dir=$work/case$((case_number + 1))

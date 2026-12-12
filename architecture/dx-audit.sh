@@ -167,7 +167,7 @@ if [ -d crates ]; then
   fi
 fi
 
-preset_ceiling=${DX_AUDIT_PRESET_CEILING:-8}
+preset_ceiling=${DX_AUDIT_PRESET_CEILING:-2}
 if [ "$missing_presets" -gt "$preset_ceiling" ]; then
   printf 'error[missing-preset]: %s public Config/Limits/Capacity structs lack Default or fn standard() (ceiling %s): %s\n' \
     "$missing_presets" "$preset_ceiling" "$missing_list"
@@ -182,7 +182,7 @@ if [ -n "$journal_hits" ]; then
   failed=1
 fi
 
-aid_ceiling=${DX_AUDIT_STRING_AID_CEILING:-3}
+aid_ceiling=${DX_AUDIT_STRING_AID_CEILING:-0}
 if [ "$string_aid_count" -gt "$aid_ceiling" ]; then
   printf 'error[handrolled-aid]: %s string-backed Aid/Said definitions exceed ceiling %s.\n' "$string_aid_count" "$aid_ceiling"
   echo 'note: Use keri_events::{Identifier, Said} and cesr-rs primitives (#626) instead of String/Box<str> wrappers.'

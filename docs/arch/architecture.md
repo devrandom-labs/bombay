@@ -12,6 +12,7 @@ bombay/
 │   └── bombay-macros/       # The #[bombay::actor] attribute macro
 ├── examples/                # Runnable standalone and multi-process examples
 ├── tests/                   # Non-published verification, fuzz, perf & layer checks
+│   ├── durable-drivers/     # mnesis-inmemory / mnesis-fjall stores for durable tests and doctests
 │   ├── engine-fuzz/         # Causal-turn libFuzzer harness
 │   ├── layers/              # publish = false Cargo manifests enforcing Layers 2a, 2b, 3
 │   ├── observe-{tests,fuzz,perf}/
@@ -51,4 +52,4 @@ flowchart TD
 1. **Pure Fold & `sans-IO` Domains (`src/domain/*`):** `Behavior` transitions and Layer 2a state machines take immutable/owned domain values and return `#[must_use]` typed decisions or `Actions`. Standalone Cargo manifests and Clippy configurations under `tests/layers/domain-*/` enforce the domain dependency and I/O restrictions.
 2. **Authoritative-Fact Conservation:** Typed outcomes from `Driver`, `Address`, `Communication`, `Observe`, `Timers`, and narrow `ports::*` traits are never erased (workspace `clippy::map_err_ignore`). Disconnect or timeout uncertainty is never reported as proven non-execution.
 3. **Single-Technology Adapter Containment:** `bombay-zenoh*` is confined to `src/remote/` and `axum*` is confined to `src/http/`, enforced mechanically by `deny.toml`, `ast-grep`, and `tests/layers/*`.
-4. **First-Party Reuse & Driver-Free Persistence Seam:** Bombay reuses published `cesr-rs` / `keri-events` / `keri-rs` primitives (`#626`) and integrates driver-free `mnesis` + `mnesis-store` event-sourced entity hosting behind `feature = "durable"` (`#626` + `#479`, retiring the separate `mnesis-bombay` bridge) alongside narrow ports (`IdentityPort`, `OutboxPort`, `ReminderPort`, `PlacementPort`, `TransportPort`), `ClusterSimulator`, and `bombay::testing::conformance` — keeping physical database drivers and downstream product logic outside `bombay-rs`.
+4. **First-Party Reuse & Driver-Free Persistence Seam:** Bombay reuses published `cesr-rs` / `keri-events` / `keri-rs` primitives (`#626`) and integrates driver-free `mnesis` + `mnesis-store` event-sourced entity hosting behind `feature = "durable"` (`#626` + `#479`, retiring the separate `mnesis-bombay` bridge) alongside the narrow ports `IdentityPort` and `TransportPort`, the crate-internal deterministic `ClusterSimulator`, and `bombay::testing::conformance` — keeping physical database drivers and downstream product logic outside `bombay-rs`.

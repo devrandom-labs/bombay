@@ -82,6 +82,7 @@ pub mod remote {
         RemoteRef,
     };
     pub use crate::domain::wire::key;
+    pub use crate::ports::identity::{DeploymentId, NodeAid};
     pub use crate::remote_adapter::{
         CallOutput, ConnectionEndpoints, CredentialSource, DEFAULT_CALL_TIMEOUT,
         DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, InboundCall, IngressError, MeshCloseError,
@@ -125,7 +126,7 @@ pub mod prelude {
         Step,
     };
     #[cfg(feature = "durable")]
-    pub use crate::durable::{Decision, EntityRef, StoreConfig};
+    pub use crate::durable::{Decision, EntityRef, Hosted, StoreConfig};
     #[cfg(feature = "remote")]
     pub use crate::remote::{MeshIdentity, RemoteActor, RemoteCallError, RemoteRef};
     pub use crate::{
