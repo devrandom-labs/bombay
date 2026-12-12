@@ -68,29 +68,26 @@ pub mod ports;
 #[cfg(feature = "remote")]
 #[path = "remote/mod.rs"]
 mod remote_adapter;
-/// Remote declarations, verification and ingress retention, with `remote`.
+/// The automatic mTLS mesh, with `remote`.
 ///
-/// The provider owns authentication policy. Network connections, authorization
-/// and actor-mailbox admission retain their separate contracts.
+/// `App::new().identity(identity)` joins an application to its deployment's
+/// mesh: `.actor(actor.expose())` makes a `#[bombay::actor(remote)]` actor
+/// callable by this node's AID, and `app.remote::<A>(peer)` calls actors on
+/// peer nodes. The identity provider owns keys and proofs; every call ends
+/// in a value, a proven refusal or denial, or explicit uncertainty.
 #[cfg(feature = "remote")]
 pub mod remote {
-    pub use crate::application::node::{
-        IdentityNodeOpenError, Node, NodeExecutionRefusal, NodeHandle, NodeOpenError, NodeParts,
-        NodeRun, NodeWork,
+    pub use crate::application::{
+        ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
+        RemoteRef,
     };
     pub use crate::domain::wire::key;
-    pub use crate::interface::InstalledFamilies;
     pub use crate::remote_adapter::{
-        Attempt, CallbackClientInputs, CallbackExportInputs, Client, ClientError, ClientLimits,
-        ClientProtocol, ConnectionEndpoints, CredentialSource, Export, ExportClientError,
-        ExportError, ExportLimits, ExportPanics, ExportProtocol, ExportRefusals, IdentityClient,
-        IdentityClientConfig, IdentityClientInputs, IdentityDeployment, IdentityExport,
-        IdentityExportConfig, IdentityExportInputs, IdentityReplyRefusal, IdentityRequestRefusal,
-        IngressError, Metadata, Network, NetworkLayout, NodeCloseError, NodeStartupRefusal,
-        OperationDeclaration, OutgoingOperation, ProducerPanics, ReceivedPair, RefusalRetention,
-        Reply, ReplyOriginal, Request, RequestKey, RequestParts, Response, Stop, StopOriginal,
-        Submission, SubmissionOriginal, SubmissionPermission, json, reply, stop, submission,
-        try_retain, verify,
+        CallOutput, ConnectionEndpoints, CredentialSource, DEFAULT_CALL_TIMEOUT,
+        DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, InboundCall, IngressError, MeshCloseError,
+        MeshIdentity, MeshStartupError, Metadata, Network, NetworkLayout, NodeStartupRefusal,
+        RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, json, request_binding,
+        try_retain,
     };
 }
 mod retirement;
@@ -129,6 +126,8 @@ pub mod prelude {
     };
     #[cfg(feature = "durable")]
     pub use crate::durable::{Decision, EntityRef, StoreConfig};
+    #[cfg(feature = "remote")]
+    pub use crate::remote::{MeshIdentity, RemoteActor, RemoteCallError, RemoteRef};
     pub use crate::{
         ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
         ApplicationSender, CallError, CallReply, ClientTargetError, Completion, ExternalActor,

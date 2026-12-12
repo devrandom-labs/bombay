@@ -32,6 +32,28 @@
 +  |
 +2 |     ActivatingSlot, ActiveSlot, DrainingSlot, SlotDecision, bombay::entity::lifecycle::SlotEffect, SlotEffectBatch,
 +  |                                                             +++++++++++++++++++++++++++
+--- a/crates/bombay/tests/compile/fail/expose_requires_identity.stderr
++++ b/crates/bombay/tests/compile/fail/expose_requires_identity.stderr
+@@ -9,7 +9,7 @@
+    = help: the trait `Registration<(), (), _>` is not implemented for `Exposed<Counter>`
+    = note: an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`
+    = note: an exposed remote actor requires `.identity(...)` on `App` before `.actor(actor.expose())`
+-help: the trait `Registration<Store, Identity, ExposedRegistration>` is conditionally implemented for `Exposed<R>`
++help: the trait `Registration<Store, Identity, ExposedRegistration>` is implemented for `Exposed<R>`
+   --> src/application/remote.rs
+    |
+    | / impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
+@@ -17,9 +17,7 @@
+    | |     R: StartRegistration,
+    | |     R::Actor: RemoteActor,
+    | |     Identity: Meshed,
+-   | |_______________------^
+-   |                 |
+-   |                 unsatisfied requirement introduced here: `(): Meshed`
++   | |_____________________^
+ note: required by a bound in `bombay::App::<Actors, Store, Identity>::actor`
+   --> src/application/mod.rs
+    |
 --- a/crates/bombay/tests/compile/fail/interpreter_owner.stderr
 +++ b/crates/bombay/tests/compile/fail/interpreter_owner.stderr
 @@ -7,13 +7,12 @@
@@ -48,7 +70,7 @@
 -   | |        -------------------------------------- unsatisfied requirement introduced here: `StopOnShutdown<Document>: bombay::application::root::LaunchOn<(Arc<bombay::topology::AppSpaces>, bombay::Runtime<{closure@$DIR/tests/compile/fail/interpreter_owner.rs:70:67: 70:69}>)>`
     | |     Interpreter: InterpreterFactory + 'static,
     | |______________________________________________^
- note: required by a bound in `RunningApp::<Actors, Store>::launch`
+ note: required by a bound in `RunningApp::<Actors, Store, Identity>::launch`
 @@ -32,13 +31,12 @@
     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
     |
@@ -63,7 +85,7 @@
 -   | |        -------------------------------------- unsatisfied requirement introduced here: `StopOnShutdown<Document>: bombay::application::root::LaunchOn<(Arc<bombay::topology::AppSpaces>, bombay::Runtime<{closure@$DIR/tests/compile/fail/interpreter_owner.rs:70:67: 70:69}>)>`
     | |     Interpreter: InterpreterFactory + 'static,
     | |______________________________________________^
- note: required by a bound in `RunningApp::<Actors, Store>::launch`
+ note: required by a bound in `RunningApp::<Actors, Store, Identity>::launch`
 @@ -57,13 +55,12 @@
     |              ^^^^^ unsatisfied trait bound
     |
@@ -78,16 +100,7 @@
 -   | |        -------------------------------------- unsatisfied requirement introduced here: `StopOnShutdown<Document>: bombay::application::root::LaunchOn<(Arc<bombay::topology::AppSpaces>, bombay::Runtime<{closure@$DIR/tests/compile/fail/interpreter_owner.rs:70:67: 70:69}>)>`
     | |     Interpreter: InterpreterFactory + 'static,
     | |______________________________________________^
- note: required by a bound in `RunningApp::<Actors, Store>::launch`
---- a/crates/bombay/tests/compile/fail/remote_export_withdrawal_reuse.stderr
-+++ b/crates/bombay/tests/compile/fail/remote_export_withdrawal_reuse.stderr
-@@ -8,5 +8,5 @@
- 6 |     let second = withdraw().await;
-   |                  ^^^^^^^^ value used here after move
-   |
--note: `std::ops::AsyncFnOnce::async_call_once` takes ownership of the receiver `self`, which moves `withdraw`
-+note: `async_call_once` takes ownership of the receiver `self`, which moves `withdraw`
-  --> $RUST/core/src/ops/async_function.rs
+ note: required by a bound in `RunningApp::<Actors, Store, Identity>::launch`
 --- a/crates/bombay/tests/compile/fail/worker_factory_not_callable.stderr
 +++ b/crates/bombay/tests/compile/fail/worker_factory_not_callable.stderr
 @@ -1,4 +1,4 @@

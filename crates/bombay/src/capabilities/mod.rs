@@ -1878,8 +1878,6 @@ mod atomic_interpretation_contract {
             Config::new(2),
             termination,
             cancellation,
-            #[cfg(feature = "remote")]
-            None,
             move |control, timers, observations| {
                 ActionInterpreter::new(ApplicationCapabilities::<Root, ()>::new_with_bindings(
                     ApplicationCapabilityInputs {
@@ -2571,8 +2569,6 @@ mod atomic_interpretation_contract {
                 Config::new(2),
                 termination,
                 cancellation,
-                #[cfg(feature = "remote")]
-                None,
                 move |control, timers, observations| {
                     ActionInterpreter::new(ApplicationCapabilities::<Root, ()>::new_with_bindings(
                         ApplicationCapabilityInputs {
@@ -2899,8 +2895,6 @@ mod atomic_interpretation_contract {
                 Config::new(2),
                 termination,
                 cancellation,
-                #[cfg(feature = "remote")]
-                None,
                 move |control, timers, observations| {
                     ActionInterpreter::new(ApplicationCapabilities::<Root, ()>::new_with_bindings(
                         ApplicationCapabilityInputs {
@@ -3182,8 +3176,6 @@ mod live_capability_retirement {
             Config::new(2),
             observation,
             cancellation,
-            #[cfg(feature = "remote")]
-            None,
             move |control, timers, observations| {
                 let mut capabilities =
                     ApplicationCapabilities::<ObservingActor, ()>::new_with_bindings(
@@ -3297,7 +3289,7 @@ mod capability_task_retirement {
     use crate::capabilities::reports::TerminalReportTransaction;
     use crate::capabilities::{ActionInterpreter, RetireCapabilities};
     use crate::capabilities::{ApplicationCapabilities, ApplicationCapabilityInputs, NoParent};
-    use crate::launch::{ActorSpace, spawn_local_execution};
+    use crate::launch::{ActorSpace, LocalExecution, spawn_local_execution};
     use crate::local::environment::{LocalResidual, RetirementResources};
     use crate::local::execution::LocalRetirementRequest;
     use crate::local::ingress::StandardIngress;
@@ -5126,54 +5118,55 @@ mod capability_task_retirement {
             preparation: Some(preparation),
             received: Vec::new(),
         };
-        let (authority, startup, (), task, termination_notification) =
-            spawn_local_execution::<CapabilityParent, _, StandardIngress, _, _, _>(
-                roots.clone(),
-                Config::new(2),
-                MailAddr::APPLICATION_ROOT,
-                parent,
-                #[cfg(feature = "remote")]
-                None,
-                move |control, terminal_reports, timers, observations| {
-                    let capabilities = ApplicationCapabilities::<
-                        CapabilityParent,
-                        AppSpaces,
-                        NoParent,
-                        ChildBindings<CapabilityParent>,
-                    >::new_with_bindings(
-                        ApplicationCapabilityInputs {
-                            address: MailAddr::APPLICATION_ROOT,
-                            actor_spaces: actor_spaces.clone(),
-                            allocations,
-                            mailbox_capacity: MailboxCapacity::default(),
-                            control,
-                            timers,
-                            observations,
-                            terminal_reports,
-                        },
-                        ChildBindingsIn::<CapabilityParent, AppSpaces>::new_in(
-                            actor_spaces.as_ref(),
-                        ),
-                    );
-                    ActionInterpreter::new((
-                        Some(capabilities),
-                        receiving_activation,
-                        receiving_preparation,
-                        None,
-                    ))
-                },
-                |environment| {
-                    let (publication, startup) = oneshot::channel();
-                    let environment = environment.publish_with(move |actor| {
-                        let admitted = publication.send(actor);
-                        match admitted {
-                            Ok(()) => {}
-                            Err(actor) => drop(actor),
-                        }
-                    });
-                    (environment, startup, ())
-                },
-            );
+        let LocalExecution {
+            cancellation: authority,
+            startup,
+            control: (),
+            task,
+            termination_notification,
+        } = spawn_local_execution::<CapabilityParent, _, StandardIngress, _, _, _>(
+            roots.clone(),
+            Config::new(2),
+            MailAddr::APPLICATION_ROOT,
+            parent,
+            move |control, terminal_reports, timers, observations| {
+                let capabilities = ApplicationCapabilities::<
+                    CapabilityParent,
+                    AppSpaces,
+                    NoParent,
+                    ChildBindings<CapabilityParent>,
+                >::new_with_bindings(
+                    ApplicationCapabilityInputs {
+                        address: MailAddr::APPLICATION_ROOT,
+                        actor_spaces: actor_spaces.clone(),
+                        allocations,
+                        mailbox_capacity: MailboxCapacity::default(),
+                        control,
+                        timers,
+                        observations,
+                        terminal_reports,
+                    },
+                    ChildBindingsIn::<CapabilityParent, AppSpaces>::new_in(actor_spaces.as_ref()),
+                );
+                ActionInterpreter::new((
+                    Some(capabilities),
+                    receiving_activation,
+                    receiving_preparation,
+                    None,
+                ))
+            },
+            |environment| {
+                let (publication, startup) = oneshot::channel();
+                let environment = environment.publish_with(move |actor| {
+                    let admitted = publication.send(actor);
+                    match admitted {
+                        Ok(()) => {}
+                        Err(actor) => drop(actor),
+                    }
+                });
+                (environment, startup, ())
+            },
+        );
         let original_root_task = task.id();
         // The initial source admission is transitive Driver work before publication.
         // Both background tasks remain owned by the original retirement path.

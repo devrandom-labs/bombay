@@ -28,11 +28,11 @@ help: the following other types implement trait `bombay::application::aggregate:
    | |________________________________________________________________^ `(Newest, Older)` implements `bombay::application::aggregate::SelectAggregate<A, Backend, Codec, Authority, Inside<Index>>`
    = note: required for `(HostedAggregate<Counter, Backend>, ())` to implement `bombay::application::aggregate::SelectAggregate<Unregistered, Backend, SerdeCodec<mnesis_store::Json>, Infallible, Inside<_>>`
    = note: required for `(HostedAggregate<Counter, Backend>, ())` to implement `HasAggregate<Unregistered, Backend, SerdeCodec<mnesis_store::Json>, Infallible, Inside<_>>`
-note: required by a bound in `bombay::application::aggregate::<impl RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>>>::entity`
+note: required by a bound in `bombay::application::aggregate::<impl RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>>::entity`
   --> src/application/aggregate.rs
    |
    |     pub fn entity<A, Index>(&self, id: impl Into<A::Id>) -> EntityRef<A, Backend, Codec, Authority>
    |            ------ required by a bound in this associated function
 ...
    |         Actors: HasAggregate<A, Backend, Codec, Authority, Index>,
-   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::aggregate::<impl RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>>>::entity`
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::aggregate::<impl RunningApp<Actors, ConfiguredStore<Backend, Codec, Authority>, Identity>>::entity`

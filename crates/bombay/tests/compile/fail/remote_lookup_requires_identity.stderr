@@ -1,0 +1,8 @@
+error[E0599]: the method `remote` exists for struct `bombay::RunningApp<(Counter, ())>`, but its trait bounds were not satisfied
+  --> tests/compile/fail/remote_lookup_requires_identity.rs:17:14
+   |
+17 |     drop(app.remote::<Counter>(peer));
+   |              ^^^^^^ method cannot be called on `bombay::RunningApp<(Counter, ())>` due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `(): Meshed`

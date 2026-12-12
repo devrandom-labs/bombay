@@ -1,0 +1,426 @@
+//! `App::identity`, `#[bombay::actor(remote)]`, `.expose()` and `app.remote`
+//! between two applications on one real mTLS mesh.
+#![cfg(feature = "remote")]
+
+mod network_support;
+
+use bombay::ports::identity::{AuthorizationDenial, DeploymentId, IdentityStartupError, NodeAid};
+use bombay::prelude::*;
+use bombay::remote::{
+    ConfiguredIdentity, MeshStartupError, Network, RemoteRefusal, RemoteUncertainty,
+};
+use bombay::testing::SimulatedMeshIdentity;
+use bombay::{RunningApp, StartupError};
+use core::time::Duration;
+use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::reserve_listener;
+use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
+
+const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NOBODY: &str = "EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const SECRET: u64 = 0x5eed;
+const BOUND: Duration = Duration::from_secs(30);
+const UNANSWERED: Duration = Duration::from_millis(750);
+
+#[derive(Clone, Debug, Default)]
+struct Counter {
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Step {
+    by: u64,
+}
+
+#[bombay::actor(remote)]
+impl Counter {
+    fn increment(&mut self, step: Step) -> Option<u64> {
+        self.value = self.value.checked_add(step.by)?;
+        Some(self.value)
+    }
+
+    const fn value(&self) -> u64 {
+        self.value
+    }
+
+    const fn r#type(&self) -> u64 {
+        self.value
+    }
+}
+
+/// A second actor exposed under `Counter`'s protocol name.
+#[derive(Debug, Default)]
+struct Twin {
+    value: u64,
+}
+
+#[bombay::actor(remote = "Counter")]
+impl Twin {
+    const fn value(&self) -> u64 {
+        self.value
+    }
+}
+
+type Mesh = ConfiguredIdentity<SimulatedMeshIdentity>;
+
+fn aid(qb64: &str) -> NodeAid {
+    qb64.parse().expect("a valid test node AID")
+}
+
+fn deployment() -> DeploymentId {
+    DeploymentId::try_from(Box::<str>::from("remote-app")).expect("a valid test deployment")
+}
+
+/// A host listening on a fresh local TLS port, and the caller network that reaches it.
+fn networks() -> (Network, Network) {
+    let reserved = reserve_listener();
+    let address = format!(
+        "localhost:{}",
+        reserved.local_addr().expect("the port is bound").port()
+    );
+    drop(reserved);
+    let host = Network::peer(
+        Some(endpoints(&Holder::Recipient, vec![address.clone()])),
+        None,
+        deployment_roots(),
+    );
+    let caller = Network::peer(
+        None,
+        Some(endpoints(&Holder::Caller, vec![address])),
+        deployment_roots(),
+    );
+    (host, caller)
+}
+
+async fn host(
+    network: Network,
+    identity: impl FnOnce(SimulatedMeshIdentity) -> SimulatedMeshIdentity,
+) -> RunningApp<(bombay::remote::Exposed<Counter>, ()), (), Mesh> {
+    App::new()
+        .test_identity(identity(SimulatedMeshIdentity::new(
+            aid(HOST),
+            deployment(),
+            network,
+            SECRET,
+        )))
+        .actor(Counter::default().expose())
+        .start()
+        .await
+        .expect("the host starts")
+}
+
+async fn caller(network: Network, secret: u64) -> RunningApp<(), (), Mesh> {
+    App::new()
+        .test_identity(SimulatedMeshIdentity::new(
+            aid(CALLER),
+            deployment(),
+            network,
+            secret,
+        ))
+        .start()
+        .await
+        .expect("the caller starts")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_calls_an_exposed_actor_that_stays_reachable_locally() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let caller = caller(caller_network, SECRET).await;
+        let counter = caller.remote::<Counter>(aid(HOST));
+
+        assert_eq!(
+            counter.increment(Step { by: 2 }).await.expect("first call"),
+            Some(2)
+        );
+        assert_eq!(
+            counter
+                .clone()
+                .increment(Step { by: 3 })
+                .await
+                .expect("second call"),
+            Some(5)
+        );
+        assert_eq!(counter.value().await.expect("remote value"), 5);
+        assert_eq!(
+            host.actor::<Counter, _>()
+                .value()
+                .await
+                .expect("local value"),
+            5
+        );
+
+        caller.shutdown().await.expect("the caller retires");
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the round trip finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authenticated_denial_is_denied_and_the_method_never_runs() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity.deny("increment")).await;
+        let caller = caller(caller_network, SECRET).await;
+        let counter = caller.remote::<Counter>(aid(HOST));
+
+        let denied = counter.increment(Step { by: 7 }).await;
+        assert!(
+            matches!(
+                denied,
+                Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
+            ),
+            "{denied:?}"
+        );
+        assert_eq!(counter.value().await.expect("an allowed method runs"), 0);
+
+        caller.shutdown().await.expect("the caller retires");
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the denial finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_host_cannot_verify_is_uncertain_and_never_runs() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let forger = caller(caller_network, SECRET ^ 1).await;
+
+        let unverified = forger
+            .remote::<Counter>(aid(HOST))
+            .with_timeout(UNANSWERED)
+            .increment(Step { by: 1 })
+            .await;
+        assert!(
+            matches!(
+                unverified,
+                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+            ),
+            "{unverified:?}"
+        );
+        assert_eq!(
+            host.actor::<Counter, _>()
+                .value()
+                .await
+                .expect("local value"),
+            0
+        );
+
+        forger.shutdown().await.expect("the forger retires");
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the unverified call finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_node_is_refused_before_anything_is_sent() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let caller = caller(caller_network, SECRET).await;
+
+        let missing = caller
+            .remote::<Counter>(aid(NOBODY))
+            .with_timeout(UNANSWERED)
+            .value()
+            .await;
+        assert!(
+            matches!(
+                missing,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ),
+            "{missing:?}"
+        );
+
+        caller.shutdown().await.expect("the caller retires");
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the refusal finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_left_after_discovery_leaves_the_call_uncertain() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let caller = caller(caller_network, SECRET).await;
+        let counter = caller.remote::<Counter>(aid(HOST)).with_timeout(UNANSWERED);
+        assert_eq!(counter.value().await.expect("the host answers"), 0);
+
+        host.shutdown().await.expect("the host retires");
+        let lost = counter.increment(Step { by: 1 }).await;
+        assert!(
+            matches!(
+                lost,
+                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+            ),
+            "{lost:?}"
+        );
+
+        caller.shutdown().await.expect("the caller retires");
+    })
+    .await
+    .expect("the lost call finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_refuses_a_simulated_identity_before_any_actor_starts() {
+    let (host_network, _) = networks();
+    let refused = App::new()
+        .identity(SimulatedMeshIdentity::new(
+            aid(HOST),
+            deployment(),
+            host_network,
+            SECRET,
+        ))
+        .actor(Counter::default().expose())
+        .start()
+        .await;
+    let Err(StartupError::Mesh { error, started }) = refused else {
+        panic!("a production deployment refuses simulated proofs");
+    };
+    assert!(
+        matches!(
+            error,
+            MeshStartupError::Identity(IdentityStartupError::Assurance)
+        ),
+        "{error:?}"
+    );
+    assert!(started.actors().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_calls_its_own_exposed_actor_by_its_own_aid() {
+    timeout(BOUND, async {
+        let (host_network, _) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let counter = host.remote::<Counter>(aid(HOST));
+
+        assert_eq!(
+            counter
+                .increment(Step { by: 4 })
+                .await
+                .expect("a self call"),
+            Some(4)
+        );
+        assert_eq!(counter.r#type().await.expect("a raw-named method"), 4);
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the self call finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exposed_worker_pool_and_supervised_actor_answer_peers() {
+    timeout(BOUND, async {
+        let (pool_network, pool_caller_network) = networks();
+        let pool = App::new()
+            .test_identity(SimulatedMeshIdentity::new(
+                aid(HOST),
+                deployment(),
+                pool_network,
+                SECRET,
+            ))
+            .actor(Counter::default().workers(2).expose())
+            .start()
+            .await
+            .expect("the pool starts");
+        let pool_caller = caller(pool_caller_network, SECRET).await;
+        let pooled = pool_caller
+            .remote::<Counter>(aid(HOST))
+            .increment(Step { by: 3 })
+            .await;
+        assert_eq!(pooled.expect("a pooled worker answers"), Some(3));
+        pool_caller.shutdown().await.expect("the caller retires");
+        pool.shutdown().await.expect("the pool retires");
+
+        let (supervised_network, supervised_caller_network) = networks();
+        let supervised = App::new()
+            .test_identity(SimulatedMeshIdentity::new(
+                aid(HOST),
+                deployment(),
+                supervised_network,
+                SECRET,
+            ))
+            .actor(Counter::default().supervise().expose())
+            .start()
+            .await
+            .expect("the supervised actor starts");
+        let supervised_caller = caller(supervised_caller_network, SECRET).await;
+        let counter = supervised_caller.remote::<Counter>(aid(HOST));
+        assert_eq!(
+            counter
+                .increment(Step { by: 6 })
+                .await
+                .expect("the supervised actor answers"),
+            Some(6)
+        );
+        assert_eq!(
+            supervised
+                .actor::<Counter, _>()
+                .value()
+                .await
+                .expect("local value"),
+            6
+        );
+        supervised_caller
+            .shutdown()
+            .await
+            .expect("the caller retires");
+        supervised
+            .shutdown()
+            .await
+            .expect("the supervised actor retires");
+    })
+    .await
+    .expect("both exposures finish in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_actors_exposed_under_one_protocol_are_refused_before_anything_starts() {
+    let (host_network, _) = networks();
+    let refused = App::new()
+        .test_identity(SimulatedMeshIdentity::new(
+            aid(HOST),
+            deployment(),
+            host_network,
+            SECRET,
+        ))
+        .actor(Counter::default().expose())
+        .actor(Twin::default().expose())
+        .start()
+        .await;
+    let Err(StartupError::DuplicateProtocol {
+        protocol,
+        first,
+        second,
+        started,
+    }) = refused
+    else {
+        panic!("a shared protocol is refused at startup");
+    };
+    assert_eq!(protocol, "Counter");
+    assert_eq!(first, core::any::type_name::<Counter>());
+    assert_eq!(second, core::any::type_name::<Twin>());
+    assert!(started.actors().is_empty());
+}
+
+#[test]
+#[cfg_attr(
+    feature = "durable",
+    ignore = "these snapshots are recorded for the workspace features; durable adds crates that change the paths and impl lists rustc prints (#779)"
+)]
+fn remote_actors_require_an_identity_and_a_routable_name() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/compile/fail/expose_requires_identity.rs");
+    cases.compile_fail("tests/compile/fail/remote_lookup_requires_identity.rs");
+    cases.compile_fail("tests/compile/fail/remote_actor_misuse.rs");
+}

@@ -1,0 +1,35 @@
+error[E0277]: `Exposed<Counter>` cannot be registered on this `App`
+  --> tests/compile/fail/expose_requires_identity.rs:16:27
+   |
+16 |     drop(App::new().actor(Counter::default().expose()));
+   |                     ----- ^^^^^^^^^^^^^^^^^^^^^^^^^^^ not an actor registration, an aggregate on an `App` without a store, or an exposed actor on an `App` without an identity
+   |                     |
+   |                     required by a bound introduced by this call
+   |
+   = help: the trait `Registration<(), (), _>` is not implemented for `Exposed<Counter>`
+   = note: an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`
+   = note: an exposed remote actor requires `.identity(...)` on `App` before `.actor(actor.expose())`
+help: the trait `Registration<Store, Identity, ExposedRegistration>` is conditionally implemented for `Exposed<R>`
+  --> src/application/remote.rs
+   |
+   | / impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
+   | | where
+   | |     R: StartRegistration,
+   | |     R::Actor: RemoteActor,
+   | |     Identity: Meshed,
+   | |_______________------^
+   |                 |
+   |                 unsatisfied requirement introduced here: `(): Meshed`
+note: required by a bound in `bombay::App::<Actors, Store, Identity>::actor`
+  --> src/application/mod.rs
+   |
+   |     pub fn actor<R, Kind>(self, registration: R) -> App<(R::Entry, Actors), Store, Identity>
+   |            ----- required by a bound in this associated function
+   |     where
+   |         R: Registration<Store, Identity, Kind>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `App::<Actors, Store, Identity>::actor`
+help: consider removing this method call, as the receiver has type `Counter` and `Counter: Registration<(), (), _>` trivially holds
+   |
+16 -     drop(App::new().actor(Counter::default().expose()));
+16 +     drop(App::new().actor(Counter::default()));
+   |

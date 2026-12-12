@@ -136,8 +136,6 @@ where
             Config::new(mailbox_capacity.get()),
             address,
             self,
-            #[cfg(feature = "remote")]
-            root.allocations.downgrade(),
             move |control, terminal_reports, timers, observations| {
                 let bindings = ChildBindings::<B>::new_in(host.as_ref());
                 ActionInterpreter::new(

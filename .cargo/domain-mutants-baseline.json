@@ -259,6 +259,7 @@
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl AsRef<Identifier<'static>> for NodeAid>::as_ref",
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl AsRef<Identifier<'static>> for PrincipalAid>::as_ref",
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl AsRef<Said<'static>> for GrantId>::as_ref",
+    "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl From<NodeAid> for PrincipalAid>::from",
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl FromStr for GrantId>::from_str",
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl FromStr for NodeAid>::from_str",
     "tests/layers/domain-auth/../../../crates/bombay/src/domain/auth/identity.rs::<impl FromStr for PrincipalAid>::from_str",

@@ -4,17 +4,11 @@ use core::any::TypeId;
 use core::future::{Future, ready};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-#[cfg(feature = "remote")]
-use std::sync::Weak;
 
 use behavior::{AllocationRejection, Here, Inside};
-#[cfg(feature = "remote")]
-use communication::ControlSender;
 use tokio::runtime::TryCurrentError;
 
 use super::actor::{LocalClient, RegisteredActor};
-#[cfg(feature = "remote")]
-use super::node::ExportRoot;
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::{Custody, JoinAfter, Retired, RunningActor, actor_name};
 use crate::capabilities::interpreters::{Interpreted, InterpreterFactory, Runtime};
@@ -24,28 +18,32 @@ use crate::launch::{
     LaunchPhase, LaunchRefusal, ReportedTask, RootActor, SettleUnread, SpawnError, keep_unread,
 };
 use crate::observe;
+#[cfg(feature = "remote")]
+use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 use crate::terminal::ShutdownReport;
 use crate::termination::{ActorFailureAssessment, ActorRetirementReport};
 use crate::topology::AppSpaces;
 
 /// A value [`App::actor`](crate::App::actor) registers on an application
-/// whose store is `Store`.
+/// whose store is `Store` and whose identity is `Identity`.
 ///
 /// Implemented for every [`RegisteredActor`], which runs as a single actor,
 /// for the [`Pooled`](crate::Pooled) and [`Supervised`](crate::Supervised)
-/// forms of a method actor, and, with the `durable` feature, for every
-/// `#[mnesis::aggregate]` once the application has a store. `Kind` is always
-/// inferred.
+/// forms of a method actor, with the `durable` feature for every
+/// `#[mnesis::aggregate]` once the application has a store, and with the
+/// `remote` feature for an exposed actor once the application has an
+/// identity. `Kind` is always inferred.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be registered on this `App`",
-    label = "not an actor registration, or an aggregate on an `App` without a store",
-    note = "an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`"
+    label = "not an actor registration, an aggregate on an `App` without a store, or an exposed actor on an `App` without an identity",
+    note = "an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`",
+    note = "an exposed remote actor requires `.identity(...)` on `App` before `.actor(actor.expose())`"
 )]
 #[allow(
     private_bounds,
     reason = "only the runtime starts registrations; applications choose among the provided registration kinds"
 )]
-pub trait Registration<Store, Kind> {
+pub trait Registration<Store, Identity, Kind> {
     /// What the application keeps until it starts.
     type Entry: StartEntry;
 
@@ -56,7 +54,7 @@ pub trait Registration<Store, Kind> {
 /// [`Registration`] kind of an actor, pool or supervised actor.
 pub enum ActorRegistration {}
 
-impl<R: StartRegistration, Store> Registration<Store, ActorRegistration> for R {
+impl<R: StartRegistration, Store, Identity> Registration<Store, Identity, ActorRegistration> for R {
     type Entry = Self;
 
     fn entry(self, _store: &Store) -> Self {
@@ -75,11 +73,9 @@ pub trait Registrations: StartRegistrations {}
 
 impl<R: StartRegistrations> Registrations for R {}
 
-/// One registered actor's started client and, for a single actor, its export root.
+/// One registered actor's started client.
 pub(crate) struct Started<A: RegisteredActor> {
     pub(crate) client: A::Client,
-    #[cfg(feature = "remote")]
-    pub(crate) export: Option<ExportRoot<A>>,
 }
 
 pub(crate) trait StartRegistration: Send + 'static {
@@ -124,6 +120,21 @@ pub(crate) trait StartEntry: Send + 'static {
         self,
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + '_;
+
+    /// The protocol this entry's actor is exposed under on the mesh, if any.
+    #[cfg(feature = "remote")]
+    fn exposed_protocol() -> Option<&'static str> {
+        None
+    }
+
+    /// Declare this entry's mesh route, when it is exposed.
+    #[cfg(feature = "remote")]
+    fn expose<Id: MeshIdentity>(
+        _started: &Self::Started,
+        _mesh: &Arc<Mesh<Id>>,
+    ) -> impl Future<Output = Result<Option<Exposure>, MeshStartupError>> + Send {
+        ready(Ok(None))
+    }
 }
 
 impl<R: StartRegistration> StartEntry for R {
@@ -153,6 +164,10 @@ pub(crate) trait StartRegistrations: Send + 'static {
     #[cfg(feature = "durable")]
     fn conflicting_stream_scope(&self, scope: &StreamScope) -> Option<&'static str>;
 
+    /// The first actor among these registrations already exposed as `protocol`.
+    #[cfg(feature = "remote")]
+    fn exposing(protocol: &str) -> Option<&'static str>;
+
     /// Refuse the first registration, oldest first, that repeats an actor
     /// type or cannot start, before anything starts.
     fn check(&self) -> Result<(), StartupRefusal>;
@@ -162,6 +177,14 @@ pub(crate) trait StartRegistrations: Send + 'static {
         self,
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Self::Running, StartupRefusal>> + Send + '_;
+
+    /// Declare every exposed registration's mesh route, oldest first.
+    #[cfg(feature = "remote")]
+    fn expose<'a, Id: MeshIdentity>(
+        running: &'a Self::Running,
+        mesh: &'a Arc<Mesh<Id>>,
+        exposures: &'a mut Vec<Exposure>,
+    ) -> impl Future<Output = Result<(), MeshStartupError>> + Send + 'a;
 }
 
 impl StartRegistrations for () {
@@ -176,6 +199,11 @@ impl StartRegistrations for () {
         None
     }
 
+    #[cfg(feature = "remote")]
+    fn exposing(_protocol: &str) -> Option<&'static str> {
+        None
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
         Ok(())
     }
@@ -184,6 +212,15 @@ impl StartRegistrations for () {
         self,
         _custody: &mut Custody,
     ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_ {
+        ready(Ok(()))
+    }
+
+    #[cfg(feature = "remote")]
+    fn expose<'a, Id: MeshIdentity>(
+        _running: &'a (),
+        _mesh: &'a Arc<Mesh<Id>>,
+        _exposures: &'a mut Vec<Exposure>,
+    ) -> impl Future<Output = Result<(), MeshStartupError>> + Send + 'a {
         ready(Ok(()))
     }
 }
@@ -210,6 +247,15 @@ where
         })
     }
 
+    #[cfg(feature = "remote")]
+    fn exposing(protocol: &str) -> Option<&'static str> {
+        Older::exposing(protocol).or_else(|| {
+            R::exposed_protocol()
+                .filter(|exposed| *exposed == protocol)
+                .map(|_exposed| actor_name::<R::Key>())
+        })
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
         let (newest, older) = self;
         older.check()?;
@@ -227,6 +273,16 @@ where
                 second: claimed.aggregate,
             });
         }
+        #[cfg(feature = "remote")]
+        if let Some(protocol) = R::exposed_protocol()
+            && let Some(first) = Older::exposing(protocol)
+        {
+            return Err(StartupRefusal::DuplicateProtocol {
+                protocol,
+                first,
+                second: actor_name::<R::Key>(),
+            });
+        }
         newest.check()
     }
 
@@ -235,6 +291,18 @@ where
         let older = older.start(custody).await?;
         let newest = newest.start(custody).await?;
         Ok((newest, older))
+    }
+
+    #[cfg(feature = "remote")]
+    async fn expose<'a, Id: MeshIdentity>(
+        running: &'a Self::Running,
+        mesh: &'a Arc<Mesh<Id>>,
+        exposures: &'a mut Vec<Exposure>,
+    ) -> Result<(), MeshStartupError> {
+        let (newest, older) = running;
+        Older::expose(older, mesh, exposures).await?;
+        exposures.extend(R::expose(newest, mesh).await?);
+        Ok(())
     }
 }
 
@@ -269,12 +337,13 @@ pub(crate) trait SelectActor<A: RegisteredActor, Index>: StartRegistrations {
     fn started(running: &Self::Running) -> &Started<A>;
 }
 
-impl<R, Older> SelectActor<R::Actor, Here> for (R, Older)
+impl<R, Older> SelectActor<R::Key, Here> for (R, Older)
 where
-    R: StartRegistration,
+    R: StartEntry<Started = Started<<R as StartEntry>::Key>>,
+    R::Key: RegisteredActor,
     Older: StartRegistrations,
 {
-    fn started(running: &Self::Running) -> &Started<R::Actor> {
+    fn started(running: &Self::Running) -> &Started<R::Key> {
         &running.0
     }
 }
@@ -364,17 +433,9 @@ where
         root.endpoint.established_recipient(),
         custody.host().allocations.clone(),
     );
-    #[cfg(feature = "remote")]
-    let export = Some(ExportRoot::<A> {
-        endpoint: root.endpoint,
-        shutdown_control: root.shutdown_control,
-        retirement: root.running.retirement.clone(),
-    });
     custody.track(root.running);
     Ok(Started {
         client: client.into(),
-        #[cfg(feature = "remote")]
-        export,
     })
 }
 
@@ -419,9 +480,6 @@ where
 pub(crate) struct StartedRoot<B: RootBehavior> {
     pub(crate) endpoint: crate::local::endpoint::ActorRef<B::Protocol>,
     pub(crate) running: RunningActor,
-    /// The control a Node export uses to stop this root.
-    #[cfg(feature = "remote")]
-    pub(crate) shutdown_control: Weak<ControlSender<B::Event>>,
 }
 
 /// Start one root behavior, whose outermost wrapper accepts shutdown, on the
@@ -467,8 +525,6 @@ where
     let (publication, retirement) = observe::pair();
     let reported = ReportedTask::report(task, publication, settle);
     let root = endpoint.clone();
-    #[cfg(feature = "remote")]
-    let export_control = shutdown_control.clone();
     let running = RunningActor {
         actor,
         address,
@@ -485,12 +541,7 @@ where
             Box::pin(reported.join())
         }),
     };
-    Ok(StartedRoot {
-        endpoint,
-        running,
-        #[cfg(feature = "remote")]
-        shutdown_control: export_control,
-    })
+    Ok(StartedRoot { endpoint, running })
 }
 
 fn launch_error<B: RootBehavior>(failure: SpawnError<B, ()>) -> LaunchError {
@@ -554,6 +605,12 @@ pub(crate) enum StartupRefusal {
         first: &'static str,
         second: &'static str,
     },
+    #[cfg(feature = "remote")]
+    DuplicateProtocol {
+        protocol: &'static str,
+        first: &'static str,
+        second: &'static str,
+    },
     Allocation {
         actor: &'static str,
         rejection: AllocationRejection,
@@ -578,6 +635,17 @@ impl StartupRefusal {
             Self::Duplicate { actor } => StartupError::DuplicateActor { actor, started },
             #[cfg(feature = "durable")]
             Self::SharedStreamSpace { first, second } => StartupError::SharedStreamSpace {
+                first,
+                second,
+                started,
+            },
+            #[cfg(feature = "remote")]
+            Self::DuplicateProtocol {
+                protocol,
+                first,
+                second,
+            } => StartupError::DuplicateProtocol {
+                protocol,
                 first,
                 second,
                 started,
@@ -637,6 +705,21 @@ pub enum StartupError {
         /// Empty: the registrations are checked before anything starts.
         started: ShutdownReport,
     },
+    /// Two exposed actors share one mesh protocol name; nothing was started.
+    #[cfg(feature = "remote")]
+    #[error(
+        "actors `{first}` and `{second}` are both exposed as protocol `{protocol}`; give one its own `remote = \"name\"`"
+    )]
+    DuplicateProtocol {
+        /// The shared protocol name.
+        protocol: &'static str,
+        /// The earlier exposed actor's type name.
+        first: &'static str,
+        /// The conflicting exposed actor's type name.
+        second: &'static str,
+        /// Empty: the registrations are checked before anything starts.
+        started: ShutdownReport,
+    },
     /// The application's local address space is exhausted.
     #[error("no local address could be allocated for actor `{actor}`")]
     Allocation {
@@ -675,6 +758,17 @@ pub enum StartupError {
         actor: &'static str,
         /// Joined evidence of every started registration, this supervisor
         /// included.
+        started: ShutdownReport,
+    },
+    /// The mesh did not open, or an exposed actor's route was not declared.
+    #[cfg(feature = "remote")]
+    #[error("the mesh did not start")]
+    Mesh {
+        /// The mesh's refusal.
+        #[source]
+        error: MeshStartupError,
+        /// Joined evidence of every started registration; empty when the
+        /// session did not open.
         started: ShutdownReport,
     },
 }

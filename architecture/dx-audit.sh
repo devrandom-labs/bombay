@@ -20,8 +20,7 @@ cd -- "$root"
 
 failed=0
 
-# 1. Example ceremony ceilings (keep every user-facing example concise; known
-#    pre-migration outliers are capped and shrink via #624 and #621).
+# 1. Example ceremony ceilings (keep every user-facing example concise).
 example_count=0
 if [ -d examples ]; then
   for dir in examples/*; do
@@ -29,10 +28,7 @@ if [ -d examples ]; then
     example_count=$((example_count + 1))
     name=${dir#examples/}
     lines=$(find "$dir/src" -type f -name '*.rs' -exec cat {} + | wc -l | tr -d '[:space:]')
-    case "$name" in
-      remote-counter) limit=1360 ;; # Shrinks to <= 160 in #621
-      *) limit=160 ;;
-    esac
+    limit=160
     if [ "$lines" -gt "$limit" ]; then
       printf 'error[example-ceremony]: examples/%s/src has %s lines (ceiling %s).\n' "$name" "$lines" "$limit"
       echo 'note: Keep user-facing examples concise (~50-150 lines) via presets and Application traits/modes.'

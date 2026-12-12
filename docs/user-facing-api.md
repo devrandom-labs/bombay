@@ -397,31 +397,51 @@ application down. `ServeError` distinguishes `Bind`, `Startup`, `Serve` and
 `Shutdown`; a serving failure still shuts the application down and carries
 that result.
 
-## Remote nodes (`remote`)
+## Remote actors (`remote`)
 
-`App::open_node(network)` and `App::open_identity_node(..)` open one Zenoh
-session for the application and return a `bombay::remote::Node`.
+`App::new().identity(identity)` joins the application to its deployment's
+mTLS Zenoh mesh as one node. `identity` implements `bombay::remote::MeshIdentity`:
+the node AID, deployment, tenant, `Network`, assurance, wire limits
+(`DEFAULT_MESH_WIRE_LIMITS` allows a 16 KiB proof), request/reply proof
+protection and verification, and an optional `authorize_inbound` hook.
+`.identity(..)` is callable once and selects `DeploymentMode::Production`,
+which refuses an identity whose assurance is `SimulatedTestOnly`; the provider
+never chooses its own mode. Tests and examples opt in to simulated proofs with
+`App::new().test_identity(identity)` (`DeploymentMode::ExplicitTest`).
 
-- `node.exports(exports, binding)` attaches export declarations for one
-  registered actor; the binding receives that actor's `NodeHandle`.
-- `node.run_with(work).await` starts the application, awaits `work(&app)` and
-  joins the shutdown. `NodeRun::work` is `Completed(output)`,
-  `NotInvoked(work)` or `Interrupted`; `NodeRun::shutdown` is the result of
-  `shutdown_with_report`.
-- `NodeExecutionRefusal` returns the uninvoked work as `ExecutionIssued`,
-  `SessionClosed`, `Host`, `Startup` or `Unregistered`.
-- `node.close()` and `node.into_closed()` close the session.
+`#[bombay::actor(remote)]` (or `remote = "name"`) on a method actor also
+implements `RemoteActor`. Arguments and outputs travel as JSON, so each must
+implement `serde::Serialize` and `serde::Deserialize`. Every `&self` /
+`&mut self` method of that impl is callable by every verified peer, so an impl
+mixing `pub` and private methods does not compile: keep private helpers in a
+separate `impl` block. `.actor(actor.expose())`, `.actor(actor.workers(n).expose())`
+or `.actor(actor.supervise().expose())` declares the actor's route once the
+application starts; without an identity it does not compile, and two exposed
+actors sharing one protocol name are refused at start
+(`StartupError::DuplicateProtocol`). The exposed actor stays reachable locally
+through `app.actor::<A, _>()`.
 
-Limits: only an actor registered on its own is an export root. A pooled or
-supervised actor is not one, and `run_with` refuses it as `Unregistered` after
-starting and shutting down the application without invoking the binding. The
-macro generates no export for a method actor, whose call message is a hidden
-type; the [remote Counter](../examples/remote-counter/src/counter.rs) is a raw
-`receive` behavior.
+`app.remote::<A>(peer_aid)` returns a cloneable `RemoteRef` that dereferences
+to a typed client with one async method per actor method. Each returns
+`Result<Output, RemoteCallError<_>>`:
 
-`bombay::remote::verify` stores a provider's complete verification result, and
-`bombay::remote::try_retain` retains one received original against a count
-limit without waiting. Neither performs authorization or mailbox admission.
+- `Protection`, `Refused` and `Denied` prove the method did not run (`Denied`
+  is the host's authenticated denial).
+- `Uncertain` means it may have run: the request left this node and no
+  verified reply arrived within the reference's timeout (`with_timeout`).
+
+Before verification the host checks the request's route and scope: its
+deployment, node, runtime, tenant, controller, actor name, protocol and `Send`
+permission. Each request carries a sequence, monotonic per target runtime,
+that the host checks against its replay window before `authorize_inbound`
+and reserves only for an authorized call, so a denied caller claims no replay
+session. A refused request is dropped unanswered. A caller keeps reading
+replies past any unverifiable one until a verified reply or denial arrives.
+Discovery is unauthenticated: a deployment member answering for another
+node's AID can black-hole calls to it (they end `Uncertain`) but cannot forge
+a reply. Shutdown withdraws every route, answering accepted calls, closes the
+session and then retires the actors. `bombay::testing::SimulatedMeshIdentity`
+proves with a keyed SHA-256 digest for tests and examples.
 
 ## Imports and sources
 
@@ -441,4 +461,4 @@ authoring vocabulary (`Actions`,
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
-| Remote | [`application/node.rs`](../crates/bombay/src/application/node.rs) | [remote-counter](../examples/remote-counter/src/main.rs) |
+| Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |

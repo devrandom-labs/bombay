@@ -19,9 +19,9 @@ Read Patstack and `.agents/project.md` before editing or reviewing. Load special
 
 | Lane | Board Workstreams | Owns |
 | --- | --- | --- |
-| `runtime` | `Runtime`, `Shared` | `crates/bombay/src/{actors,actor_execution,actor_outcome,address,application,capabilities,entity,interface,launch,local,ports,prelude,retirement,sim,terminal,termination,testing,topology,worker_preparation}*` (excluding `application/{node,http}*`), `crates/bombay/{tests,benches}/` (excluding `remote*`/`node*`/`axum*`), `crates/{bombay-engine,bombay-macros}/`, `tests/{layers/runtime,engine-fuzz,observe-perf,renamed-downstream}/`, local `examples/*` |
+| `runtime` | `Runtime`, `Shared` | `crates/bombay/src/{actors,actor_execution,actor_outcome,address,application,capabilities,entity,interface,launch,local,ports,prelude,retirement,sim,terminal,termination,testing,topology,worker_preparation}*` (excluding `application/{remote,http}*`), `crates/bombay/{tests,benches}/` (excluding `remote*`/`node*`/`axum*`), `crates/{bombay-engine,bombay-macros}/`, `tests/{layers/runtime,engine-fuzz,observe-perf,renamed-downstream}/`, local `examples/*` |
 | `domain` | `Domain` | `crates/bombay/src/{observe,domain}/`, `tests/observe-{tests,fuzz}/`, `tests/layers/domain-*/` |
-| `adapters` | `Adapters` | `crates/bombay/src/{remote,http}/`, `crates/bombay/src/application/{node,http}*`, `crates/bombay/tests/{remote*,node*,axum*,network*,protected_counter*,application_clients*}`, `tests/layers/{remote,axum}/`, `tests/transport-custody/`, `examples/{remote-counter,axum}/` |
+| `adapters` | `Adapters` | `crates/bombay/src/{remote,http}/`, `crates/bombay/src/application/{remote,http}*`, `crates/bombay/tests/{remote*,node*,axum*,network*,protected_counter*,application_clients*,application_remote*}`, `tests/layers/{remote,axum}/`, `tests/transport-custody/`, `examples/{remote-counter,axum}/` |
 | `nix` | `DevOps` | `flake.nix`, `flake.lock`, `nix/`, `tools/`, `justfile`, `.githooks/`, `.github/`, `.cargo/`, `.config/`, `ops/` |
 
 - Edit only your lane's files. Cross-lane findings become cards for the owning lane.

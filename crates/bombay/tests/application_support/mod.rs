@@ -34,6 +34,10 @@ pub(crate) async fn retired<Actors: Registrations, Store>(
         Err(ShutdownError::Unclean { .. }) => {
             panic!("a report request never judges cleanliness")
         }
+        #[cfg(feature = "remote")]
+        Err(ShutdownError::Mesh { .. }) => {
+            panic!("an application without an identity has no mesh to close")
+        }
     }
 }
 

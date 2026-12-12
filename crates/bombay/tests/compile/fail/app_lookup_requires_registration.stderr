@@ -9,11 +9,12 @@ error[E0277]: actor `Unregistered` was not registered on this `App`
 help: `(R, Older)` implements trait `bombay::application::registration::SelectActor<A, Index>`
   --> src/application/registration.rs
    |
-   | / impl<R, Older> SelectActor<R::Actor, Here> for (R, Older)
+   | / impl<R, Older> SelectActor<R::Key, Here> for (R, Older)
    | | where
-   | |     R: StartRegistration,
+   | |     R: StartEntry<Started = Started<<R as StartEntry>::Key>>,
+   | |     R::Key: RegisteredActor,
    | |     Older: StartRegistrations,
-   | |______________________________^ `bombay::application::registration::SelectActor<<R as bombay::application::registration::StartRegistration>::Actor, Here>`
+   | |______________________________^ `bombay::application::registration::SelectActor<<R as bombay::application::registration::StartEntry>::Key, Here>`
 ...
    | / impl<A, Index, R, Older> SelectActor<A, Inside<Index>> for (R, Older)
    | | where
@@ -22,11 +23,11 @@ help: `(R, Older)` implements trait `bombay::application::registration::SelectAc
    | |     Older: SelectActor<A, Index>,
    | |_________________________________^ `bombay::application::registration::SelectActor<A, Inside<Index>>`
    = note: required for `(Counter, ())` to implement `HasActor<Unregistered, _>`
-note: required by a bound in `RunningApp::<Actors, Store>::actor`
+note: required by a bound in `RunningApp::<Actors, Store, Identity>::actor`
   --> src/application/mod.rs
    |
    |     pub fn actor<A, Index>(&self) -> ActorRef<A>
    |            ----- required by a bound in this associated function
 ...
    |         Actors: HasActor<A, Index>,
-   |                 ^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store>::actor`
+   |                 ^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store, Identity>::actor`

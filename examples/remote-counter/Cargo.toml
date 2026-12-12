@@ -10,11 +10,7 @@ workspace = true
 
 [dependencies]
 bombay-rs = { path = "../../crates/bombay", features = ["remote"] }
-tokio = { workspace = true, features = ["macros", "net", "io-util", "time"] }
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "io-std", "io-util"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
-futures-util = { version = "0.3.34", default-features = false, features = ["std"] }

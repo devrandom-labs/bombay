@@ -92,16 +92,13 @@ runs on one directory.
 
 The package builds one binary with two roles, `serve` and `call`, and enables
 the `remote` feature. Its [README](remote-counter/README.md) documents the
-command line, the test identity assignment and the results.
+command line, the simulated identity and the exit codes.
 
-The Counter in `src/counter.rs` is a raw `receive` behavior with named send
-lanes. `serve` registers `Counter::new().stop_on_shutdown()`, opens a node with
-`App::open_node(network)`, attaches the Counter's export with `node.exports`,
-and runs `node.run_with` until `application.stopped()` resolves. `call` creates
-two external mailboxes with `App::external` before startup, registers its
-caller behavior with a receive timeout and `stop_on_shutdown()`, attaches its
-client with `node.exports`, and its work awaits one result from an external
-mailbox. Both roles end with `node.into_parts()`.
+The Counter is a method actor marked `#[bombay::actor(remote)]`. `serve`
+registers `Counter::default().expose()` on an `App` joined with
+`.test_identity(..)`, the explicit opt-in for a `SimulatedMeshIdentity`, and
+serves until standard input closes. `call` starts an `App` with its own
+identity and calls `app.remote::<Counter>(server).increment()`.
 
 ## Running
 

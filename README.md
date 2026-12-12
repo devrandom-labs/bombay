@@ -85,7 +85,7 @@ describes them and how to run them.
 - [durable-entity](examples/durable-entity/src/main.rs): an `mnesis`
   aggregate hosted on `App` over an embedded store.
 - [remote-counter](examples/remote-counter/README.md): two programs that
-  exchange requests over a remote node.
+  call an exposed actor over the mTLS mesh.
 
 ## Architecture
 

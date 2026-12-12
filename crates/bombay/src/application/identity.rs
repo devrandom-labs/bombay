@@ -1,0 +1,95 @@
+//! What an application's identity opens at start and closes at shutdown.
+
+use core::future::{Future, ready};
+#[cfg(feature = "durable")]
+use std::sync::Arc;
+
+use super::Retired;
+use super::registration::{StartRegistrations, StartupError};
+#[cfg(feature = "durable")]
+use crate::entity::HostIdentity;
+
+/// Why a mesh did not withdraw and close; uninhabited without `remote`.
+#[cfg(feature = "remote")]
+pub(crate) type CloseFailure = crate::remote_adapter::MeshCloseError;
+/// Why a mesh did not withdraw and close; uninhabited without `remote`.
+#[cfg(not(feature = "remote"))]
+pub(crate) type CloseFailure = core::convert::Infallible;
+/// Why an exposed route was not declared; uninhabited without `remote`.
+#[cfg(feature = "remote")]
+pub(crate) type ExposeFailure = crate::remote_adapter::MeshStartupError;
+/// Why an exposed route was not declared; uninhabited without `remote`.
+#[cfg(not(feature = "remote"))]
+pub(crate) type ExposeFailure = core::convert::Infallible;
+
+/// An application's identity: none, or with `remote` a configured mesh identity.
+pub(crate) trait AppIdentity: Send + 'static {
+    /// What the started application keeps until shutdown.
+    type Running: Send + Sync + 'static;
+
+    /// Open whatever this identity runs, before any actor starts.
+    fn open(self) -> impl Future<Output = Result<Self::Running, StartupError>> + Send;
+
+    /// The placement identity hosted aggregate families write under.
+    #[cfg(feature = "durable")]
+    fn host_identity(running: &Self::Running) -> Option<Arc<HostIdentity>>;
+
+    /// Declare every exposed registration's route, once all actors started.
+    fn expose<'a, Actors: StartRegistrations>(
+        running: &'a mut Self::Running,
+        actors: &'a Actors::Running,
+    ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a;
+
+    /// Withdraw every route and close, before any actor retires.
+    fn close(running: Self::Running) -> impl Future<Output = Result<(), CloseFailure>> + Send;
+}
+
+impl AppIdentity for () {
+    type Running = ();
+
+    fn open(self) -> impl Future<Output = Result<(), StartupError>> + Send {
+        ready(Ok(()))
+    }
+
+    #[cfg(feature = "durable")]
+    fn host_identity(_running: &()) -> Option<Arc<HostIdentity>> {
+        None
+    }
+
+    fn expose<'a, Actors: StartRegistrations>(
+        _running: &'a mut (),
+        _actors: &'a Actors::Running,
+    ) -> impl Future<Output = Result<(), ExposeFailure>> + Send + 'a {
+        ready(Ok(()))
+    }
+
+    fn close(_running: ()) -> impl Future<Output = Result<(), CloseFailure>> + Send {
+        ready(Ok(()))
+    }
+}
+
+/// The startup error for a route that was not declared, after every started
+/// actor retired.
+#[cfg_attr(
+    not(feature = "remote"),
+    expect(
+        clippy::needless_pass_by_value,
+        reason = "without `remote` no route can be refused"
+    )
+)]
+pub(crate) fn exposure_refused(
+    refusal: ExposeFailure,
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(unused_variables, reason = "without `remote` no route can be refused")
+    )]
+    retired: Retired,
+) -> StartupError {
+    #[cfg(feature = "remote")]
+    return StartupError::Mesh {
+        error: refusal,
+        started: retired.into_report(),
+    };
+    #[cfg(not(feature = "remote"))]
+    match refusal {}
+}

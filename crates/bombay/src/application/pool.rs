@@ -450,8 +450,6 @@ where
         custody.track(root.running);
         Ok(Started {
             client: client.into(),
-            #[cfg(feature = "remote")]
-            export: None,
         })
     }
 }

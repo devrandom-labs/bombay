@@ -192,8 +192,6 @@ where
         let client = LocalClient::<A>::new(proxy, custody.host().allocations.clone());
         Ok(Started {
             client: client.into(),
-            #[cfg(feature = "remote")]
-            export: None,
         })
     }
 }

@@ -23,11 +23,11 @@ error[E0277]: the trait bound `bombay::capabilities::ApplicationCapabilities<Sto
    = note: required for `bombay::capabilities::ActionInterpreter<bombay::capabilities::ApplicationCapabilities<StopOnShutdown<Document>, bombay::topology::AppSpaces>>` to implement `bombay::local::settlement::CommitActions<StopOnShutdown<Document>>`
    = note: required for `StopOnShutdown<Document>` to implement `bombay::application::root::LaunchOn<bombay::topology::AppSpaces>`
    = note: required for `StopOnShutdown<Document>` to implement `bombay::application::registration::Launch<StopOnShutdown<Document>, Here>`
-note: required by a bound in `RunningApp::<Actors, Store>::launch`
+note: required by a bound in `RunningApp::<Actors, Store, Identity>::launch`
   --> src/application/mod.rs
    |
    |     pub async fn launch<Launched, B, Path>(
    |                  ------ required by a bound in this associated function
 ...
    |         Launched: Launch<B, Path>,
-   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store>::launch`
+   |                   ^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store, Identity>::launch`
