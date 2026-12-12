@@ -1,5 +1,5 @@
 # Board (architecture/board.sh JSON) -> N-Quads for the harness graph, version 0.
-# Use: jq -r --arg project labcast-server -f board.jq board.json > board.nq
+# Use: jq -r --arg project labcast-server --arg repository labcast/labcast-server -f board.jq board.json > board.nq
 # One named graph holds what the board says (source:board). A second one holds what the
 # harness derives from it (derived:board): the state of a card and the edge "waitsFor",
 # which exists only while the card is open and the dependency is on the board and not done.
@@ -8,10 +8,15 @@
 def xsd($t): "^^<http://www.w3.org/2001/XMLSchema#\($t)>";
 def v($n): "<urn:harness:v0:\($n)>";
 def card($n): "<urn:harness:\($project):card:\($n)>";
-def foreign($key): "<urn:harness:\($project):issue:\($key | sub("#"; ":"))>";
+# The key ends in "#<number>". A link can carry any run of characters before /issues/, so the
+# repository is percent-encoded to keep the name a valid IRI.
+def foreign($key):
+  ($key | capture("^(?<repository>.*)#(?<number>[0-9]+)$"))
+  | "<urn:harness:\($project):issue:\(.repository | split("/") | map(@uri) | join("/")):\(.number)>";
 def target_repository:
-  ($ARGS.named.repository // error("graph: the repository of the project is not set; pass --arg repository"))
-  | ascii_downcase;
+  ($ARGS.named.repository // "")
+  | if . == "" then error("graph: the repository of the project is not set; pass --arg repository")
+    else ascii_downcase end;
 def home($repository): (($repository // target_repository) | ascii_downcase) == target_repository;
 # A card goes by its number, an issue of another repository by "owner/name#number".
 def key($repository; $number):
@@ -39,7 +44,8 @@ def decimal:
       else $digits[:$point] + "." + $digits[$point:] end)
   else . end;
 
-[.items[] | select(.content.number != null)] as $items
+target_repository as $checked
+| [.items[] | select(.content.number != null)] as $items
 | ($items | map({key: (own | tostring), value: .}) | from_entries) as $by
 | $items[]
 | (if home(.content.repository) then card(.content.number) else foreign(own) end) as $s

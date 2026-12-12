@@ -11,7 +11,7 @@ data=$work/data
 mkdir -p "$tree" "$work/bin"
 cp -R "$architecture/graph" "$architecture/backlog.jq" "$architecture/project.env" "$architecture/read-retry.sh" "$tree/"
 chmod -R u+w "$tree/"
-unset HARNESS_ASSIGNEE GRAPH_PULLS
+unset HARNESS_ASSIGNEE HARNESS_REPO GRAPH_PULLS
 # shellcheck source=architecture/project.env
 source "$tree/project.env"
 export BOARD=$work/board.json

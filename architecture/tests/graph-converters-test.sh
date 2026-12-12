@@ -102,6 +102,28 @@ INPUT
 <urn:harness:fixture:card:9> <urn:harness:v0:missingDependency> <urn:harness:fixture:issue:devrandom-labs/other:70> <urn:harness:fixture:derived:board> .
 EXPECTED
 
+# A link names a repository by any run of characters, and the node of it stays a valid IRI.
+jq -r --arg project fixture --arg repository devrandom-labs/fixture -f "$graph/board.jq" <<'INPUT' | awk '/v0:dependsOn/' | diff -u /dev/fd/3 -  3<<'EXPECTED'
+{"items":[{"content":{"number":8,"repository":"devrandom-labs/fixture","body":"## Dependencies\n|other/repo/issues/7|\nhttps://github.com/{org}/{repo}/issues/9\nhttps://example.com/100%/repo/issues/10\nhttps://example.com/a#b/c/issues/7"},"title":"Card"}]}
+INPUT
+<urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:100%25/repo:10> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:a%23b/c:7> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:%7Borg%7D/%7Brepo%7D:9> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:%7Cother/repo:7> <urn:harness:fixture:source:board> .
+EXPECTED
+
+# Without the repository of the project the loader fails, even on an empty board.
+for repository in unset empty; do
+  arguments=(--arg project fixture)
+  [ "$repository" = unset ] || arguments+=(--arg repository '')
+  if echo '{"items":[]}' | jq -r "${arguments[@]}" -f "$graph/board.jq" > "$work/out" 2> "$work/error"; then
+    echo "graph-converters-test: board.jq accepted $repository repository" >&2
+    exit 1
+  fi
+  [ ! -s "$work/out" ]
+  grep -Fq 'graph: the repository of the project is not set' "$work/error"
+done
+
 jq -r --arg project fixture --arg repository devrandom-labs/fixture -f "$graph/board.jq" 2> "$work/warning" <<'INPUT' > "$work/board"
 {"items":[{"content":{"number":31},"sequence":"bad"},{"content":{"number":32},"sequence":1e-7}]}
 INPUT
