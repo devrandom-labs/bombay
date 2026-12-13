@@ -2092,6 +2092,76 @@ async fn concurrent_host_runtime_discovery_preserves_first_winner_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_forwarded_runtime_discovery_preserves_first_winner_cache() {
+    timeout(BOUND, async {
+        let gateway = open(GATEWAY, listening(), |double| double).await;
+        let gw_addr = bound_locator(&gateway).await;
+        let gateway_aid: NodeAid = GATEWAY.parse().unwrap();
+        let discover_key = String::from(gateway_discover_key(&deployment(), &gateway_aid).unwrap());
+        let queryable = gateway
+            .session
+            .native()
+            .declare_queryable(discover_key.clone())
+            .await
+            .unwrap();
+        let caller_node = open(CALLER, connecting_to(gw_addr), |double| double).await;
+        await_route_ready(caller_node.session.native(), &discover_key).await;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        let responder_release = Arc::clone(&release);
+        let responder = tokio::spawn(async move {
+            let query = queryable.recv_async().await.unwrap();
+            entered_tx.send(()).unwrap();
+            responder_release.notified().await;
+            let encoded =
+                envelope::encode_gateway_discovery(&runtime("gw-slow"), &runtime("rt-slow"))
+                    .unwrap();
+            query
+                .reply(query.key_expr().clone(), encoded)
+                .await
+                .unwrap();
+        });
+
+        let forwarded =
+            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+                .via(gateway_aid.clone());
+        let sibling = forwarded.clone();
+        let slow_discovery = tokio::spawn(async move {
+            let CallRoute::Forwarded {
+                ref gateway,
+                ref runtimes,
+            } = forwarded.route
+            else {
+                panic!("forwarded route expected");
+            };
+            forwarded.forwarded_runtimes(gateway, runtimes).await
+        });
+
+        entered_rx.await.unwrap();
+        let winner = DiscoveredForwardRoute {
+            gateway_runtime: runtime("gw-winner"),
+            target_runtime: runtime("rt-winner"),
+        };
+        let CallRoute::Forwarded { ref runtimes, .. } = sibling.route else {
+            panic!("forwarded route expected");
+        };
+        *runtimes.lock().unwrap() = Some(winner.clone());
+        release.notify_one();
+
+        let selected = slow_discovery.await.unwrap().unwrap();
+        assert_eq!(selected, winner);
+        assert_eq!(*runtimes.lock().unwrap(), Some(winner));
+
+        responder.await.unwrap();
+        caller_node.close().await.unwrap();
+        gateway.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
     let host_a = open(NODE, listening(), |double| double).await;
     let host_b = open(NODE, listening(), |double| double).await;
@@ -2146,11 +2216,12 @@ async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_runtime_discovery_survives_bad_replies_and_enforces_precedence_and_wire_limits() {
     timeout(BOUND, async {
-        // 1. Multi-reply eclipse defense: error + empty name + valid runtime -> succeeds.
+        // 1. Multi-reply eclipse defense: error + non-UTF-8 + empty name + valid runtime -> succeeds.
         let recovered = probe_discovery_replies(
             DEFAULT_MESH_WIRE_LIMITS,
             vec![
                 DiscoveryReply::Error("transient-error"),
+                DiscoveryReply::Payload(vec![0xff, 0xfe]),
                 DiscoveryReply::Payload(Vec::new()),
                 DiscoveryReply::Payload(b"rt-honest".to_vec()),
             ],
@@ -2158,14 +2229,30 @@ async fn host_runtime_discovery_survives_bad_replies_and_enforces_precedence_and
         .await;
         assert_eq!(recovered.unwrap(), runtime("rt-honest"));
 
+        // 1b. Standalone non-UTF-8 payload maps to Unreachable (not Name).
+        let invalid_utf8 = probe_discovery_replies(
+            DEFAULT_MESH_WIRE_LIMITS,
+            vec![DiscoveryReply::Payload(vec![0xff, 0xfe])],
+        )
+        .await;
+        assert!(
+            matches!(
+                invalid_utf8,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ),
+            "non-UTF-8 discovery payload must map to Unreachable: {invalid_utf8:?}"
+        );
+
         // 2. Deterministic Name-over-Unreachable precedence regardless of arrival order.
         for script in [
             vec![
                 DiscoveryReply::Error("transient-error"),
+                DiscoveryReply::Payload(vec![0xff, 0xfe]),
                 DiscoveryReply::Payload(Vec::new()),
             ],
             vec![
                 DiscoveryReply::Payload(Vec::new()),
+                DiscoveryReply::Payload(vec![0xff, 0xfe]),
                 DiscoveryReply::Error("transient-error"),
             ],
         ] {

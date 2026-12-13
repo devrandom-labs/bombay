@@ -6,6 +6,8 @@
 
 mod network_support;
 
+use core::fmt::Debug;
+use core::future::Future;
 use core::time::Duration;
 
 use bombay::ports::identity::{DeploymentId, NodeAid};
@@ -13,7 +15,7 @@ use bombay::prelude::*;
 use bombay::remote::{
     ConfiguredIdentity, ConnectionEndpoints, Exposed, Network, RemoteRefusal, RemoteUncertainty,
 };
-use bombay::testing::SimulatedMeshIdentity;
+use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{ActorFailureAssessment, RetirementAssessment, RunningApp};
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
@@ -225,63 +227,58 @@ async fn start_tracker_peer_dialer(
         .expect("tracker peer dialer starts")
 }
 
+/// Wait for asynchronous `DeclareQueryable` propagation using a read-only probe,
+/// retrying strictly `Refused(Unreachable)` and `Uncertain(NoReply)`.
+async fn await_ready<Output, Probe, ProbeFuture>(
+    label: &str,
+    mut probe: Probe,
+    mut is_ready: impl FnMut(&Output) -> bool,
+) where
+    Output: Debug,
+    Probe: FnMut() -> ProbeFuture,
+    ProbeFuture: Future<Output = Result<Output, RemoteCallError<SimulatedProofError>>>,
+{
+    loop {
+        match probe().await {
+            Ok(ref value) if is_ready(value) => return,
+            Err(
+                RemoteCallError::Refused(RemoteRefusal::Unreachable)
+                | RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
+            ) => sleep(READY_POLL).await,
+            other => panic!("unexpected {label} readiness outcome: {other:?}"),
+        }
+    }
+}
+
 async fn await_tracker_ready(
     target: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
     expected_generation: u64,
 ) {
     let probe = target.clone().with_timeout(SHORT_TIMEOUT);
-    loop {
-        match probe.inspect().await {
-            Ok(reply) if reply.generation_tag == expected_generation => return,
-            Err(
-                RemoteCallError::Refused(RemoteRefusal::Unreachable)
-                | RemoteCallError::Uncertain(
-                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
-                ),
-            ) => sleep(READY_POLL).await,
-            other => panic!(
-                "unexpected GenerationTracker readiness outcome (expected gen {expected_generation}): {other:?}"
-            ),
-        }
-    }
+    await_ready(
+        "GenerationTracker",
+        || probe.inspect(),
+        |reply| reply.generation_tag == expected_generation,
+    )
+    .await;
 }
 
 async fn await_router_ping(router: &RemoteRef<RouterPing, SimulatedMeshIdentity>) {
     let probe = router.clone().with_timeout(SHORT_TIMEOUT);
-    loop {
-        match probe.ping().await {
-            Ok(1) => return,
-            Err(
-                RemoteCallError::Refused(RemoteRefusal::Unreachable)
-                | RemoteCallError::Uncertain(
-                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
-                ),
-            ) => sleep(READY_POLL).await,
-            other => panic!("unexpected RouterPing readiness outcome: {other:?}"),
-        }
-    }
+    await_ready("RouterPing", || probe.ping(), |reply| *reply == 1).await;
 }
 
 async fn await_worker_ready(worker: &RemoteRef<GatedWorker, SimulatedMeshIdentity>) {
     let probe = worker.clone().with_timeout(SHORT_TIMEOUT);
-    loop {
-        match probe.fast(0).await {
-            Ok(0) => return,
-            Err(
-                RemoteCallError::Refused(RemoteRefusal::Unreachable)
-                | RemoteCallError::Uncertain(
-                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
-                ),
-            ) => sleep(READY_POLL).await,
-            other => panic!("unexpected GatedWorker readiness outcome: {other:?}"),
-        }
-    }
+    await_ready("GatedWorker", || probe.fast(0), |reply| *reply == 0).await;
 }
 
 async fn assert_downtime_transition(
     host_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
     cloned_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
 ) {
+    // A call racing with async Router/Peer TCP teardown after host shutdown can observe
+    // either silent timeout (`NoReply`) or a Zenoh link-close `ReplyError` (`Transport`).
     let first = host_ref.clone().with_timeout(SHORT_TIMEOUT).touch().await;
     assert!(
         matches!(
@@ -367,7 +364,7 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         await_tracker_ready(&host_ref, 1).await;
         assert_generation_touches(&host_ref, &cloned_ref, 1).await;
 
-        // Downtime transition: cached runtime fails Uncertain(NoReply) and clears shared cache.
+        // Downtime transition: cached runtime fails Uncertain and clears shared cache.
         host_v1.shutdown().await.expect("host_v1 shuts down");
         assert_downtime_transition(&host_ref, &cloned_ref).await;
 
@@ -388,11 +385,9 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         assert!(
             matches!(
                 stale,
-                Err(RemoteCallError::Uncertain(
-                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport
-                ))
+                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
             ),
-            "stale cached runtime must be dropped by host_v3 as Uncertain(NoReply | Transport): {stale:?}"
+            "stale cached runtime must be dropped unanswered by host_v3 as Uncertain(NoReply): {stale:?}"
         );
         let local_v3 = host_v3
             .actor::<GenerationTracker, _>()
@@ -497,6 +492,7 @@ async fn router_drop_during_inflight_call_resolves_uncertain_and_orphaned_client
 
         router.shutdown().await.expect("router shuts down cleanly");
 
+        // Closing Router mid-query yields either silent NoReply or Zenoh's link-drop ReplyError (Transport).
         let outcome = inflight.await.expect("in-flight call task did not panic");
         assert!(
             matches!(
@@ -576,6 +572,9 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
         );
 
         host_a.shutdown().await.expect("host_a shuts down");
+        // Observed in live runs: an immediate call after host_a.shutdown() can race with Router
+        // draining host_a's TCP FIN and receive Zenoh's synthesized ReplyError (`Transport`) while
+        // host_b silently drops the Misrouted request (`NoReply` once host_a's link is drained).
         let stale = target.clone().with_timeout(SHORT_TIMEOUT).touch().await;
         assert!(
             matches!(

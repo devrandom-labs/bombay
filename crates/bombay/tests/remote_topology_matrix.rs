@@ -6,7 +6,6 @@ mod network_support;
 
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::net::TcpListener;
 
 use bombay::ports::identity::{AuthorizationDenial, DeploymentId, NodeAid};
 use bombay::prelude::*;
@@ -16,7 +15,7 @@ use bombay::remote::{
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{ActorFailureAssessment, RetirementAssessment};
 use network_support::certificates::{Holder, deployment_roots, endpoints};
-use network_support::network::reserve_listener;
+use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
@@ -133,25 +132,6 @@ fn aid(qb64: &str) -> NodeAid {
 fn deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-topology-matrix"))
         .expect("valid test deployment")
-}
-
-/// Reserve all local ephemeral ports simultaneously so two listeners in one
-/// topology can never collide on a reused port before their sessions bind.
-fn reserve_localhost_addresses<const N: usize>() -> [String; N] {
-    let listeners: Vec<TcpListener> = (0..N).map(|_| reserve_listener()).collect();
-    let addresses: Vec<String> = listeners
-        .iter()
-        .map(|listener| {
-            format!(
-                "localhost:{}",
-                listener.local_addr().expect("listener is bound").port()
-            )
-        })
-        .collect();
-    drop(listeners);
-    addresses
-        .try_into()
-        .expect("exact reserved address count matches N")
 }
 
 fn single_endpoint(holder: &Holder, address: String) -> ConnectionEndpoints {
