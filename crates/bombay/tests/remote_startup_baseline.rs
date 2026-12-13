@@ -295,7 +295,7 @@ async fn closed_by_opening(mut stream: TcpStream) -> io::Result<()> {
 /// Only a client waits for its connection until the transport gives up; a
 /// peer's open returns after the 500 ms scouting delay.
 fn client_connecting(peer: &SilentPeer) -> Network {
-    network(NetworkLayout::RouterClient {
+    network(NetworkLayout::Client {
         connect: endpoints(&Holder::Caller, vec![peer.locator()]),
     })
 }

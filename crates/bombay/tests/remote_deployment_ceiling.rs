@@ -811,7 +811,7 @@ fn bounded_peer_network(locator: String) -> Network {
 }
 
 fn bounded_client_network(locator: String) -> Network {
-    Network::router_client(
+    Network::client(
         endpoints(&Holder::Caller, vec![locator]),
         deployment_roots(),
     )
@@ -819,7 +819,7 @@ fn bounded_client_network(locator: String) -> Network {
 
 fn foreign_client_network(locator: String) -> Network {
     let foreign = certificates::directory().join("foreign");
-    Network::router_client(
+    Network::client(
         ConnectionEndpoints {
             addresses: vec![locator],
             certificate: CredentialSource::File(foreign.join("localhost-certificate.pem")),
@@ -970,7 +970,7 @@ async fn exercise_link_limit(limit: Limit, target_links: usize) -> LinkOutcome {
     for index in 0..target_links {
         let client_network = clone_network(
             &calling_limits,
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: endpoints(&Holder::Caller, vec![endpoint.locator.clone()]),
             },
         );
@@ -1149,7 +1149,7 @@ async fn start_query_callers(
     for caller_aid in caller_aids {
         let network = clone_network(
             calling_limits,
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
             },
         );
@@ -1381,7 +1381,7 @@ async fn start_client_from_template(
 ) -> RunningApp<(), (), ControlledMesh> {
     let network = clone_network(
         template,
-        NetworkLayout::RouterClient {
+        NetworkLayout::Client {
             connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
         },
     );
@@ -1404,7 +1404,7 @@ async fn connect_recovering_slot(
     loop {
         let network = clone_network(
             template,
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
             },
         );

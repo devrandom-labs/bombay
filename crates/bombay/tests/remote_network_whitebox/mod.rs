@@ -122,8 +122,9 @@ fn unsupported_transport_limits_refuse_before_opening() {
 // Observe every original address/path/secret allocation without copying contents.
 fn originals(network: &Network) -> Vec<(*const u8, usize)> {
     let directions = match &network.layout {
+        NetworkLayout::Client { connect } => [Some(connect), None],
         NetworkLayout::Peer { connect, listen } => [connect.as_ref(), listen.as_ref()],
-        NetworkLayout::RouterClient { connect } => [Some(connect), None],
+        NetworkLayout::Router { listen, connect } => [connect.as_ref(), Some(listen)],
     };
     let mut sources = vec![&network.deployment_roots];
     let mut originals = Vec::new();
@@ -185,12 +186,30 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             vec!["[::]:7449"],
         ),
         (
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: connecting(),
             },
             WhatAmI::Client,
             vec!["router.example.test:7447", "[::1]:7448"],
             vec![],
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: None,
+            },
+            WhatAmI::Router,
+            vec![],
+            vec!["[::]:7449"],
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: Some(connecting()),
+            },
+            WhatAmI::Router,
+            vec!["router.example.test:7447", "[::1]:7448"],
+            vec!["[::]:7449"],
         ),
     ] {
         let network = Network { layout, ..peer() };
@@ -243,6 +262,7 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
         assert_eq!(tls.use_public_pki(), &Some(false));
         assert_eq!(config.scouting().multicast().enabled(), &Some(false));
         assert_eq!(config.scouting().gossip().enabled(), &Some(false));
+        assert!(!config.adminspace().enabled());
         let multicast_listen = config
             .scouting()
             .multicast()
@@ -420,6 +440,10 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
     empty_connect_beside_listen.addresses.clear();
     let mut empty_listen_beside_connect = listening();
     empty_listen_beside_connect.addresses.clear();
+    let mut empty_router_listen = listening();
+    empty_router_listen.addresses.clear();
+    let mut empty_router_connect = connecting();
+    empty_router_connect.addresses.clear();
     for (layout, expected_field) in [
         (
             NetworkLayout::Peer {
@@ -443,7 +467,7 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
             "listen/endpoints",
         ),
         (
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: empty_client,
             },
             "connect/endpoints",
@@ -461,6 +485,20 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
                 listen: Some(empty_listen_beside_connect),
             },
             "listen/endpoints",
+        ),
+        (
+            NetworkLayout::Router {
+                listen: empty_router_listen,
+                connect: None,
+            },
+            "listen/endpoints",
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: Some(empty_router_connect),
+            },
+            "connect/endpoints",
         ),
     ] {
         let network = Network { layout, ..peer() };
@@ -484,14 +522,32 @@ fn injected_endpoint_metadata_and_configuration_are_not_plain_addresses() {
         connect.addresses = vec![address.into()];
         let mut listen = listening();
         listen.addresses = vec![address.into()];
+        let mut router_listen = listening();
+        router_listen.addresses = vec![address.into()];
+        let mut router_connect = connecting();
+        router_connect.addresses = vec![address.into()];
         for (layout, expected_field) in [
-            (NetworkLayout::RouterClient { connect }, "connect/endpoints"),
+            (NetworkLayout::Client { connect }, "connect/endpoints"),
             (
                 NetworkLayout::Peer {
                     connect: None,
                     listen: Some(listen),
                 },
                 "listen/endpoints",
+            ),
+            (
+                NetworkLayout::Router {
+                    listen: router_listen,
+                    connect: None,
+                },
+                "listen/endpoints",
+            ),
+            (
+                NetworkLayout::Router {
+                    listen: listening(),
+                    connect: Some(router_connect),
+                },
+                "connect/endpoints",
             ),
         ] {
             let network = Network { layout, ..peer() };
@@ -515,7 +571,7 @@ fn native_address_failures_preserve_the_actual_error_source_and_input() {
         let mut connect = connecting();
         connect.addresses = vec![address];
         let network = Network {
-            layout: NetworkLayout::RouterClient { connect },
+            layout: NetworkLayout::Client { connect },
             ..peer()
         };
         let before = originals(&network);
@@ -602,7 +658,7 @@ fn non_utf8_credential_paths_preserve_all_five_original_allocations() {
     }
 }
 
-fn query_layouts() -> [NetworkLayout; 4] {
+fn query_layouts() -> [NetworkLayout; 6] {
     [
         NetworkLayout::Peer {
             connect: Some(connecting()),
@@ -616,10 +672,89 @@ fn query_layouts() -> [NetworkLayout; 4] {
             connect: Some(connecting()),
             listen: Some(listening()),
         },
-        NetworkLayout::RouterClient {
+        NetworkLayout::Client {
             connect: connecting(),
         },
+        NetworkLayout::Router {
+            listen: listening(),
+            connect: None,
+        },
+        NetworkLayout::Router {
+            listen: listening(),
+            connect: Some(connecting()),
+        },
     ]
+}
+
+#[test]
+fn role_constructors_select_each_layout_with_bounded_defaults() {
+    let roots = || CredentialSource::File("unopened-deployment-roots.pem".into());
+    let expected_connect = vec!["router.example.test:7447", "[::1]:7448"];
+    let expected_listen = vec!["[::]:7449"];
+
+    let cases = [
+        (
+            Network::client(connecting(), roots()),
+            WhatAmI::Client,
+            expected_connect.as_slice(),
+            &[][..],
+        ),
+        (
+            Network::peer(Some(listening()), Some(connecting()), roots()),
+            WhatAmI::Peer,
+            expected_connect.as_slice(),
+            expected_listen.as_slice(),
+        ),
+        (
+            Network::router(listening(), Some(connecting()), roots()),
+            WhatAmI::Router,
+            expected_connect.as_slice(),
+            expected_listen.as_slice(),
+        ),
+    ];
+
+    for (network, expected_mode, want_connect, want_listen) in cases {
+        assert_eq!(network.max_retained_queries.get(), 64);
+        assert_eq!(network.max_sessions.get(), 16);
+        assert_eq!(network.max_pending_links.get(), 16);
+        assert_eq!(network.max_tls_connections.get(), 16);
+        assert_eq!(network.batch_bytes.get(), 8_192);
+        assert_eq!(network.receive_buffer_bytes.get(), 1 << 20);
+        assert_eq!(network.reassembly_bytes.get(), 1 << 16);
+
+        let config = network.to_configuration().unwrap();
+        assert_eq!(config.mode(), &Some(expected_mode));
+        assert!(!config.adminspace().enabled());
+
+        let connect_endpoints = match config
+            .connect()
+            .endpoints()
+            .get(expected_mode)
+            .unwrap()
+            .as_slice()
+        {
+            [] => &[][..],
+            [EndPoints::Locators(group)] => {
+                assert_eq!(group.strategy, LocatorsStrategy::AllOf);
+                group.locators.as_slice()
+            }
+            _ => panic!("outgoing addresses must form one native all-of group"),
+        };
+        let actual_connect: Vec<_> = connect_endpoints
+            .iter()
+            .map(|endpoint| endpoint.address().to_string())
+            .collect();
+        let actual_listen: Vec<_> = config
+            .listen()
+            .endpoints()
+            .get(expected_mode)
+            .unwrap()
+            .iter()
+            .map(|endpoint| endpoint.address().to_string())
+            .collect();
+        assert_eq!(actual_connect, want_connect);
+        assert_eq!(actual_listen, want_listen);
+    }
 }
 
 #[test]

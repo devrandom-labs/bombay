@@ -46,15 +46,20 @@ pub struct Network {
     pub reassembly_bytes: NonZeroUsize,
 }
 
-/// The supported deployment layouts; routers are external infrastructure.
+/// The three first-class Zenoh mesh roles supported by [`Network`].
 #[derive(Debug)]
 pub enum NetworkLayout {
+    /// Outbound-only client (phones, laptops, NAT'd edge nodes) connecting to routers or peers.
+    Client { connect: ConnectionEndpoints },
+    /// Peer-to-peer mesh node listening, connecting, or both.
     Peer {
         connect: Option<ConnectionEndpoints>,
         listen: Option<ConnectionEndpoints>,
     },
-    RouterClient {
-        connect: ConnectionEndpoints,
+    /// Embedded mTLS Zenoh router forwarding traffic between clients/peers and optionally hosting actors.
+    Router {
+        listen: ConnectionEndpoints,
+        connect: Option<ConnectionEndpoints>,
     },
 }
 
@@ -74,6 +79,13 @@ pub enum CredentialSource {
 }
 
 impl Network {
+    /// An outbound-only client connecting to explicit TLS routers or peers,
+    /// with the bounded defaults of [`Self::with_defaults`].
+    #[must_use]
+    pub const fn client(connect: ConnectionEndpoints, deployment_roots: CredentialSource) -> Self {
+        Self::with_defaults(NetworkLayout::Client { connect }, deployment_roots)
+    }
+
     /// A peer that listens on and connects to explicit TLS endpoints, with
     /// the bounded defaults of [`Self::with_defaults`].
     ///
@@ -87,14 +99,17 @@ impl Network {
         Self::with_defaults(NetworkLayout::Peer { connect, listen }, deployment_roots)
     }
 
-    /// A client of external routers, with the bounded defaults of
+    /// An embedded mTLS Zenoh router that listens for clients or peers,
+    /// optionally connects upstream to other routers, and can host exposed
+    /// actors in the same application, with the bounded defaults of
     /// [`Self::with_defaults`].
     #[must_use]
-    pub const fn router_client(
-        connect: ConnectionEndpoints,
+    pub const fn router(
+        listen: ConnectionEndpoints,
+        connect: Option<ConnectionEndpoints>,
         deployment_roots: CredentialSource,
     ) -> Self {
-        Self::with_defaults(NetworkLayout::RouterClient { connect }, deployment_roots)
+        Self::with_defaults(NetworkLayout::Router { listen, connect }, deployment_roots)
     }
 
     /// `layout` with bounded native capacity: 64 retained queries, 16
@@ -123,10 +138,13 @@ impl Network {
     )]
     pub(super) fn to_configuration(&self) -> Result<Config, NodeStartupRefusal> {
         let (mode, connect, listen) = match &self.layout {
+            NetworkLayout::Client { connect } => (WhatAmI::Client, Some(connect), None),
             NetworkLayout::Peer { connect, listen } => {
                 (WhatAmI::Peer, connect.as_ref(), listen.as_ref())
             }
-            NetworkLayout::RouterClient { connect } => (WhatAmI::Client, Some(connect), None),
+            NetworkLayout::Router { listen, connect } => {
+                (WhatAmI::Router, connect.as_ref(), Some(listen))
+            }
         };
         if connect.is_none() && listen.is_none() {
             return Err(NodeStartupRefusal::Unsupported {
@@ -270,6 +288,12 @@ impl Network {
             .gossip
             .set_enabled(Some(false))
             .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "scouting" })?;
+        config
+            .adminspace
+            .set_enabled(false)
+            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+                field: "adminspace/enabled",
+            })?;
         config
             .transport
             .link

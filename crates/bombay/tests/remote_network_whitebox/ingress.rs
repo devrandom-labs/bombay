@@ -191,9 +191,9 @@ fn network(layout: NetworkLayout) -> Network {
 async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity() {
     for limit in [1, 2] {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut listening = network(NetworkLayout::Peer {
+            let mut listening = network(NetworkLayout::Router {
+                listen: endpoints(&Holder::Router, vec!["localhost:0".into()]),
                 connect: None,
-                listen: Some(endpoints(&Holder::Router, vec!["localhost:0".into()])),
             });
             listening.max_sessions = NonZeroUsize::new(limit).unwrap();
             // Leave a pending slot for the attempt refused by the session limit.
@@ -202,13 +202,12 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
             let receive_buffer_bytes = NonZeroU32::new(256 * 1_024).unwrap();
             listening.receive_buffer_bytes = receive_buffer_bytes;
             listening.reassembly_bytes = NonZeroUsize::new(32_768).unwrap();
-            let mut config = listening.to_configuration().unwrap();
-            config.set_mode(Some(WhatAmI::Router)).unwrap();
+            let config = listening.to_configuration().unwrap();
             let router = zenoh::open(config).await.unwrap();
             let initial_receive_bytes = router.info().unicast_receive_bytes();
             let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
             let connect = || {
-                let layout = NetworkLayout::RouterClient {
+                let layout = NetworkLayout::Client {
                     connect: caller(locator.address().as_str().to_owned()),
                 };
                 zenoh::open(network(layout).to_configuration().unwrap())
@@ -301,19 +300,18 @@ async fn registered_session_limit_refuses_an_extra_client_and_releases_capacity(
 )]
 async fn tls_connection_limit_refuses_an_extra_client_and_preserves_the_original_link() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut listening = network(NetworkLayout::Peer {
+        let mut listening = network(NetworkLayout::Router {
+            listen: endpoints(&Holder::Router, vec!["localhost:0".into()]),
             connect: None,
-            listen: Some(endpoints(&Holder::Router, vec!["localhost:0".into()])),
         });
         listening.max_sessions = NonZeroUsize::new(3).unwrap();
         listening.max_pending_links = NonZeroUsize::new(3).unwrap();
         listening.max_tls_connections = NonZeroUsize::MIN;
-        let mut config = listening.to_configuration().unwrap();
-        config.set_mode(Some(WhatAmI::Router)).unwrap();
+        let config = listening.to_configuration().unwrap();
         let router = zenoh::open(config).await.unwrap();
         let [locator]: [_; 1] = router.info().locators().await.try_into().unwrap();
         let connect = || {
-            let layout = NetworkLayout::RouterClient {
+            let layout = NetworkLayout::Client {
                 connect: caller(locator.address().as_str().to_owned()),
             };
             zenoh::open(network(layout).to_configuration().unwrap())
@@ -386,35 +384,40 @@ async fn submit_query(
 async fn refused_queries_complete_while_accepted_queries_remain_retained() {
     let observations = tokio::time::timeout(Duration::from_secs(10), async {
         let mut observations = Vec::new();
-        for role in [WhatAmI::Peer, WhatAmI::Router] {
-            let certificate = match role {
-                WhatAmI::Peer => Holder::Recipient,
-                WhatAmI::Router => Holder::Router,
-                WhatAmI::Client => unreachable!("the controlled listener is a Peer or Router"),
-            };
+        for (role, certificate) in [
+            (WhatAmI::Peer, Holder::Recipient),
+            (WhatAmI::Router, Holder::Router),
+        ] {
             let address = lookup_host(("localhost", 0)).await.unwrap().next().unwrap();
             let reservation = TcpListener::bind(address).unwrap();
             let endpoint = reservation.local_addr().unwrap();
             drop(reservation);
-            let listener = network(NetworkLayout::Peer {
-                connect: None,
-                listen: Some(endpoints(&certificate, vec![endpoint.to_string()])),
-            });
-            let mut configuration = listener.to_configuration().unwrap();
-            // Controlled native Router, not a new public Network layout.
-            configuration.set_mode(Some(role)).unwrap();
-            let serving = zenoh::open(configuration).await.unwrap();
+            let listen = endpoints(&certificate, vec![endpoint.to_string()]);
             let connection = caller(format!("localhost:{}", endpoint.port()));
-            let layout = match role {
-                WhatAmI::Peer => NetworkLayout::Peer {
-                    connect: Some(connection),
-                    listen: None,
-                },
-                WhatAmI::Router => NetworkLayout::RouterClient {
-                    connect: connection,
-                },
-                WhatAmI::Client => unreachable!("the controlled listener is a Peer or Router"),
+            let (listener_layout, layout) = if role == WhatAmI::Router {
+                (
+                    NetworkLayout::Router {
+                        listen,
+                        connect: None,
+                    },
+                    NetworkLayout::Client {
+                        connect: connection,
+                    },
+                )
+            } else {
+                (
+                    NetworkLayout::Peer {
+                        connect: None,
+                        listen: Some(listen),
+                    },
+                    NetworkLayout::Peer {
+                        connect: Some(connection),
+                        listen: None,
+                    },
+                )
             };
+            let configuration = network(listener_layout).to_configuration().unwrap();
+            let serving = zenoh::open(configuration).await.unwrap();
             let outgoing = zenoh::open(network(layout).to_configuration().unwrap())
                 .await
                 .unwrap();
