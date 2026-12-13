@@ -9,12 +9,12 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::ports::identity::{
-    AdvertisementLimits, AdvertisementWithdrawal, AuthorityTime, AuthorizationDenial,
-    DelegationChain, DelegationGrant, DelegationLimits, DeploymentId, EvidenceClaims, GrantId,
-    GrantParent, GrantRefusal, IdentifierError, IdentityAssurance, InvalidEvidence,
-    NodeAdvertisement, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose, ProofSubject,
-    ProtectionInput, RequestBinding, TenantId, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput,
+    AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
+    AuthorizationDenial, DelegationChain, DelegationGrant, DelegationLimits, DeploymentId,
+    DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent, GrantRefusal,
+    IdentifierError, IdentityAssurance, InvalidEvidence, NodeAdvertisement, NodeAid, PrincipalAid,
+    ProofEvidence, ProofPurpose, ProofSubject, ProtectionInput, RequestBinding, TenantId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use crate::remote::{EnvelopeError, MeshIdentity, Network, discovery, request_binding};
 
@@ -129,6 +129,43 @@ impl SimulatedMeshIdentity {
         update_slice(&mut hasher, advertisement.tenant().as_str().as_bytes());
         update_slice(&mut hasher, advertisement.node().to_qb64().as_bytes());
         update_slice(&mut hasher, advertisement.runtime().as_str().as_bytes());
+        update_epoch(&mut hasher, advertisement.version().epoch);
+        hasher.update(advertisement.version().sequence.to_be_bytes());
+        hasher.update(advertisement.wire_version().get().to_be_bytes());
+        match advertisement.route() {
+            AdvertisementRoute::Direct(direct) => {
+                hasher.update([0_u8]);
+                let endpoints = direct.endpoints();
+                hasher.update(
+                    u64::try_from(endpoints.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for endpoint in endpoints {
+                    update_slice(&mut hasher, endpoint.as_str().as_bytes());
+                }
+                let protocols = direct.protocols();
+                hasher.update(
+                    u64::try_from(protocols.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for entry in protocols {
+                    update_slice(&mut hasher, entry.protocol.as_str().as_bytes());
+                    hasher.update(entry.schema_version.get().to_be_bytes());
+                }
+                hasher.update([match direct.forwarding() {
+                    ForwardingSupport::Disabled => 0_u8,
+                    ForwardingSupport::Enabled => 1_u8,
+                }]);
+            }
+            AdvertisementRoute::Redirect { target } => {
+                hasher.update([1_u8]);
+                update_slice(&mut hasher, target.to_qb64().as_bytes());
+            }
+        }
+        hasher.update(advertisement.ttl_millis().get().to_be_bytes());
+        hasher.update(advertisement.expires_at().0.to_be_bytes());
         update_slice(&mut hasher, protected);
         finalize_hex(hasher)
     }
@@ -147,6 +184,9 @@ impl SimulatedMeshIdentity {
         update_slice(&mut hasher, withdrawal.tenant.as_str().as_bytes());
         update_slice(&mut hasher, withdrawal.node.to_qb64().as_bytes());
         update_slice(&mut hasher, withdrawal.runtime.as_str().as_bytes());
+        update_epoch(&mut hasher, withdrawal.version.epoch);
+        hasher.update(withdrawal.version.sequence.to_be_bytes());
+        hasher.update(withdrawal.expires_at.0.to_be_bytes());
         update_slice(&mut hasher, protected);
         finalize_hex(hasher)
     }
@@ -364,6 +404,16 @@ fn update_slice(hasher: &mut Sha256, bytes: &[u8]) {
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(length.to_be_bytes());
     hasher.update(bytes);
+}
+
+fn update_epoch(hasher: &mut Sha256, epoch: DiscoveryEpoch) {
+    match epoch {
+        DiscoveryEpoch::Volatile => hasher.update([0_u8]),
+        DiscoveryEpoch::Fenced(value) => {
+            hasher.update([1_u8]);
+            hasher.update(value.get().to_be_bytes());
+        }
+    }
 }
 
 /// The one-link delegation from the target's controller to the caller; a
@@ -752,5 +802,196 @@ mod tests {
                 SimulatedProofError::Mismatch
             ))))
         ));
+    }
+
+    fn base_adv_input(
+        host: &SimulatedMeshIdentity,
+    ) -> crate::ports::identity::NodeAdvertisementInput {
+        crate::ports::identity::NodeAdvertisementInput {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+            wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+            route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                endpoints: vec![
+                    crate::ports::identity::AdvertisementEndpoint::try_from(
+                        "bombay/v1/mesh-test/host",
+                    )
+                    .expect("valid endpoint"),
+                ],
+                protocols: vec![],
+                forwarding: ForwardingSupport::Disabled,
+            },
+            ttl_millis: core::num::NonZeroU64::new(30_000).expect("nonzero"),
+            expires_at: AuthorityTime(500),
+        }
+    }
+
+    fn build_adv(
+        input: crate::ports::identity::NodeAdvertisementInput,
+    ) -> crate::ports::identity::NodeAdvertisement {
+        crate::ports::identity::NodeAdvertisement::new(input, AdvertisementLimits::standard())
+            .expect("valid advertisement")
+    }
+
+    #[test]
+    fn expected_advertisement_proof_binds_all_fields_injectively() {
+        let host = sample_identity();
+        let original = build_adv(base_adv_input(&host));
+        let protected = discovery::encode_advertisement(&original).expect("encode adv");
+        let proof = host
+            .proof_subject(ProofSubject::NodeAdvertisement(&original), &protected)
+            .expect("sign original");
+
+        let exact = host
+            .check(VerificationInput {
+                protected: &protected,
+                proof: &proof,
+                context: VerificationContext::Expected(ProofSubject::NodeAdvertisement(&original)),
+            })
+            .expect("exact expected advertisement verifies");
+        assert_eq!(exact.advertisement(), Some(&original));
+
+        let substituted_advs = [
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Fenced(core::num::NonZeroU64::MIN),
+                    sequence: 0,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 1,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                wire_version: core::num::NonZeroU64::new(2).expect("nonzero"),
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                    endpoints: vec![
+                        crate::ports::identity::AdvertisementEndpoint::try_from(
+                            "bombay/v1/mesh-test/other",
+                        )
+                        .expect("valid endpoint"),
+                    ],
+                    protocols: vec![],
+                    forwarding: ForwardingSupport::Disabled,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                    endpoints: vec![
+                        crate::ports::identity::AdvertisementEndpoint::try_from(
+                            "bombay/v1/mesh-test/host",
+                        )
+                        .expect("valid endpoint"),
+                    ],
+                    protocols: vec![],
+                    forwarding: ForwardingSupport::Enabled,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                route: crate::ports::identity::AdvertisementRouteInput::Redirect {
+                    target: GATEWAY_AID.parse().expect("valid gateway AID"),
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                ttl_millis: core::num::NonZeroU64::new(60_000).expect("nonzero"),
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                expires_at: AuthorityTime(u64::MAX),
+                ..base_adv_input(&host)
+            }),
+        ];
+        for altered in &substituted_advs {
+            assert!(matches!(
+                host.check(VerificationInput {
+                    protected: &protected,
+                    proof: &proof,
+                    context: VerificationContext::Expected(ProofSubject::NodeAdvertisement(
+                        altered
+                    )),
+                }),
+                Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                    SimulatedProofError::Mismatch
+                ))))
+            ));
+        }
+    }
+
+    #[test]
+    fn expected_withdrawal_proof_binds_version_and_expiry_injectively() {
+        let host = sample_identity();
+        let wd = AdvertisementWithdrawal {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(500),
+        };
+        let wd_bytes = discovery::encode_withdrawal(&wd).expect("encode wd");
+        let wd_proof = host
+            .proof_subject(ProofSubject::AdvertisementWithdrawal(&wd), &wd_bytes)
+            .expect("sign wd");
+        let exact = host
+            .check(VerificationInput {
+                protected: &wd_bytes,
+                proof: &wd_proof,
+                context: VerificationContext::Expected(ProofSubject::AdvertisementWithdrawal(&wd)),
+            })
+            .expect("exact expected withdrawal verifies");
+        assert_eq!(exact.withdrawal(), Some(&wd));
+
+        for altered_wd in [
+            AdvertisementWithdrawal {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Fenced(core::num::NonZeroU64::MIN),
+                    sequence: 1,
+                },
+                ..wd.clone()
+            },
+            AdvertisementWithdrawal {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 2,
+                },
+                ..wd.clone()
+            },
+            AdvertisementWithdrawal {
+                expires_at: AuthorityTime(u64::MAX),
+                ..wd
+            },
+        ] {
+            assert!(matches!(
+                host.check(VerificationInput {
+                    protected: &wd_bytes,
+                    proof: &wd_proof,
+                    context: VerificationContext::Expected(ProofSubject::AdvertisementWithdrawal(
+                        &altered_wd
+                    )),
+                }),
+                Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                    SimulatedProofError::Mismatch
+                ))))
+            ));
+        }
     }
 }

@@ -435,6 +435,20 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
                 context: VerificationContext::Expected(ProofSubject::Forward(&transcript.binding)),
                 ..valid
             },
+            VerificationInput {
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &transcript.binding.deployment,
+                    expected_node: None,
+                },
+                ..valid
+            },
+            VerificationInput {
+                context: VerificationContext::InboundWithdrawal {
+                    deployment: &transcript.binding.deployment,
+                    expected_node: None,
+                },
+                ..valid
+            },
         ] {
             case.verification(host.verify(input).await, is_invalid)?;
         }
@@ -629,11 +643,22 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             caller.authorize_received_denial(&receipt, &different),
             |refusal| matches!(refusal, AuthorizationRefusal::Binding),
         )?;
-        for wrong in [ProofSubject::Reply(binding), ProofSubject::Forward(binding)] {
+        for wrong_context in [
+            VerificationContext::Expected(ProofSubject::Reply(binding)),
+            VerificationContext::Expected(ProofSubject::Forward(binding)),
+            VerificationContext::InboundAdvertisement {
+                deployment: &binding.deployment,
+                expected_node: None,
+            },
+            VerificationContext::InboundWithdrawal {
+                deployment: &binding.deployment,
+                expected_node: None,
+            },
+        ] {
             case.verification(
                 caller
                     .verify(VerificationInput {
-                        context: VerificationContext::Expected(wrong),
+                        context: wrong_context,
                         ..input
                     })
                     .await,
@@ -815,14 +840,22 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
     }
 
     let case = Case("ID-04");
-    for wrong in [
-        ProofSubject::Denial(original),
-        ProofSubject::Forward(original),
+    for wrong_context in [
+        VerificationContext::Expected(ProofSubject::Denial(original)),
+        VerificationContext::Expected(ProofSubject::Forward(original)),
+        VerificationContext::InboundAdvertisement {
+            deployment: &original.deployment,
+            expected_node: None,
+        },
+        VerificationContext::InboundWithdrawal {
+            deployment: &original.deployment,
+            expected_node: None,
+        },
     ] {
         let wrong_purpose = VerificationInput {
             protected: &transcript.reply,
             proof: reply_proof,
-            context: VerificationContext::Expected(wrong),
+            context: wrong_context,
         };
         case.verification(caller_port.verify(wrong_purpose).await, is_invalid)?;
         case.verification(caller.verify(wrong_purpose).await, is_invalid)?;

@@ -8,10 +8,13 @@ use bombay_domain_auth::{
     AuthorityTime, CompatibilityRefusal, CompatibilityRequirement, ConcreteSegmentError,
     DeploymentId, DirectRoute, DiscoveryEpoch, ForwardingSupport, MAX_ADVERTISEMENT_ENDPOINT_BYTES,
     MAX_RETIRED_RUNTIMES_PER_NODE, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
-    ProtocolName, RouteCache, RouteCacheConfig, RouteRejectReason, RouteResolution, RouteTime,
-    RouteUpdate, RouteUpdateOutcome, RuntimeSessionId, TenantId, WithdrawalOutcome,
+    PrincipalAid, ProtocolName, RouteCache, RouteCacheConfig, RouteRejectReason, RouteResolution,
+    RouteTime, RouteUpdate, RouteUpdateOutcome, RuntimeSessionId, TenantId, WithdrawalOutcome,
     WithdrawalUpdate, check_compatibility, check_gateway_compatibility, validate_concrete_segments,
 };
+use cesr::core::matter::builder::MatterBuilder;
+use cesr::core::matter::code::{DigestCode, VerKeyCode};
+use keri_events::{BasicPrefix, Identifier, Said};
 use proptest::prelude::*;
 
 const NODE_A: &str = "EG5vZGUtYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -1902,6 +1905,83 @@ fn check_fsm_resolution_invariants(
 }
 
 proptest! {
+    #[test]
+    fn principal_and_node_aids_round_trip_and_stay_zenoh_segment_safe(
+        kind in 0u8..4,
+        raw in prop::array::uniform32(any::<u8>()),
+    ) {
+        let identifier = match kind {
+            0 => Identifier::Basic(BasicPrefix::from_matter(
+                MatterBuilder::new()
+                    .with_code(VerKeyCode::Ed25519)
+                    .with_raw(raw.to_vec())
+                    .expect("valid key length")
+                    .build()
+                    .expect("valid Ed25519 matter"),
+            )),
+            1 => Identifier::Basic(BasicPrefix::from_matter(
+                MatterBuilder::new()
+                    .with_code(VerKeyCode::Ed25519N)
+                    .with_raw(raw.to_vec())
+                    .expect("valid key length")
+                    .build()
+                    .expect("valid Ed25519N matter"),
+            )),
+            2 => Identifier::SelfAddressing(Said::from_matter(
+                MatterBuilder::new()
+                    .with_code(DigestCode::Blake3_256)
+                    .with_raw(raw.to_vec())
+                    .expect("valid digest length")
+                    .build()
+                    .expect("valid Blake3 matter"),
+            )),
+            _ => Identifier::SelfAddressing(Said::from_matter(
+                MatterBuilder::new()
+                    .with_code(DigestCode::SHA2_256)
+                    .with_raw(raw.to_vec())
+                    .expect("valid digest length")
+                    .build()
+                    .expect("valid SHA2 matter"),
+            )),
+        };
+        let principal = PrincipalAid::try_from(identifier.clone()).expect("valid principal");
+        let node = NodeAid::try_from(identifier).expect("valid node");
+        let principal_text = principal.to_string();
+        let node_text = node.to_string();
+        prop_assert_eq!(&principal_text, &principal.to_qb64());
+        prop_assert_eq!(&node_text, &node.to_qb64());
+        prop_assert_eq!(PrincipalAid::try_from(principal_text.as_str()), Ok(principal.clone()));
+        prop_assert_eq!(principal_text.parse::<PrincipalAid>(), Ok(principal));
+        prop_assert_eq!(NodeAid::try_from(node_text.as_str()), Ok(node.clone()));
+        prop_assert_eq!(node_text.parse::<NodeAid>(), Ok(node));
+        prop_assert_eq!(validate_concrete_segments(&principal_text, 256), Ok(()));
+        prop_assert_eq!(validate_concrete_segments(&node_text, 256), Ok(()));
+        let has_forbidden = |text: &str| {
+            text.chars().any(|ch| {
+                matches!(ch, '/' | '*' | '$' | '?' | '#' | '@')
+                    || ch.is_whitespace()
+                    || ch.is_control()
+            })
+        };
+        prop_assert!(!has_forbidden(&principal_text));
+        prop_assert!(!has_forbidden(&node_text));
+    }
+
+    #[test]
+    fn principal_and_node_aids_unconditionally_reject_forbidden_delimiters(
+        prefix in "[A-Za-z0-9_-]{0,44}",
+        forbidden in prop::sample::select(vec![
+            '/', '*', '$', '?', '#', '@', ' ', '\t', '\n', '\r', '\0', '\u{007f}', '\u{0085}',
+        ]),
+        suffix in "[A-Za-z0-9_-]{0,44}",
+    ) {
+        let candidate = format!("{prefix}{forbidden}{suffix}");
+        prop_assert!(PrincipalAid::try_from(candidate.as_str()).is_err());
+        prop_assert!(candidate.parse::<PrincipalAid>().is_err());
+        prop_assert!(NodeAid::try_from(candidate.as_str()).is_err());
+        prop_assert!(candidate.parse::<NodeAid>().is_err());
+    }
+
     #[test]
     fn route_cache_fsm_preserves_bounds_monotonicity_and_resolution_safety(
         max_nodes in 1usize..=4,

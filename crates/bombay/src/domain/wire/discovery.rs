@@ -1,5 +1,10 @@
 //! Pinned bounded JSON wire codec for [`NodeAdvertisement`] and
 //! [`AdvertisementWithdrawal`] (`DISC-01`, `DISC-03`, `DISC-04`, `DISC-07`).
+//!
+//! Callers at untrusted ingress boundaries must validate raw buffers with
+//! [`super::json::check`] before calling any Serde-backed decoder in this
+//! module so input byte length, token length, parser states, and nesting depth
+//! are bounded prior to Serde deserialization.
 
 use core::fmt;
 use core::num::NonZeroU64;
@@ -441,6 +446,9 @@ pub fn encode_advertisement(
 
 /// Decode a pinned JSON [`NodeAdvertisement`] and validate all bounds and identifiers.
 ///
+/// Callers receiving untrusted wire bytes must run [`super::json::check`] first so
+/// raw buffer size, token lengths, and nesting are bounded before Serde runs.
+///
 /// # Errors
 /// Returns [`DiscoveryCodecError::UnsupportedKind`] if `bombay.kind` is not
 /// `"node_advertisement"`, or the first schema/version/identifier/limit refusal.
@@ -470,6 +478,9 @@ pub fn encode_withdrawal(
 
 /// Decode a pinned JSON [`AdvertisementWithdrawal`] and validate all identifiers and fields.
 ///
+/// Callers receiving untrusted wire bytes must run [`super::json::check`] first so
+/// raw buffer size, token lengths, and nesting are bounded before Serde runs.
+///
 /// # Errors
 /// Returns [`DiscoveryCodecError::UnsupportedKind`] if `bombay.kind` is not
 /// `"advertisement_withdrawal"`, or the first schema/version/identifier refusal.
@@ -485,6 +496,9 @@ pub fn decode_withdrawal(protected: &[u8]) -> Result<AdvertisementWithdrawal, Di
 
 /// Decode either a [`NodeAdvertisement`] or [`AdvertisementWithdrawal`] by inspecting
 /// `bombay.kind` before strictly validating the full pinned schema.
+///
+/// Callers receiving untrusted wire bytes must run [`super::json::check`] first so
+/// raw buffer size, token lengths, and nesting are bounded before Serde runs.
 ///
 /// # Errors
 /// Returns [`DiscoveryCodecError::UnsupportedKind`] for any unknown kind, or
