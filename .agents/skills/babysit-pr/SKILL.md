@@ -5,7 +5,7 @@ description: Watch an open PR through CI and review using native PR wakeups, rou
 
 # Babysit PR
 
-**Context.** Under a Patstack lead, only the PR-owning lead watches; the task keeps ownership and the exact next action while waiting. Invoked directly on a PR, watch it within the user's request; if fixes are needed, that is development work and follows Patstack's entry.
+**Context.** Under an interactive Patstack lead with a native PR-watch tool, only the PR-owning lead watches; the task keeps ownership and the exact next action while waiting. In a headless lane run (`architecture/run.sh`), the run itself owns the durable PR watch with no live session: after arming `gh pr merge <pr> --squash --auto --match-head-commit <head>`, switch cleanly to `origin/main` (`git switch --detach origin/main` with empty `git status --porcelain`) and end with `STEP later 10 PR #<pr> checks pending` so `run.sh` watches CI and returns the card on failure or merge. Invoked directly on a PR, watch it within the user's request; if fixes are needed, that is development work and follows Patstack's entry.
 
 ## Wait natively
 
