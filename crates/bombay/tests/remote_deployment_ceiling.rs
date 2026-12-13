@@ -453,6 +453,10 @@ impl PauseGate {
         *self.entered.borrow()
     }
 
+    fn subscribe_entered(&self) -> watch::Receiver<usize> {
+        self.entered.subscribe()
+    }
+
     async fn wait_entered(&self, target: usize) {
         let mut rx = self.entered.subscribe();
         rx.wait_for(|&seen| seen >= target)
@@ -1061,6 +1065,102 @@ async fn collect_admitted_increments(
     succeeded
 }
 
+/// Retries ONLY transient warm-up permit-release refusals (`NoPermits` on
+/// `CallingQueries`, `NoReply` on `HostInFlight`) while filling the initial
+/// `admitted_count` paused calls before `deadline`. Once `PauseGate` holds all
+/// `admitted_count` calls, `send_extra_queries` issues unretried single-shot calls.
+async fn send_admitted_increment(
+    target: RemoteRef<Counter, ControlledIdentity>,
+    limit: Limit,
+    deadline: Instant,
+) -> Result<Option<u64>, RemoteCallError<SimulatedProofError>> {
+    loop {
+        match target.increment(Step { by: 1 }).await {
+            Err(RemoteCallError::Refused(RemoteRefusal::Transport(_)))
+                if limit == Limit::CallingQueries && Instant::now() < deadline =>
+            {
+                sleep(QUIESCENCE_POLL).await;
+            }
+            Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+                if limit == Limit::HostInFlight && Instant::now() < deadline =>
+            {
+                sleep(QUIESCENCE_POLL).await;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+async fn wait_for_paused_admissions(
+    limit: Limit,
+    pause: &PauseGate,
+    expected_entered: usize,
+    admitted_calls: &mut JoinSet<Result<Option<u64>, RemoteCallError<SimulatedProofError>>>,
+) {
+    let mut entered_rx = pause.subscribe_entered();
+    loop {
+        if *entered_rx.borrow_and_update() >= expected_entered {
+            return;
+        }
+        tokio::select! {
+            changed = entered_rx.changed() => {
+                changed.expect("pause gate entered channel stays open");
+            }
+            early = admitted_calls.join_next() => {
+                let outcome = early
+                    .expect("admitted_calls remains non-empty while filling capacity")
+                    .expect("admitted call task joins");
+                panic!(
+                    "admitted {limit:?} call exited before reaching capacity ({}/{}): {outcome:?}",
+                    pause.count(),
+                    expected_entered
+                );
+            }
+        }
+    }
+}
+
+async fn start_query_callers(
+    limit: Limit,
+    calling_limits: &Network,
+    locator: &str,
+    wire: json::Limits,
+) -> Vec<RunningApp<(), (), ControlledMesh>> {
+    let caller_aids: &[&str] = match limit {
+        // Two calling sessions split 64 HostInFlight calls into 32 each so even
+        // a warm-up retry stays well inside the 64-bit per-caller ReplayWindow.
+        Limit::HostInFlight => &[CALLER_A, CALLER_B],
+        _ => &[CALLER_A],
+    };
+    let mut callers = Vec::with_capacity(caller_aids.len());
+    for caller_aid in caller_aids {
+        let network = clone_network(
+            calling_limits,
+            NetworkLayout::RouterClient {
+                connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
+            },
+        );
+        callers.push(
+            try_start_caller(caller_aid, network, wire, VerifyHook::PassThrough, None)
+                .await
+                .expect("query caller starts"),
+        );
+    }
+    callers
+}
+
+async fn warm_up_query_refs(refs: &[RemoteRef<Counter, ControlledIdentity>]) {
+    for target in refs {
+        assert_eq!(target.value().await.expect("warm-up discovery call"), 0);
+    }
+}
+
+async fn shutdown_query_callers(callers: Vec<RunningApp<(), (), ControlledMesh>>) {
+    for caller in callers {
+        caller.shutdown().await.expect("caller retires");
+    }
+}
+
 /// Exercises `CallingQueries` or `HostInFlight` with `admitted_count` paused calls
 /// followed by `extra_count` calls using `CALL_TIMEOUT` (never a short mask timeout).
 /// Verifies that every refused/dropped extra call settles well before `CALL_TIMEOUT`,
@@ -1082,35 +1182,28 @@ async fn exercise_query_limit(
         VerifyHook::PauseInbound(Arc::clone(&pause)),
     )
     .await;
-    let caller = try_start_caller(
-        CALLER_A,
-        limits.calling,
-        wire,
-        VerifyHook::PassThrough,
-        None,
-    )
-    .await
-    .expect("caller starts");
-    let counter: RemoteRef<Counter, ControlledIdentity> = caller
-        .remote::<Counter>(aid(HOST))
-        .with_timeout(CALL_TIMEOUT);
+    let callers = start_query_callers(limit, &limits.calling, &endpoint.locator, wire).await;
+    let refs: Vec<RemoteRef<Counter, ControlledIdentity>> = callers
+        .iter()
+        .map(|peer| peer.remote::<Counter>(aid(HOST)).with_timeout(CALL_TIMEOUT))
+        .collect();
 
-    // Warm up discovery so `host_runtime` is cached before filling query slots.
-    assert_eq!(counter.value().await.expect("warm-up discovery call"), 0);
+    warm_up_query_refs(&refs).await;
     let expected_entered = pause
         .count()
         .checked_add(admitted_count)
         .expect("entered target fits");
     pause.set(GateState::Holding);
 
+    let fill_deadline = Instant::now() + FAST_SETTLE_BOUND;
     let mut admitted_calls = JoinSet::new();
-    for _ in 0..admitted_count {
-        let target = counter.clone();
-        admitted_calls.spawn(async move { target.increment(Step { by: 1 }).await });
+    for index in 0..admitted_count {
+        let target = refs[index % refs.len()].clone();
+        admitted_calls.spawn(send_admitted_increment(target, limit, fill_deadline));
     }
-    pause.wait_entered(expected_entered).await;
+    wait_for_paused_admissions(limit, &pause, expected_entered, &mut admitted_calls).await;
 
-    let mut outcome = send_extra_queries(limit, &counter, extra_count).await;
+    let mut outcome = send_extra_queries(limit, &refs[0], extra_count).await;
 
     // Prove no refused/dropped extra call ever entered hosting `verify`.
     assert_eq!(
@@ -1138,7 +1231,7 @@ async fn exercise_query_limit(
         "extra calls beyond {limit:?} must never execute on Counter"
     );
 
-    caller.shutdown().await.expect("caller retires");
+    shutdown_query_callers(callers).await;
     host.shutdown().await.expect("host retires");
     outcome
 }
