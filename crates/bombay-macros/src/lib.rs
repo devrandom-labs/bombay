@@ -398,11 +398,18 @@ fn parse_method_permission_attr(attr: &Attribute) -> Result<MethodPermission> {
     })
 }
 
+fn is_call_method(method: &ImplItemFn) -> bool {
+    method
+        .sig
+        .receiver()
+        .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)))
+}
+
 fn extract_method_permissions(
     items: &mut [ImplItem],
-    remote: bool,
-) -> Result<Vec<MethodPermission>> {
-    let mut permissions = Vec::new();
+    remote: Option<&RemoteArg>,
+) -> Result<Vec<Option<MethodPermission>>> {
+    let mut permissions = Vec::with_capacity(items.len());
     for item in items {
         let ImplItem::Fn(method) = item else {
             if let Some(attrs) = item_attrs(item)
@@ -413,13 +420,11 @@ fn extract_method_permissions(
                     "`#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
                 ));
             }
+            permissions.push(None);
             continue;
         };
-        let is_call = method
-            .sig
-            .receiver()
-            .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)));
-        if !remote {
+        let is_call = is_call_method(method);
+        if remote.is_none() {
             if let Some(attr) = method
                 .attrs
                 .iter()
@@ -430,9 +435,7 @@ fn extract_method_permissions(
                     "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
                 ));
             }
-            if is_call {
-                permissions.push(MethodPermission::Send);
-            }
+            permissions.push(is_call.then_some(MethodPermission::Send));
             continue;
         }
         if !is_call {
@@ -446,6 +449,7 @@ fn extract_method_permissions(
                     "`#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
                 ));
             }
+            permissions.push(None);
             continue;
         }
         let mut declared = None;
@@ -463,7 +467,7 @@ fn extract_method_permissions(
             declared = Some(permission);
         }
         method.attrs.retain(|attr| !attr.path().is_ident("bombay"));
-        permissions.push(declared.unwrap_or(MethodPermission::Send));
+        permissions.push(Some(declared.unwrap_or(MethodPermission::Send)));
     }
     Ok(permissions)
 }
@@ -584,13 +588,10 @@ fn call_method<'a>(
     actor: &Type,
     permission: MethodPermission,
 ) -> Result<Option<CallMethod<'a>>> {
-    let signature = &method.sig;
-    let Some(receiver) = signature.receiver() else {
-        return Ok(None);
-    };
-    if !matches!(receiver.kind, ReceiverKind::Reference(..)) {
+    if !is_call_method(method) {
         return Ok(None);
     }
+    let signature = &method.sig;
     if let Some(asyncness) = &signature.asyncness {
         return Err(Error::new_spanned(
             asyncness,
@@ -688,22 +689,14 @@ fn expand_method_calls(
             "a method-call actor cannot be generic; write `receive` for a generic actor",
         ));
     }
-    let permissions = extract_method_permissions(&mut implementation.items, remote.is_some())?;
+    let permissions = extract_method_permissions(&mut implementation.items, remote)?;
     let actor = &implementation.self_ty;
-    let mut permissions = permissions.into_iter();
     let calls = implementation
         .items
         .iter()
-        .filter_map(|item| match item {
-            ImplItem::Fn(method) => {
-                let is_call = method
-                    .sig
-                    .receiver()
-                    .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)));
-                if !is_call {
-                    return None;
-                }
-                let permission = permissions.next().unwrap_or(MethodPermission::Send);
+        .zip(permissions)
+        .filter_map(|(item, permission)| match (item, permission) {
+            (ImplItem::Fn(method), Some(permission)) => {
                 call_method(method, actor, permission).transpose()
             }
             _ => None,

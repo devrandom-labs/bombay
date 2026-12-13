@@ -199,7 +199,8 @@ fn forwarding_refusal_display_messages_are_distinct_and_bounded() {
     for variant in variants {
         let text = variant.to_string();
         assert_ne!(text, "");
-        assert!(rendered.insert(text), "duplicate Display for {variant:?}");
+        let inserted = rendered.insert(text);
+        assert!(inserted, "duplicate Display for {variant:?}");
     }
     assert_eq!(rendered.len(), variants.len());
 }

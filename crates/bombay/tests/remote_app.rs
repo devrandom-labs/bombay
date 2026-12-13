@@ -470,8 +470,10 @@ fn remote_actor_macro_projects_declared_operation_permissions_and_fails_closed()
     let mut actor = Governed::default();
     assert_eq!(actor.default_send(), 1);
     assert_eq!(actor.explicit_send(), 2);
-    assert_eq!(actor.halt(), 3);
-    assert_eq!(actor.reconfigure(), 4);
+    let halted = actor.halt();
+    assert_eq!(halted, 3);
+    let reconfigured = actor.reconfigure();
+    assert_eq!(reconfigured, 4);
 }
 
 #[test]

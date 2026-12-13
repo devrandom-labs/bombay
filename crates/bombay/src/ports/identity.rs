@@ -295,9 +295,15 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         }
         match (&claims.proof, purpose) {
             (ProofEvidence::Request(_), ProofPurpose::Request)
-            | (ProofEvidence::Forward, ProofPurpose::Forward)
             | (ProofEvidence::Reply, ProofPurpose::Reply)
             | (ProofEvidence::Denial, ProofPurpose::Denial) => Ok(()),
+            (ProofEvidence::Forward, ProofPurpose::Forward) => {
+                if claims.binding.forwarding.is_some() {
+                    Ok(())
+                } else {
+                    Err(IssuanceRefusal::Binding)
+                }
+            }
             _ => Err(IssuanceRefusal::Purpose),
         }
     }
@@ -766,16 +772,57 @@ mod tests {
             ),
             Err(IssuanceRefusal::Purpose)
         );
+        let direct = valid_binding(None);
+        let direct_forward_claims = EvidenceClaims {
+            binding: direct.clone(),
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::Forward,
+        };
+        assert_eq!(
+            identity.check_claims(
+                &direct_forward_claims,
+                VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Forward,
+                    request: &direct,
+                }),
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
     }
 
     #[tokio::test]
-    async fn authorize_refuses_forward_evidence_and_invalid_forwarding_provenance() {
+    async fn authorize_admits_valid_forwarded_request_and_refuses_forward_evidence() {
         let good_provenance = ForwardingProvenance::single_hop(
             GATEWAY_AID.parse().expect("valid gateway AID"),
             RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
         );
         let good = valid_binding(Some(good_provenance));
         let identity = test_identity(good.deployment.clone());
+
+        assert!(identity.authorize_outgoing(&good).is_ok());
+        let good_request_receipt = identity
+            .verify(VerificationInput {
+                protected: b"request",
+                proof: b"proof",
+                context: VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Request,
+                    request: &good,
+                }),
+            })
+            .await
+            .expect("good forwarded request receipt issued");
+        assert!(
+            identity
+                .authorize(
+                    &good_request_receipt,
+                    ProofBinding {
+                        purpose: ProofPurpose::Request,
+                        request: &good,
+                    },
+                )
+                .is_ok()
+        );
 
         let forward_receipt = identity
             .verify(VerificationInput {
@@ -798,19 +845,46 @@ mod tests {
             ),
             Err(AuthorizationRefusal::Purpose)
         ));
+    }
 
+    #[tokio::test]
+    async fn authorize_refuses_invalid_forwarding_provenance() {
         let caller_gateway = valid_binding(Some(ForwardingProvenance::single_hop(
             CALLER_AID.parse().expect("valid caller node AID"),
             RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
         )));
+        let identity = test_identity(caller_gateway.deployment.clone());
         let target_gateway = valid_binding(Some(ForwardingProvenance::single_hop(
             HOST_AID.parse().expect("valid host node AID"),
             RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
         )));
+        let too_deep = valid_binding(Some(
+            ForwardingProvenance::new(
+                vec![
+                    ForwardingHop {
+                        gateway: GATEWAY_AID.parse().expect("valid gateway AID"),
+                        runtime: RuntimeSessionId::try_from(Box::from("gw-1"))
+                            .expect("valid gateway runtime"),
+                    },
+                    ForwardingHop {
+                        gateway: "EGdhdGV3YXktMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                            .parse()
+                            .expect("valid second gateway AID"),
+                        runtime: RuntimeSessionId::try_from(Box::from("gw-2"))
+                            .expect("valid second gateway runtime"),
+                    },
+                ],
+                ForwardingLimits {
+                    max_hops: NonZeroUsize::new(2).expect("nonzero two-hop test bound"),
+                },
+            )
+            .expect("valid two-hop provenance for depth refusal test"),
+        ));
 
         for (bad, expected) in [
             (caller_gateway, ForwardingRefusal::CallerAsGateway),
             (target_gateway, ForwardingRefusal::TargetAsGateway),
+            (too_deep, ForwardingRefusal::TooDeep),
         ] {
             assert!(matches!(
                 identity.authorize_outgoing(&bad),
