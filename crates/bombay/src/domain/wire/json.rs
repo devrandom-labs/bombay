@@ -98,10 +98,10 @@ impl StdError for Error {
 /// event, so malformed or trailing input cannot pass.
 ///
 /// Decode the concrete protocol with Serde after this check. Its required
-/// `bombay: Metadata` field owns presence, uniqueness and strict metadata schema;
-/// this function does not require that field or decode the protocol. Versions,
-/// identity proof, permission, replay and actor admission are separate checks.
-/// It does not normalize or re-encode protected text.
+/// `bombay` envelope binding object owns presence, uniqueness and strict
+/// binding schema; this function does not require that field or decode the
+/// protocol. Versions, identity proof, permission, replay and actor admission
+/// are separate checks. It does not normalize or re-encode protected text.
 ///
 /// Input and proof limits precede parsing. Token bytes are checked after native
 /// token materialization; these acceptance limits do not establish a peak-heap

@@ -5,11 +5,10 @@
 mod network_support;
 mod remote_forwarding;
 
-use bombay::ports::identity::{IdentityStartupError, OperationPermission};
 use bombay::prelude::*;
 use bombay::remote::{
-    AuthorizationDenial, ConfiguredIdentity, DeploymentId, MeshStartupError, Network, NodeAid,
-    RemoteRefusal, RemoteUncertainty,
+    AuthorizationDenial, ConfiguredIdentity, DeploymentId, IdentityStartupError, MeshStartupError,
+    Network, NodeAid, OperationPermission, RemoteRefusal, RemoteUncertainty,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{RunningApp, StartupError};

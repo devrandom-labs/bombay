@@ -29,8 +29,8 @@ pub use startup::TransportStartupError;
 
 pub use crate::domain::wire::{json, key};
 pub use crate::ports::identity::{
-    AuthorizationDenial, ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal,
-    OperationPermission,
+    AuthorizationDenial, DeploymentId, ForwardingHop, ForwardingLimits, ForwardingProvenance,
+    ForwardingRefusal, IdentityStartupError, NodeAid, OperationPermission,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]

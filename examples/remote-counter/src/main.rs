@@ -77,7 +77,11 @@ async fn call(identity: SimulatedMeshIdentity, wait: Duration) -> Result<ExitCod
     let code = match outcome {
         Ok(Some(value)) => {
             println!("counter value: {value}");
-            return Ok(shutdown.map_or_else(|failed| refused_with(&failed), |()| ExitCode::SUCCESS));
+            if let Err(failed) = shutdown {
+                eprintln!("counter shutdown refused: {failed}");
+                return Ok(ExitCode::from(3));
+            }
+            return Ok(ExitCode::SUCCESS);
         }
         Ok(None) => ExitCode::FAILURE,
         Err(RemoteCallError::Uncertain(cause)) => {
