@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.12.0...bombay-rs-v0.12.1) - 2026-12-13
+
+### Added
+
+- rewrite README, reconcile the API guide and govern the Fable budget ([#621](https://github.com/devrandom-labs/bombay/pull/621)) ([#820](https://github.com/devrandom-labs/bombay/pull/820))
+
+### Fixed
+
+- *(remote)* restore cancellable session startup and App::start baseline ([#471](https://github.com/devrandom-labs/bombay/pull/471)) ([#827](https://github.com/devrandom-labs/bombay/pull/827))
+- *(runtime)* close opened mesh on App::start actor-startup refusal ([#821](https://github.com/devrandom-labs/bombay/pull/821)) ([#824](https://github.com/devrandom-labs/bombay/pull/824))
+
+### Other
+
+- *(runtime)* add live FifoPool and CustomerDelivery adversarial witnesses ([#468](https://github.com/devrandom-labs/bombay/pull/468)) ([#829](https://github.com/devrandom-labs/bombay/pull/829))
+- *(tests)* document trybuild snapshot feature sets and tighten feature ignores ([#779](https://github.com/devrandom-labs/bombay/pull/779)) ([#819](https://github.com/devrandom-labs/bombay/pull/819))
+
 ## [0.12.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.11.0...bombay-rs-v0.12.0) - 2026-12-12
 
 ### Added
