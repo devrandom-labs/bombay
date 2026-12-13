@@ -11,7 +11,8 @@ use cesr::core::matter::matter::Matter;
 use keri_events::{BasicPrefix, Identifier, Said};
 
 use super::{
-    DelegationChain, ForwardingProvenance, ForwardingRefusal, GrantRefusal, ReplayRefusal,
+    AdvertisementWithdrawal, DelegationChain, ForwardingProvenance, ForwardingRefusal,
+    GrantRefusal, NodeAdvertisement, ReplayRefusal,
 };
 
 const MAX_IDENTITY_BYTES: usize = 256;
@@ -246,6 +247,20 @@ impl FromStr for PrincipalAid {
     }
 }
 
+impl TryFrom<&str> for PrincipalAid {
+    type Error = IdentifierError;
+
+    fn try_from(text: &str) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for PrincipalAid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_qb64())
+    }
+}
+
 impl PrincipalAid {
     /// Encode the identifier as canonical CESR qualified Base64.
     #[must_use]
@@ -295,6 +310,20 @@ impl FromStr for NodeAid {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::try_from(parse_identifier(text)?).map_err(cesr_validation)
+    }
+}
+
+impl TryFrom<&str> for NodeAid {
+    type Error = IdentifierError;
+
+    fn try_from(text: &str) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl fmt::Display for NodeAid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_qb64())
     }
 }
 
@@ -420,6 +449,10 @@ pub enum ProofPurpose {
     Forward,
     Reply,
     Denial,
+    /// Node-signed discovery advertisement (`DISC-01`, `DISC-07`).
+    NodeAdvertisement,
+    /// Node-signed discovery withdrawal (`DISC-02`, `DISC-07`).
+    AdvertisementWithdrawal,
 }
 
 /// The native authority required by a selected operation.
@@ -466,11 +499,81 @@ pub struct RequestBinding {
     pub forwarding: Option<ForwardingProvenance>,
 }
 
-/// The request and the purpose expected by a verifier.
-#[derive(Clone, Copy, Debug)]
-pub struct ProofBinding<'a> {
-    pub purpose: ProofPurpose,
-    pub request: &'a RequestBinding,
+/// The purpose-typed subject protected or expected by a verifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProofSubject<'a> {
+    Request(&'a RequestBinding),
+    Forward(&'a RequestBinding),
+    Reply(&'a RequestBinding),
+    Denial(&'a RequestBinding),
+    NodeAdvertisement(&'a NodeAdvertisement),
+    AdvertisementWithdrawal(&'a AdvertisementWithdrawal),
+}
+
+impl<'a> ProofSubject<'a> {
+    /// Read the signer role and purpose carried by this subject.
+    #[must_use]
+    pub const fn purpose(self) -> ProofPurpose {
+        match self {
+            Self::Request(_) => ProofPurpose::Request,
+            Self::Forward(_) => ProofPurpose::Forward,
+            Self::Reply(_) => ProofPurpose::Reply,
+            Self::Denial(_) => ProofPurpose::Denial,
+            Self::NodeAdvertisement(_) => ProofPurpose::NodeAdvertisement,
+            Self::AdvertisementWithdrawal(_) => ProofPurpose::AdvertisementWithdrawal,
+        }
+    }
+
+    /// Borrow the deployment named by this subject.
+    #[must_use]
+    pub fn deployment(self) -> &'a DeploymentId {
+        match self {
+            Self::Request(binding)
+            | Self::Forward(binding)
+            | Self::Reply(binding)
+            | Self::Denial(binding) => &binding.deployment,
+            Self::NodeAdvertisement(advertisement) => advertisement.deployment(),
+            Self::AdvertisementWithdrawal(withdrawal) => &withdrawal.deployment,
+        }
+    }
+
+    /// Borrow the request binding when this subject is a call, forward, reply, or denial.
+    #[must_use]
+    pub const fn request(self) -> Option<&'a RequestBinding> {
+        match self {
+            Self::Request(binding)
+            | Self::Forward(binding)
+            | Self::Reply(binding)
+            | Self::Denial(binding) => Some(binding),
+            Self::NodeAdvertisement(_) | Self::AdvertisementWithdrawal(_) => None,
+        }
+    }
+
+    /// Borrow the advertisement when this subject is a discovery advertisement.
+    #[must_use]
+    pub const fn advertisement(self) -> Option<&'a NodeAdvertisement> {
+        match self {
+            Self::NodeAdvertisement(advertisement) => Some(advertisement),
+            Self::Request(_)
+            | Self::Forward(_)
+            | Self::Reply(_)
+            | Self::Denial(_)
+            | Self::AdvertisementWithdrawal(_) => None,
+        }
+    }
+
+    /// Borrow the withdrawal when this subject is a discovery withdrawal.
+    #[must_use]
+    pub const fn withdrawal(self) -> Option<&'a AdvertisementWithdrawal> {
+        match self {
+            Self::AdvertisementWithdrawal(withdrawal) => Some(withdrawal),
+            Self::Request(_)
+            | Self::Forward(_)
+            | Self::Reply(_)
+            | Self::Denial(_)
+            | Self::NodeAdvertisement(_) => None,
+        }
+    }
 }
 
 /// The selected provider's verification epoch.
@@ -529,22 +632,83 @@ impl<Cause> fmt::Debug for VerificationFailure<Cause> {
 }
 
 /// Provider claims specific to the verified purpose. Only requests delegate authority.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ProofEvidence {
-    Request(DelegationChain),
+    Request {
+        binding: RequestBinding,
+        delegation: DelegationChain,
+    },
     /// Gateway hop attestation carries no delegation chain and cannot authorize execution.
-    Forward,
-    Reply,
-    Denial,
+    Forward(RequestBinding),
+    Reply(RequestBinding),
+    Denial(RequestBinding),
+    NodeAdvertisement(NodeAdvertisement),
+    AdvertisementWithdrawal(AdvertisementWithdrawal),
 }
 
 /// Claims from a provider after it checks the exact protected bytes and proof.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct EvidenceClaims {
-    pub binding: RequestBinding,
     pub epoch: VerificationEpoch,
     pub expires_at: AuthorityTime,
     pub proof: ProofEvidence,
+}
+
+impl EvidenceClaims {
+    /// Read the signer role that the provider checked.
+    #[must_use]
+    pub const fn purpose(&self) -> ProofPurpose {
+        match &self.proof {
+            ProofEvidence::Request { .. } => ProofPurpose::Request,
+            ProofEvidence::Forward(_) => ProofPurpose::Forward,
+            ProofEvidence::Reply(_) => ProofPurpose::Reply,
+            ProofEvidence::Denial(_) => ProofPurpose::Denial,
+            ProofEvidence::NodeAdvertisement(_) => ProofPurpose::NodeAdvertisement,
+            ProofEvidence::AdvertisementWithdrawal(_) => ProofPurpose::AdvertisementWithdrawal,
+        }
+    }
+
+    /// Borrow the deployment named by these claims.
+    #[must_use]
+    pub fn deployment(&self) -> &DeploymentId {
+        self.subject().deployment()
+    }
+
+    /// Borrow the purpose-typed subject verified by the provider.
+    #[must_use]
+    pub fn subject(&self) -> ProofSubject<'_> {
+        match &self.proof {
+            ProofEvidence::Request { binding, .. } => ProofSubject::Request(binding),
+            ProofEvidence::Forward(binding) => ProofSubject::Forward(binding),
+            ProofEvidence::Reply(binding) => ProofSubject::Reply(binding),
+            ProofEvidence::Denial(binding) => ProofSubject::Denial(binding),
+            ProofEvidence::NodeAdvertisement(advertisement) => {
+                ProofSubject::NodeAdvertisement(advertisement)
+            }
+            ProofEvidence::AdvertisementWithdrawal(withdrawal) => {
+                ProofSubject::AdvertisementWithdrawal(withdrawal)
+            }
+        }
+    }
+
+    /// Borrow the verified request binding when these claims describe a request,
+    /// forward, reply, or denial.
+    #[must_use]
+    pub fn request_binding(&self) -> Option<&RequestBinding> {
+        self.subject().request()
+    }
+
+    /// Borrow the verified advertisement when these claims describe a node advertisement.
+    #[must_use]
+    pub fn advertisement(&self) -> Option<&NodeAdvertisement> {
+        self.subject().advertisement()
+    }
+
+    /// Borrow the verified withdrawal when these claims describe an advertisement withdrawal.
+    #[must_use]
+    pub fn withdrawal(&self) -> Option<&AdvertisementWithdrawal> {
+        self.subject().withdrawal()
+    }
 }
 
 /// The receipt's mint. Each receiving Identity has a distinct allocation.
@@ -588,10 +752,29 @@ impl EvidenceIssuer {
 }
 
 impl VerifiedEvidence {
-    /// Borrow the complete verified request context.
+    /// Borrow the verified purpose-typed subject.
     #[must_use]
-    pub fn binding(&self) -> &RequestBinding {
-        &self.claims.binding
+    pub fn subject(&self) -> ProofSubject<'_> {
+        self.claims.subject()
+    }
+
+    /// Borrow the verified request binding when this receipt describes a call,
+    /// forward, reply, or denial.
+    #[must_use]
+    pub fn request_binding(&self) -> Option<&RequestBinding> {
+        self.claims.request_binding()
+    }
+
+    /// Borrow the verified node advertisement when this receipt describes one.
+    #[must_use]
+    pub fn advertisement(&self) -> Option<&NodeAdvertisement> {
+        self.claims.advertisement()
+    }
+
+    /// Borrow the verified advertisement withdrawal when this receipt describes one.
+    #[must_use]
+    pub fn withdrawal(&self) -> Option<&AdvertisementWithdrawal> {
+        self.claims.withdrawal()
     }
 
     /// Borrow the verified purpose and any request delegation.
@@ -603,12 +786,7 @@ impl VerifiedEvidence {
     /// Read the signer role that the provider checked.
     #[must_use]
     pub fn purpose(&self) -> ProofPurpose {
-        match self.proof() {
-            ProofEvidence::Request(_) => ProofPurpose::Request,
-            ProofEvidence::Forward => ProofPurpose::Forward,
-            ProofEvidence::Reply => ProofPurpose::Reply,
-            ProofEvidence::Denial => ProofPurpose::Denial,
-        }
+        self.claims.purpose()
     }
 
     /// Read the originating Identity's configured assurance.
@@ -693,11 +871,22 @@ impl<Cause> fmt::Debug for AuthorizationRefusal<Cause> {
     }
 }
 
-/// A deployment selected for an inbound request or a locally expected reply or denial.
-#[derive(Clone, Copy, Debug)]
+/// A deployment selected for an inbound request or discovery message, or a
+/// locally expected proof subject.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationContext<'a> {
-    InboundRequest { deployment: &'a DeploymentId },
-    Expected(ProofBinding<'a>),
+    InboundRequest {
+        deployment: &'a DeploymentId,
+    },
+    InboundAdvertisement {
+        deployment: &'a DeploymentId,
+        expected_node: Option<&'a NodeAid>,
+    },
+    InboundWithdrawal {
+        deployment: &'a DeploymentId,
+        expected_node: Option<&'a NodeAid>,
+    },
+    Expected(ProofSubject<'a>),
 }
 
 /// The exact original buffers and context supplied to a verifier.

@@ -8,8 +8,8 @@ use crate::ports::identity::{
     DelegationLimits, DelegationRoot, EvidenceClaims, GrantParent, GrantRefusal, HostedActor,
     HostingGrant, IdentityAssurance, IdentityNameError, IdentityPort, InvalidEvidence,
     IssuerAuthority, Operation, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose,
-    ProtectionInput, RequestBinding, RequestScope, ScopedActorId, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput,
+    ProofSubject, ProtectionInput, RequestBinding, RequestScope, ScopedActorId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, ready};
@@ -412,7 +412,9 @@ impl Deref for FakeAuthorityGuard<'_> {
 fn signer(purpose: ProofPurpose) -> Option<IdentityRole> {
     match purpose {
         ProofPurpose::Request => Some(IdentityRole::Caller),
-        ProofPurpose::Forward => None,
+        ProofPurpose::Forward
+        | ProofPurpose::NodeAdvertisement
+        | ProofPurpose::AdvertisementWithdrawal => None,
         ProofPurpose::Reply | ProofPurpose::Denial => Some(IdentityRole::Host),
     }
 }
@@ -443,8 +445,11 @@ impl IdentityPort for FakeIdentityProvider {
 impl FakeIdentityProvider {
     fn issue_proof(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, FakeIdentityError> {
         let mut state = lock(&self.state)?;
-        let binding = input.binding.request;
-        if signer(input.binding.purpose) != Some(self.role) || !state.bindings.contains(binding) {
+        let Some(binding) = input.subject.request() else {
+            return Err(FakeIdentityError::Scenario);
+        };
+        let purpose = input.subject.purpose();
+        if signer(purpose) != Some(self.role) || !state.bindings.contains(binding) {
             return Err(FakeIdentityError::Scenario);
         }
         if input.protected.len() > MAX_PROTECTED_BYTES {
@@ -455,18 +460,20 @@ impl FakeIdentityProvider {
         }
         let locator = u8::try_from(state.records.len())
             .map_err(|_out_of_range| FakeIdentityError::RecordLimit)?;
-        let proof = match input.binding.purpose {
-            ProofPurpose::Request => ProofEvidence::Request(
-                state
-                    .delegation(binding)
+        let proof = match input.subject {
+            ProofSubject::Request(request) => ProofEvidence::Request {
+                delegation: state
+                    .delegation(request)
                     .map_err(FakeIdentityError::Delegation)?,
-            ),
-            ProofPurpose::Forward => return Err(FakeIdentityError::Scenario),
-            ProofPurpose::Reply => ProofEvidence::Reply,
-            ProofPurpose::Denial => ProofEvidence::Denial,
+                binding: request.clone(),
+            },
+            ProofSubject::Forward(_)
+            | ProofSubject::NodeAdvertisement(_)
+            | ProofSubject::AdvertisementWithdrawal(_) => return Err(FakeIdentityError::Scenario),
+            ProofSubject::Reply(request) => ProofEvidence::Reply(request.clone()),
+            ProofSubject::Denial(request) => ProofEvidence::Denial(request.clone()),
         };
         let claims = Arc::new(EvidenceClaims {
-            binding: binding.clone(),
             proof,
             expires_at: EVIDENCE_EXPIRY,
             epoch: state.epoch,
@@ -500,28 +507,27 @@ impl FakeIdentityProvider {
         if record.protected.as_ref() != input.protected {
             return Err(invalid_proof());
         }
-        let purpose = match record.claims.proof {
-            ProofEvidence::Request(_) => ProofPurpose::Request,
-            ProofEvidence::Forward => ProofPurpose::Forward,
-            ProofEvidence::Reply => ProofPurpose::Reply,
-            ProofEvidence::Denial => ProofPurpose::Denial,
-        };
+        let purpose = record.claims.purpose();
         match input.context {
             VerificationContext::Expected(expected) => {
-                if *expected.request != record.claims.binding {
-                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
-                }
-                if expected.purpose != purpose {
+                if expected.purpose() != purpose {
                     return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
+                }
+                if record.claims.subject() != expected {
+                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
                 }
             }
             VerificationContext::InboundRequest { deployment } => {
-                if *deployment != record.claims.binding.deployment {
+                if deployment != record.claims.deployment() {
                     return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
                 }
                 if purpose != ProofPurpose::Request {
                     return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
                 }
+            }
+            VerificationContext::InboundAdvertisement { .. }
+            | VerificationContext::InboundWithdrawal { .. } => {
+                return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
         }
         if signer(purpose).is_none() || signer(purpose) == Some(self.role) {
@@ -537,7 +543,7 @@ impl FakeIdentityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::identity::{DeploymentMode, Identity, ProofBinding};
+    use crate::ports::identity::{DeploymentMode, Identity};
 
     #[test]
     fn hosting_requires_the_controller_cesr_code_as_well_as_its_payload() {
@@ -580,16 +586,13 @@ mod tests {
         let fixture = FakeIdentityFixture::default();
         let transcript = fixture.transcript(GrantScenario::Permitted).unwrap();
         let caller = fixture.open(IdentityRole::Caller).unwrap().provider;
-        let binding = ProofBinding {
-            purpose: ProofPurpose::Request,
-            request: &transcript.binding,
-        };
+        let subject = ProofSubject::Request(&transcript.binding);
 
         let over_limit = vec![0; MAX_PROTECTED_BYTES + 1];
         let refused = caller
             .protect(ProtectionInput {
                 protected: &over_limit,
-                binding,
+                subject,
             })
             .await;
         assert!(matches!(refused, Err(FakeIdentityError::ByteLimit)));
@@ -597,7 +600,7 @@ mod tests {
         let at_limit = vec![0; MAX_PROTECTED_BYTES];
         let input = ProtectionInput {
             protected: &at_limit,
-            binding,
+            subject,
         };
         for _ in 0..MAX_RECORDS {
             let proof = caller.protect(input).await;

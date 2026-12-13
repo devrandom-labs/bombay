@@ -150,13 +150,17 @@ fn purpose_kind(purpose: ProofPurpose) -> u8 {
         ProofPurpose::Forward => 0x4d,
         ProofPurpose::Reply => 0x2b,
         ProofPurpose::Denial => 0x3c,
+        ProofPurpose::NodeAdvertisement => 0x5e,
+        ProofPurpose::AdvertisementWithdrawal => 0x6f,
     }
 }
 
 fn expected_payload(purpose: ProofPurpose, transcript: &IdentityTranscript) -> Option<&[u8]> {
     match purpose {
         ProofPurpose::Request => Some(&transcript.request),
-        ProofPurpose::Forward => None,
+        ProofPurpose::Forward
+        | ProofPurpose::NodeAdvertisement
+        | ProofPurpose::AdvertisementWithdrawal => None,
         ProofPurpose::Reply => Some(&transcript.reply),
         ProofPurpose::Denial => Some(EXPECTED_DENIAL),
     }
@@ -187,13 +191,16 @@ impl IdentityPort for TranscriptProvider {
 
 impl TranscriptProvider {
     fn sign(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, TestError> {
-        let purpose = input.binding.purpose;
+        let Some(request) = input.subject.request() else {
+            return Err(TestError::Transcript);
+        };
+        let purpose = input.subject.purpose();
         if signer(purpose) != Some(self.role) {
             return Err(TestError::Transcript);
         }
         for (index, case) in (0_u8..).zip(CASES) {
             let transcript = self.authority.transcript(case).map_err(TestError::Setup)?;
-            if &transcript.binding == input.binding.request
+            if &transcript.binding == request
                 && expected_payload(purpose, &transcript) == Some(input.protected)
             {
                 let policy = self
@@ -238,8 +245,10 @@ impl TranscriptProvider {
             {
                 ProofPurpose::Request
             }
-            VerificationContext::Expected(expected) if expected.request == &transcript.binding => {
-                expected.purpose
+            VerificationContext::Expected(expected)
+                if expected.request() == Some(&transcript.binding) =>
+            {
+                expected.purpose()
             }
             _ => return Err(VerificationFailure::Invalid(InvalidEvidence::Binding)),
         };
@@ -269,19 +278,22 @@ impl TranscriptProvider {
             return Err(VerificationFailure::Stale(None));
         }
         let proof = match purpose {
-            ProofPurpose::Request => {
-                ProofEvidence::Request(delegation(&transcript.binding, &view).map_err(|cause| {
+            ProofPurpose::Request => ProofEvidence::Request {
+                delegation: delegation(&transcript.binding, &view).map_err(|cause| {
                     VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
                         TestError::Delegation(cause),
                     )))
-                })?)
+                })?,
+                binding: transcript.binding,
+            },
+            ProofPurpose::Forward => ProofEvidence::Forward(transcript.binding),
+            ProofPurpose::Reply => ProofEvidence::Reply(transcript.binding),
+            ProofPurpose::Denial => ProofEvidence::Denial(transcript.binding),
+            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+                return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
-            ProofPurpose::Forward => ProofEvidence::Forward,
-            ProofPurpose::Reply => ProofEvidence::Reply,
-            ProofPurpose::Denial => ProofEvidence::Denial,
         };
         Ok(Arc::new(EvidenceClaims {
-            binding: transcript.binding,
             epoch,
             expires_at: AuthorityTime(40),
             proof,
@@ -292,7 +304,9 @@ impl TranscriptProvider {
 fn signer(purpose: ProofPurpose) -> Option<IdentityRole> {
     match purpose {
         ProofPurpose::Request => Some(IdentityRole::Caller),
-        ProofPurpose::Forward => None,
+        ProofPurpose::Forward
+        | ProofPurpose::NodeAdvertisement
+        | ProofPurpose::AdvertisementWithdrawal => None,
         ProofPurpose::Reply | ProofPurpose::Denial => Some(IdentityRole::Host),
     }
 }

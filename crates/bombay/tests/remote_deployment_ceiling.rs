@@ -17,7 +17,7 @@ use bombay::behavior::{
 };
 use bombay::ports::identity::{
     AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid,
-    OperationPermission, ProofBinding, ProofPurpose, ProtectionInput, RequestBinding, TenantId,
+    OperationPermission, ProofSubject, ProtectionInput, RequestBinding, TenantId,
     VerificationContext, VerificationFailure, VerificationInput,
 };
 use bombay::remote::{
@@ -559,7 +559,7 @@ impl MeshIdentity for ControlledIdentity {
         &'a self,
         input: ProtectionInput<'a>,
     ) -> impl Future<Output = Result<Box<[u8]>, SimulatedProofError>> + Send + 'a {
-        if matches!(input.binding.purpose, ProofPurpose::Request) {
+        if matches!(input.subject, ProofSubject::Request(_)) {
             let mut slot = self
                 .last_protected_len
                 .lock()
@@ -577,10 +577,7 @@ impl MeshIdentity for ControlledIdentity {
             (VerifyHook::PauseInbound(gate), VerificationContext::InboundRequest { .. })
             | (
                 VerifyHook::PauseReply(gate),
-                VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Reply,
-                    ..
-                }),
+                VerificationContext::Expected(ProofSubject::Reply(_)),
             ) => {
                 gate.enter_and_wait().await;
             }

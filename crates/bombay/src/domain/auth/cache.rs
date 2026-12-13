@@ -121,12 +121,16 @@ impl VerificationCache {
         }
         let expires_at = match &outcome {
             CacheRecord::Verified(claims) => {
-                let ProofEvidence::Request(chain) = &claims.proof else {
+                let ProofEvidence::Request {
+                    binding,
+                    delegation,
+                } = &claims.proof
+                else {
                     return;
                 };
-                if claims.binding.deployment != self.deployment
+                if binding.deployment != self.deployment
                     || claims.epoch != context.epoch
-                    || !chain.within(self.limits.delegation)
+                    || !delegation.within(self.limits.delegation)
                 {
                     return;
                 }

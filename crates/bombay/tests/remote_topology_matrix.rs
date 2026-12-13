@@ -1985,7 +1985,9 @@ mod durable_cohosting {
             &'a self,
             input: ProtectionInput<'a>,
         ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + Send + 'a {
-            self.record_runtime(input.binding.request);
+            if let Some(request) = input.subject.request() {
+                self.record_runtime(request);
+            }
             self.inner.protect(input)
         }
 
@@ -1994,7 +1996,9 @@ mod durable_cohosting {
             input: VerificationInput<'a>,
         ) -> Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>> {
             let claims = self.inner.verify(input).await?;
-            self.record_runtime(&claims.binding);
+            if let Some(request) = claims.request_binding() {
+                self.record_runtime(request);
+            }
             Ok(claims)
         }
 

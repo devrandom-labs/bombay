@@ -39,9 +39,9 @@ use crate::ports::identity::{
     ActorHost, ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode,
     EvidenceClaims, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, IdentityAssurance,
     IdentityNameError, IdentityStartupError, NodeAid, Operation, OperationName,
-    OperationPermission, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtectionInput,
-    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
-    VerificationContext, VerificationFailure, VerificationInput, check_assurance,
+    OperationPermission, PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationContext,
+    VerificationFailure, VerificationInput, check_assurance,
 };
 
 const KEY_PREFIX: &str = "bombay/v1";
@@ -78,7 +78,7 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// denials, or gateway attestations.
 ///
 /// The protected buffer passed to `protect`/`verify` for
-/// [`ProofPurpose::Forward`] is bounded by
+/// [`ProofPurpose::Forward`](crate::ports::identity::ProofPurpose::Forward) is bounded by
 /// `26 + wire_limits().input_bytes + wire_limits().proof_bytes`; providers
 /// must not reject `Forward` inputs solely because they exceed `input_bytes`.
 ///
@@ -790,7 +790,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             })
             .await
             .map_err(InboundRefusal::Unverified)?;
-        if claims.binding != *binding || !matches!(claims.proof, ProofEvidence::Request(_)) {
+        if !matches!(&claims.proof, ProofEvidence::Request { binding: claimed, .. } if claimed == binding)
+        {
             return Err(InboundRefusal::Claims);
         }
         Ok(claims)
@@ -836,29 +837,27 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let (protected, proof) = (sample.payload().to_bytes(), proof.to_bytes());
         json::check(&protected, &proof, &self.limits).map_err(RemoteUncertainty::WireLimits)?;
         let denial = AuthorizationDenial::Forbidden;
-        let purpose = if *protected == *denial.protected_bytes() {
-            ProofPurpose::Denial
+        let expected_subject = if *protected == *denial.protected_bytes() {
+            ProofSubject::Denial(binding)
         } else {
-            ProofPurpose::Reply
+            ProofSubject::Reply(binding)
         };
         let claims = self
             .identity
             .verify(VerificationInput {
                 protected: &protected,
                 proof: &proof,
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose,
-                    request: binding,
-                }),
+                context: VerificationContext::Expected(expected_subject),
             })
             .await
             .map_err(RemoteUncertainty::Unverified)?;
-        if &claims.binding != binding {
-            return Err(RemoteUncertainty::Claims);
-        }
-        let kind = match (&claims.proof, purpose) {
-            (ProofEvidence::Denial, ProofPurpose::Denial) => VerifiedReplyKind::Denial(denial),
-            (ProofEvidence::Reply, ProofPurpose::Reply) => VerifiedReplyKind::Reply,
+        let kind = match (&claims.proof, expected_subject) {
+            (ProofEvidence::Denial(claimed), ProofSubject::Denial(_)) if claimed == binding => {
+                VerifiedReplyKind::Denial(denial)
+            }
+            (ProofEvidence::Reply(claimed), ProofSubject::Reply(_)) if claimed == binding => {
+                VerifiedReplyKind::Reply
+            }
             _ => return Err(RemoteUncertainty::Claims),
         };
         Ok(VerifiedReply {
@@ -886,14 +885,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
     async fn seal(
         &self,
         protected: Vec<u8>,
-        purpose: ProofPurpose,
-        request: &RequestBinding,
+        subject: ProofSubject<'_>,
     ) -> Result<Sealed, Id::Error> {
         let proof = self
             .identity
             .protect(ProtectionInput {
                 protected: &protected,
-                binding: ProofBinding { purpose, request },
+                subject,
             })
             .await?;
         Ok(Sealed { protected, proof })
@@ -1027,8 +1025,7 @@ async fn answer<Id: MeshIdentity, R: Responder>(
         Admission::Denied { binding, denial } => {
             mesh.seal(
                 denial.protected_bytes().to_vec(),
-                ProofPurpose::Denial,
-                &binding,
+                ProofSubject::Denial(&binding),
             )
             .await
         }
@@ -1039,7 +1036,7 @@ async fn answer<Id: MeshIdentity, R: Responder>(
             let Ok(reply) = envelope::encode_reply(&binding, &output.value) else {
                 return;
             };
-            mesh.seal(reply, ProofPurpose::Reply, &binding).await
+            mesh.seal(reply, ProofSubject::Reply(&binding)).await
         }
     };
     let Ok(Sealed { protected, proof }) = sealed else {
@@ -1171,10 +1168,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             .identity
             .protect(ProtectionInput {
                 protected: &protected,
-                binding: ProofBinding {
-                    purpose: ProofPurpose::Request,
-                    request: &binding,
-                },
+                subject: ProofSubject::Request(&binding),
             })
             .await
             .map_err(RemoteCallError::Protection)?;

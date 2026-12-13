@@ -9,13 +9,14 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::ports::identity::{
-    AuthorityTime, AuthorizationDenial, DelegationChain, DelegationGrant, DelegationLimits,
-    DeploymentId, EvidenceClaims, GrantId, GrantParent, GrantRefusal, IdentifierError,
-    IdentityAssurance, InvalidEvidence, NodeAid, PrincipalAid, ProofEvidence, ProofPurpose,
-    ProtectionInput, RequestBinding, TenantId, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput,
+    AdvertisementLimits, AdvertisementRoute, AdvertisementWithdrawal, AuthorityTime,
+    AuthorizationDenial, DelegationChain, DelegationGrant, DelegationLimits, DeploymentId,
+    DiscoveryEpoch, EvidenceClaims, ForwardingSupport, GrantId, GrantParent, GrantRefusal,
+    IdentifierError, IdentityAssurance, InvalidEvidence, NodeAdvertisement, NodeAid, PrincipalAid,
+    ProofEvidence, ProofPurpose, ProofSubject, ProtectionInput, RequestBinding, TenantId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
 };
-use crate::remote::{EnvelopeError, MeshIdentity, Network, request_binding};
+use crate::remote::{EnvelopeError, MeshIdentity, Network, discovery, request_binding};
 
 /// The grant every simulated request delegation names.
 const SIMULATED_GRANT: &str = "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -61,6 +62,9 @@ pub enum SimulatedProofError {
     /// A forwarding proof requires forwarding provenance in the request binding.
     #[error("a forwarding proof requires forwarding provenance")]
     MissingForwarding,
+    /// The protected bytes are not a valid discovery advertisement or withdrawal.
+    #[error("the protected bytes are not a valid discovery message")]
+    Discovery(#[source] discovery::DiscoveryCodecError),
 }
 
 impl SimulatedMeshIdentity {
@@ -84,7 +88,110 @@ impl SimulatedMeshIdentity {
         self
     }
 
-    fn proof(
+    fn proof_subject(
+        &self,
+        subject: ProofSubject<'_>,
+        protected: &[u8],
+    ) -> Result<Box<[u8]>, SimulatedProofError> {
+        match subject {
+            ProofSubject::Request(binding) => {
+                self.request_proof(ProofPurpose::Request, binding, protected)
+            }
+            ProofSubject::Forward(binding) => {
+                self.request_proof(ProofPurpose::Forward, binding, protected)
+            }
+            ProofSubject::Reply(binding) => {
+                self.request_proof(ProofPurpose::Reply, binding, protected)
+            }
+            ProofSubject::Denial(binding) => {
+                self.request_proof(ProofPurpose::Denial, binding, protected)
+            }
+            ProofSubject::NodeAdvertisement(advertisement) => {
+                Ok(self.advertisement_proof(advertisement, &self.node, protected))
+            }
+            ProofSubject::AdvertisementWithdrawal(withdrawal) => {
+                Ok(self.withdrawal_proof(withdrawal, &self.node, protected))
+            }
+        }
+    }
+
+    fn advertisement_proof(
+        &self,
+        advertisement: &NodeAdvertisement,
+        signer: &NodeAid,
+        protected: &[u8],
+    ) -> Box<[u8]> {
+        let mut hasher = Sha256::new();
+        hasher.update(self.secret.to_be_bytes());
+        hasher.update([ProofPurpose::NodeAdvertisement as u8]);
+        update_slice(&mut hasher, signer.to_qb64().as_bytes());
+        update_slice(&mut hasher, advertisement.deployment().as_str().as_bytes());
+        update_slice(&mut hasher, advertisement.tenant().as_str().as_bytes());
+        update_slice(&mut hasher, advertisement.node().to_qb64().as_bytes());
+        update_slice(&mut hasher, advertisement.runtime().as_str().as_bytes());
+        update_epoch(&mut hasher, advertisement.version().epoch);
+        hasher.update(advertisement.version().sequence.to_be_bytes());
+        hasher.update(advertisement.wire_version().get().to_be_bytes());
+        match advertisement.route() {
+            AdvertisementRoute::Direct(direct) => {
+                hasher.update([0_u8]);
+                let endpoints = direct.endpoints();
+                hasher.update(
+                    u64::try_from(endpoints.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for endpoint in endpoints {
+                    update_slice(&mut hasher, endpoint.as_str().as_bytes());
+                }
+                let protocols = direct.protocols();
+                hasher.update(
+                    u64::try_from(protocols.len())
+                        .unwrap_or(u64::MAX)
+                        .to_be_bytes(),
+                );
+                for entry in protocols {
+                    update_slice(&mut hasher, entry.protocol.as_str().as_bytes());
+                    hasher.update(entry.schema_version.get().to_be_bytes());
+                }
+                hasher.update([match direct.forwarding() {
+                    ForwardingSupport::Disabled => 0_u8,
+                    ForwardingSupport::Enabled => 1_u8,
+                }]);
+            }
+            AdvertisementRoute::Redirect { target } => {
+                hasher.update([1_u8]);
+                update_slice(&mut hasher, target.to_qb64().as_bytes());
+            }
+        }
+        hasher.update(advertisement.ttl_millis().get().to_be_bytes());
+        hasher.update(advertisement.expires_at().0.to_be_bytes());
+        update_slice(&mut hasher, protected);
+        finalize_hex(hasher)
+    }
+
+    fn withdrawal_proof(
+        &self,
+        withdrawal: &AdvertisementWithdrawal,
+        signer: &NodeAid,
+        protected: &[u8],
+    ) -> Box<[u8]> {
+        let mut hasher = Sha256::new();
+        hasher.update(self.secret.to_be_bytes());
+        hasher.update([ProofPurpose::AdvertisementWithdrawal as u8]);
+        update_slice(&mut hasher, signer.to_qb64().as_bytes());
+        update_slice(&mut hasher, withdrawal.deployment.as_str().as_bytes());
+        update_slice(&mut hasher, withdrawal.tenant.as_str().as_bytes());
+        update_slice(&mut hasher, withdrawal.node.to_qb64().as_bytes());
+        update_slice(&mut hasher, withdrawal.runtime.as_str().as_bytes());
+        update_epoch(&mut hasher, withdrawal.version.epoch);
+        hasher.update(withdrawal.version.sequence.to_be_bytes());
+        hasher.update(withdrawal.expires_at.0.to_be_bytes());
+        update_slice(&mut hasher, protected);
+        finalize_hex(hasher)
+    }
+
+    fn request_proof(
         &self,
         purpose: ProofPurpose,
         binding: &RequestBinding,
@@ -100,6 +207,9 @@ impl SimulatedMeshIdentity {
                 .gateway
                 .to_qb64(),
             ProofPurpose::Reply | ProofPurpose::Denial => binding.target.node.to_qb64(),
+            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+                return Err(SimulatedProofError::Mismatch);
+            }
         };
         let mut hasher = Sha256::new();
         hasher.update(self.secret.to_be_bytes());
@@ -139,16 +249,7 @@ impl SimulatedMeshIdentity {
             }
         }
         update_slice(&mut hasher, protected);
-        let digest = hasher.finalize();
-        Ok(digest
-            .iter()
-            .fold(String::with_capacity(64), |mut hex, byte| {
-                // Writing into a `String` cannot fail.
-                let _written = write!(hex, "{byte:02x}");
-                hex
-            })
-            .into_bytes()
-            .into_boxed_slice())
+        Ok(finalize_hex(hasher))
     }
 
     fn check(
@@ -156,39 +257,163 @@ impl SimulatedMeshIdentity {
         input: VerificationInput<'_>,
     ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
         let invalid = |cause| VerificationFailure::Invalid(InvalidEvidence::Proof(Some(cause)));
-        let (purpose, binding) = match input.context {
-            VerificationContext::InboundRequest { .. } => (
-                ProofPurpose::Request,
-                request_binding(input.protected)
-                    .map_err(|cause| invalid(SimulatedProofError::Envelope(cause)))?,
-            ),
-            VerificationContext::Expected(expected) => (expected.purpose, expected.request.clone()),
-        };
+        match input.context {
+            VerificationContext::InboundRequest { .. } => {
+                let binding = request_binding(input.protected)
+                    .map_err(|cause| invalid(SimulatedProofError::Envelope(cause)))?;
+                self.verify_request_proof(ProofPurpose::Request, binding, input)
+            }
+            VerificationContext::InboundAdvertisement {
+                deployment,
+                expected_node,
+            } => {
+                let advertisement = discovery::decode_advertisement(
+                    input.protected,
+                    AdvertisementLimits::standard(),
+                )
+                .map_err(|cause| invalid(SimulatedProofError::Discovery(cause)))?;
+                if advertisement.deployment() != deployment
+                    || expected_node.is_some_and(|node| advertisement.node() != node)
+                {
+                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+                }
+                self.verify_advertisement_proof(advertisement, input)
+            }
+            VerificationContext::InboundWithdrawal {
+                deployment,
+                expected_node,
+            } => {
+                let withdrawal = discovery::decode_withdrawal(input.protected)
+                    .map_err(|cause| invalid(SimulatedProofError::Discovery(cause)))?;
+                if &withdrawal.deployment != deployment
+                    || expected_node.is_some_and(|node| &withdrawal.node != node)
+                {
+                    return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
+                }
+                self.verify_withdrawal_proof(withdrawal, input)
+            }
+            VerificationContext::Expected(subject) => match subject {
+                ProofSubject::Request(binding) => {
+                    self.verify_request_proof(ProofPurpose::Request, binding.clone(), input)
+                }
+                ProofSubject::Forward(binding) => {
+                    self.verify_request_proof(ProofPurpose::Forward, binding.clone(), input)
+                }
+                ProofSubject::Reply(binding) => {
+                    self.verify_request_proof(ProofPurpose::Reply, binding.clone(), input)
+                }
+                ProofSubject::Denial(binding) => {
+                    self.verify_request_proof(ProofPurpose::Denial, binding.clone(), input)
+                }
+                ProofSubject::NodeAdvertisement(advertisement) => {
+                    self.verify_advertisement_proof(advertisement.clone(), input)
+                }
+                ProofSubject::AdvertisementWithdrawal(withdrawal) => {
+                    self.verify_withdrawal_proof(withdrawal.clone(), input)
+                }
+            },
+        }
+    }
+
+    fn verify_request_proof(
+        &self,
+        purpose: ProofPurpose,
+        binding: RequestBinding,
+        input: VerificationInput<'_>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        let invalid = |cause| VerificationFailure::Invalid(InvalidEvidence::Proof(Some(cause)));
         let expected = self
-            .proof(purpose, &binding, input.protected)
+            .request_proof(purpose, &binding, input.protected)
             .map_err(invalid)?;
         if *expected != *input.proof {
             return Err(invalid(SimulatedProofError::Mismatch));
         }
         let proof = match purpose {
-            ProofPurpose::Request => ProofEvidence::Request(delegation(&binding).map_err(invalid)?),
-            ProofPurpose::Forward => ProofEvidence::Forward,
-            ProofPurpose::Reply => ProofEvidence::Reply,
-            ProofPurpose::Denial => ProofEvidence::Denial,
+            ProofPurpose::Request => ProofEvidence::Request {
+                delegation: delegation(&binding).map_err(invalid)?,
+                binding,
+            },
+            ProofPurpose::Forward => ProofEvidence::Forward(binding),
+            ProofPurpose::Reply => ProofEvidence::Reply(binding),
+            ProofPurpose::Denial => ProofEvidence::Denial(binding),
+            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+                return Err(invalid(SimulatedProofError::Mismatch));
+            }
         };
         Ok(Arc::new(EvidenceClaims {
-            binding,
             epoch: VerificationEpoch(0),
             expires_at: AuthorityTime(u64::MAX),
             proof,
         }))
     }
+
+    fn verify_advertisement_proof(
+        &self,
+        advertisement: NodeAdvertisement,
+        input: VerificationInput<'_>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        let expected =
+            self.advertisement_proof(&advertisement, advertisement.node(), input.protected);
+        if *expected != *input.proof {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch,
+            ))));
+        }
+        let expires_at = advertisement.expires_at();
+        Ok(Arc::new(EvidenceClaims {
+            epoch: VerificationEpoch(0),
+            expires_at,
+            proof: ProofEvidence::NodeAdvertisement(advertisement),
+        }))
+    }
+
+    fn verify_withdrawal_proof(
+        &self,
+        withdrawal: AdvertisementWithdrawal,
+        input: VerificationInput<'_>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        let expected = self.withdrawal_proof(&withdrawal, &withdrawal.node, input.protected);
+        if *expected != *input.proof {
+            return Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch,
+            ))));
+        }
+        let expires_at = withdrawal.expires_at;
+        Ok(Arc::new(EvidenceClaims {
+            epoch: VerificationEpoch(0),
+            expires_at,
+            proof: ProofEvidence::AdvertisementWithdrawal(withdrawal),
+        }))
+    }
+}
+
+fn finalize_hex(hasher: Sha256) -> Box<[u8]> {
+    let digest = hasher.finalize();
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            // Writing into a `String` cannot fail.
+            let _written = write!(hex, "{byte:02x}");
+            hex
+        })
+        .into_bytes()
+        .into_boxed_slice()
 }
 
 fn update_slice(hasher: &mut Sha256, bytes: &[u8]) {
     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     hasher.update(length.to_be_bytes());
     hasher.update(bytes);
+}
+
+fn update_epoch(hasher: &mut Sha256, epoch: DiscoveryEpoch) {
+    match epoch {
+        DiscoveryEpoch::Volatile => hasher.update([0_u8]),
+        DiscoveryEpoch::Fenced(value) => {
+            hasher.update([1_u8]);
+            hasher.update(value.get().to_be_bytes());
+        }
+    }
 }
 
 /// The one-link delegation from the target's controller to the caller; a
@@ -251,11 +476,7 @@ impl MeshIdentity for SimulatedMeshIdentity {
         &'a self,
         input: ProtectionInput<'a>,
     ) -> impl Future<Output = Result<Box<[u8]>, SimulatedProofError>> + Send + 'a {
-        ready(self.proof(
-            input.binding.purpose,
-            input.binding.request,
-            input.protected,
-        ))
+        ready(self.proof_subject(input.subject, input.protected))
     }
 
     fn verify<'a>(
@@ -285,7 +506,7 @@ mod tests {
     use super::*;
     use crate::ports::identity::{
         ActorHost, ActorName, CallerSession, ForwardingProvenance, Operation, OperationName,
-        OperationPermission, ProofBinding, ProtocolName, RequestScope, RuntimeSessionId,
+        OperationPermission, ProofSubject, ProtocolName, RequestScope, RuntimeSessionId,
         ScopedActorId,
     };
     use crate::remote::CredentialSource;
@@ -361,16 +582,16 @@ mod tests {
         );
 
         let p0 = identity
-            .proof(ProofPurpose::Denial, &seq_zero, bytes)
+            .proof_subject(ProofSubject::Denial(&seq_zero), bytes)
             .expect("denial proof for seq 0");
         let p1 = identity
-            .proof(ProofPurpose::Denial, &seq_one, bytes)
+            .proof_subject(ProofSubject::Denial(&seq_one), bytes)
             .expect("denial proof for seq 1");
         let pf1 = identity
-            .proof(ProofPurpose::Denial, &forwarded_one, bytes)
+            .proof_subject(ProofSubject::Denial(&forwarded_one), bytes)
             .expect("denial proof for gw 1");
         let pf2 = identity
-            .proof(ProofPurpose::Denial, &forwarded_two, bytes)
+            .proof_subject(ProofSubject::Denial(&forwarded_two), bytes)
             .expect("denial proof for gw 2");
 
         assert_ne!(p0, p1);
@@ -381,10 +602,7 @@ mod tests {
         let replayed = identity.check(VerificationInput {
             protected: bytes,
             proof: &p0,
-            context: VerificationContext::Expected(ProofBinding {
-                purpose: ProofPurpose::Denial,
-                request: &seq_one,
-            }),
+            context: VerificationContext::Expected(ProofSubject::Denial(&seq_one)),
         });
         assert!(matches!(
             replayed,
@@ -398,7 +616,7 @@ mod tests {
     fn forward_proof_requires_provenance_and_verifies_as_forward_evidence() {
         let identity = sample_identity();
         let direct = sample_binding(0, None);
-        let missing = identity.proof(ProofPurpose::Forward, &direct, b"attestation");
+        let missing = identity.proof_subject(ProofSubject::Forward(&direct), b"attestation");
         assert!(matches!(
             missing,
             Err(SimulatedProofError::MissingForwarding)
@@ -406,10 +624,7 @@ mod tests {
         let missing_check = identity.check(VerificationInput {
             protected: b"attestation",
             proof: b"any",
-            context: VerificationContext::Expected(ProofBinding {
-                purpose: ProofPurpose::Forward,
-                request: &direct,
-            }),
+            context: VerificationContext::Expected(ProofSubject::Forward(&direct)),
         });
         assert!(matches!(
             missing_check,
@@ -426,19 +641,357 @@ mod tests {
             )),
         );
         let proof = identity
-            .proof(ProofPurpose::Forward, &forwarded, b"attestation")
+            .proof_subject(ProofSubject::Forward(&forwarded), b"attestation")
             .expect("forward proof succeeds with provenance");
         let claims = identity
             .check(VerificationInput {
                 protected: b"attestation",
                 proof: &proof,
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: &forwarded,
-                }),
+                context: VerificationContext::Expected(ProofSubject::Forward(&forwarded)),
             })
             .expect("forward proof verifies");
-        assert!(matches!(claims.proof, ProofEvidence::Forward));
-        assert_eq!(claims.binding, forwarded);
+        assert_eq!(claims.proof, ProofEvidence::Forward(forwarded));
+    }
+
+    #[test]
+    fn discovery_advertisement_proofs_reject_same_secret_foreign_spoofing() {
+        let host = sample_identity();
+        let foreign_aid: NodeAid = GATEWAY_AID.parse().expect("valid gateway AID");
+        let foreign = SimulatedMeshIdentity::new(
+            foreign_aid,
+            DeploymentId::try_from(Box::from("mesh-test")).expect("valid deployment"),
+            Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
+            0x5eed,
+        );
+        let advertisement = crate::ports::identity::NodeAdvertisement::new(
+            crate::ports::identity::NodeAdvertisementInput {
+                deployment: host.deployment.clone(),
+                tenant: host.tenant.clone(),
+                node: host.node.clone(),
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: crate::ports::identity::DiscoveryEpoch::Volatile,
+                    sequence: 0,
+                },
+                wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+                route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                    endpoints: vec![
+                        crate::ports::identity::AdvertisementEndpoint::try_from(
+                            "bombay/v1/mesh-test/host",
+                        )
+                        .expect("valid endpoint"),
+                    ],
+                    protocols: vec![],
+                    forwarding: crate::ports::identity::ForwardingSupport::Enabled,
+                },
+                ttl_millis: core::num::NonZeroU64::new(30_000).expect("positive ttl"),
+                expires_at: AuthorityTime(500),
+            },
+            AdvertisementLimits::standard(),
+        )
+        .expect("valid advertisement");
+        let encoded_adv = discovery::encode_advertisement(&advertisement).expect("encode adv");
+
+        let authentic_proof = host
+            .proof_subject(
+                ProofSubject::NodeAdvertisement(&advertisement),
+                &encoded_adv,
+            )
+            .expect("host signs own advertisement");
+        let verified = host
+            .check(VerificationInput {
+                protected: &encoded_adv,
+                proof: &authentic_proof,
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            })
+            .expect("authentic advertisement verifies");
+        assert_eq!(verified.advertisement(), Some(&advertisement));
+        assert_eq!(verified.expires_at, AuthorityTime(500));
+
+        let spoofed_proof = foreign
+            .proof_subject(
+                ProofSubject::NodeAdvertisement(&advertisement),
+                &encoded_adv,
+            )
+            .expect("foreign signs with its own node AID");
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &encoded_adv,
+                proof: &spoofed_proof,
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch
+            ))))
+        ));
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &encoded_adv,
+                proof: &authentic_proof,
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &host.deployment,
+                    expected_node: Some(&foreign.node),
+                },
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Binding))
+        ));
+    }
+
+    #[test]
+    fn discovery_withdrawal_proofs_reject_same_secret_foreign_spoofing() {
+        let host = sample_identity();
+        let foreign_aid: NodeAid = GATEWAY_AID.parse().expect("valid gateway AID");
+        let foreign = SimulatedMeshIdentity::new(
+            foreign_aid,
+            DeploymentId::try_from(Box::from("mesh-test")).expect("valid deployment"),
+            Network::peer(None, None, CredentialSource::Base64(Box::from(""))),
+            0x5eed,
+        );
+        let withdrawal = AdvertisementWithdrawal {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: crate::ports::identity::DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(500),
+        };
+        let encoded_wd = discovery::encode_withdrawal(&withdrawal).expect("encode withdrawal");
+        let authentic_wd = host
+            .proof_subject(
+                ProofSubject::AdvertisementWithdrawal(&withdrawal),
+                &encoded_wd,
+            )
+            .expect("host signs own withdrawal");
+        let verified_wd = host
+            .check(VerificationInput {
+                protected: &encoded_wd,
+                proof: &authentic_wd,
+                context: VerificationContext::InboundWithdrawal {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            })
+            .expect("authentic withdrawal verifies");
+        assert_eq!(verified_wd.withdrawal(), Some(&withdrawal));
+
+        let spoofed_wd = foreign
+            .proof_subject(
+                ProofSubject::AdvertisementWithdrawal(&withdrawal),
+                &encoded_wd,
+            )
+            .expect("foreign signs withdrawal with its own AID");
+        assert!(matches!(
+            host.check(VerificationInput {
+                protected: &encoded_wd,
+                proof: &spoofed_wd,
+                context: VerificationContext::InboundWithdrawal {
+                    deployment: &host.deployment,
+                    expected_node: Some(&host.node),
+                },
+            }),
+            Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                SimulatedProofError::Mismatch
+            ))))
+        ));
+    }
+
+    fn base_adv_input(
+        host: &SimulatedMeshIdentity,
+    ) -> crate::ports::identity::NodeAdvertisementInput {
+        crate::ports::identity::NodeAdvertisementInput {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+            wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+            route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                endpoints: vec![
+                    crate::ports::identity::AdvertisementEndpoint::try_from(
+                        "bombay/v1/mesh-test/host",
+                    )
+                    .expect("valid endpoint"),
+                ],
+                protocols: vec![],
+                forwarding: ForwardingSupport::Disabled,
+            },
+            ttl_millis: core::num::NonZeroU64::new(30_000).expect("nonzero"),
+            expires_at: AuthorityTime(500),
+        }
+    }
+
+    fn build_adv(
+        input: crate::ports::identity::NodeAdvertisementInput,
+    ) -> crate::ports::identity::NodeAdvertisement {
+        crate::ports::identity::NodeAdvertisement::new(input, AdvertisementLimits::standard())
+            .expect("valid advertisement")
+    }
+
+    #[test]
+    fn expected_advertisement_proof_binds_all_fields_injectively() {
+        let host = sample_identity();
+        let original = build_adv(base_adv_input(&host));
+        let protected = discovery::encode_advertisement(&original).expect("encode adv");
+        let proof = host
+            .proof_subject(ProofSubject::NodeAdvertisement(&original), &protected)
+            .expect("sign original");
+
+        let exact = host
+            .check(VerificationInput {
+                protected: &protected,
+                proof: &proof,
+                context: VerificationContext::Expected(ProofSubject::NodeAdvertisement(&original)),
+            })
+            .expect("exact expected advertisement verifies");
+        assert_eq!(exact.advertisement(), Some(&original));
+
+        let substituted_advs = [
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Fenced(core::num::NonZeroU64::MIN),
+                    sequence: 0,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 1,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                wire_version: core::num::NonZeroU64::new(2).expect("nonzero"),
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                    endpoints: vec![
+                        crate::ports::identity::AdvertisementEndpoint::try_from(
+                            "bombay/v1/mesh-test/other",
+                        )
+                        .expect("valid endpoint"),
+                    ],
+                    protocols: vec![],
+                    forwarding: ForwardingSupport::Disabled,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                route: crate::ports::identity::AdvertisementRouteInput::Direct {
+                    endpoints: vec![
+                        crate::ports::identity::AdvertisementEndpoint::try_from(
+                            "bombay/v1/mesh-test/host",
+                        )
+                        .expect("valid endpoint"),
+                    ],
+                    protocols: vec![],
+                    forwarding: ForwardingSupport::Enabled,
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                route: crate::ports::identity::AdvertisementRouteInput::Redirect {
+                    target: GATEWAY_AID.parse().expect("valid gateway AID"),
+                },
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                ttl_millis: core::num::NonZeroU64::new(60_000).expect("nonzero"),
+                ..base_adv_input(&host)
+            }),
+            build_adv(crate::ports::identity::NodeAdvertisementInput {
+                expires_at: AuthorityTime(u64::MAX),
+                ..base_adv_input(&host)
+            }),
+        ];
+        for altered in &substituted_advs {
+            assert!(matches!(
+                host.check(VerificationInput {
+                    protected: &protected,
+                    proof: &proof,
+                    context: VerificationContext::Expected(ProofSubject::NodeAdvertisement(
+                        altered
+                    )),
+                }),
+                Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                    SimulatedProofError::Mismatch
+                ))))
+            ));
+        }
+    }
+
+    #[test]
+    fn expected_withdrawal_proof_binds_version_and_expiry_injectively() {
+        let host = sample_identity();
+        let wd = AdvertisementWithdrawal {
+            deployment: host.deployment.clone(),
+            tenant: host.tenant.clone(),
+            node: host.node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime"),
+            version: crate::ports::identity::AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(500),
+        };
+        let wd_bytes = discovery::encode_withdrawal(&wd).expect("encode wd");
+        let wd_proof = host
+            .proof_subject(ProofSubject::AdvertisementWithdrawal(&wd), &wd_bytes)
+            .expect("sign wd");
+        let exact = host
+            .check(VerificationInput {
+                protected: &wd_bytes,
+                proof: &wd_proof,
+                context: VerificationContext::Expected(ProofSubject::AdvertisementWithdrawal(&wd)),
+            })
+            .expect("exact expected withdrawal verifies");
+        assert_eq!(exact.withdrawal(), Some(&wd));
+
+        for altered_wd in [
+            AdvertisementWithdrawal {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Fenced(core::num::NonZeroU64::MIN),
+                    sequence: 1,
+                },
+                ..wd.clone()
+            },
+            AdvertisementWithdrawal {
+                version: crate::ports::identity::AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 2,
+                },
+                ..wd.clone()
+            },
+            AdvertisementWithdrawal {
+                expires_at: AuthorityTime(u64::MAX),
+                ..wd
+            },
+        ] {
+            assert!(matches!(
+                host.check(VerificationInput {
+                    protected: &wd_bytes,
+                    proof: &wd_proof,
+                    context: VerificationContext::Expected(ProofSubject::AdvertisementWithdrawal(
+                        &altered_wd
+                    )),
+                }),
+                Err(VerificationFailure::Invalid(InvalidEvidence::Proof(Some(
+                    SimulatedProofError::Mismatch
+                ))))
+            ));
+        }
     }
 }

@@ -27,10 +27,14 @@ pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout}
 pub(crate) use session::TransportSession;
 pub use startup::TransportStartupError;
 
-pub use crate::domain::wire::{json, key};
+pub use crate::domain::wire::{discovery, json, key};
 pub use crate::ports::identity::{
-    AuthorizationDenial, DeploymentId, ForwardingHop, ForwardingLimits, ForwardingProvenance,
-    ForwardingRefusal, IdentityStartupError, NodeAid, OperationPermission,
+    AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
+    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
+    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DirectRoute, DiscoveryEpoch,
+    ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+    IdentityStartupError, NodeAdvertisement, NodeAid, OperationPermission, RouteCache,
+    RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate, WithdrawalUpdate,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]

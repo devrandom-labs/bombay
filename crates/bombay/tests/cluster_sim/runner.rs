@@ -747,7 +747,11 @@ fn role(purpose: ProofPurpose) -> Role {
         ProofPurpose::Request => Role::Request,
         ProofPurpose::Reply => Role::Reply,
         ProofPurpose::Denial => Role::Denial,
-        ProofPurpose::Forward => panic!("cluster_sim does not emit forwarding proofs"),
+        ProofPurpose::Forward
+        | ProofPurpose::NodeAdvertisement
+        | ProofPurpose::AdvertisementWithdrawal => {
+            panic!("cluster_sim does not emit forwarding or discovery proofs")
+        }
     }
 }
 

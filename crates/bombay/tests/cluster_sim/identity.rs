@@ -296,8 +296,11 @@ impl Provider {
     }
 
     fn protect_transcript(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, ProofError> {
-        let request = input.binding.request;
-        match input.binding.purpose {
+        let Some(request) = input.subject.request() else {
+            return Err(ProofError::WrongEndpoint);
+        };
+        let purpose = input.subject.purpose();
+        match purpose {
             ProofPurpose::Request if request.caller == caller(&self.endpoint) => {}
             ProofPurpose::Reply | ProofPurpose::Denial
                 if &request.target.node == self.endpoint.node()
@@ -317,7 +320,7 @@ impl Provider {
         authority.proofs.push(ProofRecord {
             protected: Arc::from(input.protected),
             binding: request.clone(),
-            purpose: input.binding.purpose,
+            purpose,
             signer,
             revision,
         });
@@ -349,23 +352,32 @@ impl Provider {
                 ProofPurpose::Request
             }
             VerificationContext::Expected(expected) => {
-                if request != expected.request {
+                if expected.request() != Some(request) {
                     return Err(VerificationFailure::Invalid(InvalidEvidence::Binding));
                 }
-                expected.purpose
+                expected.purpose()
+            }
+            VerificationContext::InboundAdvertisement { .. }
+            | VerificationContext::InboundWithdrawal { .. } => {
+                return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
         };
         if record.purpose != expected {
             return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
         }
         let proof = match record.purpose {
-            ProofPurpose::Request => ProofEvidence::Request(delegation(request)),
-            ProofPurpose::Forward => ProofEvidence::Forward,
-            ProofPurpose::Reply => ProofEvidence::Reply,
-            ProofPurpose::Denial => ProofEvidence::Denial,
+            ProofPurpose::Request => ProofEvidence::Request {
+                binding: request.clone(),
+                delegation: delegation(request),
+            },
+            ProofPurpose::Forward => ProofEvidence::Forward(request.clone()),
+            ProofPurpose::Reply => ProofEvidence::Reply(request.clone()),
+            ProofPurpose::Denial => ProofEvidence::Denial(request.clone()),
+            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+                return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
+            }
         };
         Ok(Arc::new(EvidenceClaims {
-            binding: request.clone(),
             epoch: authority.epoch,
             expires_at: EVIDENCE_EXPIRY,
             proof,

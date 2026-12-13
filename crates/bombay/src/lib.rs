@@ -83,13 +83,18 @@ pub mod remote {
         RemoteRef,
     };
     pub use crate::remote_adapter::{
-        AuthorizationDenial, CallOutput, ConnectionEndpoints, CredentialSource,
-        DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, DeploymentId,
-        EnvelopeError, ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
-        ForwardingProvenance, ForwardingRefusal, IdentityStartupError, InboundCall, MeshCloseError,
-        MeshIdentity, MeshStartupError, Network, NetworkLayout, NodeAid, OperationPermission,
-        RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, TransportStartupError,
-        json, key, request_binding,
+        AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
+        AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
+        CallOutput, CompatibilityRefusal, CompatibilityRequirement, ConnectionEndpoints,
+        CredentialSource, DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT,
+        DEFAULT_MESH_WIRE_LIMITS, DeploymentId, DirectRoute, DiscoveryEpoch, EnvelopeError,
+        ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
+        ForwardingProvenance, ForwardingRefusal, ForwardingSupport, IdentityStartupError,
+        InboundCall, MeshCloseError, MeshIdentity, MeshStartupError, Network, NetworkLayout,
+        NodeAdvertisement, NodeAid, OperationPermission, RemoteCallError, RemoteCaller,
+        RemoteRefusal, RemoteUncertainty, RouteCache, RouteCacheConfig, RouteResolution, RouteTime,
+        RouteUpdate, TransportStartupError, WithdrawalUpdate, discovery, json, key,
+        request_binding,
     };
 }
 mod retirement;

@@ -17,9 +17,9 @@ use bombay::ports::identity::{
     DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, ForwardingRefusal, GrantId, GrantParent, HostedActor, HostingGrant,
     Identity, IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProofBinding, ProofEvidence,
-    ProofPurpose, ProtectionInput, ProtocolName, RequestBinding, RequestScope, ScopedActorId,
-    TenantId, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    Operation, OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProofSubject,
+    ProtectionInput, ProtocolName, RequestBinding, RequestScope, ScopedActorId, TenantId,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
     VerifiedEvidence,
 };
 use bombay::prelude::*;
@@ -191,10 +191,12 @@ impl IdentityPort for DelegatedPort {
                 };
                 let chain = self.delegation_for(&binding);
                 Arc::new(EvidenceClaims {
-                    binding,
                     epoch: VerificationEpoch(0),
                     expires_at: AuthorityTime(u64::MAX),
-                    proof: ProofEvidence::Request(chain),
+                    proof: ProofEvidence::Request {
+                        binding,
+                        delegation: chain,
+                    },
                 })
             } else {
                 claims
@@ -400,20 +402,11 @@ impl MeshIdentity for DelegatedIdentity {
             let mut claims_list = self.verified_claims.lock().expect("verified claims lock");
             let position = claims_list
                 .iter()
-                .rposition(|candidate| {
-                    &candidate.binding == evidence.binding()
-                        && matches!(
-                            (&candidate.proof, evidence.proof()),
-                            (ProofEvidence::Request(_), ProofEvidence::Request(_))
-                                | (ProofEvidence::Forward, ProofEvidence::Forward)
-                                | (ProofEvidence::Reply, ProofEvidence::Reply)
-                                | (ProofEvidence::Denial, ProofEvidence::Denial)
-                        )
-                })
+                .rposition(|candidate| candidate.subject() == evidence.subject())
                 .ok_or(VerificationFailure::Invalid(InvalidEvidence::Proof(None)))?;
             claims_list.remove(position)
         };
-        if matches!(evidence.proof(), ProofEvidence::Request(_)) {
+        if matches!(evidence.proof(), ProofEvidence::Request { .. }) {
             let mut receipts = self.receipts.lock().expect("receipts lock");
             receipts.push(evidence);
         }
@@ -429,21 +422,15 @@ impl MeshIdentity for DelegatedIdentity {
             let mut receipts = self.receipts.lock().expect("receipts lock");
             let position = receipts
                 .iter()
-                .rposition(|evidence| evidence.binding() == request)
+                .rposition(|evidence| evidence.request_binding() == Some(request))
                 .ok_or(AuthorizationDenial::Forbidden)?;
             receipts.remove(position)
         };
-        if receipt.binding() != &claims.binding {
+        if receipt.request_binding() != claims.request_binding() {
             return Err(AuthorizationDenial::Forbidden);
         }
         self.identity
-            .authorize(
-                &receipt,
-                ProofBinding {
-                    purpose: ProofPurpose::Request,
-                    request,
-                },
-            )
+            .authorize(&receipt, ProofSubject::Request(request))
             .map_err(|_refusal| AuthorizationDenial::Forbidden)?;
         let mut observed = self.observed.lock().expect("observed lock");
         observed.push(ObservedInbound {

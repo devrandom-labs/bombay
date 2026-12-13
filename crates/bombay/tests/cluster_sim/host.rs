@@ -18,7 +18,7 @@ use crate::MailAddr;
 use crate::domain::auth::ReplayWindow;
 use crate::ports::identity::{
     ActorHost, AuthorityTime, AuthorizationRefusal, DeploymentMode, Identity, PrincipalAid,
-    ProofBinding, ProofPurpose, ProtectionInput, RequestBinding, VerificationContext,
+    ProofPurpose, ProofSubject, ProtectionInput, RequestBinding, VerificationContext,
     VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 #[cfg(feature = "conformance")]
@@ -435,7 +435,9 @@ impl Host {
         let Some(evidence) = self.verify(attempt, &datagram, context, step) else {
             return;
         };
-        let binding = evidence.binding();
+        let binding = evidence
+            .request_binding()
+            .expect("verified sim evidence carries request binding");
         if binding.target != self.actor {
             admission(step, attempt, Admission::Target);
             return;
@@ -540,7 +542,10 @@ impl Host {
             }
             #[cfg(feature = "conformance")]
             Publication::Denial(evidence) => {
-                let caller = &evidence.binding().caller;
+                let caller = &evidence
+                    .request_binding()
+                    .expect("verified denial request carries request binding")
+                    .caller;
                 let to = self.directory.borrow().reply_to(caller).cloned();
                 let Some(to) = to else {
                     step.observe(Observation::PublicationRefused {
@@ -557,7 +562,9 @@ impl Host {
             }
         };
         let Response { to, evidence } = response;
-        let binding = evidence.binding();
+        let binding = evidence
+            .request_binding()
+            .expect("verified sim evidence carries request binding");
         let datagram = match self.protect(protected, proof(binding, purpose)) {
             Ok(datagram) => datagram,
             Err(cause) => {
@@ -643,25 +650,22 @@ impl Host {
     fn reply_outcome(
         &self,
         attempt: AttemptId,
-        expected: ProofBinding<'_>,
+        expected: ProofSubject<'_>,
         evidence: &VerifiedEvidence,
         datagram: &Datagram,
     ) -> Outcome {
-        match expected.purpose {
-            ProofPurpose::Reply if datagram.protected() == [REPLY, attempt.0] => {
+        match expected {
+            ProofSubject::Reply(_) if datagram.protected() == [REPLY, attempt.0] => {
                 match self.identity.authorize(evidence, expected) {
                     Ok(_guard) => Outcome::Completed,
                     Err(cause) => Outcome::Authorization(cause),
                 }
             }
             #[cfg(feature = "conformance")]
-            ProofPurpose::Denial
+            ProofSubject::Denial(request)
                 if datagram.protected() == AuthorizationDenial::Forbidden.protected_bytes() =>
             {
-                match self
-                    .identity
-                    .authorize_received_denial(evidence, expected.request)
-                {
+                match self.identity.authorize_received_denial(evidence, request) {
                     Ok(_guard) => Outcome::Denied(AuthorizationDenial::Forbidden),
                     Err(cause) => Outcome::Authorization(cause),
                 }
@@ -670,10 +674,10 @@ impl Host {
         }
     }
 
-    fn protect(&self, bytes: Arc<[u8]>, binding: ProofBinding<'_>) -> Result<Datagram, ProofError> {
+    fn protect(&self, bytes: Arc<[u8]>, subject: ProofSubject<'_>) -> Result<Datagram, ProofError> {
         let proof = prepared(self.identity.protect(ProtectionInput {
             protected: &bytes,
-            binding,
+            subject,
         }))?;
         Ok(Datagram::new(bytes, Arc::from(proof)))
     }
@@ -692,10 +696,13 @@ impl Host {
         };
         match prepared(self.identity.verify(input)) {
             Ok(evidence) => {
+                let binding = evidence
+                    .request_binding()
+                    .expect("verified sim evidence carries request binding");
                 step.observe(Observation::Verified {
                     attempt,
                     purpose: evidence.purpose(),
-                    binding: Box::new(evidence.binding().clone()),
+                    binding: Box::new(binding.clone()),
                 });
                 Some(evidence)
             }
@@ -707,10 +714,15 @@ impl Host {
     }
 }
 
-fn proof(binding: &RequestBinding, purpose: ProofPurpose) -> ProofBinding<'_> {
-    ProofBinding {
-        purpose,
-        request: binding,
+fn proof(binding: &RequestBinding, purpose: ProofPurpose) -> ProofSubject<'_> {
+    match purpose {
+        ProofPurpose::Request => ProofSubject::Request(binding),
+        ProofPurpose::Forward => ProofSubject::Forward(binding),
+        ProofPurpose::Reply => ProofSubject::Reply(binding),
+        ProofPurpose::Denial => ProofSubject::Denial(binding),
+        ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+            panic!("sim host proof helper expects request-scoped purpose")
+        }
     }
 }
 

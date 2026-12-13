@@ -7,9 +7,9 @@ use crate::domain::auth::GrantAuthority;
 use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId, DeploymentMode,
     EvidenceOriginError, GrantRefusal, IdentifierError, Identity, IdentityAssurance,
-    IdentityNameError, IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofBinding,
-    ProofEvidence, ProofPurpose, ProtectionInput, RequestBinding, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
+    IdentityNameError, IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofEvidence,
+    ProofSubject, ProtectionInput, RequestBinding, VerificationContext, VerificationEpoch,
+    VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 
 type Endpoint<Fixture> =
@@ -118,7 +118,7 @@ pub async fn run_identity_conformance<Fixture: IdentityFixture>(
         AuthorityChange::Retire(binding.caller.clone()),
     )?;
     Case("ID-11").refused(
-        host.authorize(&renewed, proof_binding(ProofPurpose::Request, binding)),
+        host.authorize(&renewed, ProofSubject::Request(binding)),
         |refusal| matches!(refusal, AuthorizationRefusal::Session),
     )?;
     let fresh_request = suite.request(Case("ID-11"), &fresh, &caller, &host).await?;
@@ -134,7 +134,7 @@ pub async fn run_identity_conformance<Fixture: IdentityFixture>(
     Case("ID-07").refused(
         host.authorize(
             &fresh_request.evidence,
-            proof_binding(ProofPurpose::Request, &fresh.binding),
+            ProofSubject::Request(&fresh.binding),
         ),
         |refusal| matches!(refusal, AuthorizationRefusal::Expired),
     )
@@ -159,11 +159,14 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         let case = Case("AUTH-01");
         let binding = &transcript.binding;
         let request = self.request(case, transcript, caller, host).await?;
-        let request_binding = proof_binding(ProofPurpose::Request, binding);
+        let request_subject = ProofSubject::Request(binding);
         let loan = host
-            .authorize(&request.evidence, request_binding)
+            .authorize(&request.evidence, request_subject)
             .map_err(|cause| case.error(Failure::Authorization(cause)))?;
-        let ProofEvidence::Request(chain) = request.evidence.proof() else {
+        let ProofEvidence::Request {
+            delegation: chain, ..
+        } = request.evidence.proof()
+        else {
             return Err(case.error(Failure::UnexpectedDecision {
                 expected: "the verified request delegation",
                 observed: "a different proof purpose",
@@ -186,10 +189,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
 
         let other_host = self.open(Case("ID-05"), IdentityRole::Host, &binding.deployment)?;
         Case("ID-05").refused(
-            other_host.authorize(
-                &request.evidence,
-                proof_binding(ProofPurpose::Request, binding),
-            ),
+            other_host.authorize(&request.evidence, ProofSubject::Request(binding)),
             |refusal| {
                 matches!(
                     refusal,
@@ -220,7 +220,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         request: &VerifiedEvidence,
     ) -> Trial<Fixture, VerifiedEvidence> {
         let binding = &transcript.binding;
-        let expected_reply = proof_binding(ProofPurpose::Reply, binding);
+        let expected_reply = ProofSubject::Reply(binding);
         let reply = self
             .protect(Case("ID-04"), host, &transcript.reply, expected_reply)
             .await?;
@@ -368,10 +368,10 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         case: Case,
         endpoint: &Endpoint<Fixture>,
         protected: &[u8],
-        binding: ProofBinding<'_>,
+        subject: ProofSubject<'_>,
     ) -> Trial<Fixture, Box<[u8]>> {
         endpoint
-            .protect(ProtectionInput { protected, binding })
+            .protect(ProtectionInput { protected, subject })
             .await
             .map_err(|cause| case.error(Failure::Protection(cause)))
     }
@@ -383,16 +383,16 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         caller: &Endpoint<Fixture>,
         host: &Endpoint<Fixture>,
     ) -> Trial<Fixture, VerifiedRequest> {
-        let binding = proof_binding(ProofPurpose::Request, &transcript.binding);
+        let subject = ProofSubject::Request(&transcript.binding);
         let proof = self
-            .protect(case, caller, &transcript.request, binding)
+            .protect(case, caller, &transcript.request, subject)
             .await?;
         let evidence = host
             .verify(inbound(transcript, &proof))
             .await
             .map_err(|cause| case.error(Failure::Verification(cause)))?;
         case.require(
-            evidence.binding() == binding.request,
+            evidence.request_binding() == Some(&transcript.binding),
             "exact request binding",
             "different verified binding",
         )?;
@@ -406,7 +406,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         binding: &RequestBinding,
     ) -> Trial<Fixture> {
         let loan = host
-            .authorize(receipt, proof_binding(ProofPurpose::Request, binding))
+            .authorize(receipt, ProofSubject::Request(binding))
             .map_err(|cause| case.error(Failure::Authorization(cause)))?;
         drop(loan);
         Ok(())
@@ -432,10 +432,21 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
                 ..valid
             },
             VerificationInput {
-                context: VerificationContext::Expected(proof_binding(
-                    ProofPurpose::Forward,
-                    &transcript.binding,
-                )),
+                context: VerificationContext::Expected(ProofSubject::Forward(&transcript.binding)),
+                ..valid
+            },
+            VerificationInput {
+                context: VerificationContext::InboundAdvertisement {
+                    deployment: &transcript.binding.deployment,
+                    expected_node: None,
+                },
+                ..valid
+            },
+            VerificationInput {
+                context: VerificationContext::InboundWithdrawal {
+                    deployment: &transcript.binding.deployment,
+                    expected_node: None,
+                },
                 ..valid
             },
         ] {
@@ -502,7 +513,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             let transcript = self.transcript(case, scenario)?;
             let request = self.request(case, &transcript, caller, host).await?;
             case.refused(
-                host.authorize(&request.evidence, proof_binding(ProofPurpose::Request, &transcript.binding)),
+                host.authorize(&request.evidence, ProofSubject::Request(&transcript.binding)),
                 |refusal| matches!(refusal, AuthorizationRefusal::Delegation(cause) if *cause == expected),
             )?;
         }
@@ -524,8 +535,8 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         host: &Endpoint<Fixture>,
     ) -> Trial<Fixture, VerifiedEvidence> {
         let binding = &transcript.binding;
-        let request_binding = proof_binding(ProofPurpose::Request, binding);
-        let reply_binding = proof_binding(ProofPurpose::Reply, binding);
+        let request_binding = ProofSubject::Request(binding);
+        let reply_binding = ProofSubject::Reply(binding);
         let case = Case("AUTH-08");
         let loan = caller
             .authorize_outgoing(binding)
@@ -604,7 +615,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             "the bounded forbidden code",
             "another code",
         )?;
-        let context = proof_binding(ProofPurpose::Denial, binding);
+        let context = ProofSubject::Denial(binding);
         let protected = AuthorizationDenial::Forbidden.protected_bytes();
         let proof = self.protect(case, host, protected, context).await?;
         let loan = host
@@ -632,11 +643,22 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             caller.authorize_received_denial(&receipt, &different),
             |refusal| matches!(refusal, AuthorizationRefusal::Binding),
         )?;
-        for wrong in [ProofPurpose::Reply, ProofPurpose::Forward] {
+        for wrong_context in [
+            VerificationContext::Expected(ProofSubject::Reply(binding)),
+            VerificationContext::Expected(ProofSubject::Forward(binding)),
+            VerificationContext::InboundAdvertisement {
+                deployment: &binding.deployment,
+                expected_node: None,
+            },
+            VerificationContext::InboundWithdrawal {
+                deployment: &binding.deployment,
+                expected_node: None,
+            },
+        ] {
             case.verification(
                 caller
                     .verify(VerificationInput {
-                        context: VerificationContext::Expected(proof_binding(wrong, binding)),
+                        context: wrong_context,
                         ..input
                     })
                     .await,
@@ -689,10 +711,6 @@ impl VerificationKind {
 
 fn is_invalid<Cause>(failure: &VerificationFailure<Cause>) -> bool {
     matches!(failure, VerificationFailure::Invalid(_))
-}
-
-fn proof_binding(purpose: ProofPurpose, request: &RequestBinding) -> ProofBinding<'_> {
-    ProofBinding { purpose, request }
 }
 
 fn inbound<'a>(transcript: &'a IdentityTranscript, proof: &'a [u8]) -> VerificationInput<'a> {
@@ -809,24 +827,35 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
 
     for (case, binding) in cases {
         case.refused(
-            host.authorize(request, proof_binding(ProofPurpose::Request, &binding)),
+            host.authorize(request, ProofSubject::Request(&binding)),
             |cause| matches!(cause, AuthorizationRefusal::Binding),
         )?;
         let input = VerificationInput {
             protected: &transcript.reply,
             proof: reply_proof,
-            context: VerificationContext::Expected(proof_binding(ProofPurpose::Reply, &binding)),
+            context: VerificationContext::Expected(ProofSubject::Reply(&binding)),
         };
         case.verification(caller_port.verify(input).await, is_invalid)?;
         case.verification(caller.verify(input).await, is_invalid)?;
     }
 
     let case = Case("ID-04");
-    for wrong in [ProofPurpose::Denial, ProofPurpose::Forward] {
+    for wrong_context in [
+        VerificationContext::Expected(ProofSubject::Denial(original)),
+        VerificationContext::Expected(ProofSubject::Forward(original)),
+        VerificationContext::InboundAdvertisement {
+            deployment: &original.deployment,
+            expected_node: None,
+        },
+        VerificationContext::InboundWithdrawal {
+            deployment: &original.deployment,
+            expected_node: None,
+        },
+    ] {
         let wrong_purpose = VerificationInput {
             protected: &transcript.reply,
             proof: reply_proof,
-            context: VerificationContext::Expected(proof_binding(wrong, original)),
+            context: wrong_context,
         };
         case.verification(caller_port.verify(wrong_purpose).await, is_invalid)?;
         case.verification(caller.verify(wrong_purpose).await, is_invalid)?;

@@ -1092,9 +1092,11 @@ impl MeshIdentity for WireProbeIdentity {
         self.control
             .last_protected_len
             .store(input.protected.len(), Ordering::Release);
-        self.control
-            .last_sequence
-            .store(input.binding.request.sequence, Ordering::Release);
+        if let Some(request) = input.subject.request() {
+            self.control
+                .last_sequence
+                .store(request.sequence, Ordering::Release);
+        }
         self.control.protect_calls.fetch_add(1, Ordering::Release);
         let base = self.inner.protect(input).await?;
         assert_eq!(base.len(), SIMULATED_PROOF_BYTES);

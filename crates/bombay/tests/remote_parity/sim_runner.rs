@@ -29,9 +29,9 @@ use timers::TimerQueue;
 use crate::domain::auth::{ReplayWindow, RequestSequence};
 use crate::ports::identity::{
     ActorHost, ActorName, AuthorizationDenial, CallerSession, DeploymentId, EvidenceClaims,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProofBinding, ProofPurpose,
-    ProtectionInput, ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    TenantId, VerificationContext, VerificationInput,
+    Operation, OperationName, OperationPermission, PrincipalAid, ProofSubject, ProtectionInput,
+    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+    VerificationContext, VerificationInput,
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use crate::remote::{CredentialSource, MeshIdentity, Network};
@@ -697,10 +697,7 @@ impl ParitySimHost {
         };
         let proof = poll_immediate(signer.protect(ProtectionInput {
             protected: &protected,
-            binding: ProofBinding {
-                purpose: ProofPurpose::Request,
-                request: &binding,
-            },
+            subject: ProofSubject::Request(&binding),
         }))
         .expect("protect request");
         let datagram = Datagram::new(Arc::from(protected), Arc::from(proof));
@@ -734,10 +731,7 @@ impl ParitySimHost {
         let protected = envelope::encode_reply(binding, &output).expect("encode reply");
         let proof = poll_immediate(self.identity.protect(ProtectionInput {
             protected: &protected,
-            binding: ProofBinding {
-                purpose: ProofPurpose::Reply,
-                request: binding,
-            },
+            subject: ProofSubject::Reply(binding),
         }))
         .expect("protect reply");
         let _handoff = step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof)));
@@ -753,10 +747,7 @@ impl ParitySimHost {
         let protected = denial.protected_bytes();
         let proof = poll_immediate(self.identity.protect(ProtectionInput {
             protected,
-            binding: ProofBinding {
-                purpose: ProofPurpose::Denial,
-                request: binding,
-            },
+            subject: ProofSubject::Denial(binding),
         }))
         .expect("protect denial");
         let _handoff = step.try_send(to, Datagram::new(Arc::from(protected), Arc::from(proof)));
@@ -799,7 +790,7 @@ impl ParitySimHost {
             step.observe(ParitySimObservation::StaleOrInvalidDropped);
             return;
         };
-        if claims.binding != binding {
+        if claims.request_binding() != Some(&binding) {
             step.observe(ParitySimObservation::StaleOrInvalidDropped);
             return;
         }
@@ -897,10 +888,7 @@ impl ParitySimHost {
                     poll_immediate(self.identity.verify(VerificationInput {
                         protected: datagram.protected(),
                         proof: datagram.proof(),
-                        context: VerificationContext::Expected(ProofBinding {
-                            purpose: ProofPurpose::Denial,
-                            request: &call.binding,
-                        }),
+                        context: VerificationContext::Expected(ProofSubject::Denial(&call.binding)),
                     }))
                     .is_ok()
                 })
@@ -920,13 +908,10 @@ impl ParitySimHost {
             let verified = poll_immediate(self.identity.verify(VerificationInput {
                 protected: datagram.protected(),
                 proof: datagram.proof(),
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Reply,
-                    request: &call.binding,
-                }),
+                context: VerificationContext::Expected(ProofSubject::Reply(&call.binding)),
             }))
             .ok()?;
-            if verified.binding != call.binding {
+            if verified.request_binding() != Some(&call.binding) {
                 return None;
             }
             let value: u64 = envelope::decode_reply(datagram.protected(), &call.binding).ok()?;

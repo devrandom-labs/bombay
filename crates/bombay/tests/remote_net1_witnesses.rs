@@ -22,7 +22,7 @@ use bombay::behavior::{
 use bombay::ports::identity::{
     AuthorityTime, AuthorizationDenial, DelegationChain, DelegationGrant, DelegationLimits,
     DeploymentId, EvidenceClaims, GrantId, GrantParent, IdentityAssurance, InvalidEvidence,
-    NodeAid, OperationPermission, PrincipalAid, ProofEvidence, ProofPurpose, ProtectionInput,
+    NodeAid, OperationPermission, PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput,
     RequestBinding, TenantId, VerificationContext, VerificationEpoch, VerificationFailure,
     VerificationInput,
 };
@@ -877,36 +877,57 @@ impl MeshIdentity for ForgingSpooferIdentity {
                 .and_then(|binding| {
                     let chain = Self::synthetic_delegation(&binding).map_err(invalid)?;
                     Ok(Arc::new(EvidenceClaims {
-                        binding,
                         epoch: VerificationEpoch(0),
                         expires_at: AuthorityTime(u64::MAX),
-                        proof: ProofEvidence::Request(chain),
+                        proof: ProofEvidence::Request {
+                            binding,
+                            delegation: chain,
+                        },
                     }))
                 }),
-            VerificationContext::Expected(expected) => Ok(Arc::new(EvidenceClaims {
-                binding: expected.request.clone(),
-                epoch: VerificationEpoch(0),
-                expires_at: AuthorityTime(u64::MAX),
-                proof: match expected.purpose {
-                    ProofPurpose::Request => {
-                        return ready(
-                            Self::synthetic_delegation(expected.request)
-                                .map_err(invalid)
-                                .map(|chain| {
-                                    Arc::new(EvidenceClaims {
-                                        binding: expected.request.clone(),
-                                        epoch: VerificationEpoch(0),
-                                        expires_at: AuthorityTime(u64::MAX),
-                                        proof: ProofEvidence::Request(chain),
-                                    })
-                                }),
-                        );
-                    }
-                    ProofPurpose::Forward => ProofEvidence::Forward,
-                    ProofPurpose::Reply => ProofEvidence::Reply,
-                    ProofPurpose::Denial => ProofEvidence::Denial,
-                },
-            })),
+            VerificationContext::InboundAdvertisement { .. }
+            | VerificationContext::InboundWithdrawal { .. } => {
+                Err(VerificationFailure::Invalid(InvalidEvidence::Purpose))
+            }
+            VerificationContext::Expected(expected) => match expected {
+                ProofSubject::Request(request) => Self::synthetic_delegation(request)
+                    .map_err(invalid)
+                    .map(|chain| {
+                        Arc::new(EvidenceClaims {
+                            epoch: VerificationEpoch(0),
+                            expires_at: AuthorityTime(u64::MAX),
+                            proof: ProofEvidence::Request {
+                                binding: request.clone(),
+                                delegation: chain,
+                            },
+                        })
+                    }),
+                ProofSubject::Forward(request) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Forward(request.clone()),
+                })),
+                ProofSubject::Reply(request) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Reply(request.clone()),
+                })),
+                ProofSubject::Denial(request) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Denial(request.clone()),
+                })),
+                ProofSubject::NodeAdvertisement(advertisement) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: advertisement.expires_at(),
+                    proof: ProofEvidence::NodeAdvertisement(advertisement.clone()),
+                })),
+                ProofSubject::AdvertisementWithdrawal(withdrawal) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: withdrawal.expires_at,
+                    proof: ProofEvidence::AdvertisementWithdrawal(withdrawal.clone()),
+                })),
+            },
         };
         ready(result)
     }

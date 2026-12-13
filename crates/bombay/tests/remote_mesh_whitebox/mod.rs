@@ -40,8 +40,8 @@ use crate::domain::auth::ReplayRefusal;
 use crate::ports::identity::{
     ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission,
-    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtectionInput, ProtocolName,
-    RequestBinding, RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
+    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::remote::{DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, Network, request_binding};
 use crate::remote_adapter::envelope::{
@@ -159,17 +159,18 @@ impl MeshIdentity for Double {
         input: VerificationInput<'a>,
     ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
         let claims = self.inner.verify(input).await?;
-        let mut binding = claims.binding.clone();
+        let Some(mut binding) = claims.request_binding().cloned() else {
+            return Ok(claims);
+        };
         let proof = match self.conduct {
-            Conduct::ClaimDenial => ProofEvidence::Denial,
+            Conduct::ClaimDenial => ProofEvidence::Denial(binding),
             Conduct::ClaimForeignBinding => {
                 binding.sequence = binding.sequence.checked_add(1).unwrap();
-                ProofEvidence::Reply
+                ProofEvidence::Reply(binding)
             }
             Conduct::Honest | Conduct::RefuseProtection => return Ok(claims),
         };
         Ok(Arc::new(EvidenceClaims {
-            binding,
             epoch: claims.epoch,
             expires_at: claims.expires_at,
             proof,
@@ -300,7 +301,7 @@ impl Meshes {
     async fn sealed(&self, binding: &RequestBinding) -> Sealed {
         let protected = envelope::encode_request(binding, &(3_u64,)).unwrap();
         self.caller
-            .seal(protected, ProofPurpose::Request, binding)
+            .seal(protected, ProofSubject::Request(binding))
             .await
             .unwrap()
     }
@@ -481,7 +482,7 @@ async fn a_request_signed_as_the_target_node_is_unverified() {
     // A reply proof names the target node as its signer, not the caller.
     let request = meshes
         .caller
-        .seal(protected, ProofPurpose::Reply, &binding)
+        .seal(protected, ProofSubject::Reply(&binding))
         .await
         .unwrap();
 
@@ -703,7 +704,7 @@ struct Raw {
 
 async fn sealed_reply(host: &Mesh<Double>, protected: Vec<u8>, binding: &RequestBinding) -> Raw {
     let Sealed { protected, proof } = host
-        .seal(protected, ProofPurpose::Reply, binding)
+        .seal(protected, ProofSubject::Reply(binding))
         .await
         .unwrap();
     Raw {
@@ -745,10 +746,7 @@ async fn raw_replies(
                 .identity
                 .protect(ProtectionInput {
                     protected: &reply,
-                    binding: ProofBinding {
-                        purpose: ProofPurpose::Request,
-                        request: binding,
-                    },
+                    subject: ProofSubject::Request(binding),
                 })
                 .await
                 .unwrap();
@@ -1194,10 +1192,7 @@ async fn seal_hop2_frame(
         .identity
         .protect(ProtectionInput {
             protected: &forward_bytes,
-            binding: ProofBinding {
-                purpose: ProofPurpose::Forward,
-                request: binding,
-            },
+            subject: ProofSubject::Forward(binding),
         })
         .await
         .unwrap();
@@ -1576,8 +1571,7 @@ async fn denial_replay_from_seq_zero_onto_seq_one_is_uncertain_unverified() {
             let Sealed { protected, proof } = host
                 .seal(
                     AuthorizationDenial::Forbidden.protected_bytes().to_vec(),
-                    ProofPurpose::Denial,
-                    &first_binding,
+                    ProofSubject::Denial(&first_binding),
                 )
                 .await
                 .unwrap();
@@ -1657,7 +1651,7 @@ async fn spawn_eclipse_target(
                             .await,
                     );
                     let genuine = target_clone
-                        .seal(reply_bytes, ProofPurpose::Reply, &binding)
+                        .seal(reply_bytes, ProofSubject::Reply(&binding))
                         .await
                         .unwrap();
                     drop(
@@ -1747,7 +1741,7 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         seq_zero.sequence = 0;
         let replay_protected = envelope::encode_request(&seq_zero, &()).unwrap();
         let replay_sealed = caller_node
-            .seal(replay_protected, ProofPurpose::Request, &seq_zero)
+            .seal(replay_protected, ProofSubject::Request(&seq_zero))
             .await
             .unwrap();
         for _ in 0..3 {
@@ -1917,10 +1911,7 @@ async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified
                 .identity
                 .protect(ProtectionInput {
                     protected: &fake_reply,
-                    binding: ProofBinding {
-                        purpose: ProofPurpose::Forward,
-                        request: &binding,
-                    },
+                    subject: ProofSubject::Forward(&binding),
                 })
                 .await
                 .unwrap();
@@ -2180,7 +2171,7 @@ async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
         .unwrap();
     let protected = envelope::encode_request(&binding_for_a, &(3_u64,)).unwrap();
     let sealed = caller
-        .seal(protected, ProofPurpose::Request, &binding_for_a)
+        .seal(protected, ProofSubject::Request(&binding_for_a))
         .await
         .unwrap();
 
@@ -2341,7 +2332,7 @@ async fn seal_shared_proto_call<Args: Serialize>(
         .unwrap();
     let protected = envelope::encode_request(&binding, args).unwrap();
     caller
-        .seal(protected, ProofPurpose::Request, &binding)
+        .seal(protected, ProofSubject::Request(&binding))
         .await
         .unwrap()
 }
