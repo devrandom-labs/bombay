@@ -1,14 +1,31 @@
 #![cfg(feature = "remote")]
 
-use bombay::remote::{
-    Metadata,
-    json::{self, Error, Limits},
-};
+use bombay::remote::json::{self, Error, Limits};
 use serde::Deserialize;
 use serde_json::error::Category;
 use std::error::Error as StdError;
 use std::num::NonZeroUsize;
 use std::ptr;
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    wire_version: u64,
+    schema_version: u64,
+    provider_profile: Box<str>,
+    deployment: Box<str>,
+    caller: Box<str>,
+    caller_session: Box<str>,
+    controller: Box<str>,
+    actor: Box<str>,
+    host: Box<str>,
+    protocol: Box<str>,
+    grant_issuer: Box<str>,
+    runtime_generation: Box<str>,
+    actor_generation: u64,
+    authority_generation: u64,
+    request_sequence: u64,
+}
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

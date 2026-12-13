@@ -392,8 +392,6 @@ version = "0.0.0"
 dependencies = [
  "json-event-parser",
  "proptest",
- "serde",
- "serde_json",
 ]
 
 [[package]]

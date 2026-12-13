@@ -1,8 +1,7 @@
 //! A Counter served on one node and called from another over the mTLS mesh.
 use bombay::StartupError;
-use bombay::ports::identity::DeploymentId;
 use bombay::prelude::*;
-use bombay::remote::{ConnectionEndpoints, CredentialSource, Network};
+use bombay::remote::{ConnectionEndpoints, CredentialSource, DeploymentId, Network};
 use bombay::testing::SimulatedMeshIdentity;
 use std::env;
 use std::fmt::Display;
@@ -73,10 +72,16 @@ async fn serve(identity: SimulatedMeshIdentity) -> Result<ExitCode, StartupError
 async fn call(identity: SimulatedMeshIdentity, wait: Duration) -> Result<ExitCode, StartupError> {
     let app = App::new().test_identity(identity).start().await?;
     let counter = app.remote::<Counter>(SERVER.parse().expect("a server AID"));
-    let code = match counter.with_timeout(wait).increment().await {
+    let outcome = counter.with_timeout(wait).increment().await;
+    let shutdown = app.shutdown().await;
+    let code = match outcome {
         Ok(Some(value)) => {
             println!("counter value: {value}");
-            ExitCode::SUCCESS
+            if let Err(failed) = shutdown {
+                eprintln!("counter shutdown refused: {failed}");
+                return Ok(ExitCode::from(3));
+            }
+            return Ok(ExitCode::SUCCESS);
         }
         Ok(None) => ExitCode::FAILURE,
         Err(RemoteCallError::Uncertain(cause)) => {
@@ -85,7 +90,9 @@ async fn call(identity: SimulatedMeshIdentity, wait: Duration) -> Result<ExitCod
         }
         Err(refused) => refused_with(&refused),
     };
-    drop(app.shutdown().await);
+    if let Err(failed) = shutdown {
+        eprintln!("counter shutdown refused: {failed}");
+    }
     Ok(code)
 }
 

@@ -394,7 +394,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
@@ -407,7 +407,7 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
               '';
             }

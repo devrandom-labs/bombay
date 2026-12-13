@@ -33,7 +33,7 @@ use super::envelope::{
 use super::forwarding::gateway_forward_key;
 use super::ingress::{Charged, try_retain_charged};
 use super::key::{self, QueryKey};
-use super::{Network, NodeStartupRefusal, TransportSession, json};
+use super::{Network, TransportSession, TransportStartupError, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::ports::identity::{
     ActorHost, ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode,
@@ -186,7 +186,7 @@ pub enum MeshStartupError {
     Identity(#[source] IdentityStartupError),
     /// The mTLS session did not open.
     #[error("the mesh session did not open")]
-    Transport(#[source] NodeStartupRefusal),
+    Transport(#[source] TransportStartupError),
     /// The deployment or protocol cannot form a route key.
     #[error("the mesh route key was refused")]
     Key(#[source] key::Error),

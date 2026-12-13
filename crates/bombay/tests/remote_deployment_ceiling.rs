@@ -23,8 +23,8 @@ use bombay::ports::identity::{
 use bombay::remote::{
     CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource,
     DEFAULT_MESH_WIRE_LIMITS, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, NodeStartupRefusal, RemoteActor, RemoteCallError, RemoteCaller, RemoteRef,
-    RemoteRefusal, RemoteUncertainty, json,
+    NetworkLayout, RemoteActor, RemoteCallError, RemoteCaller, RemoteRef, RemoteRefusal,
+    RemoteUncertainty, TransportStartupError, json,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
@@ -1001,7 +1001,7 @@ async fn exercise_link_limit(limit: Limit, target_links: usize) -> LinkOutcome {
                 connected.push(peer);
             }
             Err(StartupError::Mesh {
-                error: MeshStartupError::Transport(NodeStartupRefusal::Open { .. }),
+                error: MeshStartupError::Transport(TransportStartupError::Open { .. }),
                 started,
             }) => {
                 assert!(started.actors().is_empty());
@@ -1397,7 +1397,7 @@ async fn start_client_from_template(
         .expect("calling peer starts")
 }
 
-/// Retries `NodeStartupRefusal::Open` within `LINK_RECOVERY_DEADLINE` after
+/// Retries `TransportStartupError::Open` within `LINK_RECOVERY_DEADLINE` after
 /// async peer shutdowns or aborted handshakes so server-side TCP close
 /// processing never races 4/4 slot re-acquisition while a leaked slot still fails.
 async fn connect_recovering_slot(
@@ -1427,7 +1427,7 @@ async fn connect_recovering_slot(
                 return peer;
             }
             Err(StartupError::Mesh {
-                error: MeshStartupError::Transport(NodeStartupRefusal::Open { .. }),
+                error: MeshStartupError::Transport(TransportStartupError::Open { .. }),
                 started: retired,
             }) if started.elapsed() < LINK_RECOVERY_DEADLINE => {
                 assert!(retired.actors().is_empty());
@@ -1556,7 +1556,7 @@ async fn exercise_retiring_and_refused_tls_links(
         matches!(
             foreign_refused,
             Err(StartupError::Mesh {
-                error: MeshStartupError::Transport(NodeStartupRefusal::Open { .. }),
+                error: MeshStartupError::Transport(TransportStartupError::Open { .. }),
                 ..
             })
         ),
