@@ -5,14 +5,18 @@
 //! of its own binary via [`isolated_baseline!`].
 
 use core::time::Duration;
+use parking_lot::{Condvar, Mutex};
 use std::env::{self, VarError};
 use std::fs;
 use std::process::Command;
+use std::sync::Barrier;
+use std::thread;
 use tokio::task;
 use tokio::time::{Instant, sleep};
 
 pub(crate) const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
+const PARKING_LOT_WARM_THREADS: usize = 12;
 const ROLE: &str = "BOMBAY_BASELINE_ROLE";
 pub(crate) const COMPLETED: &str = "isolated baseline completed";
 
@@ -135,13 +139,16 @@ async fn recheck(
 /// container that grows by doubling reallocates within that, and so does a
 /// steady leak; a one-time allocation stays flat. The batches that remain are
 /// then held to the new anchor. A held descriptor is never rechecked.
-pub(crate) async fn batches(schedule: &Schedule, run: impl AsyncFn(usize)) -> Result<(), Residue> {
+pub(crate) async fn batches(
+    schedule: &Schedule,
+    run: impl AsyncFn(usize),
+) -> Result<Baseline, Residue> {
     assert!(
         schedule.warm_up_rounds > 0,
         "warm-up rounds must be positive"
     );
     run(schedule.warm_up_rounds).await;
-    let baseline = settled(schedule.deadline).await;
+    let mut anchor = settled(schedule.deadline).await;
     let mut completed = schedule.warm_up_rounds;
     let plus_one = schedule
         .repeated_rounds
@@ -151,23 +158,47 @@ pub(crate) async fn batches(schedule: &Schedule, run: impl AsyncFn(usize)) -> Re
     while let Some(rounds) = remaining.next() {
         run(rounds).await;
         completed = completed.checked_add(rounds).expect("completed rounds fit");
-        let Err(residue) = quiesce(baseline, schedule.heap_growth_bytes, schedule.deadline).await
+        let Err(residue) = quiesce(anchor, schedule.heap_growth_bytes, schedule.deadline).await
         else {
             continue;
         };
-        let anchor = recheck(schedule, baseline, completed, residue, &run).await?;
+        anchor = recheck(schedule, anchor, completed, residue, &run).await?;
         for later in remaining.by_ref() {
             run(later).await;
             quiesce(anchor, schedule.heap_growth_bytes, schedule.deadline).await?;
         }
     }
-    Ok(())
+    Ok(anchor)
+}
+
+/// Pre-size `parking_lot_core`'s global hash table before `dhat::Profiler`
+/// begins recording so first-time thread lock contention on `dhat::Alloc`,
+/// Tokio, or Zenoh never permanently grows the table mid-measurement.
+fn warm_parking_lot() {
+    let barrier = Barrier::new(PARKING_LOT_WARM_THREADS);
+    let mutex = Mutex::new(());
+    let condvar = Condvar::new();
+    thread::scope(|scope| {
+        for _ in 0..PARKING_LOT_WARM_THREADS {
+            scope.spawn(|| {
+                let mut guard = mutex.lock();
+                condvar.wait_for(&mut guard, Duration::ZERO);
+                drop(guard);
+                barrier.wait();
+            });
+        }
+    });
 }
 
 /// Descriptor and heap counts are process-wide, so each measurement owns a process.
 pub(crate) async fn isolate(test: &'static str) -> IsolationRole {
     match env::var(ROLE) {
-        Ok(value) if value == test => return IsolationRole::Isolated,
+        Ok(value) if value == test => {
+            task::spawn_blocking(warm_parking_lot)
+                .await
+                .expect("the parking_lot warm-up task joins");
+            return IsolationRole::Isolated;
+        }
         Err(VarError::NotPresent) => {}
         other => panic!("unexpected baseline process role for {test}: {other:?}"),
     }
