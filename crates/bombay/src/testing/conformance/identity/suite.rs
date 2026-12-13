@@ -431,6 +431,13 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
                 proof: &changed_proof,
                 ..valid
             },
+            VerificationInput {
+                context: VerificationContext::Expected(proof_binding(
+                    ProofPurpose::Forward,
+                    &transcript.binding,
+                )),
+                ..valid
+            },
         ] {
             case.verification(host.verify(input).await, is_invalid)?;
         }
@@ -625,18 +632,17 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             caller.authorize_received_denial(&receipt, &different),
             |refusal| matches!(refusal, AuthorizationRefusal::Binding),
         )?;
-        case.verification(
-            caller
-                .verify(VerificationInput {
-                    context: VerificationContext::Expected(proof_binding(
-                        ProofPurpose::Reply,
-                        binding,
-                    )),
-                    ..input
-                })
-                .await,
-            is_invalid,
-        )?;
+        for wrong in [ProofPurpose::Reply, ProofPurpose::Forward] {
+            case.verification(
+                caller
+                    .verify(VerificationInput {
+                        context: VerificationContext::Expected(proof_binding(wrong, binding)),
+                        ..input
+                    })
+                    .await,
+                is_invalid,
+            )?;
+        }
 
         let changed_denial = changed(input.protected);
         case.verification(
@@ -815,12 +821,15 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
         case.verification(caller.verify(input).await, is_invalid)?;
     }
 
-    let wrong_purpose = VerificationInput {
-        protected: &transcript.reply,
-        proof: reply_proof,
-        context: VerificationContext::Expected(proof_binding(ProofPurpose::Denial, original)),
-    };
     let case = Case("ID-04");
-    case.verification(caller_port.verify(wrong_purpose).await, is_invalid)?;
-    case.verification(caller.verify(wrong_purpose).await, is_invalid)
+    for wrong in [ProofPurpose::Denial, ProofPurpose::Forward] {
+        let wrong_purpose = VerificationInput {
+            protected: &transcript.reply,
+            proof: reply_proof,
+            context: VerificationContext::Expected(proof_binding(wrong, original)),
+        };
+        case.verification(caller_port.verify(wrong_purpose).await, is_invalid)?;
+        case.verification(caller.verify(wrong_purpose).await, is_invalid)?;
+    }
+    Ok(())
 }

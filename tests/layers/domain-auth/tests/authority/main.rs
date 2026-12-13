@@ -1,4 +1,5 @@
 mod cache;
+mod forwarding;
 mod grants;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +51,7 @@ fn request() -> RequestBinding {
             .parse::<PrincipalAid>()
             .expect("valid fixture value"),
         authority_revision: 7,
+        forwarding: None,
     }
 }
 

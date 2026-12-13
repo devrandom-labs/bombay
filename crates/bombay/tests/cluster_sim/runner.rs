@@ -742,11 +742,12 @@ fn session_boot(host: HostId, session: &RuntimeSessionId) -> Boot {
     }
 }
 
-const fn role(purpose: ProofPurpose) -> Role {
+fn role(purpose: ProofPurpose) -> Role {
     match purpose {
         ProofPurpose::Request => Role::Request,
         ProofPurpose::Reply => Role::Reply,
         ProofPurpose::Denial => Role::Denial,
+        ProofPurpose::Forward => panic!("cluster_sim does not emit forwarding proofs"),
     }
 }
 

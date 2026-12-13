@@ -197,7 +197,7 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
         .iter()
         .any(|item| matches!(item, ImplItem::Fn(method) if method.sig.ident == "receive"));
     if !defines_receive && arguments.is_empty() {
-        return expand_method_calls(&implementation, arguments.remote.as_ref(), &bombay);
+        return expand_method_calls(&mut implementation, arguments.remote.as_ref(), &bombay);
     }
     if let Some(remote) = &arguments.remote {
         return Err(Error::new_spanned(
@@ -205,6 +205,10 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
             "`remote` applies to a method actor; remove `receive` and the other actor arguments",
         ));
     }
+    reject_bombay_attrs(
+        &implementation.items,
+        "`#[bombay(...)]` attributes apply only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
+    )?;
     let (addr, message) = actor_signature(&arguments, &mut implementation, &bombay)?;
     allow_structural_init_lints(&mut implementation);
     let forwarded = arguments.forwarded;
@@ -320,6 +324,154 @@ fn actor_signature(
     }
 }
 
+/// Native operation permission declared for one remote actor method.
+#[derive(Clone, Copy)]
+enum MethodPermission {
+    Send,
+    Stop,
+    Administer,
+}
+
+impl MethodPermission {
+    fn tokens(self, bombay: &TokenStream2) -> TokenStream2 {
+        match self {
+            Self::Send => quote!(#bombay::ports::identity::OperationPermission::Send),
+            Self::Stop => quote!(#bombay::ports::identity::OperationPermission::Stop),
+            Self::Administer => quote!(#bombay::ports::identity::OperationPermission::Administer),
+        }
+    }
+}
+
+fn item_attrs(item: &ImplItem) -> Option<&[Attribute]> {
+    match item {
+        ImplItem::Const(item) => Some(&item.attrs),
+        ImplItem::Fn(item) => Some(&item.attrs),
+        ImplItem::Type(item) => Some(&item.attrs),
+        ImplItem::Macro(item) => Some(&item.attrs),
+        _ => None,
+    }
+}
+
+fn reject_bombay_attrs(items: &[ImplItem], message: &str) -> Result<()> {
+    for item in items {
+        if let Some(attrs) = item_attrs(item)
+            && let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("bombay"))
+        {
+            return Err(Error::new_spanned(attr, message));
+        }
+    }
+    Ok(())
+}
+
+fn parse_method_permission_attr(attr: &Attribute) -> Result<MethodPermission> {
+    let mut parsed = None;
+    attr.parse_nested_meta(|meta| {
+        if !meta.path.is_ident("permission") {
+            return Err(meta.error(
+                "unknown `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`",
+            ));
+        }
+        if parsed.is_some() {
+            return Err(meta.error("duplicate `permission` entry in `#[bombay(...)]`"));
+        }
+        let value = meta.value()?;
+        let literal: LitStr = value.parse()?;
+        let permission = match literal.value().as_str() {
+            "send" => MethodPermission::Send,
+            "stop" => MethodPermission::Stop,
+            "administer" => MethodPermission::Administer,
+            _ => {
+                return Err(Error::new_spanned(
+                    literal,
+                    "unknown operation permission; expected `\"send\"`, `\"stop\"`, or `\"administer\"`",
+                ));
+            }
+        };
+        parsed = Some(permission);
+        Ok(())
+    })?;
+    parsed.ok_or_else(|| {
+        Error::new_spanned(
+            attr,
+            "empty `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`",
+        )
+    })
+}
+
+fn is_call_method(method: &ImplItemFn) -> bool {
+    method
+        .sig
+        .receiver()
+        .is_some_and(|receiver| matches!(receiver.kind, ReceiverKind::Reference(..)))
+}
+
+fn extract_method_permissions(
+    items: &mut [ImplItem],
+    remote: Option<&RemoteArg>,
+) -> Result<Vec<Option<MethodPermission>>> {
+    let mut permissions = Vec::with_capacity(items.len());
+    for item in items {
+        let ImplItem::Fn(method) = item else {
+            if let Some(attrs) = item_attrs(item)
+                && let Some(attr) = attrs.iter().find(|attr| attr.path().is_ident("bombay"))
+            {
+                return Err(Error::new_spanned(
+                    attr,
+                    "`#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
+                ));
+            }
+            permissions.push(None);
+            continue;
+        };
+        let is_call = is_call_method(method);
+        if remote.is_none() {
+            if let Some(attr) = method
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("bombay"))
+            {
+                return Err(Error::new_spanned(
+                    attr,
+                    "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
+                ));
+            }
+            permissions.push(is_call.then_some(MethodPermission::Send));
+            continue;
+        }
+        if !is_call {
+            if let Some(attr) = method
+                .attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("bombay"))
+            {
+                return Err(Error::new_spanned(
+                    attr,
+                    "`#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
+                ));
+            }
+            permissions.push(None);
+            continue;
+        }
+        let mut declared = None;
+        for attr in &method.attrs {
+            if !attr.path().is_ident("bombay") {
+                continue;
+            }
+            let permission = parse_method_permission_attr(attr)?;
+            if declared.is_some() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "duplicate `#[bombay(permission = ...)]` attribute on this method",
+                ));
+            }
+            declared = Some(permission);
+        }
+        method.attrs.retain(|attr| !attr.path().is_ident("bombay"));
+        permissions.push(Some(declared.unwrap_or(MethodPermission::Send)));
+    }
+    Ok(permissions)
+}
+
 /// One `&self` or `&mut self` method projected into a call.
 struct CallMethod<'a> {
     method: &'a ImplItemFn,
@@ -329,6 +481,7 @@ struct CallMethod<'a> {
     arguments: Vec<&'a Ident>,
     argument_types: Vec<Type>,
     output: Type,
+    permission: MethodPermission,
 }
 
 const NOT_OWNED: &str = "actor call arguments and return values must be owned concrete types";
@@ -430,14 +583,15 @@ fn without_self(ty: &Type, actor: &Type) -> Type {
     }
 }
 
-fn call_method<'a>(method: &'a ImplItemFn, actor: &Type) -> Result<Option<CallMethod<'a>>> {
-    let signature = &method.sig;
-    let Some(receiver) = signature.receiver() else {
-        return Ok(None);
-    };
-    if !matches!(receiver.kind, ReceiverKind::Reference(..)) {
+fn call_method<'a>(
+    method: &'a ImplItemFn,
+    actor: &Type,
+    permission: MethodPermission,
+) -> Result<Option<CallMethod<'a>>> {
+    if !is_call_method(method) {
         return Ok(None);
     }
+    let signature = &method.sig;
     if let Some(asyncness) = &signature.asyncness {
         return Err(Error::new_spanned(
             asyncness,
@@ -504,6 +658,7 @@ fn call_method<'a>(method: &'a ImplItemFn, actor: &Type) -> Result<Option<CallMe
         arguments,
         argument_types,
         output,
+        permission,
     }))
 }
 
@@ -522,9 +677,9 @@ fn positions(call: &CallMethod<'_>) -> Vec<Ident> {
 }
 
 /// Project every `&self` / `&mut self` method into one call, leaving the
-/// authored `impl` untouched.
+/// authored `impl` untouched (except stripping consumed `#[bombay(...)]` attrs).
 fn expand_method_calls(
-    implementation: &ItemImpl,
+    implementation: &mut ItemImpl,
     remote: Option<&RemoteArg>,
     bombay: &TokenStream2,
 ) -> Result<TokenStream2> {
@@ -534,12 +689,16 @@ fn expand_method_calls(
             "a method-call actor cannot be generic; write `receive` for a generic actor",
         ));
     }
+    let permissions = extract_method_permissions(&mut implementation.items, remote)?;
     let actor = &implementation.self_ty;
     let calls = implementation
         .items
         .iter()
-        .filter_map(|item| match item {
-            ImplItem::Fn(method) => call_method(method, actor).transpose(),
+        .zip(permissions)
+        .filter_map(|(item, permission)| match (item, permission) {
+            (ImplItem::Fn(method), Some(permission)) => {
+                call_method(method, actor, permission).transpose()
+            }
             _ => None,
         })
         .collect::<Result<Vec<_>>>()?;
@@ -783,6 +942,7 @@ fn remote_client(
         let arguments = &call.arguments;
         let argument_types = &call.argument_types;
         let output = &call.output;
+        let permission = call.permission.tokens(bombay);
         quote! {
             #(#conditions)*
             #(#documentation)*
@@ -800,7 +960,9 @@ fn remote_client(
                     <#identity as #bombay::remote::MeshIdentity>::Error,
                 >,
             > {
-                self.#caller.call(#method, (#(#arguments,)*)).await
+                self.#caller
+                    .call_with_permission(#method, #permission, (#(#arguments,)*))
+                    .await
             }
         }
     });
@@ -843,13 +1005,15 @@ fn remote_actor(
     remote: &RemoteArg,
     bombay: &TokenStream2,
 ) -> Result<TokenStream2> {
-    if let Some(call) = calls
-        .iter()
-        .find(|call| call.method.sig.ident == "with_timeout")
-    {
+    if let Some((call, shadowed)) = calls.iter().find_map(|call| {
+        let name = wire_name(call);
+        matches!(name.as_str(), "with_timeout" | "via").then_some((call, name))
+    }) {
         return Err(Error::new_spanned(
             &call.method.sig.ident,
-            "`RemoteRef` has its own `with_timeout`, which would shadow this remote actor method; rename this method",
+            format!(
+                "`RemoteRef` has its own `{shadowed}`, which would shadow this remote actor method; rename this method"
+            ),
         ));
     }
     // A private helper beside public methods would be callable by every peer
@@ -893,6 +1057,15 @@ fn remote_actor(
             }
         }
     });
+    let permissions = calls.iter().map(|call| {
+        let method = wire_name(call);
+        let conditions = &call.conditions;
+        let permission = call.permission.tokens(bombay);
+        quote! {
+            #(#conditions)*
+            #method => ::core::option::Option::Some(#permission),
+        }
+    });
     let client = remote_client(calls, bombay, &identity, &caller);
     Ok(quote! {
         #client
@@ -900,6 +1073,15 @@ fn remote_actor(
         impl #bombay::remote::RemoteActor for #actor {
             const PROTOCOL: &'static str = #protocol;
             type RemoteClient<#identity: #bombay::remote::MeshIdentity> = RemoteClient<#identity>;
+
+            fn operation_permission(
+                method: &str,
+            ) -> ::core::option::Option<#bombay::ports::identity::OperationPermission> {
+                match method {
+                    #(#permissions)*
+                    _ => ::core::option::Option::None,
+                }
+            }
 
             async fn dispatch(
                 actor: &#bombay::ActorRef<Self>,

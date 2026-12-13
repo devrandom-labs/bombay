@@ -4,7 +4,9 @@
 
 mod network_support;
 
-use bombay::ports::identity::{AuthorizationDenial, DeploymentId, IdentityStartupError, NodeAid};
+use bombay::ports::identity::{
+    AuthorizationDenial, DeploymentId, IdentityStartupError, NodeAid, OperationPermission,
+};
 use bombay::prelude::*;
 use bombay::remote::{
     ConfiguredIdentity, MeshStartupError, Network, RemoteRefusal, RemoteUncertainty,
@@ -426,6 +428,67 @@ async fn two_actors_exposed_under_one_protocol_are_refused_before_anything_start
     assert!(started.actors().is_empty());
 }
 
+/// A remote actor exercising every declared operation permission.
+#[derive(Debug, Default)]
+struct Governed {
+    state: u64,
+}
+
+#[bombay::actor(remote)]
+impl Governed {
+    const fn default_send(&self) -> u64 {
+        self.state + 1
+    }
+
+    #[bombay(permission = "send")]
+    const fn explicit_send(&self) -> u64 {
+        self.state + 2
+    }
+
+    #[bombay(permission = "stop")]
+    const fn halt(&mut self) -> u64 {
+        self.state = 3;
+        self.state
+    }
+
+    #[bombay(permission = "administer")]
+    const fn reconfigure(&mut self) -> u64 {
+        self.state = 4;
+        self.state
+    }
+}
+
+#[test]
+fn remote_actor_macro_projects_declared_operation_permissions_and_fails_closed() {
+    assert_eq!(
+        <Governed as RemoteActor>::operation_permission("default_send"),
+        Some(OperationPermission::Send)
+    );
+    assert_eq!(
+        <Governed as RemoteActor>::operation_permission("explicit_send"),
+        Some(OperationPermission::Send)
+    );
+    assert_eq!(
+        <Governed as RemoteActor>::operation_permission("halt"),
+        Some(OperationPermission::Stop)
+    );
+    assert_eq!(
+        <Governed as RemoteActor>::operation_permission("reconfigure"),
+        Some(OperationPermission::Administer)
+    );
+    assert_eq!(
+        <Governed as RemoteActor>::operation_permission("unknown"),
+        None
+    );
+    let mut actor = Governed::default();
+    assert_eq!(actor.default_send(), 1);
+    assert_eq!(actor.explicit_send(), 2);
+    let halted = actor.halt();
+    assert_eq!(halted, 3);
+    let reconfigured = actor.reconfigure();
+    assert_eq!(reconfigured, 4);
+}
+
 /// Wait for Zenoh's asynchronous `DeclareQueryable` route propagation across
 /// router hops using a read-only `value()` query before issuing mutating calls.
 async fn await_counter_ready(counter: &RemoteRef<Counter, SimulatedMeshIdentity>) {
@@ -627,6 +690,7 @@ fn remote_actors_require_an_identity_and_a_routable_name() {
     cases.compile_fail("tests/compile/fail/expose_requires_identity.rs");
     cases.compile_fail("tests/compile/fail/remote_lookup_requires_identity.rs");
     cases.compile_fail("tests/compile/fail/remote_actor_misuse.rs");
+    cases.compile_fail("tests/compile/fail/remote_permission_misuse.rs");
     #[cfg(feature = "axum")]
     cases.compile_fail("tests/compile/fail/serve_rejects_mesh_identity.rs");
 }

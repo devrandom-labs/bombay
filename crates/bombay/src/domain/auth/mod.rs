@@ -1,6 +1,7 @@
 //! Pure identity, grants, verification cache, and replay decisions.
 
 mod cache;
+mod forwarding;
 mod grant;
 mod identity;
 mod replay;
@@ -8,6 +9,7 @@ mod replay;
 pub use cache::{
     CacheContext, CacheLimits, CacheRecord, CachedVerification, VerificationCache, VerificationKey,
 };
+pub use forwarding::{ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal};
 pub use grant::{
     DelegationChain, DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot,
     GrantAuthority, GrantParent, GrantRefusal, HostingGrant, IssuerAuthority,

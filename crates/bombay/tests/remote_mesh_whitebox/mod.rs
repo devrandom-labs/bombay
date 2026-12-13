@@ -222,7 +222,7 @@ impl Meshes {
             target.parse::<NodeAid>().unwrap(),
             PROTOCOL,
         )
-        .binding(method, self.host.runtime.clone())
+        .binding(method, OperationPermission::Send, self.host.runtime.clone())
         .unwrap()
     }
 

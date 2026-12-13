@@ -24,6 +24,9 @@ pub(crate) use session::TransportSession;
 pub use startup::NodeStartupRefusal;
 
 pub use crate::domain::wire::{Metadata, json, key};
+pub use crate::ports::identity::{
+    ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, OperationPermission,
+};
 
 #[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../tests/remote_key_support/cases.rs"]

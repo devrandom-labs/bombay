@@ -203,6 +203,10 @@ fn recording_checks_the_observed_epoch_and_request_claims() {
     foreign.binding.deployment =
         DeploymentId::try_from(Box::from("other")).expect("valid fixture value");
     let expired = claims(&request, 10);
+    let forward = EvidenceClaims {
+        proof: ProofEvidence::Forward,
+        ..claims(&request, 30)
+    };
     let reply = EvidenceClaims {
         proof: ProofEvidence::Reply,
         ..claims(&request, 30)
@@ -211,7 +215,7 @@ fn recording_checks_the_observed_epoch_and_request_claims() {
         proof: ProofEvidence::Denial,
         ..claims(&request, 30)
     };
-    for invalid in [stale, foreign, expired, reply, denial] {
+    for invalid in [stale, foreign, expired, forward, reply, denial] {
         cache.record(
             key(b"Aa", b"01"),
             CacheRecord::Verified(Arc::new(invalid)),

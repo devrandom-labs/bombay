@@ -27,12 +27,13 @@ pub use crate::domain::auth::{
     ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CacheContext,
     CacheLimits, CacheRecord, CachedVerification, CallerSession, DelegationChain, DelegationDepth,
     DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, EvidenceClaims,
-    EvidenceOriginError, GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant,
-    IdentifierError, IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority,
-    NodeAid, OperationName, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName,
-    ReplayRefusal, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    SequenceExhausted, TenantId, VerificationCache, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence,
+    EvidenceOriginError, ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal,
+    GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant, IdentifierError,
+    IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority, NodeAid, OperationName,
+    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName, ReplayRefusal,
+    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, SequenceExhausted, TenantId,
+    VerificationCache, VerificationContext, VerificationEpoch, VerificationFailure,
+    VerificationInput, VerificationKey, VerifiedEvidence,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
 use std::collections::BTreeMap;
@@ -296,6 +297,13 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
             (ProofEvidence::Request(_), ProofPurpose::Request)
             | (ProofEvidence::Reply, ProofPurpose::Reply)
             | (ProofEvidence::Denial, ProofPurpose::Denial) => Ok(()),
+            (ProofEvidence::Forward, ProofPurpose::Forward) => {
+                if claims.binding.forwarding.is_some() {
+                    Ok(())
+                } else {
+                    Err(IssuanceRefusal::Binding)
+                }
+            }
             _ => Err(IssuanceRefusal::Purpose),
         }
     }
@@ -331,7 +339,9 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         let delegation = match evidence.proof() {
             ProofEvidence::Request(delegation) => Some(delegation),
             ProofEvidence::Reply => None,
-            ProofEvidence::Denial => return Err(AuthorizationRefusal::Purpose),
+            ProofEvidence::Forward | ProofEvidence::Denial => {
+                return Err(AuthorizationRefusal::Purpose);
+            }
         };
         let guard = self.current_host(expected.request)?;
         check_freshness(evidence, &guard)?;
@@ -432,6 +442,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         &self,
         request: &RequestBinding,
     ) -> Result<Policy::Guard<'_>, AuthorizationRefusal<Policy::Error>> {
+        check_forwarding(request)?;
         let guard = self.policy.current(request)?;
         let controller = guard
             .issuers
@@ -455,6 +466,15 @@ pub(crate) fn check_assurance(
         }
         (DeploymentMode::Production | DeploymentMode::ExplicitTest, _) => Ok(()),
     }
+}
+
+fn check_forwarding<Cause>(request: &RequestBinding) -> Result<(), AuthorizationRefusal<Cause>> {
+    if let Some(provenance) = &request.forwarding {
+        provenance
+            .validate_for_request(request, ForwardingLimits::two_hop())
+            .map_err(AuthorizationRefusal::Forwarding)?;
+    }
+    Ok(())
 }
 
 fn check_freshness<Cause>(
@@ -511,5 +531,408 @@ pub(crate) fn widen_refusal<Cause>(
         AuthorizationRefusal::Unavailable(Some(cause)) => match cause {},
         AuthorizationRefusal::Delegation(cause) => AuthorizationRefusal::Delegation(cause),
         AuthorizationRefusal::Replay(cause) => AuthorizationRefusal::Replay(cause),
+        AuthorizationRefusal::Forwarding(cause) => AuthorizationRefusal::Forwarding(cause),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::future::ready;
+    use std::num::NonZeroUsize;
+
+    const GATEWAY_AID: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const CALLER_AID: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const CONTROLLER_AID: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const HOST_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const GRANT_ID: &str = "EHJvb3QtZ3JhbnQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn valid_binding(forwarding: Option<ForwardingProvenance>) -> RequestBinding {
+        RequestBinding {
+            caller: CallerSession {
+                principal: CALLER_AID.parse().expect("valid caller AID"),
+                runtime: RuntimeSessionId::try_from(Box::from("caller-rt"))
+                    .expect("valid caller runtime"),
+            },
+            deployment: DeploymentId::try_from(Box::from("test-deployment"))
+                .expect("valid deployment"),
+            scope: RequestScope {
+                tenant: TenantId::try_from(Box::from("test-tenant")).expect("valid tenant"),
+                actor: ScopedActorId {
+                    controller: CONTROLLER_AID.parse().expect("valid controller AID"),
+                    name: ActorName::try_from(Box::from("counter")).expect("valid actor"),
+                },
+                protocol: ProtocolName::try_from(Box::from("counter-v1")).expect("valid protocol"),
+                operation: Operation {
+                    name: OperationName::try_from(Box::from("Read")).expect("valid operation"),
+                    permission: OperationPermission::Send,
+                },
+            },
+            target: ActorHost {
+                node: HOST_AID.parse().expect("valid host AID"),
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt"))
+                    .expect("valid host runtime"),
+                generation: 1,
+            },
+            sequence: 1,
+            grant_issuer: CONTROLLER_AID.parse().expect("valid issuer AID"),
+            authority_revision: 1,
+            forwarding,
+        }
+    }
+
+    fn test_chain(binding: &RequestBinding) -> DelegationChain {
+        let grant = DelegationGrant {
+            id: GRANT_ID.parse().expect("valid grant ID"),
+            deployment: binding.deployment.clone(),
+            parent: GrantParent::Root,
+            issuer: binding.scope.actor.controller.clone(),
+            subject: binding.caller.principal.clone(),
+            issuer_revision: 1,
+            expires_at: AuthorityTime(100),
+            scopes: BTreeSet::from([binding.scope.clone()]),
+        };
+        DelegationChain::new(
+            vec![grant],
+            DelegationLimits {
+                depth: NonZeroUsize::MIN,
+                scopes_per_grant: NonZeroUsize::MIN,
+            },
+        )
+        .expect("valid single-link delegation")
+    }
+
+    struct StubProvider;
+
+    impl IdentityPort for StubProvider {
+        type Error = Infallible;
+
+        fn assurance(&self) -> IdentityAssurance {
+            IdentityAssurance::SimulatedTestOnly
+        }
+
+        fn verify<'a>(
+            &'a self,
+            input: VerificationInput<'a>,
+        ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + 'a
+        {
+            let claims = match input.context {
+                VerificationContext::Expected(expected) => {
+                    let proof = match expected.purpose {
+                        ProofPurpose::Request => {
+                            ProofEvidence::Request(test_chain(expected.request))
+                        }
+                        ProofPurpose::Forward => ProofEvidence::Forward,
+                        ProofPurpose::Reply => ProofEvidence::Reply,
+                        ProofPurpose::Denial => ProofEvidence::Denial,
+                    };
+                    EvidenceClaims {
+                        binding: expected.request.clone(),
+                        epoch: VerificationEpoch(1),
+                        expires_at: AuthorityTime(100),
+                        proof,
+                    }
+                }
+                VerificationContext::InboundRequest { .. } => {
+                    let binding = valid_binding(None);
+                    EvidenceClaims {
+                        proof: ProofEvidence::Request(test_chain(&binding)),
+                        binding,
+                        epoch: VerificationEpoch(1),
+                        expires_at: AuthorityTime(100),
+                    }
+                }
+            };
+            ready(Ok(Arc::new(claims)))
+        }
+
+        fn protect<'a>(
+            &'a self,
+            _input: ProtectionInput<'a>,
+        ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a {
+            ready(Ok(Box::from(&b"stub"[..])))
+        }
+    }
+
+    struct StubGuard(AuthoritySnapshot);
+
+    impl Deref for StubGuard {
+        type Target = AuthoritySnapshot;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    struct StubPolicy;
+
+    impl AuthorizationPolicy for StubPolicy {
+        type Error = Infallible;
+        type Guard<'a> = StubGuard;
+
+        fn current<'a>(
+            &'a self,
+            request: &RequestBinding,
+        ) -> Result<Self::Guard<'a>, AuthorizationRefusal<Self::Error>> {
+            let controller = request.scope.actor.controller.clone();
+            Ok(StubGuard(AuthoritySnapshot {
+                epoch: VerificationEpoch(1),
+                now: AuthorityTime(1),
+                caller: CallerAuthority::Current,
+                hosting: HostingGrant {
+                    deployment: request.deployment.clone(),
+                    target: HostedActor {
+                        actor: request.scope.actor.clone(),
+                        placement: request.target.clone(),
+                    },
+                    controller_revision: 1,
+                    expires_at: AuthorityTime(100),
+                },
+                root: DelegationRoot {
+                    deployment: request.deployment.clone(),
+                    issuer: controller.clone(),
+                    expires_at: AuthorityTime(100),
+                    depth: DelegationDepth::Exactly(NonZeroUsize::MIN),
+                    scopes: BTreeSet::from([request.scope.clone()]),
+                },
+                issuers: BTreeMap::from([(controller, IssuerAuthority::Active { revision: 1 })]),
+                local_delegation: Some(test_chain(request)),
+            }))
+        }
+    }
+
+    fn test_identity(deployment: DeploymentId) -> Identity<StubProvider, StubPolicy> {
+        Identity::new(
+            DeploymentMode::ExplicitTest,
+            deployment,
+            StubProvider,
+            StubPolicy,
+        )
+        .expect("explicit test identity starts")
+    }
+
+    #[test]
+    fn check_claims_accepts_forward_pair_and_rejects_cross_purpose() {
+        let provenance = ForwardingProvenance::single_hop(
+            GATEWAY_AID.parse().expect("valid gateway AID"),
+            RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
+        );
+        let binding = valid_binding(Some(provenance));
+        let identity = test_identity(binding.deployment.clone());
+
+        let forward_claims = EvidenceClaims {
+            binding: binding.clone(),
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::Forward,
+        };
+        assert_eq!(
+            identity.check_claims(
+                &forward_claims,
+                VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Forward,
+                    request: &binding,
+                }),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            identity.check_claims(
+                &forward_claims,
+                VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Request,
+                    request: &binding,
+                }),
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
+        assert_eq!(
+            identity.check_claims(
+                &forward_claims,
+                VerificationContext::InboundRequest {
+                    deployment: &binding.deployment,
+                },
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
+        let reply_claims = EvidenceClaims {
+            binding: binding.clone(),
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::Reply,
+        };
+        assert_eq!(
+            identity.check_claims(
+                &reply_claims,
+                VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Forward,
+                    request: &binding,
+                }),
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
+        let direct = valid_binding(None);
+        let direct_forward_claims = EvidenceClaims {
+            binding: direct.clone(),
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::Forward,
+        };
+        assert_eq!(
+            identity.check_claims(
+                &direct_forward_claims,
+                VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Forward,
+                    request: &direct,
+                }),
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_admits_valid_forwarded_request_and_refuses_forward_evidence() {
+        let good_provenance = ForwardingProvenance::single_hop(
+            GATEWAY_AID.parse().expect("valid gateway AID"),
+            RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
+        );
+        let good = valid_binding(Some(good_provenance));
+        let identity = test_identity(good.deployment.clone());
+
+        assert!(identity.authorize_outgoing(&good).is_ok());
+        let good_request_receipt = identity
+            .verify(VerificationInput {
+                protected: b"request",
+                proof: b"proof",
+                context: VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Request,
+                    request: &good,
+                }),
+            })
+            .await
+            .expect("good forwarded request receipt issued");
+        assert!(
+            identity
+                .authorize(
+                    &good_request_receipt,
+                    ProofBinding {
+                        purpose: ProofPurpose::Request,
+                        request: &good,
+                    },
+                )
+                .is_ok()
+        );
+
+        let forward_receipt = identity
+            .verify(VerificationInput {
+                protected: b"forward",
+                proof: b"proof",
+                context: VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Forward,
+                    request: &good,
+                }),
+            })
+            .await
+            .expect("forward receipt issued");
+        assert!(matches!(
+            identity.authorize(
+                &forward_receipt,
+                ProofBinding {
+                    purpose: ProofPurpose::Forward,
+                    request: &good,
+                },
+            ),
+            Err(AuthorizationRefusal::Purpose)
+        ));
+    }
+
+    #[tokio::test]
+    async fn authorize_refuses_invalid_forwarding_provenance() {
+        let caller_gateway = valid_binding(Some(ForwardingProvenance::single_hop(
+            CALLER_AID.parse().expect("valid caller node AID"),
+            RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
+        )));
+        let identity = test_identity(caller_gateway.deployment.clone());
+        let target_gateway = valid_binding(Some(ForwardingProvenance::single_hop(
+            HOST_AID.parse().expect("valid host node AID"),
+            RuntimeSessionId::try_from(Box::from("gw-rt")).expect("valid gateway runtime"),
+        )));
+        let too_deep = valid_binding(Some(
+            ForwardingProvenance::new(
+                vec![
+                    ForwardingHop {
+                        gateway: GATEWAY_AID.parse().expect("valid gateway AID"),
+                        runtime: RuntimeSessionId::try_from(Box::from("gw-1"))
+                            .expect("valid gateway runtime"),
+                    },
+                    ForwardingHop {
+                        gateway: "EGdhdGV3YXktMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                            .parse()
+                            .expect("valid second gateway AID"),
+                        runtime: RuntimeSessionId::try_from(Box::from("gw-2"))
+                            .expect("valid second gateway runtime"),
+                    },
+                ],
+                ForwardingLimits {
+                    max_hops: NonZeroUsize::new(2).expect("nonzero two-hop test bound"),
+                },
+            )
+            .expect("valid two-hop provenance for depth refusal test"),
+        ));
+
+        for (bad, expected) in [
+            (caller_gateway, ForwardingRefusal::CallerAsGateway),
+            (target_gateway, ForwardingRefusal::TargetAsGateway),
+            (too_deep, ForwardingRefusal::TooDeep),
+        ] {
+            assert!(matches!(
+                identity.authorize_outgoing(&bad),
+                Err(AuthorizationRefusal::Forwarding(cause)) if cause == expected
+            ));
+            let request_receipt = identity
+                .verify(VerificationInput {
+                    protected: b"request",
+                    proof: b"proof",
+                    context: VerificationContext::Expected(ProofBinding {
+                        purpose: ProofPurpose::Request,
+                        request: &bad,
+                    }),
+                })
+                .await
+                .expect("request receipt issued");
+            assert!(matches!(
+                identity.authorize(
+                    &request_receipt,
+                    ProofBinding {
+                        purpose: ProofPurpose::Request,
+                        request: &bad,
+                    },
+                ),
+                Err(AuthorizationRefusal::Forwarding(cause)) if cause == expected
+            ));
+            #[cfg(feature = "conformance")]
+            {
+                assert!(matches!(
+                    identity.authorize_denial_publication(&request_receipt, &bad),
+                    Err(AuthorizationRefusal::Forwarding(cause)) if cause == expected
+                ));
+                let denial_receipt = identity
+                    .verify(VerificationInput {
+                        protected: AuthorizationDenial::Forbidden.protected_bytes(),
+                        proof: b"proof",
+                        context: VerificationContext::Expected(ProofBinding {
+                            purpose: ProofPurpose::Denial,
+                            request: &bad,
+                        }),
+                    })
+                    .await
+                    .expect("denial receipt issued");
+                assert!(matches!(
+                    identity.authorize_received_denial(&denial_receipt, &bad),
+                    Err(AuthorizationRefusal::Forwarding(cause)) if cause == expected
+                ));
+            }
+        }
     }
 }

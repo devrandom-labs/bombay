@@ -184,6 +184,7 @@ impl TryFrom<WireBinding> for RequestBinding {
             sequence: wire.sequence,
             grant_issuer: identifier::<PrincipalAid>("grant_issuer", &wire.grant_issuer)?,
             authority_revision: wire.authority_revision,
+            forwarding: None,
         })
     }
 }

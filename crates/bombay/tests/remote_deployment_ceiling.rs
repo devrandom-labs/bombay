@@ -16,9 +16,9 @@ use bombay::behavior::{
     Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol,
 };
 use bombay::ports::identity::{
-    AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid, ProofBinding,
-    ProofPurpose, ProtectionInput, RequestBinding, TenantId, VerificationContext,
-    VerificationFailure, VerificationInput,
+    AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid,
+    OperationPermission, ProofBinding, ProofPurpose, ProtectionInput, RequestBinding, TenantId,
+    VerificationContext, VerificationFailure, VerificationInput,
 };
 use bombay::remote::{
     CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource,
@@ -337,6 +337,13 @@ impl<Id: MeshIdentity> HostedGatedClient<Id> {
 impl RemoteActor for HostedGated {
     const PROTOCOL: &'static str = "HostedGated";
     type RemoteClient<Id: MeshIdentity> = HostedGatedClient<Id>;
+
+    fn operation_permission(method: &str) -> Option<OperationPermission> {
+        match method {
+            "hold" => Some(OperationPermission::Send),
+            _ => None,
+        }
+    }
 
     async fn dispatch(
         actor: &ActorRef<Self>,

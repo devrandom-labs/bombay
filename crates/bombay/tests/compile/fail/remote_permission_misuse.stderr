@@ -1,0 +1,59 @@
+error: `RemoteRef` has its own `via`, which would shadow this remote actor method; rename this method
+ --> tests/compile/fail/remote_permission_misuse.rs:6:8
+  |
+6 |     fn via(&self) {}
+  |        ^^^
+
+error: `RemoteRef` has its own `via`, which would shadow this remote actor method; rename this method
+  --> tests/compile/fail/remote_permission_misuse.rs:14:8
+   |
+14 |     fn r#via(&self) {}
+   |        ^^^^^
+
+error: `RemoteRef` has its own `with_timeout`, which would shadow this remote actor method; rename this method
+  --> tests/compile/fail/remote_permission_misuse.rs:22:8
+   |
+22 |     fn r#with_timeout(&self) {}
+   |        ^^^^^^^^^^^^^^
+
+error: unknown operation permission; expected `"send"`, `"stop"`, or `"administer"`
+  --> tests/compile/fail/remote_permission_misuse.rs:30:27
+   |
+30 |     #[bombay(permission = "delete")]
+   |                           ^^^^^^^^
+
+error: unknown `#[bombay(...)]` attribute; expected `permission = "send" | "stop" | "administer"`
+  --> tests/compile/fail/remote_permission_misuse.rs:39:14
+   |
+39 |     #[bombay(role = "admin")]
+   |              ^^^^
+
+error: duplicate `#[bombay(permission = ...)]` attribute on this method
+  --> tests/compile/fail/remote_permission_misuse.rs:49:5
+   |
+49 |     #[bombay(permission = "stop")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`
+  --> tests/compile/fail/remote_permission_misuse.rs:58:5
+   |
+58 |     #[bombay(permission = "stop")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+  --> tests/compile/fail/remote_permission_misuse.rs:67:5
+   |
+67 |     #[bombay(permission = "stop")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[bombay(permission = ...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+  --> tests/compile/fail/remote_permission_misuse.rs:80:5
+   |
+80 |     #[bombay(permission = "stop")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[bombay(...)]` attributes apply only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+  --> tests/compile/fail/remote_permission_misuse.rs:93:5
+   |
+93 |     #[bombay(permission = "stop")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
