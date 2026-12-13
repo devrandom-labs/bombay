@@ -72,6 +72,10 @@ const GATED_CALLS_COUNT: usize = 4;
 const UNCONSUMED_REPLIES_COUNT: usize = 2;
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const FAST_SETTLE_BOUND: Duration = Duration::from_secs(5);
+/// Upper bound on per-task warm-up permit-release retries (`20ms`..`500ms` backoff),
+/// keeping retries structurally well inside the 64-bit per-caller `ReplayWindow`.
+const MAX_WARMUP_RETRIES: usize = 8;
+const MAX_WARMUP_BACKOFF: Duration = Duration::from_millis(500);
 const LINK_RECOVERY_DEADLINE: Duration = Duration::from_secs(5);
 const SCENARIO_DEADLINE: Duration = Duration::from_secs(30);
 const QUIESCENCE_DEADLINE: Duration = Duration::from_secs(20);
@@ -447,6 +451,10 @@ impl PauseGate {
 
     fn set(&self, next: GateState) {
         self.state.send_replace(next);
+    }
+
+    fn state(&self) -> GateState {
+        *self.state.borrow()
     }
 
     fn count(&self) -> usize {
@@ -1066,27 +1074,32 @@ async fn collect_admitted_increments(
 }
 
 /// Retries ONLY transient warm-up permit-release refusals (`NoPermits` on
-/// `CallingQueries`, `NoReply` on `HostInFlight`) while filling the initial
-/// `admitted_count` paused calls before `deadline`. Once `PauseGate` holds all
-/// `admitted_count` calls, `send_extra_queries` issues unretried single-shot calls.
+/// `CallingQueries`, `NoReply` on `HostInFlight`) while `pause.state()` is still
+/// `GateState::Holding`, within `deadline` and `MAX_WARMUP_RETRIES`. Once `PauseGate`
+/// transitions to `GateState::Released`, no call is ever retried; `send_extra_queries`
+/// also stays strictly single-shot.
 async fn send_admitted_increment(
     target: RemoteRef<Counter, ControlledIdentity>,
     limit: Limit,
+    pause: Arc<PauseGate>,
     deadline: Instant,
 ) -> Result<Option<u64>, RemoteCallError<SimulatedProofError>> {
+    let mut retries = 0_usize;
+    let mut backoff = QUIESCENCE_POLL;
     loop {
-        match target.increment(Step { by: 1 }).await {
-            Err(RemoteCallError::Refused(RemoteRefusal::Transport(_)))
-                if limit == Limit::CallingQueries && Instant::now() < deadline =>
+        let outcome = target.increment(Step { by: 1 }).await;
+        match (limit, &outcome) {
+            (Limit::CallingQueries, Err(RemoteCallError::Refused(RemoteRefusal::Transport(_))))
+            | (Limit::HostInFlight, Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply)))
+                if pause.state() == GateState::Holding
+                    && retries < MAX_WARMUP_RETRIES
+                    && Instant::now() < deadline =>
             {
-                sleep(QUIESCENCE_POLL).await;
+                retries = retries.checked_add(1).expect("retry count fits usize");
+                sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(MAX_WARMUP_BACKOFF);
             }
-            Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
-                if limit == Limit::HostInFlight && Instant::now() < deadline =>
-            {
-                sleep(QUIESCENCE_POLL).await;
-            }
-            outcome => return outcome,
+            _ => return outcome,
         }
     }
 }
@@ -1151,7 +1164,8 @@ async fn start_query_callers(
 
 async fn warm_up_query_refs(refs: &[RemoteRef<Counter, ControlledIdentity>]) {
     for target in refs {
-        assert_eq!(target.value().await.expect("warm-up discovery call"), 0);
+        let initial = target.value().await.expect("warm-up discovery call");
+        assert_eq!(initial, 0);
     }
 }
 
@@ -1199,7 +1213,12 @@ async fn exercise_query_limit(
     let mut admitted_calls = JoinSet::new();
     for index in 0..admitted_count {
         let target = refs[index % refs.len()].clone();
-        admitted_calls.spawn(send_admitted_increment(target, limit, fill_deadline));
+        admitted_calls.spawn(send_admitted_increment(
+            target,
+            limit,
+            Arc::clone(&pause),
+            fill_deadline,
+        ));
     }
     wait_for_paused_admissions(limit, &pause, expected_entered, &mut admitted_calls).await;
 
@@ -1214,6 +1233,11 @@ async fn exercise_query_limit(
 
     pause.set(GateState::Released);
     let admitted_succeeded = collect_admitted_increments(limit, &mut admitted_calls).await;
+    assert_eq!(
+        pause.count(),
+        expected_entered,
+        "no retry or extra {limit:?} call may enter hosting verify after release"
+    );
     outcome.succeeded = outcome
         .succeeded
         .checked_add(admitted_succeeded)
