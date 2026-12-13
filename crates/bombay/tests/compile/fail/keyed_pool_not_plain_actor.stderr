@@ -1,0 +1,33 @@
+error[E0277]: actor `Counter` was not registered on this `App`
+  --> tests/compile/fail/keyed_pool_not_plain_actor.rs:17:22
+   |
+17 |     let _wrong = app.actor::<Counter, _>();
+   |                      ^^^^^ `Counter` is not among these registrations
+   |
+   = help: the trait `bombay::application::registration::SelectActor<Counter, _>` is not implemented for `(KeyedPooled<Counter, String>, ())`
+   = note: register it with `App::new().actor(...)` before `start`
+help: `(R, Older)` implements trait `bombay::application::registration::SelectActor<A, Index>`
+  --> src/application/registration.rs
+   |
+   | / impl<R, Older> SelectActor<R::Key, Here> for (R, Older)
+   | | where
+   | |     R: StartEntry<Started = Started<<R as StartEntry>::Key>>,
+   | |     R::Key: RegisteredActor,
+   | |     Older: StartRegistrations,
+   | |______________________________^ `bombay::application::registration::SelectActor<<R as bombay::application::registration::StartEntry>::Key, Here>`
+...
+   | / impl<A, Index, R, Older> SelectActor<A, Inside<Index>> for (R, Older)
+   | | where
+   | |     A: RegisteredActor,
+   | |     R: StartEntry,
+   | |     Older: SelectActor<A, Index>,
+   | |_________________________________^ `bombay::application::registration::SelectActor<A, Inside<Index>>`
+   = note: required for `(KeyedPooled<Counter, String>, ())` to implement `HasActor<Counter, _>`
+note: required by a bound in `RunningApp::<Actors, Store, Identity>::actor`
+  --> src/application/mod.rs
+   |
+   |     pub fn actor<A, Index>(&self) -> ActorRef<A>
+   |            ----- required by a bound in this associated function
+...
+   |         Actors: HasActor<A, Index>,
+   |                 ^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store, Identity>::actor`

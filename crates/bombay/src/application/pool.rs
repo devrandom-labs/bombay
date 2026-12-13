@@ -4,6 +4,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
+use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -18,27 +19,34 @@ use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoOutcome, FifoOutcomeKind, FifoPool};
 use behavior_actors::pool::{
     Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId,
+    RecoveryPolicy, SubmissionId,
 };
-use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
+use behavior_actors::worker::{
+    ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSource,
+    WorkerSubmission,
+};
 
 use super::actor::{
     Answer, LocalCallError, LocalClient, MethodCalls, ProtocolOf, Publish, RegisteredActor, closed,
 };
 use super::registration::{StartRegistration, Started, StartupRefusal, start_root};
 use super::root::{LaunchOn, Outermost, ShutdownLane};
+use super::supervision::Supervised;
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
 use crate::interface::ExternalTarget;
 use crate::local::reply::Reply;
 use crate::topology::AppSpaces;
+use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};
 
 /// One method actor run as several workers behind one bounded FIFO queue.
 ///
 /// Built by [`MethodCalls::workers`]. Each call waits in the queue until a
 /// worker is free and runs on that worker alone. A call the queue cannot hold
-/// fails with [`LocalCallError::Refused`]. A worker whose method panics
-/// retires; the remaining workers keep serving.
+/// fails with [`LocalCallError::Refused`]. By default, a worker whose method
+/// panics retires and the remaining workers keep serving; call
+/// [`Self::supervise`] or [`Self::restart_limit`] to replace failed workers
+/// from a clone of the registered state.
 ///
 /// The pool runs as two actors: its queue, and the actor that settles each
 /// call's outcome. A shutdown report lists both.
@@ -47,14 +55,20 @@ pub struct Pooled<A> {
     state: A,
     workers: usize,
     backlog: Option<usize>,
+    recovery: Option<RestartLimit>,
 }
 
 impl<A> Pooled<A> {
+    /// Default worker restart budget when [`Self::supervise`] is enabled:
+    /// identical to [`Supervised::DEFAULT_RESTART_LIMIT`].
+    pub const DEFAULT_RESTART_LIMIT: RestartLimit = Supervised::<A>::DEFAULT_RESTART_LIMIT;
+
     pub(crate) const fn new(state: A, workers: usize) -> Self {
         Self {
             state,
             workers,
             backlog: None,
+            recovery: None,
         }
     }
 
@@ -64,6 +78,25 @@ impl<A> Pooled<A> {
     #[must_use]
     pub const fn backlog(mut self, calls: usize) -> Self {
         self.backlog = Some(calls);
+        self
+    }
+
+    /// Restart failed workers from a clone of the registered state using
+    /// [`Self::DEFAULT_RESTART_LIMIT`]. If a worker exhausts its restart limit,
+    /// the pool stops (`PoolFailureReaction::StopPool`) and
+    /// [`RunningApp::stopped`](crate::RunningApp::stopped) wakes.
+    #[must_use]
+    pub const fn supervise(mut self) -> Self {
+        self.recovery = Some(Self::DEFAULT_RESTART_LIMIT);
+        self
+    }
+
+    /// Restart failed workers from a clone of the registered state, allowing
+    /// at most `maximum` restarts within any `window`
+    /// (`PoolFailureReaction::StopPool`).
+    #[must_use]
+    pub const fn restart_limit(mut self, maximum: u32, window: Duration) -> Self {
+        self.recovery = Some(RestartLimit::new(maximum, window));
         self
     }
 }
@@ -101,7 +134,7 @@ impl<Call> fmt::Debug for PoolJob<Call> {
 }
 
 impl<Call> PoolJob<Call> {
-    fn new(call: Call, refusal: Reply<LocalCallError>) -> Self {
+    pub(crate) fn new(call: Call, refusal: Reply<LocalCallError>) -> Self {
         Self {
             slot: Arc::new(Mutex::new(PoolSlot {
                 call: Some(call),
@@ -121,7 +154,7 @@ impl<Call> PoolJob<Call> {
     }
 
     /// Publish the pool's refusal, then release the call it never ran.
-    fn refuse(&self, error: LocalCallError) {
+    pub(crate) fn refuse(&self, error: LocalCallError) {
         let mut slot = self.slot();
         let refusal = slot.refusal.take();
         let call = slot.call.take();
@@ -136,7 +169,7 @@ impl<Call> PoolJob<Call> {
     /// stopped before taking `call` never ran it, so `LocalCallError::Unread`
     /// is published; a worker that already took `call` answers it directly
     /// through its own interpreter lane (or declines on panic).
-    fn settle_returned_assignment(&self) {
+    pub(crate) fn settle_returned_assignment(&self) {
         let mut slot = self.slot();
         let Some(call) = slot.call.take() else {
             return;
@@ -166,6 +199,62 @@ impl<Call: Send + 'static> PoolJob<Call> {
 /// during shutdown is always answered before the worker stops.
 pub(crate) struct PoolWorker<A> {
     state: A,
+}
+
+impl<A> PoolWorker<A> {
+    pub(crate) const fn new(state: A) -> Self {
+        Self { state }
+    }
+}
+
+/// Rebuilds a failed pool worker from a clone of the registered initial state.
+pub(crate) struct RestartPoolWorker<A> {
+    state: A,
+}
+
+impl<A> RestartPoolWorker<A> {
+    pub(crate) const fn new(state: A) -> Self {
+        Self { state }
+    }
+}
+
+impl<A: MethodCalls + Clone> RestartPoolWorker<A> {
+    fn submission(&self) -> WorkerSubmission<PoolWorker<A>, ImmediateStartup> {
+        WorkerSubmission::immediate(PoolWorker::new(self.state.clone()))
+    }
+}
+
+impl<A: MethodCalls + Clone> WorkerSource<usize, PoolWorker<A>, ImmediateStartup>
+    for RestartPoolWorker<A>
+{
+    type WorkerRejection = Never;
+    type SourceRejection = Never;
+}
+
+impl<A: MethodCalls + Clone> WorkerPreparationSource<usize, PoolWorker<A>, ImmediateStartup>
+    for RestartPoolWorker<A>
+{
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Clone the registered state only when the preparation future is polled."
+    )]
+    async fn prepare_first(
+        &mut self,
+        _role: &usize,
+    ) -> WorkerPreparationStart<PoolWorker<A>, ImmediateStartup, Never, Never> {
+        WorkerPreparationStart::Submitted(self.submission())
+    }
+
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "Clone the registered state only when the preparation future is polled."
+    )]
+    async fn prepare_next(
+        &mut self,
+        _role: &usize,
+    ) -> Result<WorkerSubmission<PoolWorker<A>, ImmediateStartup>, Never> {
+        Ok(self.submission())
+    }
 }
 
 /// Non-generic send-product declaration for [`PoolWorker`]: both `answer` and
@@ -221,7 +310,7 @@ type PoolOf<A> = FifoPool<
     usize,
     PoolWorker<A>,
     ImmediateStartup,
-    Never,
+    RestartPoolWorker<A>,
     Infallible,
     PoolJob<<A as MethodCalls>::Call>,
     (),
@@ -398,6 +487,7 @@ where
             state,
             workers,
             backlog,
+            recovery,
         } = self;
         let startup =
             StartupLimit::new(workers).map_err(|_zero| StartupRefusal::NoWorkers { actor })?;
@@ -405,16 +495,25 @@ where
             unreachable!("consecutive integers are distinct worker roles")
         };
         let backlog = backlog.unwrap_or_else(|| custody.host().mailbox_capacity.get());
-        let built = queue::new(
-            move |_role: &usize| {
-                WorkerSubmission::immediate(PoolWorker {
-                    state: state.clone(),
-                })
+        let recovery = match recovery {
+            Some(limit) => PoolRecovery::permanent(
+                RestartPoolWorker::new(state.clone()),
+                RecoveryPolicy {
+                    limit,
+                    delay: RestartRelease::immediate(),
+                    failure: PoolFailureReaction::StopPool,
+                },
+            ),
+            None => PoolRecovery::Temporary {
+                failure: PoolFailureReaction::RetireRole,
             },
+        };
+        let built = queue::new(
+            move |_role: &usize| WorkerSubmission::immediate(PoolWorker::new(state.clone())),
             roles,
             queue::Config {
                 startup,
-                recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
+                recovery,
                 backlog: BacklogCapacity::new(backlog),
                 // A call is answered at most once: never run it twice.
                 interruption: Interruption::Fail,
@@ -432,16 +531,21 @@ where
         let outcomes = start_root(
             actor_name::<PoolOutcomes<A::Call>>(),
             StopOnShutdown::new(PoolOutcomes::new()),
-            settle_unread_outcomes::<A::Call>,
+            Box::new(settle_unread_outcomes::<A::Call>),
             custody,
         )
         .await
         .map_err(|refusal| refusal.of(actor))?;
         let route_outcomes = outcomes.endpoint.established_recipient();
         custody.track(outcomes.running);
-        let root = start_root(actor, pool, settle_unread_submissions::<A>, custody)
-            .await
-            .map_err(|refusal| refusal.of(actor))?;
+        let root = start_root(
+            actor,
+            pool,
+            Box::new(settle_unread_submissions::<A>),
+            custody,
+        )
+        .await
+        .map_err(|refusal| refusal.of(actor))?;
         let route = PoolRoute {
             pool: root.endpoint.established_recipient(),
             outcomes: route_outcomes,

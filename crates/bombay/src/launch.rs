@@ -147,7 +147,8 @@ pub(crate) struct ReportedJoin {
 
 /// Settles the user messages an actor's mailbox held unread at retirement,
 /// outside every transition, before they are kept as evidence.
-pub(crate) type SettleUnread<B> = fn(&mut Vec<User<MailAddr, BehaviorMessage<B>>>);
+pub(crate) type SettleUnread<B> =
+    Box<dyn FnOnce(&mut Vec<User<MailAddr, BehaviorMessage<B>>>) + Send>;
 
 /// Keep every unread message untouched.
 pub(crate) const fn keep_unread<Message>(_unread: &mut Vec<User<MailAddr, Message>>) {}

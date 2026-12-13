@@ -1297,7 +1297,7 @@ async fn termination_notification_preserves_coexisting_destinations_before_actua
         unrelated.acknowledge_binding();
         let (other_publisher, other_report) = observe::pair();
         let (other_native, other_notification) =
-            ReportedTask::report(unrelated.task, other_publisher, keep_unread)
+            ReportedTask::report(unrelated.task, other_publisher, Box::new(keep_unread))
                 .finish()
                 .await;
         other_native
@@ -1371,7 +1371,7 @@ async fn termination_notification_preserves_coexisting_destinations_before_actua
         let mut owned = Some(ReportedTask::report(
             actor.task,
             retirement_publisher,
-            keep_unread,
+            Box::new(keep_unread),
         ));
         let blocked = Arc::new(CoexistingRetirementWaiter {
             attempts: AtomicUsize::new(0),
@@ -1574,7 +1574,8 @@ async fn termination_notification_survives_later_disposal_panic_with_both_notifi
             .as_mut()
             .poll(&mut Context::from_waker(&report_waker));
         assert!(matches!(registered_report, Poll::Pending));
-        let reported = ReportedTask::report(actor.task, retirement_publisher, keep_unread);
+        let reported =
+            ReportedTask::report(actor.task, retirement_publisher, Box::new(keep_unread));
         let task_id = reported
             .task
             .as_ref()
@@ -1723,7 +1724,7 @@ async fn joined_child_report_waits_for_owned_tasks_and_preserves_notification_cu
         let mut report_wait = Box::pin(report.clone().into_future());
         let registered = report_wait.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(matches!(registered, Poll::Pending));
-        let reported = ReportedTask::report(child.task, publisher, keep_unread);
+        let reported = ReportedTask::report(child.task, publisher, Box::new(keep_unread));
         let accepted = child.control.send(EventLayer::Owned(ShutdownRequested));
         accepted.expect("the exact child accepts ordinary shutdown");
         retirement

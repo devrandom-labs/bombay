@@ -1,0 +1,37 @@
+error[E0277]: keyed pool for `Counter` with key `u64` was not registered on this `App`
+  --> tests/compile/fail/keyed_pool_lookup_wrong_key_type.rs:17:24
+   |
+17 |     let _missing = app.keyed_pool::<Counter, u64, _>();
+   |                        ^^^^^^^^^^ no keyed pool for `Counter` with key `u64` is among these registrations
+   |
+   = help: the trait `bombay::application::keyed_pool::SelectKeyedPool<Counter, u64, _>` is not implemented for `()`
+   = note: register it with `App::new().actor(actor.keyed_workers::<Key>(count))` before `start`
+help: the following other types implement trait `bombay::application::keyed_pool::SelectKeyedPool<Actor, Key, Index>`
+  --> src/application/keyed_pool.rs
+   |
+   | / impl<Actor, Key, Older> SelectKeyedPool<Actor, Key, Here> for (KeyedPooled<Actor, Key>, Older)
+   | | where
+   | |     Actor: MethodCalls + RegisteredActor,
+   | |     Key: Ord + Hash + Clone + Send + Sync + 'static,
+   | |     KeyedPooled<Actor, Key>: StartEntry<Started = StartedKeyedPool<Actor, Key>>,
+   | |     Older: StartRegistrations,
+   | |______________________________^ `(KeyedPooled<Actor, Key>, Older)` implements `bombay::application::keyed_pool::SelectKeyedPool<Actor, Key, Here>`
+...
+   | / impl<Actor, Key, Index, Newest, Older> SelectKeyedPool<Actor, Key, Inside<Index>>
+   | |     for (Newest, Older)
+   | | where
+   | |     Actor: MethodCalls + RegisteredActor,
+   | |     Key: Ord + Hash + Clone + Send + Sync + 'static,
+   | |     Newest: StartEntry,
+   | |     Older: SelectKeyedPool<Actor, Key, Index>,
+   | |______________________________________________^ `(Newest, Older)` implements `bombay::application::keyed_pool::SelectKeyedPool<Actor, Key, Inside<Index>>`
+   = note: required for `(KeyedPooled<Counter, String>, ())` to implement `bombay::application::keyed_pool::SelectKeyedPool<Counter, u64, Inside<_>>`
+   = note: required for `(KeyedPooled<Counter, String>, ())` to implement `HasKeyedPool<Counter, u64, Inside<_>>`
+note: required by a bound in `bombay::application::keyed_pool::<impl RunningApp<Actors, Store, Identity>>::keyed_pool`
+  --> src/application/keyed_pool.rs
+   |
+   |     pub fn keyed_pool<Actor, Key, Index>(&self) -> KeyedPoolRef<Actor, Key>
+   |            ---------- required by a bound in this associated function
+...
+   |         Actors: HasKeyedPool<Actor, Key, Index>,
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `bombay::application::keyed_pool::<impl RunningApp<Actors, Store, Identity>>::keyed_pool`

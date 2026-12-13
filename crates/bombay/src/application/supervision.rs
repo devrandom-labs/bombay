@@ -382,7 +382,7 @@ where
             Ok(inner) => StopOnShutdown::new(SettledSupervisor { inner }),
             Err(rejected) => match rejected.workers.reason {},
         };
-        let root = start_root(actor, supervisor, keep_unread, custody)
+        let root = start_root(actor, supervisor, Box::new(keep_unread), custody)
             .await
             .map_err(|refusal| refusal.of(actor))?;
         let supervisor = root.endpoint.established_recipient();

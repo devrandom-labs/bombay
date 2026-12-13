@@ -183,7 +183,7 @@ down and reports both results.
 
 | Boundary | "Did not commit / run" is proven by | "May have run" is reported as |
 | --- | --- | --- |
-| Local call | `Allocation`, `Closed`, `Refused`, `Returned`, `Unread` | `LocalCallError::Unanswered` |
+| Local call | `Allocation`, `Closed`, `Refused`, `Returned`, `KeyedRefused`, `KeyedReturned`, `Unread` | `LocalCallError::Unanswered` |
 | Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }` |
 | Remote call | `Protection`, `Refused`, `Denied` | `RemoteCallError::Uncertain` |
 

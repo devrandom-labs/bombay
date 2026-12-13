@@ -30,9 +30,10 @@ pub mod actors;
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
     BehaviorOf, CallReply, ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
-    HasActor, LaunchError, LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError,
-    MessageOf, MethodActor, MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration,
-    Registrations, RunningApp, ShutdownError, StartupError, StopHandle, Supervised,
+    HasActor, HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled, LaunchError,
+    LocalCallError, LocalClient, MailboxCapacity, MailboxCapacityError, MessageOf, MethodActor,
+    MethodCalls, Pooled, ProtocolOf, RegisteredActor, Registration, Registrations, RunningApp,
+    ShutdownError, StartupError, StopHandle, Supervised,
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
@@ -133,9 +134,9 @@ pub mod prelude {
     pub use crate::{
         ActorEndpoint, ActorInterface, ActorRef, App, ApplicationCallRefusal, ApplicationClient,
         ApplicationSender, CallError, CallReply, ClientTargetError, Completion, ExternalActor,
-        ExternalActorError, ExternalTarget, HasActor, LocalCallError, MailAddr, MethodCalls,
-        RegisteredActor, Registrations, Reply, ReplyToCaller, RunningApp, SettlementFailure,
-        ShutdownError, ShutdownReport, StartupError,
+        ExternalActorError, ExternalTarget, HasActor, HasKeyedPool, KeyedPoolRef, LocalCallError,
+        MailAddr, MethodCalls, RegisteredActor, Registrations, Reply, ReplyToCaller, RunningApp,
+        SettlementFailure, ShutdownError, ShutdownReport, StartupError,
     };
     pub use behavior_actors::{
         Activate, Crash, Exit, Machine, MachineError, Move, ShutdownRejection, StopOnShutdown,
