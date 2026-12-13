@@ -9,14 +9,17 @@ use parking_lot::{Condvar, Mutex};
 use std::env::{self, VarError};
 use std::fs;
 use std::process::Command;
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex as StdMutex, PoisonError};
 use std::thread;
 use tokio::task;
 use tokio::time::{Instant, sleep};
 
 pub(crate) const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
-const PARKING_LOT_WARM_THREADS: usize = 12;
+/// `parking_lot_core` sizes its global table to `(num_threads * 3).next_power_of_two()`;
+/// 22 concurrent threads grow it to 128 buckets (covering 42 live threads, well above
+/// the 64->128 step whose 8 224 B allocation would exceed `RECHECKED_GROWTH_BOUND_BYTES`).
+const PARKING_LOT_WARM_THREADS: usize = 22;
 const ROLE: &str = "BOMBAY_BASELINE_ROLE";
 pub(crate) const COMPLETED: &str = "isolated baseline completed";
 
@@ -174,19 +177,30 @@ pub(crate) async fn batches(
 /// Pre-size `parking_lot_core`'s global hash table before `dhat::Profiler`
 /// begins recording so first-time thread lock contention on `dhat::Alloc`,
 /// Tokio, or Zenoh never permanently grows the table mid-measurement.
+///
+/// All threads finish spawning before any enters `parking_lot`, and each
+/// thread enters `parking_lot_core::park` serially under `std::sync::Mutex`
+/// so `dhat::Alloc`'s global `parking_lot::Mutex` stays uncontended while
+/// `grow_hashtable` holds all bucket locks.
 fn warm_parking_lot() {
-    let barrier = Barrier::new(PARKING_LOT_WARM_THREADS);
+    let spawned = Barrier::new(PARKING_LOT_WARM_THREADS + 1);
+    let done = Barrier::new(PARKING_LOT_WARM_THREADS);
+    let turn = StdMutex::new(());
     let mutex = Mutex::new(());
     let condvar = Condvar::new();
     thread::scope(|scope| {
         for _ in 0..PARKING_LOT_WARM_THREADS {
             scope.spawn(|| {
+                spawned.wait();
+                let turn_guard = turn.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut guard = mutex.lock();
                 condvar.wait_for(&mut guard, Duration::ZERO);
                 drop(guard);
-                barrier.wait();
+                drop(turn_guard);
+                done.wait();
             });
         }
+        spawned.wait();
     });
 }
 
