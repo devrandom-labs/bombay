@@ -216,7 +216,7 @@ pub enum MeshCloseError {
     Multiple {
         /// First failure observed in teardown order.
         first: Box<Self>,
-        /// Remaining coexisting failures observed in teardown order (always non-empty).
+        /// Remaining coexisting failures observed in teardown order (always non-empty when returned by Bombay).
         rest: Vec<Self>,
     },
 }
@@ -465,7 +465,7 @@ struct Sealed {
 /// One running mesh node.
 pub(crate) struct Mesh<Id: MeshIdentity> {
     identity: Id,
-    session: TransportSession,
+    pub(crate) session: TransportSession,
     runtime: RuntimeSessionId,
     assurance: IdentityAssurance,
     caller: CallerSession,
@@ -477,18 +477,18 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     replay: Mutex<ReplayWindow>,
     limits: json::Limits,
     // Answers peers that discover this node's runtime; withdrawn at close.
-    discovery: Mutex<Option<Exposure>>,
+    pub(crate) discovery: Mutex<Option<Exposure>>,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
-pub(super) struct Retaining {
-    pub(super) queryable: Queryable<()>,
+pub(crate) struct Retaining {
+    pub(crate) queryable: Queryable<()>,
     pub(super) queue: mpsc::Receiver<Charged<Query>>,
 }
 
 /// Declare `route`, retaining at most [`IN_FLIGHT`] queries without
 /// blocking the transport's receive path.
-pub(super) async fn retaining(
+pub(crate) async fn retaining(
     session: &TransportSession,
     route: QueryKey,
 ) -> Result<Retaining, MeshStartupError> {
@@ -565,7 +565,7 @@ pub(super) fn node_key(deployment: &DeploymentId, node: &NodeAid) -> Result<Quer
     ))
 }
 
-pub(super) fn actor_key(
+pub(crate) fn actor_key(
     deployment: &DeploymentId,
     node: &NodeAid,
     protocol: &str,
@@ -945,7 +945,7 @@ pub(crate) struct Exposure {
 }
 
 impl Exposure {
-    pub(super) const fn new(
+    pub(crate) const fn new(
         queryable: Queryable<()>,
         stop: oneshot::Sender<()>,
         serving: JoinHandle<()>,

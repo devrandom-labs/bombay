@@ -293,6 +293,10 @@ impl ManagedCounter {
         self.value
     }
 
+    const fn value(&self) -> u64 {
+        self.value
+    }
+
     #[bombay(permission = "stop")]
     fn trigger_stop(&mut self) -> u64 {
         let handle = self
@@ -401,6 +405,30 @@ async fn await_sibling_ready(
     .expect("sibling route ready");
 }
 
+async fn await_managed_ready(
+    managed: &bombay::remote::RemoteRef<ManagedCounter, SimulatedMeshIdentity>,
+) {
+    timeout(BOUND, async {
+        loop {
+            match managed.value().await {
+                Ok(value) => {
+                    assert_eq!(value, 0);
+                    return;
+                }
+                Err(
+                    RemoteCallError::Refused(RemoteRefusal::Unreachable)
+                    | RemoteCallError::Uncertain(
+                        RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                    ),
+                ) => sleep(READY_POLL).await,
+                Err(other) => panic!("unexpected managed readiness error: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("managed route ready");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r11_public_macro_stop_permission_gate_and_sibling_isolation() {
     timeout(BOUND, async {
@@ -443,9 +471,14 @@ async fn r11_public_macro_stop_permission_gate_and_sibling_isolation() {
         let denied_managed = denied_caller.remote::<ManagedCounter>(aid(HOST_A));
         let admin_managed = admin_caller.remote::<ManagedCounter>(aid(HOST_A));
         let sibling_ref = denied_caller.remote::<SiblingCounter>(aid(HOST_A));
+        let admin_sibling_ref = admin_caller.remote::<SiblingCounter>(aid(HOST_A));
         await_sibling_ready(&sibling_ref).await;
+        await_managed_ready(&denied_managed).await;
+        await_managed_ready(&admin_managed).await;
+        await_sibling_ready(&admin_sibling_ref).await;
 
-        assert_eq!(denied_managed.increment(4).await.expect("Send allowed"), 4);
+        let incremented = denied_managed.increment(4).await.expect("Send allowed");
+        assert_eq!(incremented, 4);
 
         let denied = denied_managed.trigger_stop().await;
         assert!(
@@ -455,10 +488,9 @@ async fn r11_public_macro_stop_permission_gate_and_sibling_isolation() {
             ),
             "unauthorized Stop must be Denied(Forbidden): {denied:?}"
         );
+        let denied_stop_wait = timeout(Duration::from_millis(150), host.stopped()).await;
         assert!(
-            timeout(Duration::from_millis(150), host.stopped())
-                .await
-                .is_err(),
+            denied_stop_wait.is_err(),
             "denied Stop must not trigger StopHandle"
         );
 
@@ -471,8 +503,10 @@ async fn r11_public_macro_stop_permission_gate_and_sibling_isolation() {
             .await
             .expect("StopHandle resolved host.stopped()");
 
-        assert_eq!(sibling_ref.increment(7).await.expect("sibling live"), 7);
-        assert_eq!(sibling_ref.increment(2).await.expect("sibling live"), 9);
+        let sibling_first = sibling_ref.increment(7).await.expect("sibling live");
+        assert_eq!(sibling_first, 7);
+        let sibling_second = sibling_ref.increment(2).await.expect("sibling live");
+        assert_eq!(sibling_second, 9);
 
         denied_caller
             .shutdown()

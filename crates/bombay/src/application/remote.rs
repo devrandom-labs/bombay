@@ -436,3 +436,7 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
 #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
 #[path = "../../tests/application_remote_whitebox/mod.rs"]
 mod tests;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../tests/application_remote_whitebox/close_conservation.rs"]
+mod close_conservation_tests;

@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use behavior_actors::StopOnShutdown;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::supervisor::roster::{
@@ -30,6 +29,7 @@ use behavior_actors::worker::{
     OrderedRoles, RestartLimit, RestartRelease, StartupLimit, StartupPlan, WorkerSource,
     WorkerSubmission,
 };
+use behavior_actors::{Exit, StopOnShutdown};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::error::TryRecvError;
@@ -52,11 +52,13 @@ use super::{
 };
 use crate::actors::ActorExt as _;
 use crate::behavior::{
-    Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol, Never,
+    Actions, Behavior, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol,
+    Never,
 };
 use crate::composition::replies::ExactReplies;
 use crate::domain::auth::{ReplayRefusal, RequestSequence, SequenceExhausted};
 use crate::domain::wire::key::{self, QueryKey};
+use crate::local::endpoint::ActorRef;
 use crate::ports::identity::{
     ActorName, AuthorityTime, AuthorizationDenial, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, IdentityAssurance, NodeAid, OperationName, OperationPermission,
@@ -87,15 +89,40 @@ const SHORT_WAIT: Duration = Duration::from_millis(250);
 //      rejection with zero replay reservation.
 // ---------------------------------------------------------------------------
 
+fn r02_assert_fixed_vector(expected: &RequestBinding, canonical: &[u8]) {
+    // Literal JSON wire vector pinning every WireBinding JSON field name against rename.
+    let fixed_vector = format!(
+        concat!(
+            r#"{{"bombay":{{"version":1,"deployment":"{deployment}","caller":"{caller}","#,
+            r#""caller_runtime":"{caller_rt}","tenant":"{tenant}","controller":"{controller}","#,
+            r#""actor":"{actor}","protocol":"{protocol}","operation":"{operation}","#,
+            r#""permission":"send","host":"{host}","host_runtime":"{host_rt}","#,
+            r#""actor_generation":0,"sequence":0,"grant_issuer":"{issuer}","#,
+            r#""authority_revision":0}},"arguments":[3]}}"#,
+        ),
+        deployment = expected.deployment.as_str(),
+        caller = expected.caller.principal.to_qb64(),
+        caller_rt = expected.caller.runtime.as_str(),
+        tenant = expected.scope.tenant.as_str(),
+        controller = expected.scope.actor.controller.to_qb64(),
+        actor = expected.scope.actor.name.as_str(),
+        protocol = expected.scope.protocol.as_str(),
+        operation = expected.scope.operation.name.as_str(),
+        host = expected.target.node.to_qb64(),
+        host_rt = expected.target.runtime.as_str(),
+        issuer = expected.grant_issuer.to_qb64(),
+    );
+    assert_eq!(canonical, fixed_vector.as_bytes());
+    assert_eq!(request_binding(fixed_vector.as_bytes()).unwrap(), *expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
     timeout(BOUND, async {
         let meshes = Meshes::open(|identity| identity).await;
         let expected = meshes.binding(NODE, "increment");
         let canonical = envelope::encode_request(&expected, &(3_u64,)).unwrap();
-
-        // Fixed vector round-trip via request_binding.
-        assert_eq!(request_binding(&canonical).unwrap(), expected);
+        r02_assert_fixed_vector(&expected, &canonical);
 
         // Unknown field inside `bombay` rejected.
         let mut with_unknown_inner: Value = serde_json::from_slice(&canonical).unwrap();
@@ -668,20 +695,35 @@ async fn reply_substituted(host: &Node, query: &zenoh::query::Query, field: Corr
         .unwrap();
 }
 
+async fn r04_await_direct_routes(
+    honest_caller: &Node,
+    bypass_caller: &Arc<Mesh<VerifyBypassDouble>>,
+    node_disc: &str,
+    route: &str,
+) {
+    for caller in [
+        honest_caller.session.native(),
+        bypass_caller.session.native(),
+    ] {
+        await_route_ready(caller, node_disc).await;
+        await_route_ready(caller, route).await;
+    }
+}
+
 async fn r04_direct_field_substitutions() {
     let host = open(NODE, listening(), |double| double).await;
     let host_addr = bound_locator(&host).await;
     let honest_caller = open(CALLER, connecting_to(host_addr.clone()), |double| double).await;
     let bypass_caller = open_bypass_caller(host_addr).await;
     let route = String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
     let queryable = host
         .session
         .native()
         .declare_queryable(route.clone())
         .await
         .unwrap();
-    await_route_ready(honest_caller.session.native(), &route).await;
-    await_route_ready(bypass_caller.session.native(), &route).await;
+    r04_await_direct_routes(&honest_caller, &bypass_caller, &node_disc, &route).await;
 
     let responder_host = Arc::clone(&host);
     let responder = tokio::spawn(async move {
@@ -881,12 +923,14 @@ async fn r04_overlapping_reply_isolation() {
     );
     let overlap_route =
         String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let overlap_node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
     let overlap_q = overlap_host
         .session
         .native()
         .declare_queryable(overlap_route.clone())
         .await
         .unwrap();
+    await_route_ready(overlap_caller.session.native(), &overlap_node_disc).await;
     await_route_ready(overlap_caller.session.native(), &overlap_route).await;
 
     let responder_node = Arc::clone(&overlap_host);
@@ -964,7 +1008,9 @@ impl fmt::Display for SecretLeakError {
 
 impl Error for SecretLeakError {}
 
-struct SecretErrorResponder;
+struct SecretErrorResponder {
+    calls: Arc<AtomicUsize>,
+}
 
 impl Responder for SecretErrorResponder {
     type Error = SecretLeakError;
@@ -977,20 +1023,20 @@ impl Responder for SecretErrorResponder {
         &self,
         _call: InboundCall,
     ) -> impl Future<Output = Result<CallOutput, SecretLeakError>> + Send + '_ {
+        self.calls.fetch_add(1, Ordering::Release);
         core::future::ready(Err(SecretLeakError))
     }
 }
 
-#[derive(Default)]
 struct PanickingRemoteActor {
-    attempts: u64,
+    attempts: Arc<AtomicUsize>,
 }
 
 #[bombay::actor(remote)]
 impl PanickingRemoteActor {
     fn fail(&mut self) -> u64 {
-        self.attempts = self.attempts.saturating_add(1);
-        panic!("{PRIVATE_LOCAL_TOKEN} ({})", self.attempts);
+        let attempt = self.attempts.fetch_add(1, Ordering::Release) + 1;
+        panic!("{PRIVATE_LOCAL_TOKEN} ({attempt})");
     }
 }
 
@@ -1083,7 +1129,7 @@ async fn r06_drain_and_retire_stage(
         let StageGateToken = gate.receive().await.unwrap().message;
     }
     exposure.withdraw().await.unwrap();
-    assert_eq!(counts.snapshot(), [1, 1, 1]);
+    assert_eq!(counts.snapshot(), [2, 1, 1]);
     let local_report = app.shutdown_with_report().await.unwrap();
     assert_eq!(
         local_report.actors()[0].retirement().retirement(),
@@ -1093,6 +1139,44 @@ async fn r06_drain_and_retire_stage(
         local_report.actors()[0].retirement().failures(),
         ActorFailureAssessment::NoFailuresFound
     );
+}
+
+async fn r06_assert_unverified_and_held_stages(
+    meshes: &Meshes,
+    route_str: &str,
+    counts: &StageCounts,
+    admitted_rx: oneshot::Receiver<()>,
+) {
+    // Stage 1 vs Stage 2 separation: an unverified query is retained by the
+    // transport queue (retained = 1) but rejected before mailbox admission (admitted = 0).
+    let unverified_binding = meshes.binding(NODE, "increment");
+    let mut unverified_sealed = meshes.sealed(&unverified_binding).await;
+    unverified_sealed.proof[0] ^= 0xff;
+    let unverified_outcome =
+        send_raw_sealed(&meshes.caller, route_str, &unverified_sealed, SHORT_WAIT).await;
+    assert_eq!(unverified_outcome, RawReplyOutcome::NoReply);
+    assert_eq!(counts.snapshot(), [1, 0, 0]);
+
+    let caller_ref = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
+        .with_timeout(SHORT_WAIT);
+    let call_task =
+        tokio::spawn(async move { caller_ref.call::<_, u64>("increment", (1_u64,)).await });
+
+    admitted_rx.await.unwrap();
+    assert_eq!(counts.snapshot(), [2, 1, 0]);
+    // Zenoh emits ReplyError("Timeout") when a live Query outlives the caller timeout,
+    // which Mesh classifies as RemoteUncertainty::Transport (or NoReply if dropped first).
+    let outcome = call_task.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(RemoteCallError::Uncertain(
+                RemoteUncertainty::Transport | RemoteUncertainty::NoReply
+            ))
+        ),
+        "held actor must yield Uncertain(Transport | NoReply): {outcome:?}"
+    );
+    assert_eq!(counts.snapshot(), [2, 1, 0]);
 }
 
 async fn r06_stage_separation() {
@@ -1107,10 +1191,12 @@ async fn r06_stage_separation() {
 
     let route = actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap();
     let route_str = route.as_str().to_owned();
+    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
     let Retaining {
         queryable,
         mut queue,
     } = retaining(&meshes.host.session, route).await.unwrap();
+    await_route_ready(meshes.caller.session.native(), &node_disc).await;
     await_route_ready(meshes.caller.session.native(), &route_str).await;
 
     let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -1165,24 +1251,7 @@ async fn r06_stage_separation() {
     });
     let exposure = Exposure::new(queryable, stop_tx, serving);
 
-    let caller_ref = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
-        .with_timeout(SHORT_WAIT);
-    let call_task =
-        tokio::spawn(async move { caller_ref.call::<_, u64>("increment", (1_u64,)).await });
-
-    admitted_rx.await.unwrap();
-    assert_eq!(counts.snapshot(), [1, 1, 0]);
-    let outcome = call_task.await.unwrap();
-    assert!(
-        matches!(
-            outcome,
-            Err(RemoteCallError::Uncertain(
-                RemoteUncertainty::Transport | RemoteUncertainty::NoReply
-            ))
-        ),
-        "held actor must yield Uncertain(Transport | NoReply): {outcome:?}"
-    );
-    assert_eq!(counts.snapshot(), [1, 1, 0]);
+    r06_assert_unverified_and_held_stages(&meshes, &route_str, &counts, admitted_rx).await;
 
     r06_drain_and_retire_stage(
         exposure,
@@ -1197,13 +1266,21 @@ async fn r06_stage_separation() {
 
 async fn r06_responder_error_no_leak() {
     let err_meshes = Meshes::linked(|double| double, |double| double).await;
+    let responder_calls = Arc::new(AtomicUsize::new(0));
     let err_exposure = err_meshes
         .host
-        .expose(PROTOCOL, SecretErrorResponder)
+        .expose(
+            PROTOCOL,
+            SecretErrorResponder {
+                calls: Arc::clone(&responder_calls),
+            },
+        )
         .await
         .unwrap();
     let err_route =
         String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let err_node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    await_route_ready(err_meshes.caller.session.native(), &err_node_disc).await;
     await_route_ready(err_meshes.caller.session.native(), &err_route).await;
 
     let raw_binding = err_meshes.binding(NODE, "increment");
@@ -1221,6 +1298,7 @@ async fn r06_responder_error_no_leak() {
         .await
         .unwrap();
     assert_zero_leak_samples(raw_replies, "private responder error").await;
+    assert_eq!(responder_calls.load(Ordering::Acquire), 1);
 
     let caller_err = RemoteCaller::new(
         Arc::clone(&err_meshes.caller),
@@ -1237,14 +1315,47 @@ async fn r06_responder_error_no_leak() {
         ),
         "{caller_err:?}"
     );
+    assert_eq!(responder_calls.load(Ordering::Acquire), 2);
     err_exposure.withdraw().await.unwrap();
     err_meshes.close().await;
+}
+
+async fn r06_send_raw_panic_query(
+    raw_caller: &Node,
+    panic_caller_ref: &RemoteCaller<Double>,
+    panic_route: &str,
+) {
+    let panic_host_runtime = panic_caller_ref.resolve_route().await.unwrap().host_runtime;
+    let panic_binding = panic_caller_ref
+        .binding("fail", OperationPermission::Send, panic_host_runtime, None)
+        .unwrap();
+    let panic_sealed = raw_caller
+        .seal(
+            envelope::encode_request(&panic_binding, &()).unwrap(),
+            ProofPurpose::Request,
+            &panic_binding,
+        )
+        .await
+        .unwrap();
+    let raw_panic_replies = raw_caller
+        .session
+        .native()
+        .get(panic_route)
+        .payload(panic_sealed.protected)
+        .attachment(panic_sealed.proof.into_vec())
+        .target(QueryTarget::BestMatching)
+        .consolidation(ConsolidationMode::None)
+        .timeout(SHORT_WAIT)
+        .await
+        .unwrap();
+    assert_zero_leak_samples(raw_panic_replies, "private actor panic").await;
 }
 
 async fn r06_panicking_actor_no_leak() {
     let reserved = reserve_listener();
     let addr = format!("localhost:{}", reserved.local_addr().unwrap().port());
     drop(reserved);
+    let panic_attempts = Arc::new(AtomicUsize::new(0));
     let panic_app = App::new()
         .test_identity(SimulatedMeshIdentity::new(
             NODE.parse().unwrap(),
@@ -1256,7 +1367,12 @@ async fn r06_panicking_actor_no_leak() {
             ),
             7,
         ))
-        .actor(PanickingRemoteActor::default().expose())
+        .actor(
+            PanickingRemoteActor {
+                attempts: Arc::clone(&panic_attempts),
+            }
+            .expose(),
+        )
         .start()
         .await
         .unwrap();
@@ -1288,30 +1404,8 @@ async fn r06_panicking_actor_no_leak() {
         "PanickingRemoteActor",
     )
     .with_timeout(SHORT_WAIT);
-    let panic_host_runtime = panic_caller_ref.resolve_route().await.unwrap().host_runtime;
-    let panic_binding = panic_caller_ref
-        .binding("fail", OperationPermission::Send, panic_host_runtime, None)
-        .unwrap();
-    let panic_sealed = raw_caller
-        .seal(
-            envelope::encode_request(&panic_binding, &()).unwrap(),
-            ProofPurpose::Request,
-            &panic_binding,
-        )
-        .await
-        .unwrap();
-    let raw_panic_replies = raw_caller
-        .session
-        .native()
-        .get(&panic_route)
-        .payload(panic_sealed.protected)
-        .attachment(panic_sealed.proof.into_vec())
-        .target(QueryTarget::BestMatching)
-        .consolidation(ConsolidationMode::None)
-        .timeout(SHORT_WAIT)
-        .await
-        .unwrap();
-    assert_zero_leak_samples(raw_panic_replies, "private actor panic").await;
+    r06_send_raw_panic_query(&raw_caller, &panic_caller_ref, &panic_route).await;
+    assert_eq!(panic_attempts.load(Ordering::Acquire), 1);
 
     let caller_after_panic = panic_caller_ref.call::<_, u64>("fail", ()).await;
     assert!(
@@ -1632,6 +1726,7 @@ impl FailingLocalWorker {
 
 struct HeldSupervisorFixture {
     app: RunningApp,
+    root: ActorRef<<HeldSupervisor as Behavior>::Protocol>,
     prepared: Arc<Mutex<Vec<HeldWorkerRole>>>,
     resource: Arc<Semaphore>,
     release: oneshot::Sender<()>,
@@ -1717,6 +1812,7 @@ async fn r11_build_held_supervisor_app() -> HeldSupervisorFixture {
     assert_eq!(resource.available_permits(), 0);
     HeldSupervisorFixture {
         app: target_app,
+        root,
         prepared,
         resource,
         release: release_tx,
@@ -1895,6 +1991,26 @@ async fn r11_open_stop_policy_host() -> (Arc<Mesh<StopPolicyIdentity>>, String) 
     (host, locator.address().as_str().to_owned())
 }
 
+async fn r11_await_policy_routes(unauthorized_caller: &Node, admin_caller: &Node) -> String {
+    let target_key = String::from(
+        actor_key(
+            &deployment(),
+            &NODE.parse().unwrap(),
+            TARGET_LIFECYCLE_PROTOCOL,
+        )
+        .unwrap(),
+    );
+    let sibling_key =
+        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap());
+    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    for caller_node in [unauthorized_caller, admin_caller] {
+        await_route_ready(caller_node.session.native(), &node_disc).await;
+        await_route_ready(caller_node.session.native(), &target_key).await;
+        await_route_ready(caller_node.session.native(), &sibling_key).await;
+    }
+    target_key
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_progresses() {
     timeout(BOUND, async {
@@ -1926,35 +2042,30 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
         let unauthorized_caller =
             open(CALLER, connecting_to(host_addr.clone()), |double| double).await;
         let admin_caller = open(ADMIN_CALLER, connecting_to(host_addr), |double| double).await;
-
-        let target_key = String::from(
-            actor_key(
-                &deployment(),
-                &NODE.parse().unwrap(),
-                TARGET_LIFECYCLE_PROTOCOL,
-            )
-            .unwrap(),
-        );
-        let sibling_key = String::from(
-            actor_key(&deployment(), &NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap(),
-        );
-        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
-        for caller_node in [&unauthorized_caller, &admin_caller] {
-            await_route_ready(caller_node.session.native(), &node_disc).await;
-            await_route_ready(caller_node.session.native(), &target_key).await;
-            await_route_ready(caller_node.session.native(), &sibling_key).await;
-        }
+        let target_key = r11_await_policy_routes(&unauthorized_caller, &admin_caller).await;
 
         r11_assert_stop_misrouted_and_denied(&host, &admin_caller, &unauthorized_caller).await;
         assert_eq!(held.resource.available_permits(), 0);
         assert_eq!(sibling_total.load(Ordering::Relaxed), 0);
+
+        let target_send_ref = RemoteCaller::new(
+            Arc::clone(&unauthorized_caller),
+            NODE.parse().unwrap(),
+            TARGET_LIFECYCLE_PROTOCOL,
+        );
+        let target_inc = target_send_ref
+            .call::<_, u64>("increment", ())
+            .await
+            .unwrap();
+        assert_eq!(target_inc, 1);
+        assert_eq!(target_increments.load(Ordering::Relaxed), 1);
 
         let authorized_stop_ref = RemoteCaller::new(
             Arc::clone(&admin_caller),
             NODE.parse().unwrap(),
             TARGET_LIFECYCLE_PROTOCOL,
         );
-        let mut stop_task = tokio::spawn(async move {
+        let stop_task = tokio::spawn(async move {
             authorized_stop_ref
                 .call_with_permission::<_, JoinedShutdownSummary>(
                     "stop",
@@ -1963,7 +2074,11 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
                 )
                 .await
         });
-        assert!(timeout(SHORT_WAIT, &mut stop_task).await.is_err());
+        // Control admission and supervisor actor termination occur while held
+        // preparation work stays blocked on the semaphore permit.
+        let root_exit = held.root.termination().await;
+        assert_eq!(root_exit, Ok(Exit::Normal));
+        assert!(!stop_task.is_finished());
         assert_eq!(held.resource.available_permits(), 0);
 
         let sibling_ref = RemoteCaller::new(
@@ -1972,23 +2087,21 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
             SIBLING_PROTOCOL,
         );
         for expected in 1_u64..=3 {
-            assert_eq!(
-                sibling_ref.call::<_, u64>("increment", ()).await.unwrap(),
-                expected
-            );
+            let sibling_out = sibling_ref.call::<_, u64>("increment", ()).await.unwrap();
+            assert_eq!(sibling_out, expected);
         }
+        assert!(!stop_task.is_finished());
 
         held.release.send(()).unwrap();
-        assert_eq!(
-            stop_task.await.unwrap().unwrap(),
-            JoinedShutdownSummary::EstablishedNoFailures
-        );
+        let stop_outcome = stop_task.await.unwrap().unwrap();
+        assert_eq!(stop_outcome, JoinedShutdownSummary::EstablishedNoFailures);
         assert_eq!(held.resource.available_permits(), 1);
         assert_eq!(
             *held.prepared.lock().unwrap_or_else(PoisonError::into_inner),
             [HeldWorkerRole::Primary, HeldWorkerRole::Secondary]
         );
         assert_eq!(held.activations.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(target_increments.load(Ordering::Relaxed), 1);
 
         target_exposure.withdraw().await.unwrap();
         sibling_exposure.withdraw().await.unwrap();
@@ -2324,21 +2437,34 @@ async fn r12_verify_replay_after_router_restart(
     pair: &Meshes,
     captured_sealed: &super::super::Sealed,
 ) {
-    assert_eq!(
-        send_raw_sealed(
-            &fixture.caller,
-            &fixture.route_key,
-            captured_sealed,
-            SHORT_WAIT
-        )
-        .await,
-        RawReplyOutcome::NoReply
-    );
+    let replayed_outcome = send_raw_sealed(
+        &fixture.caller,
+        &fixture.route_key,
+        captured_sealed,
+        SHORT_WAIT,
+    )
+    .await;
+    assert_eq!(replayed_outcome, RawReplyOutcome::NoReply);
     assert_admit_replay(
         &pair.admitted(captured_sealed).await,
         ReplayRefusal::Replayed,
     );
-    assert_eq!(*fixture.calls.lock().unwrap(), 1);
+    assert_eq!(*fixture.calls.lock().unwrap(), 2);
+}
+
+async fn r12_await_live_call_after_restart(remote: &RemoteCaller<Double>) -> u64 {
+    loop {
+        match remote.call::<_, u64>("increment", (1_u64,)).await {
+            Ok(value) => return value,
+            Err(
+                RemoteCallError::Refused(RemoteRefusal::Unreachable)
+                | RemoteCallError::Uncertain(
+                    RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                ),
+            ) => sleep(Duration::from_millis(20)).await,
+            Err(other) => panic!("unexpected post-restart reconnect error: {other:?}"),
+        }
+    }
 }
 
 impl RoutedReplayFixture {
@@ -2363,14 +2489,14 @@ async fn r12_router_reconnect_and_sender_max() {
     await_route_ready(fixture.caller.session.native(), &fixture.node_disc).await;
     await_route_ready(fixture.caller.session.native(), &fixture.route_key).await;
 
-    r12_verify_replay_after_router_restart(&fixture, &pair, &captured_sealed).await;
-
+    // Prove live connectivity through router_second first so the subsequent
+    // replay rejection cannot pass vacuously on stale pre-reconnect state.
     let remote = RemoteCaller::new(Arc::clone(&fixture.caller), NODE.parse().unwrap(), PROTOCOL);
-    assert_eq!(
-        remote.call::<_, u64>("increment", (1_u64,)).await.unwrap(),
-        5
-    );
+    let post_restart_value = r12_await_live_call_after_restart(&remote).await;
+    assert_eq!(post_restart_value, 5);
     assert_eq!(*fixture.calls.lock().unwrap(), 2);
+
+    r12_verify_replay_after_router_restart(&fixture, &pair, &captured_sealed).await;
 
     r12_assert_sender_max_and_no_auto_resend(
         &fixture.caller,
@@ -2428,7 +2554,42 @@ fn flatten_tags(error: &MeshCloseError) -> Vec<&'static str> {
     tags
 }
 
+async fn r18_leaf_and_pair_unit_checks() {
+    let join_err = tokio::spawn(async { panic!("serving-leaf") })
+        .await
+        .unwrap_err();
+    let serving_leaf = MeshCloseError::Serving(join_err);
+    assert!(serving_leaf.to_string().contains("did not join"));
+    assert!(serving_leaf.source().is_some());
+
+    let close_leaf = MeshCloseError::Close(Box::new(SyntheticTeardownCause("close-leaf-direct")));
+    assert!(close_leaf.to_string().contains("session did not close"));
+    assert_eq!(
+        close_leaf.source().unwrap().to_string(),
+        "close-leaf-direct"
+    );
+
+    let mut serving_and_close = None;
+    MeshCloseError::combine(&mut serving_and_close, serving_leaf);
+    MeshCloseError::combine(&mut serving_and_close, close_leaf);
+    let sc = serving_and_close.unwrap();
+    assert_eq!(flatten_tags(&sc), ["serving", "close"]);
+
+    let mut withdraw_and_close = None;
+    MeshCloseError::combine(
+        &mut withdraw_and_close,
+        MeshCloseError::Withdraw(Box::new(SyntheticTeardownCause("withdraw-pair"))),
+    );
+    MeshCloseError::combine(
+        &mut withdraw_and_close,
+        MeshCloseError::Close(Box::new(SyntheticTeardownCause("close-pair"))),
+    );
+    let wc = withdraw_and_close.unwrap();
+    assert_eq!(flatten_tags(&wc), ["withdraw", "close"]);
+}
+
 async fn r18_combine_unit_checks() {
+    r18_leaf_and_pair_unit_checks().await;
     let join_err_a = tokio::spawn(async { panic!("serving-task-a") })
         .await
         .unwrap_err();
@@ -2489,13 +2650,11 @@ async fn r18_assert_sibling_live_and_new_primary_rejected(
 ) {
     let sibling_caller =
         RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), SIBLING_PROTOCOL);
-    assert_eq!(
-        sibling_caller
-            .call::<_, u64>("increment", (1_u64,))
-            .await
-            .unwrap(),
-        5
-    );
+    let sibling_result = sibling_caller
+        .call::<_, u64>("increment", (1_u64,))
+        .await
+        .unwrap();
+    assert_eq!(sibling_result, 5);
     assert_eq!(*sibling_calls.lock().unwrap(), 1);
 
     let rejected_new = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
@@ -2543,44 +2702,61 @@ async fn r18_sibling_progress_during_withdraw(meshes: &Meshes) {
     accepted.await.unwrap();
 
     let mut withdrawing = tokio::spawn(primary_exposure.withdraw());
-    assert!(timeout(SHORT_WAIT, &mut withdrawing).await.is_err());
+    let withdraw_pending = timeout(SHORT_WAIT, &mut withdrawing).await;
+    assert!(withdraw_pending.is_err());
 
     r18_assert_sibling_live_and_new_primary_rejected(&meshes.caller, &sibling_calls).await;
 
     release.notify_one();
     withdrawing.await.unwrap().unwrap();
-    assert_eq!(in_flight.await.unwrap().unwrap(), 5);
+    let in_flight_result = in_flight.await.unwrap().unwrap();
+    assert_eq!(in_flight_result, 5);
     sibling_exposure.withdraw().await.unwrap();
 }
 
-async fn r18_live_dual_serving_failures(meshes: &Meshes) {
-    let joined_tasks = Arc::new(AtomicUsize::new(0));
-    let mut failing_exposures = Vec::new();
-    for suffix in ["FailingOne", "FailingTwo"] {
-        let key = actor_key(&deployment(), &NODE.parse().unwrap(), suffix).unwrap();
-        let Retaining { queryable, .. } = retaining(&meshes.host.session, key).await.unwrap();
-        let (stop_tx, stop_rx) = oneshot::channel();
-        let joined_c = Arc::clone(&joined_tasks);
-        let serving = tokio::spawn(async move {
-            let _stopped = stop_rx.await;
-            joined_c.fetch_add(1, Ordering::Release);
-            panic!("live serving panic {suffix}");
-        });
-        failing_exposures.push(Exposure::new(queryable, stop_tx, serving));
-    }
+async fn r18_make_failing_exposure(
+    host: &Node,
+    suffix: &'static str,
+    joined_tasks: &Arc<AtomicUsize>,
+) -> Exposure {
+    let key = actor_key(&deployment(), &NODE.parse().unwrap(), suffix).unwrap();
+    let Retaining { queryable, .. } = retaining(&host.session, key).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let joined_c = Arc::clone(joined_tasks);
+    let serving = tokio::spawn(async move {
+        let _stopped = stop_rx.await;
+        joined_c.fetch_add(1, Ordering::Release);
+        panic!("live serving panic {suffix}");
+    });
+    Exposure::new(queryable, stop_tx, serving)
+}
 
-    let mut teardown_failure = None;
-    for exposure in failing_exposures.into_iter().rev() {
-        if let Err(error) = exposure.withdraw().await {
-            MeshCloseError::combine(&mut teardown_failure, error);
-        }
+async fn r18_live_mesh_close_discovery_failure(meshes: &Meshes) {
+    let joined_tasks = Arc::new(AtomicUsize::new(0));
+    let prior_discovery = meshes
+        .host
+        .discovery
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(discovery) = prior_discovery {
+        discovery.withdraw().await.unwrap();
     }
-    if let Err(error) = meshes.host.close().await {
-        MeshCloseError::combine(&mut teardown_failure, error);
-    }
-    assert_eq!(joined_tasks.load(Ordering::Acquire), 2);
-    let combined = teardown_failure.expect("both panicking serving tasks must be preserved");
-    assert_eq!(flatten_tags(&combined), ["serving", "serving"]);
+    let failing_discovery =
+        r18_make_failing_exposure(&meshes.host, "FailingDiscovery", &joined_tasks).await;
+    *meshes
+        .host
+        .discovery
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(failing_discovery);
+
+    let close_err = meshes
+        .host
+        .close()
+        .await
+        .expect_err("Mesh::close must preserve failing discovery serving task");
+    assert_eq!(joined_tasks.load(Ordering::Acquire), 1);
+    assert_eq!(flatten_tags(&close_err), ["serving"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2589,7 +2765,7 @@ async fn r18_sibling_exposure_progresses_during_withdrawal_and_coexisting_errors
         r18_combine_unit_checks().await;
         let meshes = Meshes::linked(|double| double, |double| double).await;
         r18_sibling_progress_during_withdraw(&meshes).await;
-        r18_live_dual_serving_failures(&meshes).await;
+        r18_live_mesh_close_discovery_failure(&meshes).await;
         meshes.caller.close().await.unwrap();
     })
     .await
@@ -2656,6 +2832,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
                 .attachment(gen1_reply.proof.into_vec())
                 .await
                 .unwrap();
+            raw_q.undeclare().await.unwrap();
         });
         let stale_outcome =
             RemoteCaller::new(Arc::clone(&gen2_caller), NODE.parse().unwrap(), PROTOCOL)
