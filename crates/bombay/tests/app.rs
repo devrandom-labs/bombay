@@ -22,10 +22,11 @@ use bombay::remote::Network;
 #[cfg(feature = "remote")]
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
-    ActorFailureAssessment, Answer, KeyedPooled, LaunchPhase, LocalClient, MessageOf, Pooled,
-    RetiredActor, RetirementAssessment, Supervised,
+    ActorFailureAssessment, Answer, KeyedPooled, LaunchPhase, LocalClient, MailboxCapacity,
+    MessageOf, MethodActor, Pooled, RetiredActor, RetirementAssessment, Supervised,
 };
 use core::any::type_name;
+use core::cmp::Ordering;
 use core::future::{Future, poll_fn};
 use core::hash::{Hash, Hasher};
 use core::num::NonZeroUsize;
@@ -1128,6 +1129,105 @@ async fn an_actor_startup_refusal_closes_the_opened_mesh_and_releases_its_tls_po
     .expect("startup refusal mesh close finishes in bound");
 }
 
+#[derive(Clone)]
+struct TrackedKey {
+    name: String,
+    dropped: Option<AsyncSender<()>>,
+}
+
+impl TrackedKey {
+    const fn plain(name: String) -> Self {
+        Self {
+            name,
+            dropped: None,
+        }
+    }
+
+    const fn tracked(name: String, dropped: AsyncSender<()>) -> Self {
+        Self {
+            name,
+            dropped: Some(dropped),
+        }
+    }
+}
+
+impl PartialEq for TrackedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for TrackedKey {}
+
+impl PartialOrd for TrackedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TrackedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.name.cmp(&other.name)
+    }
+}
+
+impl Hash for TrackedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+impl Drop for TrackedKey {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.dropped.take() {
+            let _notified = dropped.try_send(());
+        }
+    }
+}
+
+enum RetiringGateCall {
+    Pass(u32, CallReply<u32>),
+    Fail(CallReply<u32>),
+    RetiringProbe,
+}
+
+#[derive(Clone)]
+struct RetiringGate {
+    gate: Gate,
+}
+
+impl RegisteredActor for RetiringGate {
+    type Behavior = StopOnShutdown<MethodActor<Self>>;
+    type Client = LocalClient<Self>;
+
+    fn into_behavior(self) -> Self::Behavior {
+        MethodActor::new(self).stop_on_shutdown()
+    }
+}
+
+impl MethodCalls for RetiringGate {
+    type Call = RetiringGateCall;
+
+    fn answer(&mut self, call: Self::Call) -> Answer {
+        match call {
+            RetiringGateCall::Pass(value, reply) => reply.respond(self.gate.pass(value)),
+            RetiringGateCall::Fail(reply) => reply.respond(self.gate.fail()),
+            RetiringGateCall::RetiringProbe => {
+                panic!("RetiringProbe is only sent after KeyedPool entered Retiring")
+            }
+        }
+    }
+
+    fn settle_unread(call: &mut Self::Call) {
+        match call {
+            RetiringGateCall::Pass(_, reply) | RetiringGateCall::Fail(reply) => {
+                reply.settle_unread();
+            }
+            RetiringGateCall::RetiringProbe => {}
+        }
+    }
+}
+
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct OpaqueKey(u64);
 
@@ -1310,16 +1410,28 @@ async fn registering_a_keyed_pool_for_a_duplicate_actor_refuses_startup() {
 
 #[tokio::test]
 async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacity() {
+    let log = RetirementLog::default();
+    // Register plain actors both before and after KeyedPooled so both
+    // SelectKeyedPool<..., Inside<_>> and SelectActor skipping past KeyedPooled
+    // are verified at runtime.
     let app = App::new()
+        .actor(First {
+            log: Arc::clone(&log),
+        })
         .actor(
             Counter::default()
                 .keyed_workers::<String>(2)
                 .bindings(NonZeroUsize::new(1).expect("non-zero")),
         )
+        .actor(Echo::default())
         .start()
         .await
         .expect("the application starts");
+    let first: ActorRef<First> = app.actor();
+    let echo: ActorRef<Echo> = app.actor();
     let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    assert_eq!(first.logged().await.expect("first answers"), 0);
+    assert_eq!(echo.echo(2).await.expect("echo answers"), Echo { last: 2 });
     assert!(format!("{shards:?}").contains("KeyedPoolRef"));
 
     let alpha = shards.for_key("alpha");
@@ -1352,6 +1464,7 @@ async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacit
     app.shutdown()
         .await
         .expect("the keyed pool retires cleanly with retained bindings");
+    assert_eq!(*log.lock().expect("no log writer panicked"), [1]);
 }
 
 #[tokio::test]
@@ -1373,6 +1486,8 @@ async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() 
     ));
 
     // Wait until the router processes the retired worker's ChildStopped notice.
+    // A call that beats ChildStopped is queued on the failing role and returned
+    // as KeyedReturned(RolePermanentlyUnavailable) once the role retires.
     let refused = timeout(Duration::from_secs(5), async {
         loop {
             match doomed.value().await {
@@ -1381,7 +1496,9 @@ async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() 
                     assert!(
                         matches!(
                             other,
-                            Err(LocalCallError::Unanswered | LocalCallError::Unread)
+                            Err(LocalCallError::KeyedReturned(
+                                KeyedQueuedReturnReason::RolePermanentlyUnavailable
+                            ) | LocalCallError::Unread)
                         ),
                         "unexpected response while shard retires: {other:?}"
                     );
@@ -1556,6 +1673,21 @@ async fn shutting_a_keyed_pool_down_returns_its_queued_call_and_finishes_in_flig
     );
 }
 
+async fn send_retiring_probes(shard: &ActorRef<RetiringGate>) {
+    for step in [
+        "first Retiring probe admits into 2-slot mailbox",
+        "second Retiring probe proves KeyedPool dequeued Submit(99) while Retiring",
+    ] {
+        timeout(
+            Duration::from_secs(5),
+            shard.send(RetiringGateCall::RetiringProbe),
+        )
+        .await
+        .expect(step)
+        .expect("KeyedPool still admits while Retiring");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
     let (held_key, fail_key) = distinct_shard_keys(2);
@@ -1564,62 +1696,71 @@ async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
         mut entered,
         release,
     } = gates();
+    // MailboxCapacity::new(1) rounds to the runtime minimum of 2 slots, so
+    // sending 2 follow-up probes after Submit(99) cannot complete until
+    // KeyedPool has dequeued and diagnosed Submit(99) while Retiring.
     let app = App::new()
+        .mailbox_capacity(MailboxCapacity::new(1).expect("minimum capacity"))
         .actor(
-            gate.keyed_workers::<String>(2)
+            RetiringGate { gate }
+                .keyed_workers::<TrackedKey>(2)
                 .backlog(1)
                 .restart_limit(0, Duration::from_secs(60)),
         )
         .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Gate, String> = app.keyed_pool();
-    let held_shard = shards.for_key(held_key);
-    let failing_shard = shards.for_key(fail_key);
+    let shards: KeyedPoolRef<RetiringGate, TrackedKey> = app.keyed_pool();
+    let held_shard = shards.for_key(TrackedKey::plain(held_key.clone()));
+    let failing_shard = shards.for_key(TrackedKey::plain(fail_key));
 
-    // Hold shard A in flight and queue one follow-up call behind it.
     let held = tokio::spawn({
         let held_shard = held_shard.clone();
-        async move { held_shard.pass(1).await }
+        async move {
+            held_shard
+                .call_method(|reply| RetiringGateCall::Pass(1, reply))
+                .await
+        }
     });
     assert_eq!(entered.recv().await, Some(1));
 
-    let mut queued = Box::pin(held_shard.pass(2));
+    let mut queued = Box::pin(held_shard.call_method(|reply| RetiringGateCall::Pass(2, reply)));
     assert!(poll_once(&mut queued).await.is_pending());
-    let overflow = held_shard.pass(3).await.expect_err("role backlog is full");
-    assert!(
-        matches!(
-            overflow,
-            LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)
-        ),
-        "expected RoleBacklogFull, got {overflow:?}"
-    );
-
-    // Panic shard B with restart_limit(0): KeyedPool enters Retiring immediately
-    // while shard A is still held, returning queued call 2 as PoolShutdown.
+    let overflow = held_shard
+        .call_method(|reply| RetiringGateCall::Pass(3, reply))
+        .await
+        .expect_err("role backlog is full");
     assert!(matches!(
-        failing_shard.fail().await,
+        overflow,
+        LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)
+    ));
+
+    // Panic shard B with restart_limit(0): KeyedPool enters Retiring while shard A
+    // is still held, returning queued call 2 as PoolShutdown.
+    assert!(matches!(
+        failing_shard.call_method(RetiringGateCall::Fail).await,
         Err(LocalCallError::Unanswered)
     ));
     let returned = timeout(Duration::from_secs(5), queued)
         .await
         .expect("queued call returns when early StopPool begins retiring")
         .expect_err("queued call was not executed");
+    assert!(matches!(
+        returned,
+        LocalCallError::KeyedReturned(KeyedQueuedReturnReason::PoolShutdown)
+    ));
+
+    let (diagnosed_tx, mut diagnosed_rx) = channel(2);
+    let retiring_ref = shards.for_key(TrackedKey::tracked(held_key, diagnosed_tx));
+    let mut unadmitted =
+        Box::pin(retiring_ref.call_method(|reply| RetiringGateCall::Pass(99, reply)));
+    assert!(poll_once(&mut unadmitted).await.is_pending());
+    send_retiring_probes(&held_shard).await;
     assert!(
-        matches!(
-            returned,
-            LocalCallError::KeyedReturned(KeyedQueuedReturnReason::PoolShutdown)
-        ),
-        "expected KeyedReturned(PoolShutdown), got {returned:?}"
+        poll_once(&mut unadmitted).await.is_pending(),
+        "strong PoolJob custody in pending_admission prevents premature Unanswered while Retiring"
     );
 
-    // Submit call 99 while KeyedPool is proven to be Retiring: 0.34.0 diagnoses
-    // Retiring commands instead of emitting Accepted/Rejected, so pending_admission
-    // keeps strong PoolJob custody until early retirement stops KeyedPoolOutcomes.
-    let mut unadmitted = Box::pin(held_shard.pass(99));
-    assert!(poll_once(&mut unadmitted).await.is_pending());
-
-    // Release in-flight call 1 so KeyedPool finishes Retiring BEFORE app.shutdown().
     release.send(()).expect("call 1 is held");
     assert_eq!(
         held.await
@@ -1632,10 +1773,11 @@ async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
         .await
         .expect("early KeyedPool stop settles unadmitted submissions promptly before app.shutdown")
         .expect_err("unadmitted call was never executed");
-    assert!(
-        matches!(settled, LocalCallError::Unread),
-        "expected LocalCallError::Unread, got {settled:?}"
-    );
+    assert!(matches!(settled, LocalCallError::Unread));
+    timeout(Duration::from_secs(5), diagnosed_rx.recv())
+        .await
+        .expect("KeyedPool disposed its Retiring diagnostic before app.shutdown")
+        .expect("the diagnosed submission's key dropped");
     timeout(Duration::from_secs(5), app.stopped())
         .await
         .expect("app.stopped wakes on early StopPool");

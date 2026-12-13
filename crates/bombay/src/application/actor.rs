@@ -320,10 +320,10 @@ where
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`],
     /// [`LocalCallError::Refused`], [`LocalCallError::Returned`],
-    /// [`LocalCallError::KeyedRefused`] or [`LocalCallError::KeyedReturned`]
-    /// when the actor did not receive the message, or
-    /// [`LocalCallError::Unanswered`] when the actor ended the call without a
-    /// value.
+    /// [`LocalCallError::KeyedRefused`], [`LocalCallError::KeyedReturned`] or
+    /// [`LocalCallError::Unread`] when the actor did not receive the message,
+    /// or [`LocalCallError::Unanswered`] when the actor ended the call without
+    /// a value.
     pub async fn call<Value, Build>(&self, build: Build) -> Result<Value, LocalCallError>
     where
         Value: Send,
