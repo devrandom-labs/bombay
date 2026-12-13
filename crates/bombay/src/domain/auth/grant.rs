@@ -51,7 +51,7 @@ pub enum GrantParent {
 }
 
 /// A signed grant verified by the provider, before current authority is checked.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct DelegationGrant {
     pub id: GrantId,
     pub deployment: DeploymentId,
@@ -64,7 +64,7 @@ pub struct DelegationGrant {
 }
 
 /// A nonempty delegation whose signed links can only narrow authority.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct DelegationChain {
     grants: Box<[DelegationGrant]>,
 }

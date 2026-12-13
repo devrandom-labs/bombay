@@ -390,6 +390,7 @@ dependencies = [
 name = "bombay-domain-wire"
 version = "0.0.0"
 dependencies = [
+ "bombay-domain-auth",
  "json-event-parser",
  "proptest",
  "serde",

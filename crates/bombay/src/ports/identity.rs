@@ -24,16 +24,22 @@
 //! ```
 
 pub use crate::domain::auth::{
-    ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CacheContext,
-    CacheLimits, CacheRecord, CachedVerification, CallerSession, DelegationChain, DelegationDepth,
-    DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, EvidenceClaims,
-    EvidenceOriginError, ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal,
-    GrantId, GrantParent, GrantRefusal, HostedActor, HostingGrant, IdentifierError,
-    IdentityAssurance, IdentityNameError, InvalidEvidence, IssuerAuthority, NodeAid, OperationName,
-    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtocolName, ReplayRefusal,
-    RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, SequenceExhausted, TenantId,
-    VerificationCache, VerificationContext, VerificationEpoch, VerificationFailure,
-    VerificationInput, VerificationKey, VerifiedEvidence,
+    ActorHost, ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError,
+    AdvertisementLimits, AdvertisementRoute, AdvertisementRouteInput, AdvertisementVersion,
+    AdvertisementWithdrawal, AuthorityTime, AuthorizationDenial, AuthorizationRefusal,
+    CacheContext, CacheLimits, CacheRecord, CachedVerification, CallerSession,
+    CompatibilityRefusal, CompatibilityRequirement, ConcreteSegmentError, DelegationChain,
+    DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, DirectRoute,
+    DiscoveryEpoch, EvidenceClaims, EvidenceOriginError, ForwardingHop, ForwardingLimits,
+    ForwardingProvenance, ForwardingRefusal, ForwardingSupport, GrantId, GrantParent, GrantRefusal,
+    HostedActor, HostingGrant, IdentifierError, IdentityAssurance, IdentityNameError,
+    InvalidEvidence, IssuerAuthority, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
+    OperationName, PrincipalAid, ProofEvidence, ProofPurpose, ProofSubject, ProtocolName,
+    ReplayRefusal, RequestBinding, RequestScope, RouteCache, RouteCacheConfig, RouteRejectReason,
+    RouteResolution, RouteTime, RouteUpdate, RouteUpdateOutcome, RuntimeSessionId, ScopedActorId,
+    SequenceExhausted, TenantId, VerificationCache, VerificationContext, VerificationEpoch,
+    VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence, WithdrawalOutcome,
+    WithdrawalUpdate, check_compatibility, check_gateway_compatibility,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
 use std::collections::BTreeMap;
@@ -132,13 +138,13 @@ pub trait IdentityPort {
     ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + 'a;
 }
 
-/// The original bytes and complete context a provider must protect.
+/// The original bytes and complete purpose-typed subject a provider must protect.
 #[derive(Clone, Copy)]
 pub struct ProtectionInput<'a> {
     /// The exact bytes to protect.
     pub protected: &'a [u8],
-    /// The proof's purpose and the complete request it belongs to.
-    pub binding: ProofBinding<'a>,
+    /// The purpose-typed subject this proof authenticates.
+    pub subject: ProofSubject<'a>,
 }
 
 /// Authority's current recognition of a caller runtime session.
@@ -279,32 +285,65 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         if !self.has_assurance() {
             return Err(IssuanceRefusal::Assurance);
         }
-        let (deployment, purpose) = match context {
+        match context {
             VerificationContext::InboundRequest { deployment } => {
-                (deployment, ProofPurpose::Request)
-            }
-            VerificationContext::Expected(expected) => {
-                if &claims.binding != expected.request {
+                if deployment != &self.deployment || claims.deployment() != deployment {
                     return Err(IssuanceRefusal::Binding);
                 }
-                (&expected.request.deployment, expected.purpose)
-            }
-        };
-        if deployment != &self.deployment || &claims.binding.deployment != deployment {
-            return Err(IssuanceRefusal::Binding);
-        }
-        match (&claims.proof, purpose) {
-            (ProofEvidence::Request(_), ProofPurpose::Request)
-            | (ProofEvidence::Reply, ProofPurpose::Reply)
-            | (ProofEvidence::Denial, ProofPurpose::Denial) => Ok(()),
-            (ProofEvidence::Forward, ProofPurpose::Forward) => {
-                if claims.binding.forwarding.is_some() {
-                    Ok(())
-                } else {
-                    Err(IssuanceRefusal::Binding)
+                if !matches!(claims.proof, ProofEvidence::Request { .. }) {
+                    return Err(IssuanceRefusal::Purpose);
                 }
+                Ok(())
             }
-            _ => Err(IssuanceRefusal::Purpose),
+            VerificationContext::InboundAdvertisement {
+                deployment,
+                expected_node,
+            } => {
+                if deployment != &self.deployment || claims.deployment() != deployment {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                let ProofEvidence::NodeAdvertisement(advertisement) = &claims.proof else {
+                    return Err(IssuanceRefusal::Purpose);
+                };
+                if expected_node.is_some_and(|node| advertisement.node() != node) {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                Ok(())
+            }
+            VerificationContext::InboundWithdrawal {
+                deployment,
+                expected_node,
+            } => {
+                if deployment != &self.deployment || claims.deployment() != deployment {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                let ProofEvidence::AdvertisementWithdrawal(withdrawal) = &claims.proof else {
+                    return Err(IssuanceRefusal::Purpose);
+                };
+                if expected_node.is_some_and(|node| &withdrawal.node != node) {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                Ok(())
+            }
+            VerificationContext::Expected(subject) => {
+                if subject.deployment() != &self.deployment
+                    || claims.deployment() != &self.deployment
+                {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                if claims.purpose() != subject.purpose() {
+                    return Err(IssuanceRefusal::Purpose);
+                }
+                if claims.subject() != subject {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                if let ProofSubject::Forward(request) = subject
+                    && request.forwarding.is_none()
+                {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -333,20 +372,20 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
     pub fn authorize<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
-        expected: ProofBinding<'_>,
+        expected: ProofSubject<'_>,
     ) -> Result<Policy::Guard<'a>, AuthorizationRefusal<Policy::Error>> {
         self.check_receipt(evidence, expected)?;
-        let delegation = match evidence.proof() {
-            ProofEvidence::Request(delegation) => Some(delegation),
-            ProofEvidence::Reply => None,
-            ProofEvidence::Forward | ProofEvidence::Denial => {
-                return Err(AuthorizationRefusal::Purpose);
+        let (request, delegation) = match (evidence.proof(), expected) {
+            (ProofEvidence::Request { delegation, .. }, ProofSubject::Request(request)) => {
+                (request, Some(delegation))
             }
+            (ProofEvidence::Reply(_), ProofSubject::Reply(request)) => (request, None),
+            _ => return Err(AuthorizationRefusal::Purpose),
         };
-        let guard = self.current_host(expected.request)?;
+        let guard = self.current_host(request)?;
         check_freshness(evidence, &guard)?;
         authorize_delegation(
-            expected.request,
+            request,
             &guard,
             delegation.or(guard.local_delegation.as_ref()),
         )?;
@@ -378,13 +417,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         evidence: &VerifiedEvidence,
         expected: &RequestBinding,
     ) -> Result<Policy::Guard<'a>, AuthorizationRefusal<Policy::Error>> {
-        self.authorize_host(
-            evidence,
-            ProofBinding {
-                purpose: ProofPurpose::Request,
-                request: expected,
-            },
-        )
+        self.authorize_host(evidence, ProofSubject::Request(expected))
     }
 
     #[cfg(feature = "conformance")]
@@ -393,23 +426,20 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         evidence: &VerifiedEvidence,
         expected: &RequestBinding,
     ) -> Result<Policy::Guard<'a>, AuthorizationRefusal<Policy::Error>> {
-        self.authorize_host(
-            evidence,
-            ProofBinding {
-                purpose: ProofPurpose::Denial,
-                request: expected,
-            },
-        )
+        self.authorize_host(evidence, ProofSubject::Denial(expected))
     }
 
     #[cfg(feature = "conformance")]
     fn authorize_host<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
-        expected: ProofBinding<'_>,
+        expected: ProofSubject<'_>,
     ) -> Result<Policy::Guard<'a>, AuthorizationRefusal<Policy::Error>> {
         self.check_receipt(evidence, expected)?;
-        let guard = self.current_host(expected.request)?;
+        let Some(request) = expected.request() else {
+            return Err(AuthorizationRefusal::Purpose);
+        };
+        let guard = self.current_host(request)?;
         check_freshness(evidence, &guard)?;
         Ok(guard)
     }
@@ -421,16 +451,16 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
     fn check_receipt(
         &self,
         evidence: &VerifiedEvidence,
-        expected: ProofBinding<'_>,
+        expected: ProofSubject<'_>,
     ) -> Result<(), AuthorizationRefusal<Policy::Error>> {
         self.issuer
             .recognize(evidence)
             .map_err(AuthorizationRefusal::Origin)?;
-        if evidence.binding() != expected.request {
-            return Err(AuthorizationRefusal::Binding);
-        }
-        if evidence.purpose() != expected.purpose {
+        if evidence.purpose() != expected.purpose() {
             return Err(AuthorizationRefusal::Purpose);
+        }
+        if evidence.subject() != expected {
+            return Err(AuthorizationRefusal::Binding);
         }
         if !self.has_assurance() || evidence.assurance() != self.assurance {
             return Err(AuthorizationRefusal::Assurance);
@@ -619,16 +649,22 @@ mod tests {
         {
             let claims = match input.context {
                 VerificationContext::Expected(expected) => {
-                    let proof = match expected.purpose {
-                        ProofPurpose::Request => {
-                            ProofEvidence::Request(test_chain(expected.request))
+                    let proof = match expected {
+                        ProofSubject::Request(request) => ProofEvidence::Request {
+                            delegation: test_chain(request),
+                            binding: request.clone(),
+                        },
+                        ProofSubject::Forward(request) => ProofEvidence::Forward(request.clone()),
+                        ProofSubject::Reply(request) => ProofEvidence::Reply(request.clone()),
+                        ProofSubject::Denial(request) => ProofEvidence::Denial(request.clone()),
+                        ProofSubject::NodeAdvertisement(advertisement) => {
+                            ProofEvidence::NodeAdvertisement(advertisement.clone())
                         }
-                        ProofPurpose::Forward => ProofEvidence::Forward,
-                        ProofPurpose::Reply => ProofEvidence::Reply,
-                        ProofPurpose::Denial => ProofEvidence::Denial,
+                        ProofSubject::AdvertisementWithdrawal(withdrawal) => {
+                            ProofEvidence::AdvertisementWithdrawal(withdrawal.clone())
+                        }
                     };
                     EvidenceClaims {
-                        binding: expected.request.clone(),
                         epoch: VerificationEpoch(1),
                         expires_at: AuthorityTime(100),
                         proof,
@@ -637,11 +673,17 @@ mod tests {
                 VerificationContext::InboundRequest { .. } => {
                     let binding = valid_binding(None);
                     EvidenceClaims {
-                        proof: ProofEvidence::Request(test_chain(&binding)),
-                        binding,
+                        proof: ProofEvidence::Request {
+                            delegation: test_chain(&binding),
+                            binding,
+                        },
                         epoch: VerificationEpoch(1),
                         expires_at: AuthorityTime(100),
                     }
+                }
+                VerificationContext::InboundAdvertisement { .. }
+                | VerificationContext::InboundWithdrawal { .. } => {
+                    return ready(Err(VerificationFailure::Invalid(InvalidEvidence::Purpose)));
                 }
             };
             ready(Ok(Arc::new(claims)))
@@ -722,28 +764,21 @@ mod tests {
         let identity = test_identity(binding.deployment.clone());
 
         let forward_claims = EvidenceClaims {
-            binding: binding.clone(),
             epoch: VerificationEpoch(1),
             expires_at: AuthorityTime(100),
-            proof: ProofEvidence::Forward,
+            proof: ProofEvidence::Forward(binding.clone()),
         };
         assert_eq!(
             identity.check_claims(
                 &forward_claims,
-                VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: &binding,
-                }),
+                VerificationContext::Expected(ProofSubject::Forward(&binding)),
             ),
             Ok(())
         );
         assert_eq!(
             identity.check_claims(
                 &forward_claims,
-                VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Request,
-                    request: &binding,
-                }),
+                VerificationContext::Expected(ProofSubject::Request(&binding)),
             ),
             Err(IssuanceRefusal::Purpose)
         );
@@ -757,35 +792,27 @@ mod tests {
             Err(IssuanceRefusal::Purpose)
         );
         let reply_claims = EvidenceClaims {
-            binding: binding.clone(),
             epoch: VerificationEpoch(1),
             expires_at: AuthorityTime(100),
-            proof: ProofEvidence::Reply,
+            proof: ProofEvidence::Reply(binding.clone()),
         };
         assert_eq!(
             identity.check_claims(
                 &reply_claims,
-                VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: &binding,
-                }),
+                VerificationContext::Expected(ProofSubject::Forward(&binding)),
             ),
             Err(IssuanceRefusal::Purpose)
         );
         let direct = valid_binding(None);
         let direct_forward_claims = EvidenceClaims {
-            binding: direct.clone(),
             epoch: VerificationEpoch(1),
             expires_at: AuthorityTime(100),
-            proof: ProofEvidence::Forward,
+            proof: ProofEvidence::Forward(direct.clone()),
         };
         assert_eq!(
             identity.check_claims(
                 &direct_forward_claims,
-                VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: &direct,
-                }),
+                VerificationContext::Expected(ProofSubject::Forward(&direct)),
             ),
             Err(IssuanceRefusal::Binding)
         );
@@ -805,22 +832,13 @@ mod tests {
             .verify(VerificationInput {
                 protected: b"request",
                 proof: b"proof",
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Request,
-                    request: &good,
-                }),
+                context: VerificationContext::Expected(ProofSubject::Request(&good)),
             })
             .await
             .expect("good forwarded request receipt issued");
         assert!(
             identity
-                .authorize(
-                    &good_request_receipt,
-                    ProofBinding {
-                        purpose: ProofPurpose::Request,
-                        request: &good,
-                    },
-                )
+                .authorize(&good_request_receipt, ProofSubject::Request(&good))
                 .is_ok()
         );
 
@@ -828,22 +846,270 @@ mod tests {
             .verify(VerificationInput {
                 protected: b"forward",
                 proof: b"proof",
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: &good,
-                }),
+                context: VerificationContext::Expected(ProofSubject::Forward(&good)),
             })
             .await
             .expect("forward receipt issued");
         assert!(matches!(
-            identity.authorize(
-                &forward_receipt,
-                ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: &good,
+            identity.authorize(&forward_receipt, ProofSubject::Forward(&good)),
+            Err(AuthorizationRefusal::Purpose)
+        ));
+    }
+
+    struct DiscoveryFixture {
+        advertisement: NodeAdvertisement,
+        withdrawal: AdvertisementWithdrawal,
+    }
+
+    fn sample_discovery_fixture() -> DiscoveryFixture {
+        let deployment =
+            DeploymentId::try_from(Box::from("test-deployment")).expect("valid deployment");
+        let tenant = TenantId::try_from(Box::from("test-tenant")).expect("valid tenant");
+        let host: NodeAid = HOST_AID.parse().expect("valid host AID");
+        let runtime = RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid runtime");
+        let advertisement = NodeAdvertisement::new(
+            NodeAdvertisementInput {
+                deployment: deployment.clone(),
+                tenant: tenant.clone(),
+                node: host.clone(),
+                runtime: runtime.clone(),
+                version: AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 0,
+                },
+                wire_version: core::num::NonZeroU64::MIN,
+                route: AdvertisementRouteInput::Direct {
+                    endpoints: vec![
+                        AdvertisementEndpoint::try_from("bombay/v1/test-deployment/host")
+                            .expect("valid endpoint"),
+                    ],
+                    protocols: vec![AdvertisedProtocol {
+                        protocol: ProtocolName::try_from(Box::from("counter-v1"))
+                            .expect("valid protocol"),
+                        schema_version: core::num::NonZeroU64::MIN,
+                    }],
+                    forwarding: ForwardingSupport::Disabled,
+                },
+                ttl_millis: core::num::NonZeroU64::new(30_000).expect("positive ttl"),
+                expires_at: AuthorityTime(100),
+            },
+            AdvertisementLimits::standard(),
+        )
+        .expect("valid advertisement");
+        let withdrawal = AdvertisementWithdrawal {
+            deployment,
+            tenant,
+            node: host,
+            runtime,
+            version: AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(100),
+        };
+        DiscoveryFixture {
+            advertisement,
+            withdrawal,
+        }
+    }
+
+    #[test]
+    fn check_claims_enforces_inbound_advertisement_rules() {
+        let fixture = sample_discovery_fixture();
+        let deployment = fixture.advertisement.deployment().clone();
+        let other_deployment =
+            DeploymentId::try_from(Box::from("other-deployment")).expect("valid deployment");
+        let host = fixture.advertisement.node().clone();
+        let other_node: NodeAid = GATEWAY_AID.parse().expect("valid gateway AID");
+        let identity = test_identity(deployment.clone());
+
+        let adv_claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::NodeAdvertisement(fixture.advertisement),
+        };
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::InboundAdvertisement {
+                    deployment: &deployment,
+                    expected_node: None,
                 },
             ),
+            Ok(())
+        );
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::InboundAdvertisement {
+                    deployment: &deployment,
+                    expected_node: Some(&host),
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::InboundAdvertisement {
+                    deployment: &deployment,
+                    expected_node: Some(&other_node),
+                },
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::InboundAdvertisement {
+                    deployment: &other_deployment,
+                    expected_node: None,
+                },
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::InboundWithdrawal {
+                    deployment: &deployment,
+                    expected_node: Some(&host),
+                },
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
+    }
+
+    #[test]
+    fn check_claims_enforces_inbound_withdrawal_and_expected_discovery_rules() {
+        let fixture = sample_discovery_fixture();
+        let deployment = fixture.advertisement.deployment().clone();
+        let host = fixture.advertisement.node().clone();
+        let other_node: NodeAid = GATEWAY_AID.parse().expect("valid gateway AID");
+        let identity = test_identity(deployment.clone());
+
+        let adv_claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::NodeAdvertisement(fixture.advertisement.clone()),
+        };
+        let wd_claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::AdvertisementWithdrawal(fixture.withdrawal.clone()),
+        };
+        assert_eq!(
+            identity.check_claims(
+                &wd_claims,
+                VerificationContext::InboundWithdrawal {
+                    deployment: &deployment,
+                    expected_node: Some(&host),
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            identity.check_claims(
+                &wd_claims,
+                VerificationContext::InboundWithdrawal {
+                    deployment: &deployment,
+                    expected_node: Some(&other_node),
+                },
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
+        assert_eq!(
+            identity.check_claims(
+                &wd_claims,
+                VerificationContext::InboundAdvertisement {
+                    deployment: &deployment,
+                    expected_node: None,
+                },
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::Expected(ProofSubject::NodeAdvertisement(
+                    &fixture.advertisement,
+                )),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            identity.check_claims(
+                &adv_claims,
+                VerificationContext::Expected(ProofSubject::AdvertisementWithdrawal(
+                    &fixture.withdrawal,
+                )),
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_refuses_discovery_receipts_and_preserves_receipt_precedence() {
+        let fixture = sample_discovery_fixture();
+        let deployment = fixture.advertisement.deployment().clone();
+        let identity = test_identity(deployment.clone());
+        let foreign_identity = test_identity(deployment);
+
+        let adv_receipt = identity
+            .verify(VerificationInput {
+                protected: b"adv",
+                proof: b"proof",
+                context: VerificationContext::Expected(ProofSubject::NodeAdvertisement(
+                    &fixture.advertisement,
+                )),
+            })
+            .await
+            .expect("advertisement receipt issued");
+        assert_eq!(adv_receipt.advertisement(), Some(&fixture.advertisement));
+        assert!(matches!(
+            identity.authorize(
+                &adv_receipt,
+                ProofSubject::NodeAdvertisement(&fixture.advertisement),
+            ),
             Err(AuthorizationRefusal::Purpose)
+        ));
+        let wd_receipt = identity
+            .verify(VerificationInput {
+                protected: b"wd",
+                proof: b"proof",
+                context: VerificationContext::Expected(ProofSubject::AdvertisementWithdrawal(
+                    &fixture.withdrawal,
+                )),
+            })
+            .await
+            .expect("withdrawal receipt issued");
+        assert!(matches!(
+            identity.authorize(
+                &wd_receipt,
+                ProofSubject::AdvertisementWithdrawal(&fixture.withdrawal),
+            ),
+            Err(AuthorizationRefusal::Purpose)
+        ));
+
+        let request = valid_binding(None);
+        assert!(matches!(
+            foreign_identity.authorize(&adv_receipt, ProofSubject::Request(&request)),
+            Err(AuthorizationRefusal::Origin(
+                EvidenceOriginError::ForeignIssuer
+            ))
+        ));
+        assert!(matches!(
+            identity.authorize(&adv_receipt, ProofSubject::Request(&request)),
+            Err(AuthorizationRefusal::Purpose)
+        ));
+        let mut altered_wd = fixture.withdrawal.clone();
+        altered_wd.version.sequence = 99;
+        assert!(matches!(
+            identity.authorize(
+                &wd_receipt,
+                ProofSubject::AdvertisementWithdrawal(&altered_wd),
+            ),
+            Err(AuthorizationRefusal::Binding)
         ));
     }
 
@@ -894,21 +1160,12 @@ mod tests {
                 .verify(VerificationInput {
                     protected: b"request",
                     proof: b"proof",
-                    context: VerificationContext::Expected(ProofBinding {
-                        purpose: ProofPurpose::Request,
-                        request: &bad,
-                    }),
+                    context: VerificationContext::Expected(ProofSubject::Request(&bad)),
                 })
                 .await
                 .expect("request receipt issued");
             assert!(matches!(
-                identity.authorize(
-                    &request_receipt,
-                    ProofBinding {
-                        purpose: ProofPurpose::Request,
-                        request: &bad,
-                    },
-                ),
+                identity.authorize(&request_receipt, ProofSubject::Request(&bad)),
                 Err(AuthorizationRefusal::Forwarding(cause)) if cause == expected
             ));
             #[cfg(feature = "conformance")]
@@ -921,10 +1178,7 @@ mod tests {
                     .verify(VerificationInput {
                         protected: AuthorizationDenial::Forbidden.protected_bytes(),
                         proof: b"proof",
-                        context: VerificationContext::Expected(ProofBinding {
-                            purpose: ProofPurpose::Denial,
-                            request: &bad,
-                        }),
+                        context: VerificationContext::Expected(ProofSubject::Denial(&bad)),
                     })
                     .await
                     .expect("denial receipt issued");

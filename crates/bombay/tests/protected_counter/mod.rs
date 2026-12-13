@@ -84,7 +84,7 @@ impl MeshIdentity for Recording {
         input: ProtectionInput<'a>,
     ) -> Result<Box<[u8]>, SimulatedProofError> {
         let proof = self.inner.protect(input).await?;
-        if input.binding.purpose == ProofPurpose::Request {
+        if input.subject.purpose() == ProofPurpose::Request {
             self.requests.lock().expect("unpoisoned").push(Recorded {
                 protected: input.protected.to_vec(),
                 proof: proof.clone(),

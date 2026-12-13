@@ -29,7 +29,7 @@ use super::mesh::{
     RemoteCallError, RemoteRefusal, Retaining, actor_key, node_key, retaining,
 };
 use crate::ports::identity::{
-    CallerSession, DeploymentId, ForwardingHop, NodeAid, ProofBinding, ProofEvidence, ProofPurpose,
+    CallerSession, DeploymentId, ForwardingHop, NodeAid, ProofEvidence, ProofSubject,
     ProtectionInput, RequestBinding, RuntimeSessionId, VerificationContext, VerificationInput,
 };
 
@@ -315,16 +315,11 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .verify(VerificationInput {
                 protected: &forward_protected,
                 proof: gateway_proof,
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose: ProofPurpose::Forward,
-                    request: binding,
-                }),
+                context: VerificationContext::Expected(ProofSubject::Forward(binding)),
             })
             .await
             .map_err(InboundRefusal::Unverified)?;
-        if forward_claims.binding != *binding
-            || !matches!(forward_claims.proof, ProofEvidence::Forward)
-        {
+        if !matches!(&forward_claims.proof, ProofEvidence::Forward(claimed) if claimed == binding) {
             return Err(InboundRefusal::Claims);
         }
         Ok(())
@@ -503,7 +498,8 @@ async fn verify_and_admit_forward<Id: MeshIdentity>(
         })
         .await
         .ok()?;
-    if claims.binding != binding || !matches!(claims.proof, ProofEvidence::Request(_)) {
+    if !matches!(&claims.proof, ProofEvidence::Request { binding: claimed, .. } if claimed == &binding)
+    {
         return None;
     }
     let key = ForwardedKey {
@@ -548,10 +544,7 @@ async fn seal_forward_attachment<Id: MeshIdentity>(
         .identity_ref()
         .protect(ProtectionInput {
             protected: &forward_protected,
-            binding: ProofBinding {
-                purpose: ProofPurpose::Forward,
-                request: binding,
-            },
+            subject: ProofSubject::Forward(binding),
         })
         .await
         .ok()?;

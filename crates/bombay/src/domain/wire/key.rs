@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use crate::domain::auth::{ConcreteSegmentError, validate_concrete_segments};
+
 /// Maximum UTF-8 byte length of a complete, unscoped wire key.
 ///
 /// This matches the pinned transport's 16-bit key suffix length.
@@ -81,25 +83,11 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn validate(key: &str) -> Result<(), Error> {
-    if key.len() > MAX_BYTES {
-        return Err(Error::TooLong);
-    }
-    for segment in key.split('/') {
-        if segment.is_empty() {
-            return Err(Error::EmptySegment);
-        }
-        if matches!(segment, "." | "..") {
-            return Err(Error::TraversalSegment);
-        }
-        if segment.contains('*') {
-            return Err(Error::Wildcard);
-        }
-        if segment.starts_with('@')
-            || segment.contains(['$', '?', '#'])
-            || segment.chars().any(char::is_control)
-        {
-            return Err(Error::ReservedCharacter);
-        }
-    }
-    Ok(())
+    validate_concrete_segments(key, MAX_BYTES).map_err(|cause| match cause {
+        ConcreteSegmentError::TooLong => Error::TooLong,
+        ConcreteSegmentError::EmptySegment => Error::EmptySegment,
+        ConcreteSegmentError::TraversalSegment => Error::TraversalSegment,
+        ConcreteSegmentError::Wildcard => Error::Wildcard,
+        ConcreteSegmentError::ReservedCharacter => Error::ReservedCharacter,
+    })
 }

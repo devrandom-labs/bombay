@@ -2,9 +2,11 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use bombay_domain_auth::{
-    AuthorityTime, CacheContext, CacheLimits, CacheRecord, CachedVerification, DelegationChain,
-    DelegationLimits, DeploymentId, EvidenceClaims, ProofEvidence, RequestBinding,
-    VerificationCache, VerificationEpoch, VerificationKey,
+    AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput, AdvertisementVersion,
+    AdvertisementWithdrawal, AuthorityTime, CacheContext, CacheLimits, CacheRecord,
+    CachedVerification, DelegationChain, DelegationLimits, DeploymentId, DiscoveryEpoch,
+    EvidenceClaims, ForwardingSupport, NodeAdvertisement, NodeAdvertisementInput, ProofEvidence,
+    RequestBinding, VerificationCache, VerificationEpoch, VerificationKey,
 };
 
 use super::{TWO, grants, limits, request};
@@ -42,12 +44,13 @@ fn context(deployment: &DeploymentId, now: u64) -> CacheContext<'_> {
 
 fn claims(binding: &RequestBinding, expires_at: u64) -> EvidenceClaims {
     EvidenceClaims {
-        binding: binding.clone(),
         epoch: EPOCH,
         expires_at: AuthorityTime(expires_at),
-        proof: ProofEvidence::Request(
-            DelegationChain::new(grants(binding), limits()).expect("valid fixture value"),
-        ),
+        proof: ProofEvidence::Request {
+            binding: binding.clone(),
+            delegation: DelegationChain::new(grants(binding), limits())
+                .expect("valid fixture value"),
+        },
     }
 }
 
@@ -199,23 +202,77 @@ fn recording_checks_the_observed_epoch_and_request_claims() {
 
     let mut stale = claims(&request, 30);
     stale.epoch = previous;
-    let mut foreign = claims(&request, 30);
-    foreign.binding.deployment =
+    let mut foreign_request = request.clone();
+    foreign_request.deployment =
         DeploymentId::try_from(Box::from("other")).expect("valid fixture value");
+    let foreign = claims(&foreign_request, 30);
     let expired = claims(&request, 10);
     let forward = EvidenceClaims {
-        proof: ProofEvidence::Forward,
+        proof: ProofEvidence::Forward(request.clone()),
         ..claims(&request, 30)
     };
     let reply = EvidenceClaims {
-        proof: ProofEvidence::Reply,
+        proof: ProofEvidence::Reply(request.clone()),
         ..claims(&request, 30)
     };
     let denial = EvidenceClaims {
-        proof: ProofEvidence::Denial,
+        proof: ProofEvidence::Denial(request.clone()),
         ..claims(&request, 30)
     };
-    for invalid in [stale, foreign, expired, forward, reply, denial] {
+    let advertisement = EvidenceClaims {
+        proof: ProofEvidence::NodeAdvertisement(
+            NodeAdvertisement::new(
+                NodeAdvertisementInput {
+                    deployment: request.deployment.clone(),
+                    tenant: request.scope.tenant.clone(),
+                    node: request.target.node.clone(),
+                    runtime: request.target.runtime.clone(),
+                    version: AdvertisementVersion {
+                        epoch: DiscoveryEpoch::Volatile,
+                        sequence: 0,
+                    },
+                    wire_version: std::num::NonZeroU64::MIN,
+                    route: AdvertisementRouteInput::Direct {
+                        endpoints: vec![
+                            AdvertisementEndpoint::try_from("bombay/v1/dep/node")
+                                .expect("valid endpoint"),
+                        ],
+                        protocols: vec![],
+                        forwarding: ForwardingSupport::Disabled,
+                    },
+                    ttl_millis: std::num::NonZeroU64::new(30_000).expect("positive ttl"),
+                    expires_at: AuthorityTime(30),
+                },
+                AdvertisementLimits::standard(),
+            )
+            .expect("valid advertisement"),
+        ),
+        ..claims(&request, 30)
+    };
+    let withdrawal = EvidenceClaims {
+        proof: ProofEvidence::AdvertisementWithdrawal(AdvertisementWithdrawal {
+            deployment: request.deployment.clone(),
+            tenant: request.scope.tenant.clone(),
+            node: request.target.node.clone(),
+            runtime: request.target.runtime.clone(),
+            version: AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 1,
+            },
+            expires_at: AuthorityTime(30),
+        }),
+        ..claims(&request, 30)
+    };
+    for invalid in [
+        stale,
+        foreign,
+        expired,
+        forward,
+        reply,
+        denial,
+        advertisement,
+        withdrawal,
+    ] {
         cache.record(
             key(b"Aa", b"01"),
             CacheRecord::Verified(Arc::new(invalid)),

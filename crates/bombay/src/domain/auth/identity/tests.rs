@@ -13,16 +13,18 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use super::super::{
-    DelegationChain, DelegationGrant, DelegationLimits, EvidenceIssuer, ForwardingRefusal, GrantId,
-    GrantParent,
+    AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
+    AdvertisementVersion, AdvertisementWithdrawal, DelegationChain, DelegationGrant,
+    DelegationLimits, DiscoveryEpoch, EvidenceIssuer, ForwardingRefusal, ForwardingSupport,
+    GrantId, GrantParent, NodeAdvertisement, NodeAdvertisementInput,
 };
 use super::{
     ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
     DeploymentId, EvidenceClaims, EvidenceOriginError, IdentifierError, IdentityAssurance,
     IdentityNameError, InvalidEvidence, NodeAid, Operation, OperationName, OperationPermission,
-    PrincipalAid, ProofEvidence, ProofPurpose, ProtocolName, RequestBinding, RequestScope,
-    RuntimeSessionId, ScopedActorId, TenantId, VerificationEpoch, VerificationFailure,
-    validate_material,
+    PrincipalAid, ProofEvidence, ProofPurpose, ProofSubject, ProtocolName, RequestBinding,
+    RequestScope, RuntimeSessionId, ScopedActorId, TenantId, VerificationEpoch,
+    VerificationFailure, validate_material,
 };
 
 fn binding() -> RequestBinding {
@@ -116,13 +118,21 @@ fn evidence_retains_purpose_exact_claims_and_its_receiving_identity() {
     let foreign = EvidenceIssuer::new(IdentityAssurance::Cryptographic);
     let test_issuer = EvidenceIssuer::new(IdentityAssurance::SimulatedTestOnly);
     for (proof, purpose) in [
-        (ProofEvidence::Request(chain), ProofPurpose::Request),
-        (ProofEvidence::Forward, ProofPurpose::Forward),
-        (ProofEvidence::Reply, ProofPurpose::Reply),
-        (ProofEvidence::Denial, ProofPurpose::Denial),
+        (
+            ProofEvidence::Request {
+                binding: binding.clone(),
+                delegation: chain,
+            },
+            ProofPurpose::Request,
+        ),
+        (
+            ProofEvidence::Forward(binding.clone()),
+            ProofPurpose::Forward,
+        ),
+        (ProofEvidence::Reply(binding.clone()), ProofPurpose::Reply),
+        (ProofEvidence::Denial(binding.clone()), ProofPurpose::Denial),
     ] {
         let claims = Arc::new(EvidenceClaims {
-            binding: binding.clone(),
             epoch: VerificationEpoch(7),
             expires_at: AuthorityTime(9),
             proof,
@@ -139,7 +149,7 @@ fn evidence_retains_purpose_exact_claims_and_its_receiving_identity() {
             IdentityAssurance::SimulatedTestOnly
         );
         assert_eq!(receipt.purpose(), purpose);
-        assert!(std::ptr::eq(receipt.binding(), &raw const claims.binding));
+        assert_eq!(receipt.request_binding(), Some(&binding));
         assert!(std::ptr::eq(receipt.proof(), &raw const claims.proof));
         assert_eq!(receipt.epoch(), VerificationEpoch(7));
         assert_eq!(receipt.expires_at(), AuthorityTime(9));
@@ -462,5 +472,146 @@ fn grant_order_distinguishes_cesr_codes_and_payloads() {
     assert_distinct_keys(
         grant(DigestCode::Blake3_256, 1),
         grant(DigestCode::Blake3_256, 2),
+    );
+}
+
+#[test]
+fn principal_and_node_aids_implement_display_try_from_and_reject_zenoh_delimiters() {
+    let basic = material(VerKeyCode::Ed25519, vec![7; 32]).to_qb64();
+    let digest = material(DigestCode::Blake3_256, vec![9; 32]).to_qb64();
+    for text in [&basic, &digest] {
+        let principal = PrincipalAid::try_from(text.as_str()).unwrap();
+        let node = NodeAid::try_from(text.as_str()).unwrap();
+        assert_eq!(principal.to_string(), *text);
+        assert_eq!(node.to_string(), *text);
+        assert_eq!(principal, text.parse::<PrincipalAid>().unwrap());
+        assert_eq!(node, text.parse::<NodeAid>().unwrap());
+        assert!(!text.contains(['/', '*', '$', '?', '#', '@', ' ', '\t', '\n', '\0']));
+    }
+
+    let valid_prefix = &basic[..basic.len() - 1];
+    for forbidden in ['/', '*', '$', '?', '#', '@', ' ', '\t', '\n', '\r', '\0'] {
+        let injected_tail = format!("{valid_prefix}{forbidden}");
+        let injected_mid = format!("{}A{forbidden}{}", &basic[..10], &basic[12..]);
+        let suffixed = format!("{basic}{forbidden}tail");
+        for bad in [&injected_tail, &injected_mid, &suffixed] {
+            assert!(
+                PrincipalAid::try_from(bad.as_str()).is_err(),
+                "principal accepted forbidden char {forbidden:?} in {bad:?}"
+            );
+            assert!(
+                NodeAid::try_from(bad.as_str()).is_err(),
+                "node accepted forbidden char {forbidden:?} in {bad:?}"
+            );
+            assert!(bad.parse::<PrincipalAid>().is_err());
+            assert!(bad.parse::<NodeAid>().is_err());
+        }
+    }
+}
+
+#[test]
+fn discovery_advertisement_claims_and_receipt_preserve_purpose_and_subject() {
+    let deployment = DeploymentId::try_from(Box::from("disc-deployment")).unwrap();
+    let tenant = TenantId::try_from(Box::from("disc-tenant")).unwrap();
+    let node: NodeAid = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .unwrap();
+    let runtime = RuntimeSessionId::try_from(Box::from("host-rt-1")).unwrap();
+    let advertisement = NodeAdvertisement::new(
+        NodeAdvertisementInput {
+            deployment: deployment.clone(),
+            tenant,
+            node,
+            runtime,
+            version: AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+            wire_version: core::num::NonZeroU64::MIN,
+            route: AdvertisementRouteInput::Direct {
+                endpoints: vec![
+                    AdvertisementEndpoint::try_from("bombay/v1/disc-deployment/node").unwrap(),
+                ],
+                protocols: vec![AdvertisedProtocol {
+                    protocol: ProtocolName::try_from(Box::from("Counter")).unwrap(),
+                    schema_version: core::num::NonZeroU64::MIN,
+                }],
+                forwarding: ForwardingSupport::Disabled,
+            },
+            ttl_millis: core::num::NonZeroU64::new(30_000).unwrap(),
+            expires_at: AuthorityTime(500),
+        },
+        AdvertisementLimits::standard(),
+    )
+    .unwrap();
+
+    let issuer = EvidenceIssuer::new(IdentityAssurance::Cryptographic);
+    let claims = Arc::new(EvidenceClaims {
+        epoch: VerificationEpoch(3),
+        expires_at: AuthorityTime(500),
+        proof: ProofEvidence::NodeAdvertisement(advertisement.clone()),
+    });
+    assert_eq!(claims.purpose(), ProofPurpose::NodeAdvertisement);
+    assert_eq!(claims.deployment(), &deployment);
+    assert_eq!(
+        claims.subject(),
+        ProofSubject::NodeAdvertisement(&advertisement)
+    );
+    assert_eq!(claims.request_binding(), None);
+    assert_eq!(claims.advertisement(), Some(&advertisement));
+    assert_eq!(claims.withdrawal(), None);
+
+    let receipt = issuer.issue(claims);
+    assert_eq!(receipt.purpose(), ProofPurpose::NodeAdvertisement);
+    assert_eq!(receipt.request_binding(), None);
+    assert_eq!(receipt.advertisement(), Some(&advertisement));
+    assert_eq!(receipt.withdrawal(), None);
+    assert_eq!(
+        receipt.subject(),
+        ProofSubject::NodeAdvertisement(&advertisement)
+    );
+}
+
+#[test]
+fn discovery_withdrawal_claims_and_receipt_preserve_purpose_and_subject() {
+    let deployment = DeploymentId::try_from(Box::from("disc-deployment")).unwrap();
+    let withdrawal = AdvertisementWithdrawal {
+        deployment: deployment.clone(),
+        tenant: TenantId::try_from(Box::from("disc-tenant")).unwrap(),
+        node: "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            .parse()
+            .unwrap(),
+        runtime: RuntimeSessionId::try_from(Box::from("host-rt-1")).unwrap(),
+        version: AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 1,
+        },
+        expires_at: AuthorityTime(500),
+    };
+
+    let issuer = EvidenceIssuer::new(IdentityAssurance::Cryptographic);
+    let claims = Arc::new(EvidenceClaims {
+        epoch: VerificationEpoch(3),
+        expires_at: AuthorityTime(500),
+        proof: ProofEvidence::AdvertisementWithdrawal(withdrawal.clone()),
+    });
+    assert_eq!(claims.purpose(), ProofPurpose::AdvertisementWithdrawal);
+    assert_eq!(claims.deployment(), &deployment);
+    assert_eq!(
+        claims.subject(),
+        ProofSubject::AdvertisementWithdrawal(&withdrawal)
+    );
+    assert_eq!(claims.request_binding(), None);
+    assert_eq!(claims.advertisement(), None);
+    assert_eq!(claims.withdrawal(), Some(&withdrawal));
+
+    let receipt = issuer.issue(claims);
+    assert_eq!(receipt.purpose(), ProofPurpose::AdvertisementWithdrawal);
+    assert_eq!(receipt.request_binding(), None);
+    assert_eq!(receipt.advertisement(), None);
+    assert_eq!(receipt.withdrawal(), Some(&withdrawal));
+    assert_eq!(
+        receipt.subject(),
+        ProofSubject::AdvertisementWithdrawal(&withdrawal)
     );
 }

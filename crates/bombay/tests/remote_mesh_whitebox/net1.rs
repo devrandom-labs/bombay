@@ -62,9 +62,8 @@ use crate::local::endpoint::ActorRef;
 use crate::ports::identity::{
     ActorName, AuthorityTime, AuthorizationDenial, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, IdentityAssurance, NodeAid, OperationName, OperationPermission,
-    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtectionInput, ProtocolName,
-    RequestBinding, TenantId, VerificationContext, VerificationEpoch, VerificationFailure,
-    VerificationInput,
+    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    TenantId, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use crate::prelude::RemoteActor as _;
 use crate::remote::{Network, request_binding};
@@ -133,7 +132,7 @@ async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
         let unknown_inner_bytes = serde_json::to_vec(&with_unknown_inner).unwrap();
         let unknown_inner_sealed = meshes
             .caller
-            .seal(unknown_inner_bytes, ProofPurpose::Request, &expected)
+            .seal(unknown_inner_bytes, ProofSubject::Request(&expected))
             .await
             .unwrap();
         let refused = meshes.admitted(&unknown_inner_sealed).await;
@@ -154,7 +153,7 @@ async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
         let unknown_outer_bytes = serde_json::to_vec(&with_unknown_outer).unwrap();
         let unknown_outer_sealed = meshes
             .caller
-            .seal(unknown_outer_bytes, ProofPurpose::Request, &expected)
+            .seal(unknown_outer_bytes, ProofSubject::Request(&expected))
             .await
             .unwrap();
         let refused = meshes.admitted(&unknown_outer_sealed).await;
@@ -172,7 +171,7 @@ async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
         let wrong_version_bytes = serde_json::to_vec(&wrong_version).unwrap();
         let wrong_version_sealed = meshes
             .caller
-            .seal(wrong_version_bytes, ProofPurpose::Request, &expected)
+            .seal(wrong_version_bytes, ProofSubject::Request(&expected))
             .await
             .unwrap();
         let refused = meshes.admitted(&wrong_version_sealed).await;
@@ -189,7 +188,7 @@ async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
         // Non-canonical / malformed proofs (empty, truncated, flipped byte).
         let canonical_sealed = meshes
             .caller
-            .seal(canonical.clone(), ProofPurpose::Request, &expected)
+            .seal(canonical.clone(), ProofSubject::Request(&expected))
             .await
             .unwrap();
         let truncated = &canonical_sealed.proof[..canonical_sealed.proof.len() / 2];
@@ -286,7 +285,7 @@ async fn r02_wire_binding_vectors_whitespace_altered_bytes_and_wildcards() {
         // Fresh exact-byte proof over the reordered/whitespace JSON admits cleanly.
         let fresh_reordered = meshes
             .caller
-            .seal(pretty_reordered, ProofPurpose::Request, &expected)
+            .seal(pretty_reordered, ProofSubject::Request(&expected))
             .await
             .unwrap();
         let admitted = meshes.admitted(&fresh_reordered).await;
@@ -568,20 +567,29 @@ impl MeshIdentity for VerifyBypassDouble {
         input: VerificationInput<'a>,
     ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
         match input.context {
-            VerificationContext::Expected(expected) => Ok(Arc::new(EvidenceClaims {
-                binding: expected.request.clone(),
-                epoch: VerificationEpoch(0),
-                expires_at: AuthorityTime(u64::MAX),
-                proof: match expected.purpose {
-                    ProofPurpose::Reply => ProofEvidence::Reply,
-                    ProofPurpose::Denial => ProofEvidence::Denial,
-                    ProofPurpose::Forward => ProofEvidence::Forward,
-                    ProofPurpose::Request => {
-                        return self.inner.verify(input).await;
-                    }
-                },
-            })),
-            VerificationContext::InboundRequest { .. } => self.inner.verify(input).await,
+            VerificationContext::Expected(expected) => match expected {
+                ProofSubject::Reply(request) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Reply(request.clone()),
+                })),
+                ProofSubject::Denial(request) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Denial(request.clone()),
+                })),
+                ProofSubject::Forward(request) => Ok(Arc::new(EvidenceClaims {
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Forward(request.clone()),
+                })),
+                ProofSubject::Request(_)
+                | ProofSubject::NodeAdvertisement(_)
+                | ProofSubject::AdvertisementWithdrawal(_) => self.inner.verify(input).await,
+            },
+            VerificationContext::InboundRequest { .. }
+            | VerificationContext::InboundAdvertisement { .. }
+            | VerificationContext::InboundWithdrawal { .. } => self.inner.verify(input).await,
         }
     }
 }
@@ -628,10 +636,7 @@ impl MeshIdentity for CountingVerifyIdentity {
     ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
         if matches!(
             input.context,
-            VerificationContext::Expected(ProofBinding {
-                purpose: ProofPurpose::Reply,
-                ..
-            })
+            VerificationContext::Expected(ProofSubject::Reply(_))
         ) {
             self.reply_verifications.fetch_add(1, Ordering::Relaxed);
         }
@@ -685,7 +690,7 @@ async fn reply_substituted(host: &Node, query: &zenoh::query::Query, field: Corr
     let mutated = field.substitute(&original);
     let reply_bytes = envelope::encode_reply(&mutated, &Value::from(42_u64)).unwrap();
     let sealed = host
-        .seal(reply_bytes, ProofPurpose::Reply, &mutated)
+        .seal(reply_bytes, ProofSubject::Reply(&mutated))
         .await
         .unwrap();
     query
@@ -861,24 +866,21 @@ async fn send_overlapping_replies(
     let reply_a = responder_node
         .seal(
             envelope::encode_reply(&b_a, &Value::from(101_u64)).unwrap(),
-            ProofPurpose::Reply,
-            &b_a,
+            ProofSubject::Reply(&b_a),
         )
         .await
         .unwrap();
     let reply_a_dup = responder_node
         .seal(
             envelope::encode_reply(&b_a, &Value::from(999_u64)).unwrap(),
-            ProofPurpose::Reply,
-            &b_a,
+            ProofSubject::Reply(&b_a),
         )
         .await
         .unwrap();
     let reply_b = responder_node
         .seal(
             envelope::encode_reply(&b_b, &Value::from(202_u64)).unwrap(),
-            ProofPurpose::Reply,
-            &b_b,
+            ProofSubject::Reply(&b_b),
         )
         .await
         .unwrap();
@@ -1236,7 +1238,7 @@ async fn r06_stage_separation() {
                     completed_c.fetch_add(1, Ordering::Release);
                     let reply = envelope::encode_reply(&binding, &Value::from(out)).unwrap();
                     let sealed = host_clone
-                        .seal(reply, ProofPurpose::Reply, &binding)
+                        .seal(reply, ProofSubject::Reply(&binding))
                         .await
                         .unwrap();
                     drop(
@@ -1332,8 +1334,7 @@ async fn r06_send_raw_panic_query(
     let panic_sealed = raw_caller
         .seal(
             envelope::encode_request(&panic_binding, &()).unwrap(),
-            ProofPurpose::Request,
-            &panic_binding,
+            ProofSubject::Request(&panic_binding),
         )
         .await
         .unwrap();
@@ -1838,8 +1839,7 @@ async fn r11_assert_whitebox_misrouted(
     let sealed = admin_caller
         .seal(
             envelope::encode_request(&binding, &()).unwrap(),
-            ProofPurpose::Request,
-            &binding,
+            ProofSubject::Request(&binding),
         )
         .await
         .unwrap();
@@ -2199,8 +2199,7 @@ async fn r12_window_and_receiver_max() {
         .caller
         .seal(
             envelope::encode_request(&mutated_cmd, &(99_u64,)).unwrap(),
-            ProofPurpose::Request,
-            &mutated_cmd,
+            ProofSubject::Request(&mutated_cmd),
         )
         .await
         .unwrap();
@@ -2787,7 +2786,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
         let gen1_reply_bytes = envelope::encode_reply(&gen1_binding, &Value::from(1_u64)).unwrap();
         let gen1_reply = gen1
             .host
-            .seal(gen1_reply_bytes, ProofPurpose::Reply, &gen1_binding)
+            .seal(gen1_reply_bytes, ProofSubject::Reply(&gen1_binding))
             .await
             .unwrap();
         gen1.host.close().await.unwrap();
