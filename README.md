@@ -143,13 +143,26 @@ match app.remote::<Counter>(peer_aid).increment(1).await {
 ```
 
 `.identity(..)` starts the mTLS Zenoh session automatically; peers address
-exposed actors by their `NodeAid`. `.expose()` and `app.remote` do not
-compile on an `App` without an identity. Every remote call ends in a value,
-a proof that the method did not run (`Protection`, `Refused`, or the host's
-authenticated `Denied`), or explicit `Uncertain`. Tests opt in to simulated
-proofs with `.test_identity(..)`.
+exposed actors by their `NodeAid`. `Network` supports all three first-class
+Zenoh roles:
 
-### 4. HTTP (`feature = "axum"`)
+- `Network::client(connect, roots)` (`NetworkLayout::Client`) — outbound-only
+  clients (phones, laptops, NAT'd edge nodes) that dial routers or peers over
+  mTLS and remain addressable inbound by `NodeAid` without opening a listening
+  port.
+- `Network::peer(listen, connect, roots)` (`NetworkLayout::Peer`) —
+  peer-to-peer mesh nodes listening, connecting, or both.
+- `Network::router(listen, connect, roots)` (`NetworkLayout::Router`) —
+  embedded mTLS Zenoh routers that forward traffic between clients and peers
+  (and optionally connect upstream to other routers) while also hosting their
+  own `.expose()`d actors in the same `App`.
+
+`.expose()` and `app.remote` do not compile on an `App` without an identity.
+Every remote call ends in a value, a proof that the method did not run
+(`Protection`, `Refused`, or the host's authenticated `Denied`), or explicit
+`Uncertain`. Tests opt in to simulated proofs with `.test_identity(..)`.
+
+### 4. Local single-node HTTP (`feature = "axum"`)
 
 ```rust,ignore
 App::new()
@@ -158,9 +171,13 @@ App::new()
     .await?;
 ```
 
-`serve` binds before any actor starts, serves until the application is asked
-to stop or an actor terminates, then shuts every actor down and reports both
-results.
+`App::serve` is strictly for single-node local HTTP applications (where
+Kubernetes or an external load balancer owns HTTP routing across instances);
+mesh nodes interact natively through Zenoh actor messages instead, so combining
+`.identity(..)` (or `.test_identity(..)`) with `.serve(..)` is rejected at
+compile time. `serve` binds before any actor starts, serves until the
+application is asked to stop or an actor terminates, then shuts every actor
+down and reports both results.
 
 ## Outcomes stay explicit
 

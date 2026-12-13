@@ -30,6 +30,21 @@ pub enum ServeError {
     Shutdown(#[from] ShutdownError),
 }
 
+/// An application identity allowed to serve local HTTP with [`App::serve`]:
+/// only the identity-less `()`.
+#[diagnostic::on_unimplemented(
+    message = "`App::serve` is for single-node local HTTP applications; mesh nodes interact through Zenoh messages",
+    label = "this `App` is configured with a mesh identity",
+    note = "remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`"
+)]
+#[allow(
+    private_bounds,
+    reason = "the runtime alone decides which application identities serve local HTTP"
+)]
+pub trait LocalHttp: AppIdentity {}
+
+impl LocalHttp for () {}
+
 #[allow(
     private_bounds,
     reason = "the runtime alone opens and closes an application's identity"
@@ -37,6 +52,10 @@ pub enum ServeError {
 impl<Actors: Registrations, Store: 'static, Identity: AppIdentity> App<Actors, Store, Identity> {
     /// Bind `address`, start the application, and serve the router built from
     /// the running application.
+    ///
+    /// `App::serve` is for single-node local HTTP applications; combining
+    /// `.identity(...)` (or `.test_identity(...)`) with `.serve(...)` does not
+    /// compile. Mesh nodes interact through Zenoh actor messages instead.
     ///
     /// The listener is bound before any actor starts. Serving drains and ends
     /// when [`RunningApp::stopped`] resolves: a [`StopHandle`](super::StopHandle)
@@ -53,7 +72,10 @@ impl<Actors: Registrations, Store: 'static, Identity: AppIdentity> App<Actors, S
         self,
         address: SocketAddr,
         router: impl FnOnce(&RunningApp<Actors, Store, Identity>) -> Router,
-    ) -> Result<(), ServeError> {
+    ) -> Result<(), ServeError>
+    where
+        Identity: LocalHttp,
+    {
         let listener = bind_listener(address).await.map_err(ServeError::Bind)?;
         let app = self.start().await?;
         let router = match catch_unwind(AssertUnwindSafe(|| router(&app))) {

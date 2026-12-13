@@ -20,6 +20,9 @@ use tokio::time::timeout;
 const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const NOBODY: &str = "EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const ROUTER: &str = "EHJvdXRlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const FIRST_CLIENT: &str = "DGNsaWVudGEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const SECOND_CLIENT: &str = "DGNsaWVudGIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: u64 = 0x5eed;
 const BOUND: Duration = Duration::from_secs(30);
 const UNANSWERED: Duration = Duration::from_millis(750);
@@ -98,9 +101,17 @@ async fn host(
     network: Network,
     identity: impl FnOnce(SimulatedMeshIdentity) -> SimulatedMeshIdentity,
 ) -> RunningApp<(bombay::remote::Exposed<Counter>, ()), (), Mesh> {
+    exposed_node(HOST, network, identity).await
+}
+
+async fn exposed_node(
+    node: &str,
+    network: Network,
+    identity: impl FnOnce(SimulatedMeshIdentity) -> SimulatedMeshIdentity,
+) -> RunningApp<(bombay::remote::Exposed<Counter>, ()), (), Mesh> {
     App::new()
         .test_identity(identity(SimulatedMeshIdentity::new(
-            aid(HOST),
+            aid(node),
             deployment(),
             network,
             SECRET,
@@ -108,7 +119,7 @@ async fn host(
         .actor(Counter::default().expose())
         .start()
         .await
-        .expect("the host starts")
+        .expect("the node starts")
 }
 
 async fn caller(network: Network, secret: u64) -> RunningApp<(), (), Mesh> {
@@ -413,10 +424,121 @@ async fn two_actors_exposed_under_one_protocol_are_refused_before_anything_start
     assert!(started.actors().is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_clients_call_each_other_and_the_router_through_an_embedded_router() {
+    timeout(BOUND, async {
+        let reserved = reserve_listener();
+        let router_address = format!(
+            "localhost:{}",
+            reserved.local_addr().expect("the port is bound").port()
+        );
+        drop(reserved);
+
+        let router_network = Network::router(
+            endpoints(&Holder::Router, vec![router_address.clone()]),
+            None,
+            deployment_roots(),
+        );
+        let first_client_network = Network::client(
+            endpoints(&Holder::Caller, vec![router_address.clone()]),
+            deployment_roots(),
+        );
+        let second_client_network = Network::client(
+            endpoints(&Holder::Recipient, vec![router_address]),
+            deployment_roots(),
+        );
+
+        let router = exposed_node(ROUTER, router_network, |identity| identity).await;
+        let first_client =
+            exposed_node(FIRST_CLIENT, first_client_network, |identity| identity).await;
+        let second_client =
+            exposed_node(SECOND_CLIENT, second_client_network, |identity| identity).await;
+
+        assert_eq!(
+            first_client
+                .remote::<Counter>(aid(SECOND_CLIENT))
+                .increment(Step { by: 4 })
+                .await
+                .expect("first client calls second client through the router"),
+            Some(4)
+        );
+        assert_eq!(
+            second_client
+                .actor::<Counter, _>()
+                .value()
+                .await
+                .expect("second client local value"),
+            4
+        );
+
+        assert_eq!(
+            second_client
+                .remote::<Counter>(aid(FIRST_CLIENT))
+                .increment(Step { by: 9 })
+                .await
+                .expect("second client calls first client through the router"),
+            Some(9)
+        );
+        assert_eq!(
+            first_client
+                .actor::<Counter, _>()
+                .value()
+                .await
+                .expect("first client local value"),
+            9
+        );
+
+        assert_eq!(
+            first_client
+                .remote::<Counter>(aid(ROUTER))
+                .increment(Step { by: 5 })
+                .await
+                .expect("first client calls the router's own exposed actor"),
+            Some(5)
+        );
+        assert_eq!(
+            router
+                .actor::<Counter, _>()
+                .value()
+                .await
+                .expect("router local value"),
+            5
+        );
+
+        assert_eq!(
+            router
+                .remote::<Counter>(aid(SECOND_CLIENT))
+                .increment(Step { by: 3 })
+                .await
+                .expect("the router calls second client"),
+            Some(7)
+        );
+        assert_eq!(
+            second_client
+                .actor::<Counter, _>()
+                .value()
+                .await
+                .expect("second client updated local value"),
+            7
+        );
+
+        first_client.shutdown().await.expect("first client retires");
+        second_client
+            .shutdown()
+            .await
+            .expect("second client retires");
+        router.shutdown().await.expect("the router retires");
+    })
+    .await
+    .expect("client-to-client routing through the embedded router finishes in bound");
+}
+
 #[test]
 fn remote_actors_require_an_identity_and_a_routable_name() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/expose_requires_identity.rs");
     cases.compile_fail("tests/compile/fail/remote_lookup_requires_identity.rs");
     cases.compile_fail("tests/compile/fail/remote_actor_misuse.rs");
+    #[cfg(feature = "axum")]
+    cases.compile_fail("tests/compile/fail/serve_rejects_mesh_identity.rs");
 }

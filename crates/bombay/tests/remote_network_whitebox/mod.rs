@@ -122,8 +122,9 @@ fn unsupported_transport_limits_refuse_before_opening() {
 // Observe every original address/path/secret allocation without copying contents.
 fn originals(network: &Network) -> Vec<(*const u8, usize)> {
     let directions = match &network.layout {
+        NetworkLayout::Client { connect } => [Some(connect), None],
         NetworkLayout::Peer { connect, listen } => [connect.as_ref(), listen.as_ref()],
-        NetworkLayout::RouterClient { connect } => [Some(connect), None],
+        NetworkLayout::Router { listen, connect } => [connect.as_ref(), Some(listen)],
     };
     let mut sources = vec![&network.deployment_roots];
     let mut originals = Vec::new();
@@ -185,12 +186,30 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
             vec!["[::]:7449"],
         ),
         (
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: connecting(),
             },
             WhatAmI::Client,
             vec!["router.example.test:7447", "[::1]:7448"],
             vec![],
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: None,
+            },
+            WhatAmI::Router,
+            vec![],
+            vec!["[::]:7449"],
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: Some(connecting()),
+            },
+            WhatAmI::Router,
+            vec!["router.example.test:7447", "[::1]:7448"],
+            vec!["[::]:7449"],
         ),
     ] {
         let network = Network { layout, ..peer() };
@@ -420,6 +439,10 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
     empty_connect_beside_listen.addresses.clear();
     let mut empty_listen_beside_connect = listening();
     empty_listen_beside_connect.addresses.clear();
+    let mut empty_router_listen = listening();
+    empty_router_listen.addresses.clear();
+    let mut empty_router_connect = connecting();
+    empty_router_connect.addresses.clear();
     for (layout, expected_field) in [
         (
             NetworkLayout::Peer {
@@ -443,7 +466,7 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
             "listen/endpoints",
         ),
         (
-            NetworkLayout::RouterClient {
+            NetworkLayout::Client {
                 connect: empty_client,
             },
             "connect/endpoints",
@@ -461,6 +484,20 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
                 listen: Some(empty_listen_beside_connect),
             },
             "listen/endpoints",
+        ),
+        (
+            NetworkLayout::Router {
+                listen: empty_router_listen,
+                connect: None,
+            },
+            "listen/endpoints",
+        ),
+        (
+            NetworkLayout::Router {
+                listen: listening(),
+                connect: Some(empty_router_connect),
+            },
+            "connect/endpoints",
         ),
     ] {
         let network = Network { layout, ..peer() };
@@ -484,12 +521,21 @@ fn injected_endpoint_metadata_and_configuration_are_not_plain_addresses() {
         connect.addresses = vec![address.into()];
         let mut listen = listening();
         listen.addresses = vec![address.into()];
+        let mut router_listen = listening();
+        router_listen.addresses = vec![address.into()];
         for (layout, expected_field) in [
-            (NetworkLayout::RouterClient { connect }, "connect/endpoints"),
+            (NetworkLayout::Client { connect }, "connect/endpoints"),
             (
                 NetworkLayout::Peer {
                     connect: None,
                     listen: Some(listen),
+                },
+                "listen/endpoints",
+            ),
+            (
+                NetworkLayout::Router {
+                    listen: router_listen,
+                    connect: None,
                 },
                 "listen/endpoints",
             ),
@@ -515,7 +561,7 @@ fn native_address_failures_preserve_the_actual_error_source_and_input() {
         let mut connect = connecting();
         connect.addresses = vec![address];
         let network = Network {
-            layout: NetworkLayout::RouterClient { connect },
+            layout: NetworkLayout::Client { connect },
             ..peer()
         };
         let before = originals(&network);
@@ -602,7 +648,7 @@ fn non_utf8_credential_paths_preserve_all_five_original_allocations() {
     }
 }
 
-fn query_layouts() -> [NetworkLayout; 4] {
+fn query_layouts() -> [NetworkLayout; 6] {
     [
         NetworkLayout::Peer {
             connect: Some(connecting()),
@@ -616,10 +662,55 @@ fn query_layouts() -> [NetworkLayout; 4] {
             connect: Some(connecting()),
             listen: Some(listening()),
         },
-        NetworkLayout::RouterClient {
+        NetworkLayout::Client {
             connect: connecting(),
         },
+        NetworkLayout::Router {
+            listen: listening(),
+            connect: None,
+        },
+        NetworkLayout::Router {
+            listen: listening(),
+            connect: Some(connecting()),
+        },
     ]
+}
+
+#[test]
+fn role_constructors_select_each_layout_with_bounded_defaults() {
+    let client = Network::client(
+        connecting(),
+        CredentialSource::File("unopened-deployment-roots.pem".into()),
+    );
+    assert_eq!(
+        client.to_configuration().unwrap().mode(),
+        &Some(WhatAmI::Client)
+    );
+    let router = Network::router(
+        listening(),
+        Some(connecting()),
+        CredentialSource::File("unopened-deployment-roots.pem".into()),
+    );
+    let router_config = router.to_configuration().unwrap();
+    assert_eq!(router_config.mode(), &Some(WhatAmI::Router));
+    assert_eq!(
+        router_config
+            .listen()
+            .endpoints()
+            .get(WhatAmI::Router)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        router_config
+            .connect()
+            .endpoints()
+            .get(WhatAmI::Router)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
