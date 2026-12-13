@@ -702,7 +702,7 @@
               pnameSuffix = "-sim-campaign";
               nativeBuildInputs = [ pkgs.jq ];
               buildPhaseCargoCommand = ''
-                cargoWithProfile test --locked --no-run -p bombay-rs --lib --message-format=json \
+                cargoWithProfile test --locked --no-run -p bombay-rs --lib --message-format=json-render-diagnostics \
                   > "$TMPDIR/sim-campaign-artifacts.json"
                 bin="$(jq -ers '
                   [

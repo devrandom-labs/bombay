@@ -448,7 +448,7 @@ jobs:
         if: always() && (steps.routine_sim_campaign.outcome == 'success' || steps.routine_sim_campaign.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sim-campaign-routine-${{ github.run_id }}
+          name: sim-campaign-routine-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/sim-campaign/routine/
           if-no-files-found: error
           retention-days: 14
@@ -499,7 +499,7 @@ jobs:
         if: always() && (steps.scheduled_sim_campaign.outcome == 'success' || steps.scheduled_sim_campaign.outcome == 'failure')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sim-campaign-scheduled-${{ github.run_id }}
+          name: sim-campaign-scheduled-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/sim-campaign/scheduled/
           if-no-files-found: error
           retention-days: 14
