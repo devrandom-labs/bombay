@@ -662,10 +662,11 @@ separate `impl` block. Methods default to `OperationPermission::Send`
 (`#[bombay(permission = "send")]`); annotate privileged methods with
 `#[bombay(permission = "stop")]` (`OperationPermission::Stop`) or
 `#[bombay(permission = "administer")]` (`OperationPermission::Administer`) so
-both caller requests and host route checks bind that permission via
-`RemoteActor::operation_permission`. `#[bombay(permission = ...)]` is rejected
-on non-remote actors or associated functions without `self`, and remote method
-names cannot shadow `RemoteRef`'s `with_timeout` or `via`.
+caller requests (`RemoteCaller::call_with_permission`) and host route checks
+(`RemoteActor::operation_permission`) both bind that permission.
+`#[bombay(permission = ...)]` is rejected on non-remote actors and on items
+other than `&self` / `&mut self` methods, and remote method names cannot shadow
+`RemoteRef`'s `with_timeout` or `via`.
 `.actor(actor.expose())`, `.actor(actor.workers(n).expose())` or
 `.actor(actor.supervise().expose())` declares the actor's route once the
 application starts; without an identity it does not compile, and two exposed
@@ -756,12 +757,14 @@ deployment and two-hop `ForwardingProvenance`, verifies the original caller's
 request proof, filters duplicate bursts through its bounded replay guard,
 consults `authorize_forwarding` (dropping refused relays unanswered rather than
 fabricating `Denied`), countersigns the unmodified request bytes and origin
-proof with `ProofPurpose::Forward`, and relays the target's first verified
-reply or denial verbatim. The target validates the two-hop provenance, verifies
-both the gateway attestation and the original caller's proof, checks its replay
-window against the original caller session (never substituting the gateway),
-and runs `authorize_inbound` with the original caller's claims and forwarding
-provenance (`InboundCall::caller`, `InboundCall::forwarding`). Each request
+proof with `bombay::ports::identity::ProofPurpose::Forward`, and relays the
+target's first verified reply or denial verbatim. The target validates the
+two-hop provenance, verifies both the gateway attestation and the original
+caller's proof, checks its replay window against the original caller session
+(never substituting the gateway), and runs `authorize_inbound` with the
+original caller's `EvidenceClaims` and `RequestBinding` (`request.caller`,
+`request.forwarding`) before passing the admitted `InboundCall`
+(`InboundCall::caller`, `InboundCall::forwarding`) to `RemoteActor::dispatch`. Each request
 carries a sequence, monotonic per target runtime, that the host checks against
 its replay window before `authorize_inbound` and reserves only for an
 authorized call, so a denied caller claims no replay session. A refused request
