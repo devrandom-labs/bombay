@@ -20,6 +20,7 @@ pub use crate::domain::placement::{
 pub use crate::ports::identity::AuthorityTime;
 
 #[cfg(test)]
+#[path = "../../tests/durable_whitebox/placement.rs"]
 mod tests;
 
 /// The exact scope and authenticated holder requesting a writer reservation.
