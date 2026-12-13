@@ -11,10 +11,13 @@ fail() { echo "backlog-test: $*" >&2; exit 1; }
 # the number of a merged card of fixture/home: 137 comes before its card and
 # 138 after it, so no order of the items hides one behind the other. The third,
 # 139, is merged. #205 holds links to done issues inside the characters that
-# wrap a link, so it is ready. #206 holds links that name no card: a host
-# alone, one path part, an upstream issue with the number of #206, and two
-# links with no space between them. GitHub allows no "~" in a name; a link with
-# one must still keep its repository.
+# wrap a link, so it is ready. #206 holds links that name no card of the
+# project: a host alone, one path part, a Markdown link to an upstream issue
+# and an upstream issue with the number of #206. It also holds a link of the
+# project, the merged card 137, with a second link after a comma. The second
+# link does not start after white space or an opening character, so it is no
+# link and names nothing. GitHub allows no "~" in a
+# name; a link with one must still keep its repository.
 cat > "$work/board.json" <<'BOARD'
 {"items":[
   {"content":{"number":137,"repository":"other/upstream"},"title":"Upstream defect","assignees":["fixture-owner"]},
@@ -47,9 +50,9 @@ ready now:
   #205	-	Waits for done issues in wrapped links
 cards outside the run of this lane that block open cards:
   other/upstream#137 - - - fixture-owner blocks 2: Upstream defect
-  other/upstream#138 Task DevOps Phase 1 fixture-owner blocks 2: Upstream task with every board field
-  /tracker.example#137 not in the project blocks 1
+  https://tracker.example#137 not in the project blocks 1
   other#138 not in the project blocks 1
+  other/upstream#138 Task DevOps Phase 1 fixture-owner blocks 1: Upstream task with every board field
   other/upstream#206 not in the project blocks 1
   other/upstream#999 not in the project blocks 1
   other/up~stream#137 not in the project blocks 1
@@ -92,12 +95,12 @@ cards with needs-joel:
   #201 DevOps Waits for the upstream defect
 cards that open tasks wait for and no run can select:
   other/upstream#137 kind=null phase=null workstream=null status=null assignees=fixture-owner blocks 2 Upstream defect
-  other/upstream#138 kind=Task phase=Phase 1 workstream=DevOps status=Active assignees=fixture-owner blocks 2 Upstream task with every board field
+  other/upstream#138 kind=Task phase=Phase 1 workstream=DevOps status=Active assignees=fixture-owner blocks 1 Upstream task with every board field
 cards that block the most open Phase 1 tasks:
   other/upstream#137 (no status) blocks 2
-  other/upstream#138 (Active) blocks 2
-  /tracker.example#137 (not on the board) blocks 1
+  https://tracker.example#137 (not on the board) blocks 1
   other#138 (not on the board) blocks 1
+  other/upstream#138 (Active) blocks 1
   other/upstream#206 (not on the board) blocks 1
   other/upstream#999 (not on the board) blocks 1
 open cards in a dependency loop:
@@ -137,5 +140,74 @@ for mode in next status; do
   diff -u <(echo 'jq: error: backlog: item #301 has a number and no repository') \
     <(sed -E 's/ \(at [^)]*\)//' "$work/error") || fail "wrong error for an item with no repository in mode $mode"
 done
+
+# The text of a link is read from where it starts to /issues/<number>. A board
+# with the merged card 137, the open card 140 of another lane and the open card
+# 210, which holds the body, shows what the body names: the first line of the
+# status, then the cards outside the lane that it waits for.
+cat > "$work/links.json" <<'BOARD'
+{"items":[
+  {"content":{"number":137,"repository":"fixture/home"},"title":"Merged","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Merged","assignees":["fixture-owner"]},
+  {"content":{"number":140,"repository":"fixture/home"},"title":"Open","kind":"Task","phase":"Phase 1","workstream":"Runtime","status":"Active","assignees":["fixture-owner"]}
+]}
+BOARD
+named() { # body of the dependencies of the card 210, and what stands between the heading and it
+  local newline=$'\n'
+  jq --arg body "## Dependencies${2-$newline}$1" '.items += [{"content":{"number":210,"repository":"fixture/home","body":$body},"title":"Holds links","kind":"Task","phase":"Phase 1","workstream":"DevOps","status":"Active","sequence":1,"assignees":["fixture-owner"]}]' \
+    "$work/links.json" > "$work/named.json"
+  jq -r --arg lane nix --arg mode status --arg skip '' --arg assignee fixture-owner \
+    --arg repository fixture/home -f "$architecture/backlog.jq" "$work/named.json" | sed -n '1p;/^cards outside/,$p'
+}
+none='open 1, ready 1, waiting for Joel'"'"'s answer 0
+cards outside the run of this lane that block open cards:'
+card='open 1, ready 0, waiting for Joel'"'"'s answer 0
+cards outside the run of this lane that block open cards:
+  #140 Task Runtime Phase 1 fixture-owner blocks 1: Open'
+key() { # the key of a link that blocks, and what it shows
+  printf "open 1, ready 0, waiting for Joel's answer 0\ncards outside the run of this lane that block open cards:\n  %s not in the project blocks 1" "$1"
+}
+upstream=https://github.com/other/upstream
+while IFS='|' read -r label body expected; do
+  body=$(printf '%b' "$body")
+  case $expected in
+    none) expected=$none ;;
+    card) expected=$card ;;
+    *) expected=$(key "$expected") ;;
+  esac
+  diff -u <(printf '%s\n' "$expected") <(named "$body") || fail "wrong dependencies for $label"
+done <<'CASES'
+host and one path part|https://fixture/home/issues/140|https://fixture/home#140
+a closing parenthesis ends the text|https://tracker.example/area(v2)/issues/140|none
+a number ends the link|https://github.com/other/upstream/issues/999/issues/140|other/upstream#999
+a link to another repository|https://github.com/other/upstream/issues/140|other/upstream#140
+a link to the API|https://api.github.com/repos/other/upstream/issues/140|other/upstream#140
+a Markdown link|[x](https://github.com/Fixture/Home/issues/140)|card
+an angle link|<https://github.com/fixture/home/issues/140>|card
+a path of the project at the start|/issues/140|card
+a Markdown mark|**/issues/140**|**#140
+text before a scheme|**https://fixture/home/issues/140**|**https://fixture/home#140
+no scheme and a host|//fixture/home/issues/140|//fixture/home#140
+an empty path part after a host|https://fixture//home/issues/140|https://fixture//home#140
+an empty path part at the start|/Home/issues/140|/Home#140
+a host after a path part|/https://fixture/home/issues/140|/https://fixture/home#140
+a host after a host|https://proxy.example/https://fixture/home/issues/140|https://proxy.example/https://fixture/home#140
+a comma ends no link|/issues/140,/issues/141|card
+a semicolon is link text|a;/issues/140|a;#140
+CASES
+
+# Each character that keeps a link from running on ends the text of a link.
+# Opening ones and white space start the link at /issues/, a closing one does
+# not, so a link of the project follows only the first.
+for character in ' ' $'\t' '(' '[' '<' '"' "'" '`'; do
+  [ "$(named "$upstream$character/issues/140")" = "$card" ] || fail "no link of the project after ${character:-white space} at the end of the text of a link"
+  [ "$(named "${character}/issues/140")" = "$card" ] || fail "no link of the project after ${character:-white space} at the start of the text"
+done
+for character in ')' ']' '>'; do
+  [ "$(named "$upstream$character/issues/140")" = "$none" ] || fail "a link of the project starts after $character"
+  [ "$(named "x$character/issues/140")" = "$none" ] || fail "a link of the project starts after x$character"
+done
+[ "$(named '/issues/140' '')" = "$card" ] || fail 'no link of the project at the start of the text'
+[ "$(named 'a|/issues/140')" = "$(key 'a|#140')" ] || fail 'a bar is link text'
+[ "$(named "7/issues/140")" = "$(key '7#140')" ] || fail 'a digit does not begin the text of a link'
 
 echo 'backlog-test: only an issue of the project repository is a card, and a link names a card only with no repository or that of the project'
