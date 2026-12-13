@@ -16,9 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::observe::{Observation, Publisher, pair};
 
+use super::lifecycle::{ClosedSlot, PendingSlotRetirement};
 use super::{
-    ActivationId, DispatchId, DrainFailure, EntityId, EntityRetirementError, EntitySlot,
-    LifecyclePhase, Refusal, RetirementMode, SlotEffect, SlotEvent, TransitionEvidence,
+    ActivationId, DispatchId, DrainFailure, EntityId, EntityRetirementError,
+    EntityShutdownDisposition, EntitySlot, FailedDelivery, LifecyclePhase, Refusal, RetirementMode,
+    SlotEffect, SlotEvent, TransitionEvidence,
 };
 
 /// Validated fixed sizing and admission limits for a local directory.
@@ -169,11 +171,16 @@ pub(super) struct SlotRow<Id, DirectorySlot> {
     pub(super) slot: Arc<DirectorySlot>,
 }
 
-struct SlotExecution<C, E, L> {
-    state: SlotState<C, E, L>,
-    pending: VecDeque<SlotRequest<C, E, L>>,
+struct RetirementNotice {
+    publication: Publisher<RetirementMode>,
+    observation: Observation<RetirementMode>,
+}
+
+struct SlotExecution<Command, Endpoint, Lease> {
+    state: SlotState<Command, Endpoint, Lease>,
+    pending: VecDeque<SlotRequest<Command, Endpoint, Lease>>,
     dispatch: SlotDispatchPhase,
-    retirement: Option<(Publisher<RetirementMode>, Observation<RetirementMode>)>,
+    retirement: Option<RetirementNotice>,
 }
 
 enum SlotRequest<C, E, L> {
@@ -276,11 +283,14 @@ impl<C, E: Clone, L> Slot<C, E, L> {
             },
             SlotState::Poisoned => panic!("entity slot transition poisoned"),
         };
-        let observation = if let Some((_, observation)) = &execution.retirement {
-            observation.clone()
+        let observation = if let Some(notice) = &execution.retirement {
+            notice.observation.clone()
         } else {
             let (publication, observation) = pair();
-            execution.retirement = Some((publication, observation.clone()));
+            execution.retirement = Some(RetirementNotice {
+                publication,
+                observation: observation.clone(),
+            });
             observation
         };
         let installed = execution.submit(SlotEvent::BeginDrain {
@@ -294,7 +304,7 @@ impl<C, E: Clone, L> Slot<C, E, L> {
             .execution
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((publication, _)) = execution.retirement.take() {
+        if let Some(RetirementNotice { publication, .. }) = execution.retirement.take() {
             // Completion follows all earlier effects, including exact-slot removal,
             // even when another interpreter currently owns this queue.
             execution
@@ -341,21 +351,20 @@ impl<C, E: Clone, L> Slot<C, E, L> {
             .is_empty()
     }
 
-    pub(super) fn retirement_disposition(&self) -> Result<(), Option<ActivationId>> {
+    pub(super) fn shutdown_disposition(&self) -> EntityShutdownDisposition {
         let execution = self
             .execution
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match &execution.state {
-            SlotState::Ready(EntitySlot::Inactive) => Ok(()),
-            SlotState::Ready(state) => Err(state.activation_id()),
-            SlotState::Poisoned => Err(None),
+            SlotState::Ready(state) => state.shutdown_disposition(),
+            SlotState::Poisoned => EntityShutdownDisposition::Poisoned,
         }
     }
 
     // Only the admission-closed, task-idle family owner calls this. The pure
     // state owns every lease still available; unavailable values are not invented.
-    pub(super) fn close_family(&self) -> Option<(ActivationId, E, L, Result<(), DrainFailure>)> {
+    pub(super) fn close_family(&self) -> Option<PendingSlotRetirement<E, L>> {
         let mut execution = self
             .execution
             .lock()
@@ -364,7 +373,11 @@ impl<C, E: Clone, L> Slot<C, E, L> {
         let SlotState::Ready(state) = state else {
             return None;
         };
-        let (state, effects, retirement) = state.close_family();
+        let ClosedSlot {
+            state,
+            effects,
+            retirement,
+        } = state.close_family();
         execution.state = SlotState::Ready(state);
         effects.for_each(|effect| execution.pending.push_back(SlotRequest::Effect(effect)));
         retirement
@@ -578,7 +591,7 @@ where
         &self,
         entity_id: &EntityId<I>,
         activation_id: ActivationId,
-        failure: Option<(DispatchId, C)>,
+        failure: Option<FailedDelivery<C>>,
     ) -> InstalledSlotDecision<I, C, E, L> {
         self.submit_or_inactive(
             entity_id,
