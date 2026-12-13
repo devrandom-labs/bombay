@@ -21,7 +21,7 @@ workspace = true
 [features]
 default = []
 conformance = []
-durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
+durable = ["dep:futures-util", "dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "bombay-durable-drivers/durable"]
 remote = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser"]
 axum = ["dep:axum", "tokio/net"]
 

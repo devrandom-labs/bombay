@@ -169,6 +169,8 @@ dependencies = [
  "mnesis",
  "mnesis-store",
  "parking_lot",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",
