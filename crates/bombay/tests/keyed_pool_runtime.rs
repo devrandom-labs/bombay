@@ -34,6 +34,7 @@ use bombay::{
     ActorEndpoint, ActorNotificationReceipts, App, ExternalActor, MailboxCapacity, RunningApp,
     ShutdownReport, WorkerFactory, WorkerPreparationSource, WorkerPreparationStart,
 };
+use core::cmp::Ordering as CmpOrdering;
 use core::convert::Infallible;
 use core::time::Duration;
 use parking_lot::Mutex;
@@ -47,20 +48,53 @@ enum ShardRole {
     Replica,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct AccountKey(String);
+#[derive(Clone, Debug)]
+struct AccountKey {
+    name: String,
+    _custody: Option<Arc<()>>,
+}
 
 impl AccountKey {
     fn new(name: &str) -> Self {
-        Self(String::from(name))
+        Self {
+            name: String::from(name),
+            _custody: None,
+        }
+    }
+
+    fn with_custody(name: &str, token: Arc<()>) -> Self {
+        Self {
+            name: String::from(name),
+            _custody: Some(token),
+        }
     }
 
     fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.name.as_str()
     }
 
     fn allocation(&self) -> usize {
-        self.0.as_ptr() as usize
+        self.name.as_ptr() as usize
+    }
+}
+
+impl PartialEq for AccountKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for AccountKey {}
+
+impl PartialOrd for AccountKey {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AccountKey {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.name.cmp(&other.name)
     }
 }
 
@@ -68,6 +102,7 @@ impl AccountKey {
 struct KeyedJob {
     label: String,
     value: u16,
+    custody: Option<Arc<()>>,
 }
 
 impl KeyedJob {
@@ -75,6 +110,15 @@ impl KeyedJob {
         Self {
             label: String::from(label),
             value,
+            custody: None,
+        }
+    }
+
+    fn with_custody(label: &str, value: u16, token: Arc<()>) -> Self {
+        Self {
+            label: String::from(label),
+            value,
+            custody: Some(token),
         }
     }
 
@@ -135,6 +179,7 @@ struct HoldShardWorker {
     start_mode: WorkerStartMode,
     admitted: Arc<AtomicUsize>,
     active: Option<Assignment<KeyedJob>>,
+    _custody: Option<Arc<()>>,
 }
 
 impl HoldShardWorker {
@@ -144,6 +189,17 @@ impl HoldShardWorker {
             start_mode: WorkerStartMode::ServeAssignments,
             admitted,
             active: None,
+            _custody: None,
+        }
+    }
+
+    fn with_custody(role: ShardRole, admitted: Arc<AtomicUsize>, token: Option<Arc<()>>) -> Self {
+        Self {
+            role,
+            start_mode: WorkerStartMode::ServeAssignments,
+            admitted,
+            active: None,
+            _custody: token,
         }
     }
 
@@ -153,6 +209,7 @@ impl HoldShardWorker {
             start_mode: WorkerStartMode::StopWhenIdle,
             admitted,
             active: None,
+            _custody: None,
         }
     }
 }
@@ -274,6 +331,7 @@ struct HeldPreparationSource {
     prepared: Option<oneshot::Sender<ShardRole>>,
     release: Option<oneshot::Receiver<()>>,
     activations: Option<mpsc::Sender<ActivatedWorker>>,
+    worker_custody: Option<Arc<()>>,
 }
 
 impl WorkerSource<ShardRole, HoldShardWorker, ActivationSignal> for HeldPreparationSource {
@@ -299,7 +357,11 @@ impl WorkerPreparationSource<ShardRole, HoldShardWorker, ActivationSignal>
             .clone()
             .expect("held preparation carries an activation sender");
         WorkerPreparationStart::Submitted(WorkerSubmission::with_startup(
-            HoldShardWorker::new(*role, Arc::clone(&self.admitted)),
+            HoldShardWorker::with_custody(
+                *role,
+                Arc::clone(&self.admitted),
+                self.worker_custody.take(),
+            ),
             ActivationSignal {
                 role: *role,
                 generation: 2,
@@ -321,6 +383,7 @@ impl WorkerPreparationSource<ShardRole, HoldShardWorker, ActivationSignal>
 }
 
 struct HeldPreparationConfig<Diagnostics> {
+    roles: OrderedRoles<ShardRole>,
     admitted: Arc<AtomicUsize>,
     replica_mode: WorkerStartMode,
     interruption: Interruption,
@@ -328,6 +391,7 @@ struct HeldPreparationConfig<Diagnostics> {
     prep_held_tx: oneshot::Sender<ShardRole>,
     prep_release_rx: oneshot::Receiver<()>,
     activations: mpsc::Sender<ActivatedWorker>,
+    replacement_custody: Option<Arc<()>>,
     diagnostics: DiagnosticDisposition<Diagnostics>,
 }
 
@@ -416,11 +480,11 @@ async fn expect_activated(
     assert_eq!(started, Some(ActivatedWorker { role, generation }));
 }
 
-async fn submit_accepted(
+async fn submit_accepted_key(
     customer: &mut ExternalActor<KeyedCustomerProtocol>,
     pool: &EstablishedRecipient<KeyedCommandProtocol>,
     submission: u64,
-    key: &str,
+    key: AccountKey,
     job_payload: KeyedJob,
     expected_role: ShardRole,
 ) -> AcceptedJob {
@@ -429,7 +493,7 @@ async fn submit_accepted(
             pool,
             KeyedCommand::submit(
                 SubmissionId::new(submission),
-                AccountKey::new(key),
+                key,
                 job_payload,
                 customer.recipient(),
             ),
@@ -448,6 +512,25 @@ async fn submit_accepted(
     assert_eq!(accepted_submission, SubmissionId::new(submission));
     assert_eq!(binding.role(), &expected_role);
     AcceptedJob { job, binding }
+}
+
+async fn submit_accepted(
+    customer: &mut ExternalActor<KeyedCustomerProtocol>,
+    pool: &EstablishedRecipient<KeyedCommandProtocol>,
+    submission: u64,
+    key: &str,
+    job_payload: KeyedJob,
+    expected_role: ShardRole,
+) -> AcceptedJob {
+    submit_accepted_key(
+        customer,
+        pool,
+        submission,
+        AccountKey::new(key),
+        job_payload,
+        expected_role,
+    )
+    .await
 }
 
 async fn expect_completed(
@@ -604,17 +687,19 @@ async fn expect_binding_rejected(
     pool: &EstablishedRecipient<KeyedCommandProtocol>,
     check: RejectedBindingCheck,
 ) -> KeyedBindingCommand {
+    let key = AccountKey::new(check.key);
+    let key_ptr = key.allocation();
     let command = match check.op {
         BindingOp::Rebalance(target) => KeyedCommand::rebalance(
             BindingRequestId::new(check.request_id),
-            AccountKey::new(check.key),
+            key,
             check.expected.clone(),
             target,
             bindings.recipient(),
         ),
         BindingOp::Unbind => KeyedCommand::unbind(
             BindingRequestId::new(check.request_id),
-            AccountKey::new(check.key),
+            key,
             check.expected.clone(),
             bindings.recipient(),
         ),
@@ -639,9 +724,24 @@ async fn expect_binding_rejected(
         BindingRequestId::new(check.request_id)
     );
     assert_eq!(returned_command.key().as_str(), check.key);
+    assert_eq!(returned_command.key().allocation(), key_ptr);
     assert_eq!(returned_command.expectation(), &check.expected);
     assert_eq!(reason, check.expected_reason);
     returned_command
+}
+
+fn assert_diagnostic_owns_token<Diagnostic>(diagnostic: Diagnostic, token: &Arc<()>, label: &str) {
+    assert_eq!(
+        Arc::strong_count(token),
+        2,
+        "{label} diagnostic must retain exclusive ownership of its custody token"
+    );
+    drop(diagnostic);
+    assert_eq!(
+        Arc::strong_count(token),
+        1,
+        "dropping {label} diagnostic must release its custody token"
+    );
 }
 
 fn assert_single_pool_retired(report: &ShutdownReport, pool: MailAddr) {
@@ -662,6 +762,7 @@ async fn shutdown_pool_cleanly(
     app: RunningApp,
     root: ActorEndpoint<KeyedCommandProtocol>,
     customer: &mut ExternalActor<KeyedCustomerProtocol>,
+    bindings: Option<&mut ExternalActor<KeyedBindingProtocol>>,
 ) {
     let pool_recipient = root.established_recipient();
     customer
@@ -676,6 +777,14 @@ async fn shutdown_pool_cleanly(
         extra_customer.is_none(),
         "no unexpected customer outcomes should remain after shutdown"
     );
+    if let Some(bindings) = bindings {
+        bindings.close_admission();
+        let extra_binding = bindings.receive().await;
+        assert!(
+            extra_binding.is_none(),
+            "no unexpected binding replies should remain after shutdown"
+        );
+    }
     let report = retired_clean(app).await;
     assert_single_pool_retired(&report, root.address());
 }
@@ -784,17 +893,17 @@ fn build_held_preparation_keyed_pool<Diagnostics>(
                 },
             )
         },
-        OrderedRoles::new(ShardRole::Primary, [ShardRole::Replica])
-            .expect("Primary and Replica roles"),
+        config.roles,
         select_always_primary as KeySelector,
         router::Config {
-            startup: StartupLimit::new(2).expect("two startup slots"),
+            startup: StartupLimit::new(1).expect("serial startup preserves deterministic order"),
             recovery: PoolRecovery::permanent(
                 HeldPreparationSource {
                     admitted: source_admitted,
                     prepared: Some(config.prep_held_tx),
                     release: Some(config.prep_release_rx),
                     activations: Some(config.activations),
+                    worker_custody: config.replacement_custody,
                 },
                 RecoveryPolicy {
                     limit: RestartLimit::new(1, Duration::from_secs(30)),
@@ -880,7 +989,7 @@ async fn keyed_pool_preserves_affinity_unknown_role_payload_and_exact_unbind() {
     assert_ne!(jobs[0], jobs[1]);
     let retained = first_binding.expect("first submission established a binding");
     expect_unbound(&mut bindings, &pool_recipient, 19, "account", &retained).await;
-    shutdown_pool_cleanly(app, root, &mut customer).await;
+    shutdown_pool_cleanly(app, root, &mut customer, Some(&mut bindings)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,7 +1130,7 @@ async fn keyed_pool_worker_replacement_preserves_binding_generation_and_fences_s
     assert_eq!(admitted.load(Ordering::Relaxed), 2);
 
     verify_stale_binding_fences(&mut bindings, &pool_recipient, &first.binding).await;
-    shutdown_pool_cleanly(app, root, &mut customer).await;
+    shutdown_pool_cleanly(app, root, &mut customer, Some(&mut bindings)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,7 +1230,7 @@ async fn keyed_pool_binding_capacity_saturation_rejects_and_unbind_releases_with
     assert_eq!(current.role(), &ShardRole::Primary);
 
     expect_unbound(&mut bindings, &pool_recipient, 13, "gamma", &current).await;
-    shutdown_pool_cleanly(app, root, &mut customer).await;
+    shutdown_pool_cleanly(app, root, &mut customer, Some(&mut bindings)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,7 +1307,7 @@ async fn keyed_pool_interruption_retry_completes_under_original_binding_evidence
     expect_completed(&mut customer, &follow_up.job, &follow_up.binding, 84).await;
     assert_eq!(admitted.load(Ordering::Relaxed), 3);
 
-    shutdown_pool_cleanly(app, root, &mut customer).await;
+    shutdown_pool_cleanly(app, root, &mut customer, None).await;
 }
 
 #[tokio::test]
@@ -1281,16 +1390,22 @@ async fn keyed_pool_interruption_fail_returns_assigned_and_serves_next_job_with_
     expect_completed(&mut customer, &second.job, &second.binding, 77).await;
     assert_eq!(admitted.load(Ordering::Relaxed), 2);
 
-    shutdown_pool_cleanly(app, root, &mut customer).await;
+    shutdown_pool_cleanly(app, root, &mut customer, None).await;
 }
 
 // ---------------------------------------------------------------------------
 // POOL-07: Stale worker generation completion fence
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct StaleFenceResult {
+    value: u16,
+    _custody: Option<Arc<()>>,
+}
+
 enum StaleGenMode {
     StashAndStop,
-    ReplayStaleThenGenuine,
+    ReplayStaleThenGenuine { stale_token: Option<Arc<()>> },
 }
 
 struct StaleFenceWorker {
@@ -1298,21 +1413,21 @@ struct StaleFenceWorker {
     stashed: Arc<Mutex<Option<Assignment<u8>>>>,
 }
 
-#[pool_worker(addr = MailAddr, result = u16)]
+#[pool_worker(addr = MailAddr, result = StaleFenceResult)]
 #[allow(
     clippy::unnecessary_wraps,
     reason = "the pool-worker contract is a fallible Behavior fold"
 )]
 impl StaleFenceWorker {
     fn transition(&mut self, assignment: Assignment<u8>) -> WorkerActed<Self> {
-        match self.mode {
+        match &mut self.mode {
             StaleGenMode::StashAndStop => {
                 let mut slot = self.stashed.lock();
                 *slot = Some(assignment);
                 drop(slot);
                 Ok(Actions::stop())
             }
-            StaleGenMode::ReplayStaleThenGenuine => {
+            StaleGenMode::ReplayStaleThenGenuine { stale_token } => {
                 let stale = {
                     let mut slot = self.stashed.lock();
                     slot.take()
@@ -1320,14 +1435,21 @@ impl StaleFenceWorker {
                 };
                 let genuine_value = u16::from(*assignment.payload());
                 Ok(Actions::cont()
-                    .with_send(stale.complete(999))
-                    .with_send(assignment.complete(genuine_value)))
+                    .with_send(stale.complete(StaleFenceResult {
+                        value: 999,
+                        _custody: stale_token.take(),
+                    }))
+                    .with_send(assignment.complete(StaleFenceResult {
+                        value: genuine_value,
+                        _custody: None,
+                    })))
             }
         }
     }
 }
 
-type StaleOutcomes = MessageProtocol<MailAddr, KeyedOutcome<AccountKey, ShardRole, u8, u16>>;
+type StaleOutcomes =
+    MessageProtocol<MailAddr, KeyedOutcome<AccountKey, ShardRole, u8, StaleFenceResult>>;
 type StaleFactory = WorkerFactory<
     ShardRole,
     Box<dyn FnMut(&ShardRole) -> WorkerSubmission<StaleFenceWorker, ImmediateStartup> + Send>,
@@ -1340,7 +1462,7 @@ type StaleDiagnostic = KeyedDiagnostic<
     StaleFactory,
     AccountKey,
     u8,
-    u16,
+    StaleFenceResult,
 >;
 type StaleDiagnostics = MessageProtocol<MailAddr, StaleDiagnostic>;
 type StaleKeyedPool = KeyedPool<
@@ -1352,18 +1474,22 @@ type StaleKeyedPool = KeyedPool<
     EstablishedRecipient<StaleDiagnostics>,
     AccountKey,
     u8,
-    u16,
+    StaleFenceResult,
 >;
 
 fn build_stale_fence_keyed_pool(
     stashed: &Arc<Mutex<Option<Assignment<u8>>>>,
+    stale_token: Arc<()>,
     diagnostics: EstablishedRecipient<StaleDiagnostics>,
 ) -> StaleKeyedPool {
     let gen1_stash = Arc::clone(stashed);
     let gen2_stash = Arc::clone(stashed);
+    let mut one_shot_token = Some(stale_token);
     let replacement_source: StaleFactory = WorkerFactory::new(Box::new(move |_: &ShardRole| {
         WorkerSubmission::immediate(StaleFenceWorker {
-            mode: StaleGenMode::ReplayStaleThenGenuine,
+            mode: StaleGenMode::ReplayStaleThenGenuine {
+                stale_token: one_shot_token.take(),
+            },
             stashed: Arc::clone(&gen2_stash),
         })
     }));
@@ -1399,6 +1525,8 @@ fn build_stale_fence_keyed_pool(
 #[tokio::test]
 async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     let stashed = Arc::new(Mutex::new(None));
+    let stale_token = Arc::new(());
+    let binding_token = Arc::new(());
     let mut app = App::new().start().await.expect("application starts");
     let mut diagnostics = app
         .external::<StaleDiagnostics>()
@@ -1407,7 +1535,8 @@ async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
         .external::<StaleOutcomes>()
         .expect("customer mailbox established");
 
-    let pool = build_stale_fence_keyed_pool(&stashed, diagnostics.recipient());
+    let pool =
+        build_stale_fence_keyed_pool(&stashed, Arc::clone(&stale_token), diagnostics.recipient());
     let root = app
         .launch(pool)
         .await
@@ -1419,7 +1548,7 @@ async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
             &pool_recipient,
             KeyedCommand::submit(
                 SubmissionId::new(1),
-                AccountKey::new("acct"),
+                AccountKey::with_custody("acct", Arc::clone(&binding_token)),
                 77_u8,
                 customer.recipient(),
             ),
@@ -1441,11 +1570,12 @@ async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     assert_eq!(submission, SubmissionId::new(1));
     assert_eq!(binding.role(), &ShardRole::Primary);
 
-    // Before shutdown, strictly the fenced stale gen-1 completion reaches diagnostics.
-    let _fenced: StaleDiagnostic = within(diagnostics.receive())
+    // Before shutdown, the diagnostic exclusively owns the fenced stale gen-1 completion token.
+    let fenced: StaleDiagnostic = within(diagnostics.receive())
         .await
         .expect("diagnostic mailbox receives fenced stale gen-1 completion")
         .message;
+    assert_diagnostic_owns_token(fenced, &stale_token, "stale gen-1 completion");
 
     let completed = within(customer.receive())
         .await
@@ -1462,16 +1592,17 @@ async fn keyed_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     assert_eq!(completed_job, job);
     assert_eq!(completed_binding.role(), binding.role());
     assert_eq!(completed_binding.generation(), binding.generation());
-    assert_eq!(worker_result, 77);
+    assert_eq!(worker_result.value, 77);
 
     customer
         .send(&pool_recipient, KeyedCommand::shutdown())
         .await
         .expect("shutdown pool");
-    let _removed: StaleDiagnostic = within(diagnostics.receive())
+    let removed: StaleDiagnostic = within(diagnostics.receive())
         .await
         .expect("shutdown emits BindingRemoved diagnostic for retained acct binding")
         .message;
+    assert_diagnostic_owns_token(removed, &binding_token, "shutdown BindingRemoved");
 
     let exit = within(root.termination()).await;
     assert_eq!(exit, Ok(Exit::Normal));
@@ -1593,20 +1724,8 @@ async fn keyed_pool_rebalance_during_inflight_preserves_admitted_evidence_and_ro
     )
     .await;
 
-    shutdown_pool_cleanly(app, root, &mut customer).await;
-}
-
-async fn await_initial_pair(activation_rx: &mut mpsc::Receiver<ActivatedWorker>) {
-    let mut started_roles = Vec::new();
-    for _ in 0..2 {
-        let started = within(activation_rx.recv())
-            .await
-            .expect("initial worker activates");
-        assert_eq!(started.generation, 1);
-        started_roles.push(started.role);
-    }
-    assert!(started_roles.contains(&ShardRole::Primary));
-    assert!(started_roles.contains(&ShardRole::Replica));
+    assert_eq!(admitted.load(Ordering::Relaxed), 2);
+    shutdown_pool_cleanly(app, root, &mut customer, Some(&mut bindings)).await;
 }
 
 async fn rebind_and_serve_replica_mid_replacement(
@@ -1615,7 +1734,7 @@ async fn rebind_and_serve_replica_mid_replacement(
     requests: &mut mpsc::Receiver<HoldTicket>,
     pool_recipient: &EstablishedRecipient<KeyedCommandProtocol>,
     stale_gen: &BindingGeneration,
-) {
+) -> BindingEvidence<ShardRole> {
     bindings
         .send(
             pool_recipient,
@@ -1672,6 +1791,7 @@ async fn rebind_and_serve_replica_mid_replacement(
         .complete(WorkerVerdict::Complete(22))
         .unwrap_or_else(|_| panic!("complete job 2 on Replica"));
     expect_completed(customer, &second.job, &second.binding, 22).await;
+    current
 }
 
 #[tokio::test]
@@ -1688,6 +1808,8 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
     let (activation_tx, mut activation_rx) = mpsc::channel(8);
 
     let pool = build_held_preparation_keyed_pool(HeldPreparationConfig {
+        roles: OrderedRoles::new(ShardRole::Primary, [ShardRole::Replica])
+            .expect("Primary and Replica roles"),
         admitted: Arc::clone(&admitted),
         replica_mode: WorkerStartMode::ServeAssignments,
         interruption: Interruption::Retry,
@@ -1695,6 +1817,7 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
         prep_held_tx,
         prep_release_rx,
         activations: activation_tx,
+        replacement_custody: None,
         diagnostics: DiagnosticDisposition::terminate(),
     });
 
@@ -1703,7 +1826,8 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
         .expect("held-replacement keyed pool launches");
-    await_initial_pair(&mut activation_rx).await;
+    expect_activated(&mut activation_rx, ShardRole::Primary, 1).await;
+    expect_activated(&mut activation_rx, ShardRole::Replica, 1).await;
 
     let pool_recipient = root.established_recipient();
     let mut customer = app
@@ -1713,39 +1837,30 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
         .external::<KeyedBindingProtocol>()
         .expect("binding mailbox established");
 
+    let label = "inflight-across-unbind-and-restart";
     let first = submit_accepted(
         &mut customer,
         &pool_recipient,
         1,
         "acct",
-        KeyedJob::new("inflight-across-unbind-and-restart", 11),
+        KeyedJob::new(label, 11),
         ShardRole::Primary,
     )
     .await;
-    let ticket1 = next_assigned_ticket(
-        &mut requests,
-        ShardRole::Primary,
-        "inflight-across-unbind-and-restart",
-        11,
-    )
-    .await;
+    let ticket1 = next_assigned_ticket(&mut requests, ShardRole::Primary, label, 11).await;
 
     // Unbind "acct" while job 1 is held in flight on Primary (gen 1) and fence stale gen 1.
     expect_unbound(&mut bindings, &pool_recipient, 1, "acct", &first.binding).await;
-    let _ = expect_binding_rejected(
-        &mut bindings,
-        &pool_recipient,
-        RejectedBindingCheck {
-            request_id: 2,
-            key: "acct",
-            expected: BindingExpectation::Exact(first.binding.generation().clone()),
-            op: BindingOp::Unbind,
-            expected_reason: BindingRejection::StaleExpectation {
-                actual: BindingExpectation::Absent,
-            },
+    let stale_check = RejectedBindingCheck {
+        request_id: 2,
+        key: "acct",
+        expected: BindingExpectation::Exact(first.binding.generation().clone()),
+        op: BindingOp::Unbind,
+        expected_reason: BindingRejection::StaleExpectation {
+            actual: BindingExpectation::Absent,
         },
-    )
-    .await;
+    };
+    let _ = expect_binding_rejected(&mut bindings, &pool_recipient, stale_check).await;
 
     // Stop Primary gen 1 without completing; replacement pauses in HeldPreparationSource.
     ticket1
@@ -1756,7 +1871,7 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
         .expect("Primary replacement pauses in held preparation");
     assert_eq!(preparing_role, ShardRole::Primary);
 
-    rebind_and_serve_replica_mid_replacement(
+    let current = rebind_and_serve_replica_mid_replacement(
         &mut customer,
         &mut bindings,
         &mut requests,
@@ -1770,50 +1885,41 @@ async fn keyed_pool_unbind_during_inflight_and_worker_replacement_preserves_admi
         .send(())
         .unwrap_or_else(|()| panic!("release Primary replacement preparation"));
     expect_activated(&mut activation_rx, ShardRole::Primary, 2).await;
-    let ticket1_retry = next_assigned_ticket(
-        &mut requests,
-        ShardRole::Primary,
-        "inflight-across-unbind-and-restart",
-        11,
-    )
-    .await;
+    let ticket1_retry = next_assigned_ticket(&mut requests, ShardRole::Primary, label, 11).await;
     ticket1_retry
         .complete(WorkerVerdict::Complete(11))
         .unwrap_or_else(|_| panic!("complete retried job 1 on Primary gen 2"));
     expect_completed(&mut customer, &first.job, &first.binding, 11).await;
     assert_eq!(admitted.load(Ordering::Relaxed), 3);
 
-    shutdown_pool_cleanly(app, root, &mut customer).await;
+    // Confirm completing job 1 under (Primary, gen 1) left "acct" bound to (Replica, gen 2).
+    expect_unbound(&mut bindings, &pool_recipient, 5, "acct", &current).await;
+    shutdown_pool_cleanly(app, root, &mut customer, Some(&mut bindings)).await;
 }
 
 // ---------------------------------------------------------------------------
 // POOL-10: KeyedPool shutdown with queued + in-flight jobs & Retiring fence
 // ---------------------------------------------------------------------------
 
-async fn park_replica_and_await_primary(
+async fn park_replica_after_ready(
     requests: &mut mpsc::Receiver<HoldTicket>,
     prep_held_rx: oneshot::Receiver<ShardRole>,
     activation_rx: &mut mpsc::Receiver<ActivatedWorker>,
 ) {
+    // StartupLimit(1) with [Replica, Primary] ensures Primary activates strictly after
+    // KeyedPool has processed Replica's WorkerStartupReady (Replica is deterministically Ready).
+    expect_activated(activation_rx, ShardRole::Replica, 1).await;
+    expect_activated(activation_rx, ShardRole::Primary, 1).await;
+
     let replica_idle = next_ticket(requests).await;
     assert_eq!(*replica_idle.operation(), HoldRequestKind::IdleExit);
     replica_idle
         .complete(WorkerVerdict::StopIdle)
-        .unwrap_or_else(|_| panic!("stop idle Replica to park replacement preparation"));
+        .unwrap_or_else(|_| panic!("stop ready Replica to park replacement preparation"));
     let preparing_role = within(prep_held_rx)
         .await
         .expect("Replica enters held replacement preparation");
     assert_eq!(preparing_role, ShardRole::Replica);
-
-    loop {
-        let activated = within(activation_rx.recv())
-            .await
-            .expect("Primary activates");
-        if activated.role == ShardRole::Primary {
-            assert_eq!(activated.generation, 1);
-            break;
-        }
-    }
 }
 
 async fn expect_shutdown_returns(
@@ -1864,41 +1970,55 @@ async fn expect_shutdown_returns(
     );
 }
 
+struct RetiringDrainWitness {
+    ticket1: HoldTicket,
+    prep_release_tx: oneshot::Sender<()>,
+    replacement_token: Arc<()>,
+}
+
 async fn verify_retiring_fence_and_drain(
     customer: &mut ExternalActor<KeyedCustomerProtocol>,
     diagnostics: &mut ExternalActor<HeldPrepDiagnostics>,
     root: &ActorEndpoint<KeyedCommandProtocol>,
-    ticket1: HoldTicket,
-    prep_release_tx: oneshot::Sender<()>,
+    witness: RetiringDrainWitness,
 ) {
     let pool_recipient = root.established_recipient();
+    let retiring_submit_token = Arc::new(());
     customer
         .send(
             &pool_recipient,
             KeyedCommand::submit(
                 SubmissionId::new(3),
                 AccountKey::new("acct"),
-                KeyedJob::new("during-retiring", 33),
+                KeyedJob::with_custody("during-retiring", 33, Arc::clone(&retiring_submit_token)),
                 customer.recipient(),
             ),
         )
         .await
         .expect("submit job 3 while pool is Retiring");
-    let _fenced: HeldPrepDiagnostic = within(diagnostics.receive())
+    let fenced: HeldPrepDiagnostic = within(diagnostics.receive())
         .await
         .expect("Retiring submission must be fenced into diagnostics")
         .message;
+    assert_diagnostic_owns_token(fenced, &retiring_submit_token, "Retiring submission");
 
-    ticket1
+    witness
+        .ticket1
         .complete(WorkerVerdict::StopWithoutCompleting)
         .unwrap_or_else(|_| panic!("release Primary in-flight hold during shutdown drain"));
-    prep_release_tx
+    witness
+        .prep_release_tx
         .send(())
         .unwrap_or_else(|()| panic!("release Replica held preparation"));
-    let _cancelled: HeldPrepDiagnostic = within(diagnostics.receive())
+    let cancelled: HeldPrepDiagnostic = within(diagnostics.receive())
         .await
         .expect("released preparation during Retiring reports WorkerReplacementFailed")
         .message;
+    assert_diagnostic_owns_token(
+        cancelled,
+        &witness.replacement_token,
+        "cancelled Replica replacement",
+    );
 
     let exit = within(root.termination()).await;
     assert_eq!(exit, Ok(Exit::Normal));
@@ -1929,6 +2049,8 @@ async fn keyed_pool_shutdown_returns_queued_and_inflight_jobs_and_fences_retirin
     let (prep_held_tx, prep_held_rx) = oneshot::channel();
     let (prep_release_tx, prep_release_rx) = oneshot::channel();
     let (activation_tx, mut activation_rx) = mpsc::channel(8);
+    let binding_token = Arc::new(());
+    let replacement_token = Arc::new(());
 
     let mut app = App::new().start().await.expect("application starts");
     let mut diagnostics = app
@@ -1939,6 +2061,8 @@ async fn keyed_pool_shutdown_returns_queued_and_inflight_jobs_and_fences_retirin
         .expect("customer mailbox established");
 
     let pool = build_held_preparation_keyed_pool(HeldPreparationConfig {
+        roles: OrderedRoles::new(ShardRole::Replica, [ShardRole::Primary])
+            .expect("Replica then Primary startup order"),
         admitted: Arc::clone(&admitted),
         replica_mode: WorkerStartMode::StopWhenIdle,
         interruption: Interruption::Fail,
@@ -1946,20 +2070,21 @@ async fn keyed_pool_shutdown_returns_queued_and_inflight_jobs_and_fences_retirin
         prep_held_tx,
         prep_release_rx,
         activations: activation_tx,
+        replacement_custody: Some(Arc::clone(&replacement_token)),
         diagnostics: DiagnosticDisposition::deliver_to(diagnostics.recipient()),
     });
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
         .expect("shutdown keyed pool launches");
-    park_replica_and_await_primary(&mut requests, prep_held_rx, &mut activation_rx).await;
+    park_replica_after_ready(&mut requests, prep_held_rx, &mut activation_rx).await;
 
     let pool_recipient = root.established_recipient();
-    let inflight = submit_accepted(
+    let inflight = submit_accepted_key(
         &mut customer,
         &pool_recipient,
         1,
-        "acct",
+        AccountKey::with_custody("acct", Arc::clone(&binding_token)),
         KeyedJob::new("inflight-one", 11),
         ShardRole::Primary,
     )
@@ -1980,22 +2105,31 @@ async fn keyed_pool_shutdown_returns_queued_and_inflight_jobs_and_fences_retirin
         .send(&pool_recipient, KeyedCommand::shutdown())
         .await
         .expect("send KeyedCommand::shutdown");
-    let _removed: HeldPrepDiagnostic = within(diagnostics.receive())
+    let removed: HeldPrepDiagnostic = within(diagnostics.receive())
         .await
         .expect("shutdown emits BindingRemoved diagnostic")
         .message;
+    assert_diagnostic_owns_token(removed, &binding_token, "shutdown BindingRemoved");
     expect_shutdown_returns(&mut customer, &queued, &inflight).await;
 
     verify_retiring_fence_and_drain(
         &mut customer,
         &mut diagnostics,
         &root,
-        ticket1,
-        prep_release_tx,
+        RetiringDrainWitness {
+            ticket1,
+            prep_release_tx,
+            replacement_token,
+        },
     )
     .await;
 
     let report = retired_clean(app).await;
+    let extra_activation = activation_rx.recv().await;
+    assert!(
+        extra_activation.is_none(),
+        "Replica gen 2 must never activate after preparation completes during Retiring"
+    );
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
     assert_single_pool_retired(&report, root.address());
 }
