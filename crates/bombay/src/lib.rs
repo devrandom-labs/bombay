@@ -27,8 +27,6 @@ pub use ::behavior_actors::{
     supervisor, time as timing, worker, workflow,
 };
 pub mod actors;
-#[cfg(feature = "axum")]
-pub use crate::application::ServeError;
 pub use crate::application::{
     ActorInterface, ActorRef, ActorRegistration, Answer, App, ApplicationClient, ApplicationSender,
     BehaviorOf, CallReply, ClientTargetError, ExternalActor, ExternalActorError, ExternalTarget,
@@ -39,6 +37,8 @@ pub use crate::application::{
 };
 #[cfg(feature = "durable")]
 pub use crate::application::{AggregateRegistration, HasAggregate, HostedAggregate};
+#[cfg(feature = "axum")]
+pub use crate::application::{LocalHttp, ServeError};
 pub use crate::interface::{ApplicationHandle, ApplicationLifecycle};
 pub use bombay_engine::{Completion, SettlementFailure};
 pub use bombay_macros::actor;

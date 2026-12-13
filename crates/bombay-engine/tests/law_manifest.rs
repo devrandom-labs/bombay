@@ -261,7 +261,7 @@ fn repository_artifacts_are_closed(files: &[(String, String)]) -> bool {
         if path == "docs/driver-law.md"
             || path == "crates/bombay-engine/tests/law_manifest.rs"
             || path.starts_with("crates/bombay-engine/tests/compile/")
-            || path == "crates/bombay/src/actor_execution.rs"
+            || path == "crates/bombay/tests/actor_execution_whitebox/mod.rs"
         {
             return true;
         }

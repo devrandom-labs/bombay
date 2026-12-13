@@ -26,7 +26,7 @@ pub use actor::{
 #[cfg(feature = "durable")]
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "axum")]
-pub use http::ServeError;
+pub use http::{LocalHttp, ServeError};
 pub use keyed_pool::{HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled};
 pub use pool::Pooled;
 pub use registration::{
