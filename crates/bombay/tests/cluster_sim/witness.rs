@@ -1,16 +1,27 @@
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::fmt;
 use std::fs;
+use std::io::{self, Write};
 use std::mem;
-use std::num::NonZeroU32;
+use std::num::{IntErrorKind, NonZeroU32, ParseIntError};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use proptest::strategy::ValueTree;
+use serde::{Deserialize, Serialize};
 
 use super::actor::AttemptId;
 use super::campaign::{
-    Ending, Group, ReplayError, Schedule, Seed, SeededRun, expand, generate, replay_json,
-    run_seeded, run_twice, sequence,
+    Ending, GENERATOR, Group, Replay, ReplayError, Schedule, Seed, SeededRun, VERSION, expand,
+    generate, replay_json, run_seeded, run_twice, sequence,
 };
 use super::oracle::{Assessment, Cut, Failure, Law, Milestone, Mismatch, Subject, check};
 use super::runner::Fixture;
@@ -26,6 +37,12 @@ const SEED: Seed = Seed {
     value: 0x0b0b_ba11_5eed_0473,
     cases: NonZeroU32::new(32).expect("routine case count"),
 };
+const SCHEDULED_SEEDS: [u64; 4] = [
+    0x0b0b_ba11_5eed_0474,
+    0x0b0b_ba11_5eed_0475,
+    0x0b0b_ba11_5eed_0476,
+    0x0b0b_ba11_5eed_0477,
+];
 const RETAINED: &[u8] = include_bytes!("replay-retention.json");
 
 fn assess(fixture: Fixture, scenario: &Scenario) -> Assessment {
@@ -290,49 +307,637 @@ fn a_replay_with_a_different_trace_is_refused() {
     ));
 }
 
-/// Explicit modes: `BOMBAY_SIM_REPLAY=<json>` or `BOMBAY_SIM_SEED=<u64>`.
-#[test]
-fn campaign_replays_an_explicit_json_artifact_or_seed() {
-    if let Ok(path) = env::var("BOMBAY_SIM_REPLAY") {
-        let bytes = fs::read(&path).expect("readable replay artifact");
-        let replay = replay_json(&bytes).expect("replay reproduces its failure and trace");
-        assert_eq!(replay.version, super::campaign::VERSION);
-        return;
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+enum CampaignConfigError {
+    #[error("BOMBAY_SIM_SEED must be valid UTF-8, got {0:?}")]
+    NonUtf8Seed(OsString),
+    #[error("BOMBAY_SIM_SEED must be a u64, got {value:?}: {source}")]
+    InvalidSeed {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("BOMBAY_SIM_CASES must be valid UTF-8, got {0:?}")]
+    NonUtf8Cases(OsString),
+    #[error("BOMBAY_SIM_CASES must be a non-zero u32, got {value:?}: {source}")]
+    InvalidCases {
+        value: String,
+        #[source]
+        source: ParseIntError,
+    },
+    #[error("BOMBAY_SIM_ARTIFACT_DIR must not be empty")]
+    EmptyArtifactDir,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ArtifactWriteError {
+    #[error("failed to serialize JSON artifact: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("failed to write JSON artifact at {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum CampaignTopology {
+    TwoHostClusterSimulator,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+enum CampaignStatus {
+    Passed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct CampaignManifest {
+    version: u16,
+    generator: u16,
+    topology: CampaignTopology,
+    seed: u64,
+    cases: NonZeroU32,
+    exercised_cuts: BTreeSet<Cut>,
+    status: CampaignStatus,
+}
+
+#[derive(Debug)]
+struct CampaignEnv {
+    seed: Option<OsString>,
+    cases: Option<OsString>,
+    artifact_dir: Option<OsString>,
+}
+
+impl CampaignEnv {
+    fn capture() -> Self {
+        Self {
+            seed: env::var_os("BOMBAY_SIM_SEED"),
+            cases: env::var_os("BOMBAY_SIM_CASES"),
+            artifact_dir: env::var_os("BOMBAY_SIM_ARTIFACT_DIR"),
+        }
     }
-    let value = env::var("BOMBAY_SIM_SEED").map_or(SEED.value, |seed| {
-        seed.parse().expect("BOMBAY_SIM_SEED is a u64")
-    });
-    let seed = Seed { value, ..SEED };
-    match run_seeded(Fixture::Healthy, seed) {
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CampaignSettings {
+    seed: Seed,
+    artifact_dir: Option<PathBuf>,
+}
+
+impl TryFrom<CampaignEnv> for CampaignSettings {
+    type Error = CampaignConfigError;
+
+    fn try_from(raw: CampaignEnv) -> Result<Self, Self::Error> {
+        let value = match raw.seed {
+            None => SEED.value,
+            Some(os) => {
+                let text = os.into_string().map_err(Self::Error::NonUtf8Seed)?;
+                text.parse::<u64>()
+                    .map_err(|source| Self::Error::InvalidSeed {
+                        value: text,
+                        source,
+                    })?
+            }
+        };
+        let cases = match raw.cases {
+            None => SEED.cases,
+            Some(os) => {
+                let text = os.into_string().map_err(Self::Error::NonUtf8Cases)?;
+                text.parse::<NonZeroU32>()
+                    .map_err(|source| Self::Error::InvalidCases {
+                        value: text,
+                        source,
+                    })?
+            }
+        };
+        let artifact_dir = match raw.artifact_dir {
+            None => None,
+            Some(os) if os.is_empty() => return Err(Self::Error::EmptyArtifactDir),
+            Some(os) => Some(PathBuf::from(os)),
+        };
+        Ok(Self {
+            seed: Seed { value, cases },
+            artifact_dir,
+        })
+    }
+}
+
+#[derive(Debug)]
+enum ReplayFlush {
+    Disabled,
+    Written(PathBuf),
+    Failed(ArtifactWriteError),
+}
+
+#[derive(Debug)]
+enum CampaignFailure {
+    MissingCuts {
+        seed: Seed,
+        missing: BTreeSet<Cut>,
+    },
+    ManifestWrite {
+        manifest: Box<CampaignManifest>,
+        error: ArtifactWriteError,
+    },
+    Minimized {
+        replay: Box<Replay>,
+        flush: ReplayFlush,
+    },
+    Exhausted {
+        replay: Box<Replay>,
+        flush: ReplayFlush,
+    },
+    Incomplete {
+        scenario: Scenario,
+        trace: Trace,
+        missing: BTreeSet<Cut>,
+    },
+    Infrastructure(ReplayError),
+}
+
+impl fmt::Display for CampaignFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCuts { seed, missing } => write!(
+                f,
+                "seed {} with {} cases leaves cuts unexercised: {missing:?}",
+                seed.value,
+                seed.cases.get()
+            ),
+            Self::ManifestWrite { manifest, error } => write!(
+                f,
+                "campaign passed for seed {} ({} cases) but writing manifest failed: {error}",
+                manifest.seed,
+                manifest.cases.get()
+            ),
+            Self::Minimized { replay, flush } => {
+                let json = serde_json::to_string_pretty(replay).expect("replay serializes");
+                match flush {
+                    ReplayFlush::Disabled => write!(
+                        f,
+                        "campaign failure, minimized to the deletion fixed point; replay with BOMBAY_SIM_REPLAY:\n{json}"
+                    ),
+                    ReplayFlush::Written(path) => write!(
+                        f,
+                        "campaign failure, minimized to the deletion fixed point; flushed replay artifact to {}; replay with BOMBAY_SIM_REPLAY={}:\n{json}",
+                        path.display(),
+                        path.display()
+                    ),
+                    ReplayFlush::Failed(error) => write!(
+                        f,
+                        "campaign failure, minimized to the deletion fixed point (also failed to flush replay artifact: {error}); replay with BOMBAY_SIM_REPLAY:\n{json}"
+                    ),
+                }
+            }
+            Self::Exhausted { replay, flush } => {
+                let json = serde_json::to_string_pretty(replay).expect("replay serializes");
+                match flush {
+                    ReplayFlush::Disabled => write!(
+                        f,
+                        "campaign failure; the shrink budget ran out, so this is the smallest reproduced candidate, not a minimal one:\n{json}"
+                    ),
+                    ReplayFlush::Written(path) => write!(
+                        f,
+                        "campaign failure; the shrink budget ran out (flushed replay artifact to {}); smallest reproduced candidate:\n{json}",
+                        path.display()
+                    ),
+                    ReplayFlush::Failed(error) => write!(
+                        f,
+                        "campaign failure; the shrink budget ran out (also failed to flush replay artifact: {error}); smallest reproduced candidate:\n{json}"
+                    ),
+                }
+            }
+            Self::Incomplete {
+                scenario,
+                trace,
+                missing,
+            } => write!(
+                f,
+                "incomplete case missing {missing:?}:\n{}\n{}",
+                serde_json::to_string_pretty(scenario).expect("scenario serializes"),
+                serde_json::to_string_pretty(trace).expect("trace serializes")
+            ),
+            Self::Infrastructure(error) => write!(f, "campaign infrastructure failed: {error}"),
+        }
+    }
+}
+
+fn manifest_filename(seed: u64) -> String {
+    format!("campaign-{seed}.json")
+}
+
+fn replay_filename(seed: u64) -> String {
+    format!("replay-{seed}.json")
+}
+
+fn write_json_artifact<Payload: Serialize>(
+    dir: &Path,
+    filename: &str,
+    payload: &Payload,
+) -> Result<PathBuf, ArtifactWriteError> {
+    fs::create_dir_all(dir).map_err(|source| ArtifactWriteError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let path = dir.join(filename);
+    let bytes = serde_json::to_vec_pretty(payload)?;
+    let mut file = fs::File::create(&path).map_err(|source| ArtifactWriteError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.flush())
+        .map_err(|source| ArtifactWriteError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    Ok(path)
+}
+
+fn flush_replay(artifact_dir: Option<&Path>, seed: u64, replay: &Replay) -> ReplayFlush {
+    let Some(dir) = artifact_dir else {
+        return ReplayFlush::Disabled;
+    };
+    match write_json_artifact(dir, &replay_filename(seed), replay) {
+        Ok(path) => ReplayFlush::Written(path),
+        Err(error) => ReplayFlush::Failed(error),
+    }
+}
+
+fn execute_campaign(
+    fixture: Fixture,
+    settings: &CampaignSettings,
+) -> Result<CampaignManifest, CampaignFailure> {
+    let seed = settings.seed;
+    match run_seeded(fixture, seed) {
         Ok(SeededRun::Passed { exercised }) => {
             let missing: BTreeSet<Cut> = BTreeSet::from(Cut::ALL)
                 .difference(&exercised)
                 .copied()
                 .collect();
-            assert_eq!(
-                missing,
-                BTreeSet::new(),
-                "seed {value} leaves cuts unexercised"
-            );
+            if !missing.is_empty() {
+                return Err(CampaignFailure::MissingCuts { seed, missing });
+            }
+            let manifest = CampaignManifest {
+                version: VERSION,
+                generator: GENERATOR,
+                topology: CampaignTopology::TwoHostClusterSimulator,
+                seed: seed.value,
+                cases: seed.cases,
+                exercised_cuts: exercised,
+                status: CampaignStatus::Passed,
+            };
+            if let Some(dir) = settings.artifact_dir.as_deref()
+                && let Err(error) =
+                    write_json_artifact(dir, &manifest_filename(seed.value), &manifest)
+            {
+                return Err(CampaignFailure::ManifestWrite {
+                    manifest: Box::new(manifest),
+                    error,
+                });
+            }
+            Ok(manifest)
         }
-        Ok(SeededRun::Failed(replay)) => panic!(
-            "campaign failure, minimized to the deletion fixed point; replay with BOMBAY_SIM_REPLAY:\n{}",
-            serde_json::to_string_pretty(&replay).expect("replay serializes")
-        ),
-        Err(ReplayError::Exhausted(replay)) => panic!(
-            "campaign failure; the shrink budget ran out, so this is the smallest reproduced candidate, not a minimal one:\n{}",
-            serde_json::to_string_pretty(&replay).expect("replay serializes")
-        ),
+        Ok(SeededRun::Failed(replay)) => {
+            let flush = flush_replay(settings.artifact_dir.as_deref(), seed.value, &replay);
+            Err(CampaignFailure::Minimized { replay, flush })
+        }
+        Err(ReplayError::Exhausted(replay)) => {
+            let flush = flush_replay(settings.artifact_dir.as_deref(), seed.value, &replay);
+            Err(CampaignFailure::Exhausted { replay, flush })
+        }
         Ok(SeededRun::Incomplete {
             scenario,
             trace,
             missing,
-        }) => panic!(
-            "incomplete case missing {missing:?}:\n{}\n{}",
-            serde_json::to_string_pretty(&scenario).expect("scenario serializes"),
-            serde_json::to_string_pretty(&trace).expect("trace serializes")
+        }) => Err(CampaignFailure::Incomplete {
+            scenario,
+            trace,
+            missing,
+        }),
+        Err(error) => Err(CampaignFailure::Infrastructure(error)),
+    }
+}
+
+/// Explicit modes: `BOMBAY_SIM_REPLAY=<json>`, or seeded campaigns configured with
+/// `BOMBAY_SIM_SEED=<u64>`, `BOMBAY_SIM_CASES=<u32>` (default `32`, rejecting `0`),
+/// and `BOMBAY_SIM_ARTIFACT_DIR=<path>`.
+#[test]
+fn campaign_replays_an_explicit_json_artifact_or_seed() {
+    if let Some(path) = env::var_os("BOMBAY_SIM_REPLAY") {
+        assert!(
+            !path.is_empty(),
+            "BOMBAY_SIM_REPLAY must be a readable JSON artifact path"
+        );
+        let bytes = fs::read(&path).expect("readable replay artifact");
+        let replay = replay_json(&bytes).expect("replay reproduces its failure and trace");
+        assert_eq!(replay.version, VERSION);
+        return;
+    }
+    let settings = CampaignSettings::try_from(CampaignEnv::capture())
+        .unwrap_or_else(|error| panic!("invalid simulation campaign configuration: {error}"));
+    if let Err(failure) = execute_campaign(Fixture::Healthy, &settings) {
+        panic!("{failure}");
+    }
+}
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            env::temp_dir().join(format!("bombay-cluster-sim-{label}-{}-{id}", process::id()));
+        fs::create_dir_all(&path).expect("create scratch artifact directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+#[test]
+fn campaign_env_parses_defaults_overrides_and_rejects_invalid_values() {
+    let default = CampaignSettings::try_from(CampaignEnv {
+        seed: None,
+        cases: None,
+        artifact_dir: None,
+    })
+    .expect("default campaign settings");
+    assert_eq!(
+        default,
+        CampaignSettings {
+            seed: SEED,
+            artifact_dir: None,
+        }
+    );
+
+    let custom = CampaignSettings::try_from(CampaignEnv {
+        seed: Some(OsString::from("20261213")),
+        cases: Some(OsString::from("256")),
+        artifact_dir: Some(OsString::from("/tmp/sim-artifacts")),
+    })
+    .expect("explicit campaign settings");
+    assert_eq!(
+        custom,
+        CampaignSettings {
+            seed: Seed {
+                value: 20_261_213,
+                cases: NonZeroU32::new(256).expect("non-zero custom cases"),
+            },
+            artifact_dir: Some(PathBuf::from("/tmp/sim-artifacts")),
+        }
+    );
+
+    let zero_cases = CampaignSettings::try_from(CampaignEnv {
+        seed: None,
+        cases: Some(OsString::from("0")),
+        artifact_dir: None,
+    })
+    .expect_err("zero cases must be rejected");
+    assert!(
+        matches!(
+            &zero_cases,
+            CampaignConfigError::InvalidCases { value, source }
+                if value == "0" && *source.kind() == IntErrorKind::Zero
         ),
-        Err(error) => panic!("campaign infrastructure failed: {error}"),
+        "unexpected zero-cases error: {zero_cases:?}"
+    );
+
+    for invalid_cases in ["", "-1", "abc", "4294967296", " 32"] {
+        let err = CampaignSettings::try_from(CampaignEnv {
+            seed: None,
+            cases: Some(OsString::from(invalid_cases)),
+            artifact_dir: None,
+        })
+        .expect_err("malformed BOMBAY_SIM_CASES must be rejected");
+        assert!(
+            matches!(err, CampaignConfigError::InvalidCases { .. }),
+            "{invalid_cases:?} produced {err:?}"
+        );
+    }
+
+    for invalid_seed in ["", "-1", "not-a-seed", "18446744073709551616"] {
+        let err = CampaignSettings::try_from(CampaignEnv {
+            seed: Some(OsString::from(invalid_seed)),
+            cases: None,
+            artifact_dir: None,
+        })
+        .expect_err("malformed BOMBAY_SIM_SEED must be rejected");
+        assert!(
+            matches!(err, CampaignConfigError::InvalidSeed { .. }),
+            "{invalid_seed:?} produced {err:?}"
+        );
+    }
+
+    let empty_dir = CampaignSettings::try_from(CampaignEnv {
+        seed: None,
+        cases: None,
+        artifact_dir: Some(OsString::new()),
+    })
+    .expect_err("empty BOMBAY_SIM_ARTIFACT_DIR must be rejected");
+    assert_eq!(empty_dir, CampaignConfigError::EmptyArtifactDir);
+
+    #[cfg(unix)]
+    {
+        let raw = OsStr::from_bytes(&[0xff]).to_os_string();
+        assert_eq!(
+            CampaignSettings::try_from(CampaignEnv {
+                seed: Some(raw.clone()),
+                cases: None,
+                artifact_dir: None,
+            }),
+            Err(CampaignConfigError::NonUtf8Seed(raw.clone()))
+        );
+        assert_eq!(
+            CampaignSettings::try_from(CampaignEnv {
+                seed: None,
+                cases: Some(raw.clone()),
+                artifact_dir: None,
+            }),
+            Err(CampaignConfigError::NonUtf8Cases(raw))
+        );
+    }
+}
+
+#[test]
+fn campaign_writes_versioned_pass_manifest() {
+    let pass_root = ScratchDir::new("pass");
+    let pass_dir = pass_root.path().join("nested/artifacts");
+    let pass_settings = CampaignSettings {
+        seed: SEED,
+        artifact_dir: Some(pass_dir.clone()),
+    };
+    let manifest = execute_campaign(Fixture::Healthy, &pass_settings)
+        .expect("healthy routine seed passes and writes manifest");
+
+    let manifest_path = pass_dir.join(manifest_filename(SEED.value));
+    let absent_replay = pass_dir.join(replay_filename(SEED.value));
+    assert!(manifest_path.is_file(), "pass manifest must be written");
+    assert!(!absent_replay.exists(), "pass must not write a replay file");
+
+    let raw_bytes = fs::read(&manifest_path).expect("readable pass manifest");
+    let raw_json: serde_json::Value =
+        serde_json::from_slice(&raw_bytes).expect("pass manifest is valid JSON");
+    let object = raw_json
+        .as_object()
+        .expect("pass manifest is a JSON object");
+    for key in [
+        "version",
+        "generator",
+        "topology",
+        "seed",
+        "cases",
+        "exercised_cuts",
+        "status",
+    ] {
+        assert!(object.contains_key(key), "manifest missing key {key}");
+    }
+    let decoded: CampaignManifest =
+        serde_json::from_slice(&raw_bytes).expect("manifest deserializes");
+    assert_eq!(decoded, manifest);
+    assert_eq!(decoded.version, VERSION);
+    assert_eq!(decoded.generator, GENERATOR);
+    assert_eq!(decoded.topology, CampaignTopology::TwoHostClusterSimulator);
+    assert_eq!(decoded.seed, SEED.value);
+    assert_eq!(decoded.cases, SEED.cases);
+    assert_eq!(decoded.exercised_cuts, BTreeSet::from(Cut::ALL));
+    assert_eq!(decoded.status, CampaignStatus::Passed);
+}
+
+#[test]
+fn campaign_flushes_minimized_replay_artifact_on_failure() {
+    let fail_root = ScratchDir::new("fail");
+    let fail_settings = CampaignSettings {
+        seed: SEED,
+        artifact_dir: Some(fail_root.path().to_path_buf()),
+    };
+    let fail_outcome = execute_campaign(Fixture::RetainReplay, &fail_settings)
+        .expect_err("RetainReplay defect must fail campaign");
+    let CampaignFailure::Minimized { replay, flush } = fail_outcome else {
+        panic!("expected minimized replay failure, got {fail_outcome:?}");
+    };
+    let ReplayFlush::Written(replay_path) = flush else {
+        panic!("expected replay artifact flush, got {flush:?}");
+    };
+    assert_eq!(
+        replay_path,
+        fail_root.path().join(replay_filename(SEED.value))
+    );
+    assert!(
+        !fail_root
+            .path()
+            .join(manifest_filename(SEED.value))
+            .exists(),
+        "failure must not write a pass manifest"
+    );
+    let flushed_bytes = fs::read(&replay_path).expect("readable flushed replay artifact");
+    let replayed = replay_json(&flushed_bytes).expect("flushed replay artifact reproduces");
+    assert_eq!(replayed, *replay);
+    assert_eq!(replayed.failure.law, Law::ReplayLifetime);
+    assert_eq!(replayed.failure.cut, Cut::Restart);
+}
+
+#[test]
+fn campaign_handles_missing_cuts_and_unwritable_artifact_dir() {
+    let missing_root = ScratchDir::new("missing-cuts");
+    let single_case = CampaignSettings {
+        seed: Seed {
+            value: SEED.value,
+            cases: NonZeroU32::new(1).expect("single case"),
+        },
+        artifact_dir: Some(missing_root.path().to_path_buf()),
+    };
+    let missing_outcome = execute_campaign(Fixture::Healthy, &single_case)
+        .expect_err("single case cannot cover all 15 cuts");
+    assert!(
+        matches!(
+            &missing_outcome,
+            CampaignFailure::MissingCuts { missing, .. } if !missing.is_empty()
+        ),
+        "expected MissingCuts, got {missing_outcome:?}"
+    );
+    assert!(
+        !missing_root
+            .path()
+            .join(manifest_filename(SEED.value))
+            .exists(),
+        "missing cuts must not write a pass manifest"
+    );
+    assert!(
+        !missing_root
+            .path()
+            .join(replay_filename(SEED.value))
+            .exists(),
+        "missing cuts must not write a replay artifact"
+    );
+
+    let blocked_root = ScratchDir::new("unwritable");
+    let regular_file = blocked_root.path().join("not-a-directory");
+    fs::write(&regular_file, b"occupied").expect("create regular file");
+    let blocked_settings = CampaignSettings {
+        seed: SEED,
+        artifact_dir: Some(regular_file),
+    };
+    let manifest_err = execute_campaign(Fixture::Healthy, &blocked_settings)
+        .expect_err("manifest write failure must fail campaign");
+    assert!(
+        matches!(manifest_err, CampaignFailure::ManifestWrite { .. }),
+        "expected ManifestWrite, got {manifest_err:?}"
+    );
+    let replay_err = execute_campaign(Fixture::RetainReplay, &blocked_settings)
+        .expect_err("failure with unwritable dir must conserve both replay and I/O error");
+    assert!(
+        matches!(
+            replay_err,
+            CampaignFailure::Minimized {
+                flush: ReplayFlush::Failed(_),
+                ..
+            }
+        ),
+        "expected Minimized with Failed flush, got {replay_err:?}"
+    );
+}
+
+#[test]
+fn pr_seed_and_scheduled_seeds_cover_all_fifteen_cuts() {
+    let all_cuts = BTreeSet::from(Cut::ALL);
+    let pr_manifest = execute_campaign(
+        Fixture::Healthy,
+        &CampaignSettings {
+            seed: SEED,
+            artifact_dir: None,
+        },
+    )
+    .expect("deterministic PR seed must cover all 15 cuts");
+    assert_eq!(pr_manifest.exercised_cuts, all_cuts);
+
+    for value in SCHEDULED_SEEDS {
+        let scheduled = Seed {
+            value,
+            cases: SEED.cases,
+        };
+        let manifest = execute_campaign(
+            Fixture::Healthy,
+            &CampaignSettings {
+                seed: scheduled,
+                artifact_dir: None,
+            },
+        )
+        .unwrap_or_else(|error| panic!("scheduled seed {value} failed: {error}"));
+        assert_eq!(manifest.exercised_cuts, all_cuts);
     }
 }
 
