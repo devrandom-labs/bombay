@@ -695,6 +695,27 @@ pub(crate) type SettleUnread<B> =
 /// Keep every unread message untouched.
 pub(crate) const fn keep_unread<Message>(_unread: &mut Vec<User<MailAddr, Message>>) {}
 
+/// Dispose every unread message of a retired child actor once its termination
+/// notification and retirement report have been published.
+///
+/// Child tasks never surface `UnreadMail` to callers; dropping unread messages
+/// here wakes waiting correlated callers immediately while draining every
+/// remaining item and preserving the first destructor panic as the child task's
+/// join error.
+pub(crate) fn dispose_unread<Message>(unread: &mut Vec<User<MailAddr, Message>>) {
+    let mut first_panic = None;
+    for message in unread.drain(..) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(message)))
+            && first_panic.is_none()
+        {
+            first_panic = Some(panic);
+        }
+    }
+    if let Some(panic) = first_panic {
+        resume_unwind(panic);
+    }
+}
+
 /// One established actor's join, report publication and outcome disposal.
 pub(crate) struct ReportedTask<B>
 where

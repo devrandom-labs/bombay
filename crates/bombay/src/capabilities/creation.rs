@@ -11,7 +11,7 @@ use crate::capabilities::{
     ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs,
 };
 use crate::launch::{
-    ActorSpace, OwnedActor, OwnedTask, ReportedTask, SpawnError, StartingActor, keep_unread,
+    ActorSpace, OwnedActor, OwnedTask, ReportedTask, SpawnError, StartingActor, dispose_unread,
     spawn_owned_execution,
 };
 use crate::local::endpoint::InstalledActor;
@@ -507,7 +507,7 @@ where
                 let task = ReportedTask::report(
                     installed.task,
                     retirement_publisher,
-                    Box::new(keep_unread),
+                    Box::new(dispose_unread),
                 );
                 record_child_creation(
                     pending.creations,
