@@ -34,6 +34,6 @@ Keep it short; link raw artifacts instead of pasting them. No secrets, private d
 
 1. Link the PR to its Issue (avoid auto-closing a parent whose acceptance needs live verification) and, when exposed in T3, call `link_pull_request` immediately with the PR URL (each stack layer separately). A CLI-created PR is not automatically linked. Before handoff, inspect `list_thread_pull_requests` and link any missing PR from this work.
 2. Record the PR URL and head on the task.
-3. Continue with [babysit-pr](../babysit-pr/SKILL.md). Only the PR-owning lead watches it.
+3. Continue with [babysit-pr](../babysit-pr/SKILL.md) when a native PR-watch wake is available (only the PR-owning lead watches it). In a headless lane run (`architecture/run.sh`), do not poll or wait in the session: after arming `gh pr merge <pr> --squash --auto --match-head-commit <head>`, switch cleanly to `origin/main` (`git switch --detach origin/main` with empty `git status --porcelain`) and end with `STEP later 10 PR #<pr> checks pending` so the run watches CI and returns the card on failure or merge.
 
 Model review reports are not GitHub human approvals. Never bypass branch protection or impersonate an approver.
