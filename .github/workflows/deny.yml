@@ -52,3 +52,13 @@ jobs:
         with:
           command: check
           manifest-path: examples/durable-entity/Cargo.toml
+
+      # The standalone custody test crate pins bombay-zenoh directly for TLS
+      # transport testing, so omit `bans` (root deny.toml restricts bombay-zenoh
+      # wrappers to bombay-rs and bombay-remote under ADR 0001).
+      - name: Check the standalone transport-custody manifest
+        uses: EmbarkStudios/cargo-deny-action@b66acf5e9fe20f8aba065be86778a8a4c846f902 # v2
+        with:
+          command: check
+          command-arguments: advisories licenses sources
+          manifest-path: tests/transport-custody/Cargo.toml
