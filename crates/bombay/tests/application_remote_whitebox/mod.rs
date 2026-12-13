@@ -12,7 +12,6 @@
 mod network_support;
 
 use network_support::certificates::{Holder, deployment_roots, endpoints};
-use network_support::network::reserve_listener;
 
 use crate::App;
 use crate::ports::identity::{DeploymentId, NodeAid};
@@ -22,11 +21,11 @@ use crate::testing::SimulatedMeshIdentity;
 const NODE: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn listening() -> Network {
-    let reserved = reserve_listener();
-    let address = format!("localhost:{}", reserved.local_addr().unwrap().port());
-    drop(reserved);
     Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![address])),
+        Some(endpoints(
+            &Holder::Recipient,
+            vec!["localhost:0".to_owned()],
+        )),
         None,
         deployment_roots(),
     )
