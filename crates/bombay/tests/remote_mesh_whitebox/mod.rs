@@ -19,7 +19,6 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use network_support::certificates::{Holder, deployment_roots, endpoints};
-use network_support::network::reserve_listener;
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -145,14 +144,12 @@ impl MeshIdentity for Double {
     }
 }
 
-fn reserved_address() -> String {
-    let reserved = reserve_listener();
-    format!("localhost:{}", reserved.local_addr().unwrap().port())
-}
-
-fn listening_at(address: String) -> Network {
+fn listening() -> Network {
     Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![address])),
+        Some(endpoints(
+            &Holder::Recipient,
+            vec!["localhost:0".to_owned()],
+        )),
         None,
         deployment_roots(),
     )
@@ -196,12 +193,12 @@ impl Meshes {
     /// Two unlinked sessions: enough to seal, admit and refuse before sending.
     async fn open(configure: impl FnOnce(SimulatedMeshIdentity) -> SimulatedMeshIdentity) -> Self {
         Self {
-            host: open(NODE, listening_at(reserved_address()), |double| Double {
+            host: open(NODE, listening(), |double| Double {
                 inner: configure(double.inner),
                 ..double
             })
             .await,
-            caller: open(CALLER, listening_at(reserved_address()), |double| double).await,
+            caller: open(CALLER, listening(), |double| double).await,
         }
     }
 
@@ -210,9 +207,21 @@ impl Meshes {
         host: impl FnOnce(Double) -> Double,
         caller: impl FnOnce(Double) -> Double,
     ) -> Self {
-        let address = reserved_address();
-        let host = open(NODE, listening_at(address.clone()), host).await;
-        let caller = open(CALLER, connecting_to(address), caller).await;
+        let host = open(NODE, listening(), host).await;
+        let [locator]: [_; 1] = host
+            .session
+            .native()
+            .info()
+            .locators()
+            .await
+            .try_into()
+            .unwrap();
+        let caller = open(
+            CALLER,
+            connecting_to(locator.address().as_str().to_owned()),
+            caller,
+        )
+        .await;
         Self { host, caller }
     }
 
@@ -463,7 +472,7 @@ async fn requests_beyond_the_identity_s_wire_limits_are_refused_on_both_sides() 
     let meshes = Meshes::open(|identity| identity).await;
     let request = meshes.sealed(&meshes.binding(NODE, "increment")).await;
     let small = Meshes {
-        host: open(NODE, listening_at(reserved_address()), |double| {
+        host: open(NODE, listening(), |double| {
             double.limits(limited(request.protected.len().checked_sub(1).unwrap(), 64))
         })
         .await,
@@ -484,10 +493,7 @@ async fn requests_beyond_the_identity_s_wire_limits_are_refused_on_both_sides() 
 
     let tight_input = Meshes {
         host: Arc::clone(&meshes.host),
-        caller: open(CALLER, listening_at(reserved_address()), |double| {
-            double.limits(limited(64, 64))
-        })
-        .await,
+        caller: open(CALLER, listening(), |double| double.limits(limited(64, 64))).await,
     };
     let outbound = tight_input
         .counter()
@@ -506,7 +512,7 @@ async fn requests_beyond_the_identity_s_wire_limits_are_refused_on_both_sides() 
 
     let tight_proof = Meshes {
         host: Arc::clone(&meshes.host),
-        caller: open(CALLER, listening_at(reserved_address()), |double| {
+        caller: open(CALLER, listening(), |double| {
             double.limits(limited(8_192, 8))
         })
         .await,
