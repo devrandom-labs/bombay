@@ -45,6 +45,7 @@ mod replay;
 pub mod placement;
 
 #[cfg(test)]
+#[path = "../tests/durable_whitebox/mod.rs"]
 pub(crate) mod tests;
 
 /// How a hosted aggregate answered one command.

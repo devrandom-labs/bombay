@@ -12,6 +12,7 @@ use super::{Accepted, CommandOffer, ConfirmedAnswer, Decide, Receipts, folded};
 pub(crate) mod record;
 
 #[cfg(test)]
+#[path = "../../tests/durable_whitebox/command.rs"]
 mod tests;
 
 pub(super) type Failure<Codec, A> = PrepareError<<Codec as Encode<EventOf<A>>>::Error>;

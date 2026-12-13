@@ -36,6 +36,10 @@ pub mod entity;
 #[path = "../../../../crates/bombay/src/interface.rs"]
 mod interface;
 #[path = "../../../../crates/bombay/src/launch.rs"]
+#[allow(
+    unused_imports,
+    reason = "the application facade consumes the launch error re-exports"
+)]
 mod launch;
 #[path = "../../../../crates/bombay/src/local/mod.rs"]
 mod local;
