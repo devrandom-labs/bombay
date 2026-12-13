@@ -8,8 +8,8 @@
 def xsd($t): "^^<http://www.w3.org/2001/XMLSchema#\($t)>";
 def v($n): "<urn:harness:v0:\($n)>";
 def card($n): "<urn:harness:\($project):card:\($n)>";
-# The key ends in "#<number>". A link can carry any run of characters before /issues/, so the
-# repository is percent-encoded to keep the name a valid IRI.
+# The key ends in "#<number>". A link can carry any run of characters before /issues/, so
+# each "/"-separated part before "#<number>" is percent-encoded to keep the name a valid IRI.
 def foreign($key):
   ($key | capture("^(?<repository>.*)#(?<number>[0-9]+)$"))
   | "<urn:harness:\($project):issue:\(.repository | split("/") | map(@uri) | join("/")):\(.number)>";
@@ -19,19 +19,26 @@ def target_repository:
     else ascii_downcase end;
 def home($repository): (($repository // target_repository) | ascii_downcase) == target_repository;
 # A card goes by its number, an issue of another repository by "owner/name#number".
-def key($repository; $number):
+def issue($repository; $number):
   if home($repository) then $number else "\($repository | ascii_downcase)#\($number)" end;
 def node: if type == "number" then card(.) else foreign(.) end;
+# Same link grammar as architecture/backlog.jq (checked by graph-ready-test.sh): starts at
+# the start of text, after white space, or after an opening character ( [ < " ' or backtick.
+# Drops everything through the last // and the host after it; fewer than two path parts, or
+# an empty one, keep the link text as the key so it never names a card.
 def link($prefix; $number):
   if $prefix == "" then $number
-  else key($prefix | split("/")[-2:] | join("/"); $number) end;
-def own: key(.content.repository; .content.number);
+  else ($prefix | sub("^.*//[^/]*/?"; "") | split("/")) as $path
+    | if ($path | length) < 2 or ($path[-2:] | any(. == "")) then "\($prefix)#\($number)"
+      else issue($path[-2:] | join("/"); $number) end
+  end;
+def own: issue(.content.repository; .content.number);
 def src: "<urn:harness:\($project):source:board>";
 def der: "<urn:harness:\($project):derived:board>";
 def lit: tojson;
 def dependencies:
   (.content.body // "") | (split("## Dependencies")[1] // "") | (split("\n## ")[0] // "")
-  | [scan("([^\\s()\\[\\]<>\"'`]*?)/issues/([0-9]+)") | link(.[0]; .[1] | tonumber)] | unique;
+  | [scan("(?<![^\\s(\\[<\"'`])([^\\s()\\[\\]<>\"'`]*?)/issues/([0-9]+)") | link(.[0]; .[1] | tonumber)] | unique;
 def done: .status == "Merged" or (((.labels // []) | index("linux-owed")) != null);
 # RDF decimals have no exponent. Expand it without rounding the digits.
 def decimal:

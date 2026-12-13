@@ -112,6 +112,22 @@ INPUT
 <urn:harness:fixture:card:8> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:%7Cother/repo:7> <urn:harness:fixture:source:board> .
 EXPECTED
 
+# Malformed links follow backlog.jq: a host is not part of a repository name, a closing
+# delimiter starts no link, and a number ends the link before a trailing /issues/<n>.
+jq -r --arg project fixture --arg repository devrandom-labs/fixture -f "$graph/board.jq" <<'INPUT' | awk '/v0:(dependsOn|missingDependency|waitsFor)/' | diff -u /dev/fd/3 - 3<<'EXPECTED'
+{"items":[
+  {"content":{"number":7,"repository":"devrandom-labs/fixture"},"title":"Card","status":"Active"},
+  {"content":{"number":10,"repository":"devrandom-labs/fixture","body":"## Dependencies\nhttps://devrandom-labs/fixture/issues/7"},"title":"Host and one path part"},
+  {"content":{"number":11,"repository":"devrandom-labs/fixture","body":"## Dependencies\nhttps://tracker.example/area(v2)/issues/7"},"title":"Closing paren before issues"},
+  {"content":{"number":12,"repository":"devrandom-labs/fixture","body":"## Dependencies\nhttps://github.com/other/upstream/issues/999/issues/7"},"title":"Trailing issues after number"}
+]}
+INPUT
+<urn:harness:fixture:card:10> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:https%3A//devrandom-labs/fixture:7> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:10> <urn:harness:v0:missingDependency> <urn:harness:fixture:issue:https%3A//devrandom-labs/fixture:7> <urn:harness:fixture:derived:board> .
+<urn:harness:fixture:card:12> <urn:harness:v0:dependsOn> <urn:harness:fixture:issue:other/upstream:999> <urn:harness:fixture:source:board> .
+<urn:harness:fixture:card:12> <urn:harness:v0:missingDependency> <urn:harness:fixture:issue:other/upstream:999> <urn:harness:fixture:derived:board> .
+EXPECTED
+
 # Without the repository of the project the loader fails, even on an empty board.
 for repository in unset empty; do
   arguments=(--arg project fixture)
