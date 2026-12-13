@@ -664,6 +664,16 @@
               '';
             }
           );
+          bombay-example-keyed-pool = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              buildPhaseCargoCommand = ''
+                cargo test --locked -p bombay-example-keyed-pool
+                cargo run --locked -p bombay-example-keyed-pool
+              '';
+            }
+          );
           bombay-example-axum = craneLib.mkCargoDerivation (
             commonArgs
             // {

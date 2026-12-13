@@ -6,7 +6,8 @@ Every example is a separate Cargo package that depends on `bombay-rs`. The
 | Example | Shows | Feature |
 | --- | --- | --- |
 | [`counter`](counter/src/main.rs) | A method actor | none |
-| [`worker-pool`](worker-pool/src/main.rs) | `actor.workers(n)` | none |
+| [`worker-pool`](worker-pool/src/main.rs) | `actor.workers(n).supervise()` | none |
+| [`keyed-pool`](keyed-pool/src/main.rs) | `actor.keyed_workers::<Key>(n).supervise()` | none |
 | [`supervision`](supervision/src/main.rs) | `actor.supervise()` | none |
 | [`actor-templates`](actor-templates/src/main.rs) | `app.launch` with `ActorExt` policies | none |
 | [`axum`](axum/src/main.rs) | `App::serve` | `axum` |
@@ -24,9 +25,27 @@ without a runtime.
 ## `worker-pool`
 
 `Search` is a `Clone` method actor with one method, `matches(&self, document,
-needle)`. `main` registers `Search.workers(4)`, calls `matches` through the
-same typed reference a single actor has, prints `search matches: 3` and shuts
-down. The unit test calls `matches` without a runtime.
+needle)`, which panics on an empty document. `main` registers
+`Search.workers(2).supervise()`, runs a normal search (`search matches: 3`),
+triggers three empty-document panics (`LocalCallError::Unanswered`) so at least
+one replacement worker serves while staying within
+`Pooled::DEFAULT_RESTART_LIMIT`, verifies follow-up searches succeed on the
+recovered pool, and ends with `app.shutdown_with_report()`. The unit tests call
+`matches` without a runtime.
+
+## `keyed-pool`
+
+`ShardLedger` is a `Clone` method actor holding per-account balances in a
+`BTreeMap<String, i64>`, with `post(&mut self, account, amount)` (which panics
+if an account's balance would become negative) and `balance(&self, account)`.
+`main` registers
+`ShardLedger::default().keyed_workers::<String>(2).bindings(..).supervise()`,
+looks up `let shards: KeyedPoolRef<ShardLedger, String> = app.keyed_pool()`,
+projects keyed `ActorRef<ShardLedger>` handles with `shards.for_key(..)`,
+verifies per-key affinity, triggers a negative-balance panic
+(`LocalCallError::Unanswered`), verifies shard replacement recovery with fresh
+state (`0` -> `7`) on `"alice"`, and ends with `app.shutdown_with_report()`.
+The unit tests call `ShardLedger` without a runtime.
 
 ## `supervision`
 
@@ -105,6 +124,7 @@ identity and calls `app.remote::<Counter>(server).increment()`.
 ```text
 nix develop -c cargo run --locked -p bombay-example-counter
 nix develop -c cargo run --locked -p bombay-example-worker-pool
+nix develop -c cargo run --locked -p bombay-example-keyed-pool
 nix develop -c cargo run --locked -p bombay-example-supervision
 nix develop -c cargo run --locked -p bombay-example-actor-templates
 nix develop -c cargo run --locked -p bombay-example-axum

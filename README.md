@@ -244,7 +244,8 @@ describes them and how to run them.
 | Example | Shows | Feature |
 | --- | --- | --- |
 | [`counter`](examples/counter/src/main.rs) | A method actor, tested without a runtime | none |
-| [`worker-pool`](examples/worker-pool/src/main.rs) | `actor.workers(n)` | none |
+| [`worker-pool`](examples/worker-pool/src/main.rs) | `actor.workers(n).supervise()` and worker replacement | none |
+| [`keyed-pool`](examples/keyed-pool/src/main.rs) | `actor.keyed_workers::<Key>(n).supervise()` with shard affinity and recovery | none |
 | [`supervision`](examples/supervision/src/main.rs) | `actor.supervise()` and a restart | none |
 | [`actor-templates`](examples/actor-templates/src/main.rs) | `app.launch` with `Machine` and `ActorExt` policies | none |
 | [`axum`](examples/axum/src/main.rs) | `App::serve` | `axum` |
