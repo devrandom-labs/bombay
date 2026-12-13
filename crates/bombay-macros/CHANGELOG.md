@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.5.0...bombay-macros-v0.6.0) - 2026-12-13
+
+### Added
+
+- *(auth,macros,remote)* [**breaking**] add ForwardingProvenance, ProofPurpose::Forward, injective proofs, and per-operation macro permissions ([#472](https://github.com/devrandom-labs/bombay/pull/472)) ([#847](https://github.com/devrandom-labs/bombay/pull/847))
+
 ## [0.5.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.4.0...bombay-macros-v0.5.0) - 2026-12-12
 
 ### Added

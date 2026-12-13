@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.12.2...bombay-rs-v0.13.0) - 2026-12-13
+
+### Added
+
+- *(remote)* implement two-hop authenticated gateway forwarding and per-operation permissions ([#472](https://github.com/devrandom-labs/bombay/pull/472)) ([#853](https://github.com/devrandom-labs/bombay/pull/853))
+- *(examples)* add supervised worker-pool recovery and keyed-pool example ([#468](https://github.com/devrandom-labs/bombay/pull/468)) ([#852](https://github.com/devrandom-labs/bombay/pull/852))
+- *(runtime)* [**breaking**] add Pooled worker recovery and App KeyedPooled registration ([#468](https://github.com/devrandom-labs/bombay/pull/468)) ([#846](https://github.com/devrandom-labs/bombay/pull/846))
+- *(auth,macros,remote)* [**breaking**] add ForwardingProvenance, ProofPurpose::Forward, injective proofs, and per-operation macro permissions ([#472](https://github.com/devrandom-labs/bombay/pull/472)) ([#847](https://github.com/devrandom-labs/bombay/pull/847))
+- *(remote,http)* [**breaking**] add Zenoh Client/Peer/Router layouts and restrict App::serve to local HTTP ([#831](https://github.com/devrandom-labs/bombay/pull/831)) ([#845](https://github.com/devrandom-labs/bombay/pull/845))
+
+### Fixed
+
+- *(remote)* harden RemoteCaller runtime discovery/cache and verify turnover, router drop, and NodeAid collision ([#836](https://github.com/devrandom-labs/bombay/pull/836)) ([#854](https://github.com/devrandom-labs/bombay/pull/854))
+
+### Other
+
+- *(remote)* add shared SIM-09 parity runner and complete NET1 audit ([#474](https://github.com/devrandom-labs/bombay/pull/474)) ([#861](https://github.com/devrandom-labs/bombay/pull/861))
+- *(remote)* verify crossfire, reentrancy cycles, wire limits, schema skew, and shutdown races ([#836](https://github.com/devrandom-labs/bombay/pull/836)) ([#859](https://github.com/devrandom-labs/bombay/pull/859))
+- refactor!(remote): conserve coexisting MeshCloseError failures and close Step 1 NET1 witnesses ([#474](https://github.com/devrandom-labs/bombay/pull/474)) ([#858](https://github.com/devrandom-labs/bombay/pull/858))
+- *(remote)* add actor shape, pool, supervision, isolation, and durable co-hosting matrix ([#835](https://github.com/devrandom-labs/bombay/pull/835)) ([#851](https://github.com/devrandom-labs/bombay/pull/851))
+- *(entity)* [**breaking**] replace hidden DTO tuples and type_complexity suppressions with named domain types ([#734](https://github.com/devrandom-labs/bombay/pull/734)) ([#850](https://github.com/devrandom-labs/bombay/pull/850))
+- *(remote)* add 6-topology and 3-role self-call matrix suite ([#835](https://github.com/devrandom-labs/bombay/pull/835)) ([#849](https://github.com/devrandom-labs/bombay/pull/849))
+- *(runtime)* extract launch, local/environment, and durable inline tests ([#733](https://github.com/devrandom-labs/bombay/pull/733)) ([#848](https://github.com/devrandom-labs/bombay/pull/848))
+- *(runtime)* extract capabilities, worker_preparation, and actor_execution inline tests ([#733](https://github.com/devrandom-labs/bombay/pull/733)) ([#838](https://github.com/devrandom-labs/bombay/pull/838))
+- *(runtime)* add local App combinatorial edge suite and fix supervised restart defects ([#837](https://github.com/devrandom-labs/bombay/pull/837)) ([#842](https://github.com/devrandom-labs/bombay/pull/842))
+- *(remote)* prove R14 whole-deployment memory ceiling on App and Mesh ([#471](https://github.com/devrandom-labs/bombay/pull/471)) ([#830](https://github.com/devrandom-labs/bombay/pull/830))
+
 ## [0.12.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.12.1...bombay-rs-v0.12.2) - 2026-12-13
 
 ### Fixed
