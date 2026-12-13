@@ -1,0 +1,1895 @@
+//! Whole-deployment memory ceiling (`R14`, `NET-07`, `NET-08`): one hosting `App`
+//! with exposed `RemoteActor`s and calling `App`s with `RemoteRef`s over real
+//! mTLS, sized from every configured limit, verified at `capacity` and
+//! `capacity + 1`, held simultaneously under mailbox backpressure, unconsumed
+//! replies, and retiring TLS links, and bounded to a `dhat` + `/dev/fd` baseline.
+#![cfg(feature = "remote")]
+
+#[path = "network_support/baseline.rs"]
+mod baseline;
+mod network_support;
+
+use baseline::{Schedule, batches, isolated_baseline};
+use behavior_actors::StopOnShutdown;
+use bombay::actors::ActorExt;
+use bombay::behavior::{
+    Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, InterpreterRequests,
+    MessageProtocol, User,
+};
+use bombay::ports::identity::{
+    AuthorizationDenial, DeploymentId, EvidenceClaims, IdentityAssurance, NodeAid, ProofBinding,
+    ProofPurpose, ProtectionInput, RequestBinding, TenantId, VerificationContext,
+    VerificationFailure, VerificationInput,
+};
+use bombay::remote::{
+    CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource,
+    DEFAULT_MESH_WIRE_LIMITS, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
+    NetworkLayout, NodeStartupRefusal, RemoteActor, RemoteCallError, RemoteCaller, RemoteRef,
+    RemoteRefusal, RemoteUncertainty, json, request_binding,
+};
+use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
+use bombay::{
+    ActorRef, Answer, App, CallReply, ExternalActor, LocalClient, MailAddr, MailboxCapacity,
+    RegisteredActor, RunningApp, StartupError, TrySendError,
+};
+use core::future::Future;
+use core::mem::size_of;
+use core::num::NonZeroUsize;
+use core::time::Duration;
+use network_support::certificates::{self, Holder, deployment_roots, endpoints};
+use network_support::network::reserve_listener;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use thiserror::Error;
+use tokio::sync::watch;
+use tokio::task::{self, JoinSet};
+use tokio::time::{Instant, sleep, timeout};
+
+#[global_allocator]
+static ALLOCATOR: dhat::Alloc = dhat::Alloc;
+
+const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CALLER_A: &str = "DGNhbGxlci1hAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CALLER_B: &str = "DGNhbGxlci1iAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CALLER_C: &str = "DGNhbGxlci1jAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CALLER_D: &str = "DGNhbGxlci1kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const SECRET: u64 = 0x5eed;
+
+/// Mirrors `crates/bombay/src/remote/network.rs::DATA_BATCHES`.
+const DATA_BATCHES: usize = 5;
+/// Mirrors `crates/bombay/src/remote/mesh.rs::IN_FLIGHT`.
+const HOST_ROUTE_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(64).expect("positive route limit");
+const BOUND: NonZeroUsize = NonZeroUsize::new(2).expect("positive test bound");
+const OTHER: NonZeroUsize = NonZeroUsize::new(6).expect("positive non-binding limit");
+const HOST_IN_FLIGHT_CALLING_QUERIES: NonZeroUsize =
+    NonZeroUsize::new(128).expect("positive query bound");
+const WIRE_INPUT_BOUND: NonZeroUsize = NonZeroUsize::new(1_024).expect("positive input bound");
+const MAILBOX_SLOTS: NonZeroUsize = NonZeroUsize::new(2).expect("positive mailbox capacity");
+const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const UNANSWERED_TIMEOUT: Duration = Duration::from_millis(750);
+const SCENARIO_DEADLINE: Duration = Duration::from_secs(30);
+const QUIESCENCE_DEADLINE: Duration = Duration::from_secs(20);
+const PLATEAU_REPEATED_ROUNDS: usize = 8;
+const PLATEAU_WARM_UP_ROUNDS: usize = PLATEAU_REPEATED_ROUNDS + 1;
+/// Twice the ~1 KiB–2 KiB settled baseline drift measured across 27 whole-deployment
+/// rounds on aarch64-darwin (940 bytes observed delta across warm-up + 1 + 8 + 9 rounds).
+const PLATEAU_HEAP_GROWTH_BYTES: usize = 4 * 1024;
+/// Strictly above `PLATEAU_HEAP_GROWTH_BYTES` (`max(4 * heap_growth_bytes, 16 KiB)`)
+/// so one-time Linux coverage allocations are rechecked once while steady leaks fail.
+const PLATEAU_RECHECKED_GROWTH_BYTES: usize = 16 * 1024;
+
+const PLATEAU_SCHEDULE: Schedule = Schedule {
+    repeated_rounds: PLATEAU_REPEATED_ROUNDS,
+    warm_up_rounds: PLATEAU_WARM_UP_ROUNDS,
+    heap_growth_bytes: PLATEAU_HEAP_GROWTH_BYTES,
+    rechecked_growth_bytes: PLATEAU_RECHECKED_GROWTH_BYTES,
+    deadline: QUIESCENCE_DEADLINE,
+};
+
+#[derive(Clone, Debug, Default)]
+struct Counter {
+    value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Step {
+    by: u64,
+}
+
+#[bombay::actor(remote)]
+impl Counter {
+    fn increment(&mut self, step: Step) -> Option<u64> {
+        self.value = self.value.checked_add(step.by)?;
+        Some(self.value)
+    }
+
+    const fn value(&self) -> u64 {
+        self.value
+    }
+
+    fn echo(&mut self, payload: String) -> usize {
+        let len = payload.into_bytes().len();
+        let added = u64::try_from(len).expect("payload length fits u64");
+        self.value = self.value.checked_add(added).expect("counter fits u64");
+        len
+    }
+}
+
+#[derive(Debug)]
+struct GateToken;
+type GateProtocol = MessageProtocol<MailAddr, GateToken>;
+
+enum GatedCall {
+    Hold { amount: u64, reply: CallReply<u64> },
+    Probe,
+}
+
+struct GatedCounter {
+    value: u64,
+    gate: EstablishedRecipient<GateProtocol>,
+}
+
+#[bombay::actor(sends = {
+    gate: Vec<EstablishedDelivery<GateProtocol>>,
+    answers: InterpreterRequests<Answer>,
+})]
+impl GatedCounter {
+    fn receive(&mut self, call: GatedCall) -> BehaviorActed<Self> {
+        match call {
+            GatedCall::Hold { amount, reply } => {
+                self.value = self.value.checked_add(amount).expect("counter fits u64");
+                Ok(Actions::cont()
+                    .send_gate(EstablishedDelivery::new(self.gate.clone(), GateToken))
+                    .send_answers(reply.respond(self.value)))
+            }
+            GatedCall::Probe => Ok(Actions::cont()),
+        }
+    }
+}
+
+/// Test-local newtype respecting Rust's orphan rule (`E0117`) to expose `GatedCounter`.
+struct HostedGated(GatedCounter);
+
+impl HostedGated {
+    const fn new(gate: EstablishedRecipient<GateProtocol>) -> Self {
+        Self(GatedCounter { value: 0, gate })
+    }
+}
+
+impl RegisteredActor for HostedGated {
+    type Behavior = StopOnShutdown<GatedCounter>;
+    type Client = LocalClient<Self>;
+
+    fn into_behavior(self) -> Self::Behavior {
+        self.0.stop_on_shutdown()
+    }
+
+    fn settle_unread(unread: &mut Vec<User<MailAddr, GatedCall>>) {
+        for user in unread {
+            if let GatedCall::Hold { reply, .. } = &mut user.message {
+                reply.settle_unread();
+            }
+        }
+    }
+}
+
+static GATED_DISPATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct HostedGatedClient<Id: MeshIdentity> {
+    caller: RemoteCaller<Id>,
+}
+
+impl<Id: MeshIdentity> Clone for HostedGatedClient<Id> {
+    fn clone(&self) -> Self {
+        Self {
+            caller: self.caller.clone(),
+        }
+    }
+}
+
+impl<Id: MeshIdentity> From<RemoteCaller<Id>> for HostedGatedClient<Id> {
+    fn from(caller: RemoteCaller<Id>) -> Self {
+        Self { caller }
+    }
+}
+
+impl<Id: MeshIdentity> HostedGatedClient<Id> {
+    async fn hold(&self, amount: u64) -> Result<u64, RemoteCallError<Id::Error>> {
+        self.caller.call("hold", (amount,)).await
+    }
+}
+
+impl RemoteActor for HostedGated {
+    const PROTOCOL: &'static str = "HostedGated";
+    type RemoteClient<Id: MeshIdentity> = HostedGatedClient<Id>;
+
+    async fn dispatch(
+        actor: &ActorRef<Self>,
+        call: InboundCall,
+    ) -> Result<CallOutput, DispatchError> {
+        match call.method() {
+            "hold" => {
+                let (amount,): (u64,) = call.arguments().map_err(DispatchError::Arguments)?;
+                GATED_DISPATCH_COUNT.fetch_add(1, Ordering::Release);
+                let value = ActorRef::local(actor)
+                    .call_method(|reply| GatedCall::Hold { amount, reply })
+                    .await?;
+                CallOutput::encode(&value).map_err(DispatchError::Output)
+            }
+            method => Err(DispatchError::UnknownMethod(method.into())),
+        }
+    }
+}
+
+/// Every configured limit of one hosting `App`, its exposed actor, and calling `App`s.
+#[derive(Debug)]
+struct DeploymentLimits {
+    hosting: Network,
+    calling: Network,
+    mailbox: MailboxCapacity,
+    wire: json::Limits,
+    /// Mirrors `crates/bombay/src/remote/mesh.rs::IN_FLIGHT` (64 per exposed route).
+    host_in_flight: NonZeroUsize,
+}
+
+/// Concurrent units and byte envelope derived strictly from `DeploymentLimits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeploymentCeiling {
+    /// Peer `App` TLS links admitted concurrently by the hosting `App`.
+    links: usize,
+    /// Concurrent in-flight remote calls admitted by the calling `Network` and host route.
+    queries: usize,
+    /// Concurrent in-flight calls admitted by the hosting route's `IN_FLIGHT` semaphore.
+    host_in_flight: usize,
+    /// Effective slots in the exposed actor's mailbox.
+    mailbox_slots: usize,
+    /// Maximum protected request bytes accepted by `json::Limits`.
+    input_bytes: usize,
+    /// Worst-case wire/buffer envelope derived from byte limits (checked arithmetic).
+    buffer_bytes: usize,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("the deployment ceiling exceeds usize")]
+struct CeilingOverflow;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Load {
+    AtCapacity,
+    OverCapacity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Limit {
+    Sessions,
+    TlsConnections,
+    CallingQueries,
+    HostInFlight,
+    WireInputBytes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ByteContributor {
+    ReceiveBufferBytes,
+    ReassemblyBytes,
+    BatchBytes,
+    MaxPendingLinks,
+    HostingRetainedQueries,
+    ProofBytes,
+    TokenBytes,
+    Mailbox,
+    InputBytes,
+    Nesting,
+    ParserStates,
+    HostInFlight,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GateState {
+    Holding,
+    Released,
+}
+
+struct PauseGate {
+    entered: watch::Sender<usize>,
+    state: watch::Sender<GateState>,
+}
+
+impl PauseGate {
+    fn new(initial: GateState) -> Arc<Self> {
+        let (entered, _entered_rx) = watch::channel(0_usize);
+        let (state, _state_rx) = watch::channel(initial);
+        Arc::new(Self { entered, state })
+    }
+
+    fn set(&self, next: GateState) {
+        self.state.send_replace(next);
+    }
+
+    fn count(&self) -> usize {
+        *self.entered.borrow()
+    }
+
+    async fn wait_entered(&self, target: usize) {
+        let mut rx = self.entered.subscribe();
+        rx.wait_for(|&seen| seen >= target)
+            .await
+            .expect("pause gate entered channel stays open");
+    }
+
+    async fn enter_and_wait(&self) {
+        self.entered.send_modify(|seen| {
+            *seen = seen.checked_add(1).expect("entered count fits usize");
+        });
+        let mut rx = self.state.subscribe();
+        rx.wait_for(|state| matches!(state, GateState::Released))
+            .await
+            .expect("pause gate state channel stays open");
+    }
+}
+
+enum VerifyHook {
+    PassThrough,
+    PauseInbound {
+        protocol: Option<&'static str>,
+        gate: Arc<PauseGate>,
+    },
+    PauseReply {
+        gate: Arc<PauseGate>,
+    },
+}
+
+struct ControlledIdentity {
+    inner: SimulatedMeshIdentity,
+    wire: json::Limits,
+    hook: VerifyHook,
+    last_protected_len: Arc<Mutex<Option<usize>>>,
+}
+
+impl ControlledIdentity {
+    fn new(inner: SimulatedMeshIdentity, wire: json::Limits, hook: VerifyHook) -> Self {
+        Self {
+            inner,
+            wire,
+            hook,
+            last_protected_len: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn with_len_tracker(
+        inner: SimulatedMeshIdentity,
+        wire: json::Limits,
+        hook: VerifyHook,
+        last_protected_len: Arc<Mutex<Option<usize>>>,
+    ) -> Self {
+        Self {
+            inner,
+            wire,
+            hook,
+            last_protected_len,
+        }
+    }
+}
+
+impl MeshIdentity for ControlledIdentity {
+    type Error = SimulatedProofError;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.inner.node_aid()
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.inner.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.inner.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.inner.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.inner.assurance()
+    }
+
+    fn wire_limits(&self) -> json::Limits {
+        self.wire
+    }
+
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, SimulatedProofError>> + Send + 'a {
+        if matches!(input.binding.purpose, ProofPurpose::Request) {
+            let mut slot = self
+                .last_protected_len
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(input.protected.len());
+        }
+        self.inner.protect(input)
+    }
+
+    async fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        match (&self.hook, &input.context) {
+            (
+                VerifyHook::PauseInbound { protocol, gate },
+                VerificationContext::InboundRequest { .. },
+            ) => {
+                let matches_protocol = match protocol {
+                    None => true,
+                    Some(expected) => request_binding(input.protected)
+                        .is_ok_and(|binding| binding.scope.protocol.as_str() == *expected),
+                };
+                if matches_protocol {
+                    gate.enter_and_wait().await;
+                }
+            }
+            (
+                VerifyHook::PauseReply { gate },
+                VerificationContext::Expected(ProofBinding {
+                    purpose: ProofPurpose::Reply,
+                    ..
+                }),
+            ) => {
+                gate.enter_and_wait().await;
+            }
+            _ => {}
+        }
+        self.inner.verify(input).await
+    }
+
+    fn authorize_inbound(
+        &self,
+        claims: &EvidenceClaims,
+        request: &RequestBinding,
+    ) -> Result<(), AuthorizationDenial> {
+        self.inner.authorize_inbound(claims, request)
+    }
+}
+
+fn checked_add(left: usize, right: usize) -> Result<usize, CeilingOverflow> {
+    left.checked_add(right).ok_or(CeilingOverflow)
+}
+
+fn checked_mul(left: usize, right: usize) -> Result<usize, CeilingOverflow> {
+    left.checked_mul(right).ok_or(CeilingOverflow)
+}
+
+fn offered(capacity: usize, load: Load) -> Result<usize, CeilingOverflow> {
+    match load {
+        Load::AtCapacity => Ok(capacity),
+        Load::OverCapacity => checked_add(capacity, 1),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NetworkRole {
+    Hosting,
+    Calling,
+}
+
+fn network_buffer_bytes(
+    network: &Network,
+    role: NetworkRole,
+    message_envelope: usize,
+    omit: Option<ByteContributor>,
+) -> Result<usize, CeilingOverflow> {
+    let Network {
+        layout: _,
+        deployment_roots: _,
+        max_retained_queries,
+        max_sessions,
+        max_pending_links,
+        max_tls_connections,
+        batch_bytes,
+        receive_buffer_bytes,
+        reassembly_bytes,
+    } = network;
+    let active_links = max_sessions.get().min(max_tls_connections.get());
+    let pending_links = match omit {
+        Some(ByteContributor::MaxPendingLinks) => 0,
+        _ => max_pending_links.get(),
+    };
+    let total_links = checked_add(active_links, pending_links)?;
+    let receive = match omit {
+        Some(ByteContributor::ReceiveBufferBytes) => 0,
+        _ => usize::try_from(receive_buffer_bytes.get()).map_err(|_overflow| CeilingOverflow)?,
+    };
+    let reassembly_per_link = match omit {
+        Some(ByteContributor::ReassemblyBytes) => 0,
+        _ => reassembly_bytes.get(),
+    };
+    let reassembly = checked_mul(total_links, reassembly_per_link)?;
+    let batch_per_link = match omit {
+        Some(ByteContributor::BatchBytes) => 0,
+        _ => checked_mul(DATA_BATCHES, usize::from(batch_bytes.get()))?,
+    };
+    let tx_batches = checked_mul(total_links, batch_per_link)?;
+    let retained_queries = match (role, omit) {
+        (NetworkRole::Hosting, Some(ByteContributor::HostingRetainedQueries)) => 0,
+        _ => checked_mul(max_retained_queries.get(), message_envelope)?,
+    };
+    checked_add(
+        checked_add(receive, reassembly)?,
+        checked_add(tx_batches, retained_queries)?,
+    )
+}
+
+impl DeploymentCeiling {
+    fn from_limits(limits: &DeploymentLimits) -> Result<Self, CeilingOverflow> {
+        Self::derive(limits, None)
+    }
+
+    fn derive(
+        limits: &DeploymentLimits,
+        omit_byte: Option<ByteContributor>,
+    ) -> Result<Self, CeilingOverflow> {
+        let DeploymentLimits {
+            hosting,
+            calling,
+            mailbox,
+            wire:
+                json::Limits {
+                    input_bytes,
+                    proof_bytes,
+                    token_bytes,
+                    nesting,
+                    parser_states,
+                },
+            host_in_flight,
+        } = limits;
+
+        let links = hosting
+            .max_sessions
+            .get()
+            .min(hosting.max_tls_connections.get());
+        let queries = calling.max_retained_queries.get().min(host_in_flight.get());
+        let mailbox_slots = mailbox.get();
+
+        let input_part = match omit_byte {
+            Some(ByteContributor::InputBytes) => 0,
+            _ => input_bytes.get(),
+        };
+        let proof_part = match omit_byte {
+            Some(ByteContributor::ProofBytes) => 0,
+            _ => proof_bytes.get(),
+        };
+        let token_part = match omit_byte {
+            Some(ByteContributor::TokenBytes) => 0,
+            _ => token_bytes.get(),
+        };
+        let nesting_part = match omit_byte {
+            Some(ByteContributor::Nesting) => 0,
+            _ => nesting.get(),
+        };
+        let parser_states_part = match omit_byte {
+            Some(ByteContributor::ParserStates) => 0,
+            _ => parser_states.get(),
+        };
+        let parser_budget = checked_mul(
+            checked_add(nesting_part, parser_states_part)?,
+            size_of::<usize>(),
+        )?;
+        let message_envelope = checked_add(
+            checked_add(input_part, proof_part)?,
+            checked_add(token_part, parser_budget)?,
+        )?;
+
+        let hosting_network_bytes =
+            network_buffer_bytes(hosting, NetworkRole::Hosting, message_envelope, omit_byte)?;
+        let per_calling_peer =
+            network_buffer_bytes(calling, NetworkRole::Calling, message_envelope, omit_byte)?;
+        let all_calling_peers = checked_mul(links, per_calling_peer)?;
+
+        let in_flight_budget = match omit_byte {
+            Some(ByteContributor::HostInFlight) => 0,
+            _ => checked_mul(host_in_flight.get(), message_envelope)?,
+        };
+        let mailbox_budget = match omit_byte {
+            Some(ByteContributor::Mailbox) => 0,
+            _ => checked_mul(mailbox_slots, message_envelope)?,
+        };
+
+        let buffer_bytes = checked_add(
+            checked_add(hosting_network_bytes, all_calling_peers)?,
+            checked_add(in_flight_budget, mailbox_budget)?,
+        )?;
+
+        Ok(Self {
+            links,
+            queries,
+            host_in_flight: host_in_flight.get(),
+            mailbox_slots,
+            input_bytes: input_bytes.get(),
+            buffer_bytes,
+        })
+    }
+
+    fn omitting_enforced(
+        limits: &DeploymentLimits,
+        omitted: Limit,
+    ) -> Result<Self, CeilingOverflow> {
+        let mut ceiling = Self::from_limits(limits)?;
+        match omitted {
+            Limit::Sessions => {
+                ceiling.links = limits.hosting.max_tls_connections.get();
+            }
+            Limit::TlsConnections => {
+                ceiling.links = limits.hosting.max_sessions.get();
+            }
+            Limit::CallingQueries => {
+                ceiling.queries = limits.host_in_flight.get();
+            }
+            Limit::HostInFlight => {
+                ceiling.queries = limits.calling.max_retained_queries.get();
+                ceiling.host_in_flight = limits.calling.max_retained_queries.get();
+            }
+            Limit::WireInputBytes => {
+                ceiling.input_bytes = DEFAULT_MESH_WIRE_LIMITS.input_bytes.get();
+            }
+        }
+        Ok(ceiling)
+    }
+}
+
+fn aid(qb64: &str) -> NodeAid {
+    qb64.parse().expect("valid test node AID")
+}
+
+fn deployment() -> DeploymentId {
+    DeploymentId::try_from(Box::<str>::from("deployment-ceiling")).expect("valid test deployment")
+}
+
+fn fresh_listen_addr() -> (SocketAddr, String) {
+    let listener = reserve_listener();
+    let socket = listener.local_addr().expect("reserved listener address");
+    let locator = format!("localhost:{}", socket.port());
+    drop(listener);
+    (socket, locator)
+}
+
+fn bounded_peer_network(locator: String) -> Network {
+    Network::peer(
+        Some(endpoints(&Holder::Recipient, vec![locator])),
+        None,
+        deployment_roots(),
+    )
+}
+
+fn bounded_client_network(locator: String) -> Network {
+    Network::router_client(
+        endpoints(&Holder::Caller, vec![locator]),
+        deployment_roots(),
+    )
+}
+
+fn foreign_client_network(locator: String) -> Network {
+    let foreign = certificates::directory().join("foreign");
+    Network::router_client(
+        ConnectionEndpoints {
+            addresses: vec![locator],
+            certificate: CredentialSource::File(foreign.join("localhost-certificate.pem")),
+            private_key: CredentialSource::File(foreign.join("localhost-private-key.pem")),
+        },
+        deployment_roots(),
+    )
+}
+
+fn clone_network(source: &Network, layout: NetworkLayout) -> Network {
+    Network {
+        layout,
+        deployment_roots: deployment_roots(),
+        max_retained_queries: source.max_retained_queries,
+        max_sessions: source.max_sessions,
+        max_pending_links: source.max_pending_links,
+        max_tls_connections: source.max_tls_connections,
+        batch_bytes: source.batch_bytes,
+        receive_buffer_bytes: source.receive_buffer_bytes,
+        reassembly_bytes: source.reassembly_bytes,
+    }
+}
+
+fn limits_for_limit(limit: Limit, locator: &str) -> DeploymentLimits {
+    let mut hosting = bounded_peer_network(locator.to_owned());
+    let mut calling = bounded_client_network(locator.to_owned());
+    hosting.max_sessions = OTHER;
+    hosting.max_tls_connections = OTHER;
+    hosting.max_pending_links = OTHER;
+    hosting.max_retained_queries = OTHER;
+    calling.max_sessions = OTHER;
+    calling.max_tls_connections = OTHER;
+    calling.max_pending_links = OTHER;
+    calling.max_retained_queries = OTHER;
+    let mut wire = DEFAULT_MESH_WIRE_LIMITS;
+    match limit {
+        Limit::Sessions => {
+            hosting.max_sessions = BOUND;
+        }
+        Limit::TlsConnections => {
+            hosting.max_tls_connections = BOUND;
+        }
+        Limit::CallingQueries => {
+            calling.max_retained_queries = BOUND;
+        }
+        Limit::HostInFlight => {
+            hosting.max_retained_queries = HOST_IN_FLIGHT_CALLING_QUERIES;
+            calling.max_retained_queries = HOST_IN_FLIGHT_CALLING_QUERIES;
+        }
+        Limit::WireInputBytes => {
+            wire.input_bytes = WIRE_INPUT_BOUND;
+            wire.token_bytes = WIRE_INPUT_BOUND;
+        }
+    }
+    DeploymentLimits {
+        hosting,
+        calling,
+        mailbox: MailboxCapacity::new(MAILBOX_SLOTS.get()).expect("positive mailbox capacity"),
+        wire,
+        host_in_flight: HOST_ROUTE_IN_FLIGHT,
+    }
+}
+
+fn whole_deployment_limits(locator: &str) -> DeploymentLimits {
+    let link_slots = NonZeroUsize::new(4).expect("four link slots");
+    let query_slots = NonZeroUsize::new(16).expect("sixteen query slots");
+    let mut hosting = bounded_peer_network(locator.to_owned());
+    let mut calling = bounded_client_network(locator.to_owned());
+    hosting.max_sessions = link_slots;
+    hosting.max_tls_connections = link_slots;
+    hosting.max_pending_links = link_slots;
+    hosting.max_retained_queries = query_slots;
+    calling.max_sessions = link_slots;
+    calling.max_tls_connections = link_slots;
+    calling.max_pending_links = link_slots;
+    calling.max_retained_queries = query_slots;
+    DeploymentLimits {
+        hosting,
+        calling,
+        mailbox: MailboxCapacity::new(MAILBOX_SLOTS.get()).expect("positive mailbox capacity"),
+        wire: DEFAULT_MESH_WIRE_LIMITS,
+        host_in_flight: HOST_ROUTE_IN_FLIGHT,
+    }
+}
+
+type ControlledMesh = ConfiguredIdentity<ControlledIdentity>;
+
+async fn start_counter_host(
+    network: Network,
+    wire: json::Limits,
+    mailbox: MailboxCapacity,
+    hook: VerifyHook,
+) -> RunningApp<(bombay::remote::Exposed<Counter>, ()), (), ControlledMesh> {
+    let identity = ControlledIdentity::new(
+        SimulatedMeshIdentity::new(aid(HOST), deployment(), network, SECRET),
+        wire,
+        hook,
+    );
+    App::new()
+        .mailbox_capacity(mailbox)
+        .test_identity(identity)
+        .actor(Counter::default().expose())
+        .start()
+        .await
+        .expect("counter host starts")
+}
+
+async fn try_start_caller(
+    caller_aid: &str,
+    network: Network,
+    wire: json::Limits,
+    hook: VerifyHook,
+    len_tracker: Option<Arc<Mutex<Option<usize>>>>,
+) -> Result<RunningApp<(), (), ControlledMesh>, StartupError> {
+    let sim = SimulatedMeshIdentity::new(aid(caller_aid), deployment(), network, SECRET);
+    let identity = match len_tracker {
+        Some(tracker) => ControlledIdentity::with_len_tracker(sim, wire, hook, tracker),
+        None => ControlledIdentity::new(sim, wire, hook),
+    };
+    App::new().test_identity(identity).start().await
+}
+
+fn caller_aid_for(index: usize) -> &'static str {
+    match index % 4 {
+        0 => CALLER_A,
+        1 => CALLER_B,
+        2 => CALLER_C,
+        _ => CALLER_D,
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct LinkOutcome {
+    admitted: usize,
+    refused: usize,
+}
+
+async fn exercise_link_limit(limit: Limit, target_links: usize) -> LinkOutcome {
+    let (_socket, locator) = fresh_listen_addr();
+    let limits = limits_for_limit(limit, &locator);
+    let wire = limits.wire;
+    let mailbox = limits.mailbox;
+    let calling_template = clone_network(
+        &limits.calling,
+        NetworkLayout::RouterClient {
+            connect: endpoints(&Holder::Caller, vec![locator.clone()]),
+        },
+    );
+    let host = start_counter_host(limits.hosting, wire, mailbox, VerifyHook::PassThrough).await;
+
+    let mut connected = Vec::new();
+    let mut refused = 0_usize;
+    for index in 0..target_links {
+        let client_network = clone_network(
+            &calling_template,
+            NetworkLayout::RouterClient {
+                connect: endpoints(&Holder::Caller, vec![locator.clone()]),
+            },
+        );
+        match try_start_caller(
+            caller_aid_for(index),
+            client_network,
+            wire,
+            VerifyHook::PassThrough,
+            None,
+        )
+        .await
+        {
+            Ok(peer) => {
+                let value = peer
+                    .remote::<Counter>(aid(HOST))
+                    .with_timeout(CALL_TIMEOUT)
+                    .increment(Step { by: 1 })
+                    .await
+                    .expect("admitted peer completes remote call");
+                assert!(value.is_some(), "counter increments");
+                connected.push(peer);
+            }
+            Err(StartupError::Mesh {
+                error: MeshStartupError::Transport(NodeStartupRefusal::Open { .. }),
+                started,
+            }) => {
+                assert!(started.actors().is_empty());
+                refused = refused.checked_add(1).expect("refused count fits");
+            }
+            Err(other) => panic!("unexpected startup outcome for {limit:?}: {other:?}"),
+        }
+    }
+
+    let admitted = connected.len();
+    for peer in connected {
+        peer.shutdown().await.expect("calling peer retires");
+    }
+    host.shutdown().await.expect("hosting app retires");
+    LinkOutcome { admitted, refused }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct QueryOutcome {
+    succeeded: usize,
+    refused_transport: usize,
+    uncertain_no_reply: usize,
+}
+
+async fn exercise_calling_queries(admitted_count: usize, extra_count: usize) -> QueryOutcome {
+    let (_socket, locator) = fresh_listen_addr();
+    let limits = limits_for_limit(Limit::CallingQueries, &locator);
+    let wire = limits.wire;
+    let mailbox = limits.mailbox;
+    let pause = PauseGate::new(GateState::Released);
+    let host = start_counter_host(
+        limits.hosting,
+        wire,
+        mailbox,
+        VerifyHook::PauseInbound {
+            protocol: None,
+            gate: Arc::clone(&pause),
+        },
+    )
+    .await;
+    let caller = try_start_caller(
+        CALLER_A,
+        limits.calling,
+        wire,
+        VerifyHook::PassThrough,
+        None,
+    )
+    .await
+    .expect("caller starts");
+    let counter: RemoteRef<Counter, ControlledIdentity> = caller
+        .remote::<Counter>(aid(HOST))
+        .with_timeout(CALL_TIMEOUT);
+
+    // Warm up discovery so `host_runtime` is cached before filling `max_retained_queries`.
+    assert_eq!(counter.value().await.expect("warm-up discovery call"), 0);
+    let entered_before = pause.count();
+    pause.set(GateState::Holding);
+
+    let mut admitted_calls = JoinSet::new();
+    for _ in 0..admitted_count {
+        let target = counter.clone();
+        admitted_calls.spawn(async move { target.increment(Step { by: 1 }).await });
+    }
+    pause
+        .wait_entered(
+            entered_before
+                .checked_add(admitted_count)
+                .expect("target fits"),
+        )
+        .await;
+
+    let mut refused_transport = 0_usize;
+    let mut uncertain_no_reply = 0_usize;
+    let mut extra_succeeded = 0_usize;
+    for _ in 0..extra_count {
+        match counter.clone().increment(Step { by: 1 }).await {
+            Ok(Some(_)) => {
+                extra_succeeded = extra_succeeded.checked_add(1).expect("count fits");
+            }
+            Err(RemoteCallError::Refused(RemoteRefusal::Transport(_))) => {
+                refused_transport = refused_transport.checked_add(1).expect("count fits");
+            }
+            Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply)) => {
+                uncertain_no_reply = uncertain_no_reply.checked_add(1).expect("count fits");
+            }
+            other => panic!("unexpected extra query outcome: {other:?}"),
+        }
+    }
+
+    pause.set(GateState::Released);
+    let mut succeeded = extra_succeeded;
+    while let Some(joined) = admitted_calls.join_next().await {
+        match joined.expect("admitted call task joins") {
+            Ok(Some(_)) => {
+                succeeded = succeeded.checked_add(1).expect("count fits");
+            }
+            other => panic!("admitted call failed after release: {other:?}"),
+        }
+    }
+
+    caller.shutdown().await.expect("caller retires");
+    host.shutdown().await.expect("host retires");
+    QueryOutcome {
+        succeeded,
+        refused_transport,
+        uncertain_no_reply,
+    }
+}
+
+async fn exercise_host_in_flight(admitted_count: usize, extra_count: usize) -> QueryOutcome {
+    let (_socket, locator) = fresh_listen_addr();
+    let limits = limits_for_limit(Limit::HostInFlight, &locator);
+    let wire = limits.wire;
+    let mailbox = limits.mailbox;
+    let pause = PauseGate::new(GateState::Released);
+    let host = start_counter_host(
+        limits.hosting,
+        wire,
+        mailbox,
+        VerifyHook::PauseInbound {
+            protocol: None,
+            gate: Arc::clone(&pause),
+        },
+    )
+    .await;
+    let caller = try_start_caller(
+        CALLER_A,
+        limits.calling,
+        wire,
+        VerifyHook::PassThrough,
+        None,
+    )
+    .await
+    .expect("caller starts");
+    let counter = caller
+        .remote::<Counter>(aid(HOST))
+        .with_timeout(CALL_TIMEOUT);
+
+    // Warm up discovery so all concurrent calls target the actor route directly.
+    assert_eq!(counter.value().await.expect("warm-up discovery call"), 0);
+    let entered_before = pause.count();
+    pause.set(GateState::Holding);
+
+    let mut admitted_calls = JoinSet::new();
+    for _ in 0..admitted_count {
+        let target = counter.clone();
+        admitted_calls.spawn(async move { target.increment(Step { by: 1 }).await });
+    }
+    pause
+        .wait_entered(
+            entered_before
+                .checked_add(admitted_count)
+                .expect("target fits"),
+        )
+        .await;
+
+    let mut refused_transport = 0_usize;
+    let mut uncertain_no_reply = 0_usize;
+    let mut extra_succeeded = 0_usize;
+    for _ in 0..extra_count {
+        match counter
+            .clone()
+            .with_timeout(UNANSWERED_TIMEOUT)
+            .increment(Step { by: 1 })
+            .await
+        {
+            Ok(Some(_)) => {
+                extra_succeeded = extra_succeeded.checked_add(1).expect("count fits");
+            }
+            Err(RemoteCallError::Refused(RemoteRefusal::Transport(_))) => {
+                refused_transport = refused_transport.checked_add(1).expect("count fits");
+            }
+            Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply)) => {
+                uncertain_no_reply = uncertain_no_reply.checked_add(1).expect("count fits");
+            }
+            other => panic!("unexpected extra host-in-flight outcome: {other:?}"),
+        }
+    }
+
+    pause.set(GateState::Released);
+    let mut succeeded = extra_succeeded;
+    while let Some(joined) = admitted_calls.join_next().await {
+        match joined.expect("admitted call task joins") {
+            Ok(Some(_)) => {
+                succeeded = succeeded.checked_add(1).expect("count fits");
+            }
+            other => panic!("admitted host-in-flight call failed after release: {other:?}"),
+        }
+    }
+
+    caller.shutdown().await.expect("caller retires");
+    host.shutdown().await.expect("host retires");
+    QueryOutcome {
+        succeeded,
+        refused_transport,
+        uncertain_no_reply,
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum WireOutcome {
+    Accepted {
+        payload_len: usize,
+        protected_len: usize,
+    },
+    RefusedInputBytes,
+}
+
+async fn exercise_wire_input_bytes(target_protected_bytes: usize) -> WireOutcome {
+    let (_socket, locator) = fresh_listen_addr();
+    let limits = limits_for_limit(Limit::WireInputBytes, &locator);
+    let wire = limits.wire;
+    let mailbox = limits.mailbox;
+    let host = start_counter_host(limits.hosting, wire, mailbox, VerifyHook::PassThrough).await;
+    let tracker = Arc::new(Mutex::new(None));
+    let caller = try_start_caller(
+        CALLER_A,
+        limits.calling,
+        wire,
+        VerifyHook::PassThrough,
+        Some(Arc::clone(&tracker)),
+    )
+    .await
+    .expect("caller starts");
+    let counter = caller
+        .remote::<Counter>(aid(HOST))
+        .with_timeout(CALL_TIMEOUT);
+
+    // Sequence 0 probes the exact protected envelope size for this caller/host runtime pair.
+    assert_eq!(
+        counter.echo(String::new()).await.expect("empty echo probe"),
+        0
+    );
+    let empty_len = {
+        let guard = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.expect("empty echo recorded its protected length")
+    };
+    let pad_len = target_protected_bytes
+        .checked_sub(empty_len)
+        .expect("target protected length exceeds empty envelope");
+    // Sequence 1 still uses a single decimal digit, matching sequence 0's encoded length.
+    let outcome = match counter.echo("a".repeat(pad_len)).await {
+        Ok(echoed) => {
+            let protected_len = {
+                let guard = tracker.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.expect("accepted echo recorded its protected length")
+            };
+            WireOutcome::Accepted {
+                payload_len: echoed,
+                protected_len,
+            }
+        }
+        Err(RemoteCallError::Refused(RemoteRefusal::WireLimits(json::Error::InputBytes))) => {
+            WireOutcome::RefusedInputBytes
+        }
+        other => panic!("unexpected wire-limit outcome: {other:?}"),
+    };
+
+    caller.shutdown().await.expect("caller retires");
+    host.shutdown().await.expect("host retires");
+    outcome
+}
+
+/// Opens a raw TCP connection to the hosting TLS listener, writes a truncated
+/// TLS `ClientHello` record, and drops the socket immediately so the listener
+/// must abort and reclaim its pending/TLS link state in milliseconds.
+async fn abort_client_hello_against(socket: SocketAddr) {
+    task::spawn_blocking(move || {
+        let mut stream = TcpStream::connect(socket).expect("aborted probe connects to host TLS");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("bounded write timeout");
+        // TLS record header (0x16 Handshake, TLS 1.0 record layer, 64-byte declared length)
+        // followed by only a truncated ClientHello prefix before immediate EOF.
+        let truncated_client_hello = [0x16_u8, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3c];
+        stream
+            .write_all(&truncated_client_hello)
+            .expect("truncated ClientHello writes");
+    })
+    .await
+    .expect("aborted ClientHello task joins");
+}
+
+async fn wait_for_full_mailbox(
+    probe: &ExternalActor<GateProtocol>,
+    target: &EstablishedRecipient<bombay::ProtocolOf<HostedGated>>,
+) {
+    let started = Instant::now();
+    loop {
+        match probe.try_send(target, GatedCall::Probe) {
+            Err(TrySendError::Full(_)) => return,
+            Ok(()) => {
+                // Probe was admitted; keep polling until the 4 remote Hold calls fill the mailbox.
+            }
+            Err(TrySendError::Closed(_)) => panic!("HostedGated mailbox closed unexpectedly"),
+        }
+        assert!(
+            started.elapsed() < SCENARIO_DEADLINE,
+            "HostedGated mailbox never reached TrySendError::Full"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct HeldWorkload {
+    gate: ExternalActor<GateProtocol>,
+    reply_pause: Arc<PauseGate>,
+    blocked_senders: JoinSet<Result<u64, RemoteCallError<SimulatedProofError>>>,
+    held_replies: JoinSet<Result<Option<u64>, RemoteCallError<SimulatedProofError>>>,
+    mailbox_slots: usize,
+    gated_calls_count: usize,
+    unconsumed_replies_count: usize,
+}
+
+async fn start_client_from_template(
+    caller_aid: &str,
+    template: &Network,
+    locator: &str,
+    wire: json::Limits,
+    hook: VerifyHook,
+) -> RunningApp<(), (), ControlledMesh> {
+    let network = clone_network(
+        template,
+        NetworkLayout::RouterClient {
+            connect: endpoints(&Holder::Caller, vec![locator.to_owned()]),
+        },
+    );
+    try_start_caller(caller_aid, network, wire, hook, None)
+        .await
+        .expect("calling peer starts")
+}
+
+type WholeHostActors = (
+    bombay::remote::Exposed<Counter>,
+    (bombay::remote::Exposed<HostedGated>, ()),
+);
+type WholeHostApp = RunningApp<WholeHostActors, (), ControlledMesh>;
+
+struct StartedWholeHost {
+    host: WholeHostApp,
+    gate: ExternalActor<GateProtocol>,
+    actor_recipient: EstablishedRecipient<bombay::ProtocolOf<HostedGated>>,
+}
+
+async fn start_whole_deployment_host(
+    hosting: Network,
+    wire: json::Limits,
+    mailbox: MailboxCapacity,
+) -> StartedWholeHost {
+    let host_identity = ControlledIdentity::new(
+        SimulatedMeshIdentity::new(aid(HOST), deployment(), hosting, SECRET),
+        wire,
+        VerifyHook::PassThrough,
+    );
+    let host_builder = App::new()
+        .mailbox_capacity(mailbox)
+        .test_identity(host_identity);
+    let gate = host_builder
+        .external::<GateProtocol>()
+        .expect("external gate actor");
+    let gate_recipient = gate.recipient();
+    for _ in 0..mailbox.get() {
+        gate.try_send(&gate_recipient, GateToken)
+            .expect("pre-filling gate slot succeeds");
+    }
+    assert!(
+        matches!(
+            gate.try_send(&gate_recipient, GateToken),
+            Err(TrySendError::Full(_))
+        ),
+        "gate mailbox is full before start"
+    );
+
+    let host = host_builder
+        .actor(HostedGated::new(gate_recipient).expose())
+        .actor(Counter::default().expose())
+        .start()
+        .await
+        .expect("whole-deployment host starts");
+    let actor_recipient = ActorRef::local(&host.actor::<HostedGated, _>())
+        .recipient()
+        .expect("single exposed actor has an exact recipient");
+    StartedWholeHost {
+        host,
+        gate,
+        actor_recipient,
+    }
+}
+
+async fn connect_and_assert_counter(
+    caller_aid: &str,
+    template: &Network,
+    locator: &str,
+    wire: json::Limits,
+    expected: u64,
+) -> RunningApp<(), (), ControlledMesh> {
+    let peer =
+        start_client_from_template(caller_aid, template, locator, wire, VerifyHook::PassThrough)
+            .await;
+    let observed = peer
+        .remote::<Counter>(aid(HOST))
+        .with_timeout(CALL_TIMEOUT)
+        .value()
+        .await
+        .expect("peer completes call over live TLS link");
+    assert_eq!(observed, expected);
+    peer
+}
+
+/// Exercises retiring live TLS links, a refused foreign mTLS handshake, an aborted
+/// raw TCP `ClientHello` directly against the hosting listener, and 4/4 link-slot
+/// recovery while mailbox backpressure and unconsumed replies remain held.
+async fn exercise_retiring_and_refused_tls_links(
+    socket: SocketAddr,
+    locator: &str,
+    calling_template: &Network,
+    wire: json::Limits,
+) {
+    let peer_3 = connect_and_assert_counter(CALLER_C, calling_template, locator, wire, 20).await;
+    peer_3
+        .shutdown()
+        .await
+        .expect("peer 3 retires its TLS link");
+
+    let replacement =
+        connect_and_assert_counter(CALLER_D, calling_template, locator, wire, 20).await;
+    replacement
+        .shutdown()
+        .await
+        .expect("replacement peer retires");
+
+    // Refused foreign mTLS handshake directly against the hosting App's TLS listener.
+    let foreign_refused = try_start_caller(
+        CALLER_C,
+        foreign_client_network(locator.to_owned()),
+        wire,
+        VerifyHook::PassThrough,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            foreign_refused,
+            Err(StartupError::Mesh {
+                error: MeshStartupError::Transport(NodeStartupRefusal::Open { .. }),
+                ..
+            })
+        ),
+        "foreign client certificate must be refused by hosting mTLS listener: {foreign_refused:?}"
+    );
+
+    // Aborted raw TCP ClientHello directly against the hosting App's TLS listener.
+    abort_client_hello_against(socket).await;
+
+    // Prove all `ceiling.links` (4) slots are usable simultaneously (peer_1 + peer_2 + slot_3 + slot_4).
+    let slot_3 = connect_and_assert_counter(CALLER_C, calling_template, locator, wire, 20).await;
+    let slot_4 = connect_and_assert_counter(CALLER_D, calling_template, locator, wire, 20).await;
+    slot_4.shutdown().await.expect("slot 4 retires");
+    slot_3.shutdown().await.expect("slot 3 retires");
+}
+
+async fn release_and_verify_held_workload(mut workload: HeldWorkload) {
+    workload.reply_pause.set(GateState::Released);
+    let expected_gate_tokens = workload
+        .mailbox_slots
+        .checked_add(workload.gated_calls_count)
+        .expect("token count fits");
+    let drain_gate = async {
+        for _ in 0..expected_gate_tokens {
+            let received = workload
+                .gate
+                .receive()
+                .await
+                .expect("every pre-filled and Hold gate token arrives");
+            let GateToken = received.message;
+        }
+    };
+    let collect_gated = async {
+        let mut values = Vec::with_capacity(workload.gated_calls_count);
+        while let Some(joined) = workload.blocked_senders.join_next().await {
+            values.push(
+                joined
+                    .expect("blocked sender task joins")
+                    .expect("blocked Hold call succeeds after gate drain"),
+            );
+        }
+        values.sort_unstable();
+        values
+    };
+    let collect_replies = async {
+        let mut values = Vec::with_capacity(workload.unconsumed_replies_count);
+        while let Some(joined) = workload.held_replies.join_next().await {
+            values.push(
+                joined
+                    .expect("held reply task joins")
+                    .expect("held reply succeeds after release")
+                    .expect("counter increment does not overflow"),
+            );
+        }
+        values.sort_unstable();
+        values
+    };
+
+    let ((), gated_values, reply_values) = tokio::join!(drain_gate, collect_gated, collect_replies);
+    assert_eq!(gated_values, vec![1, 2, 3, 4]);
+    assert_eq!(reply_values, vec![10, 20]);
+    drop(workload.gate);
+}
+
+async fn wait_for_dispatched(target: usize) {
+    let wait_start = Instant::now();
+    while GATED_DISPATCH_COUNT.load(Ordering::Acquire) < target {
+        assert!(
+            wait_start.elapsed() < SCENARIO_DEADLINE,
+            "all HostedGated calls must enter dispatch"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+struct ActivePeers {
+    first: RunningApp<(), (), ControlledMesh>,
+    second: RunningApp<(), (), ControlledMesh>,
+}
+
+async fn hold_backpressure_and_replies(
+    peers: &ActivePeers,
+    gate: &ExternalActor<GateProtocol>,
+    actor_recipient: &EstablishedRecipient<bombay::ProtocolOf<HostedGated>>,
+    reply_pause: &PauseGate,
+) -> (
+    JoinSet<Result<u64, RemoteCallError<SimulatedProofError>>>,
+    JoinSet<Result<Option<u64>, RemoteCallError<SimulatedProofError>>>,
+) {
+    let gated_calls_count = 4_usize;
+    let dispatch_target = GATED_DISPATCH_COUNT
+        .load(Ordering::Acquire)
+        .checked_add(gated_calls_count)
+        .expect("dispatch target fits usize");
+    let gated_ref = peers
+        .first
+        .remote::<HostedGated>(aid(HOST))
+        .with_timeout(CALL_TIMEOUT);
+    let mut blocked_senders = JoinSet::new();
+    for _ in 0..gated_calls_count {
+        let target = gated_ref.clone();
+        blocked_senders.spawn(async move { target.hold(1).await });
+    }
+
+    let unconsumed_replies_count = 2_usize;
+    let reply_counter = peers
+        .second
+        .remote::<Counter>(aid(HOST))
+        .with_timeout(CALL_TIMEOUT);
+    let mut held_replies = JoinSet::new();
+    for _ in 0..unconsumed_replies_count {
+        let target = reply_counter.clone();
+        held_replies.spawn(async move { target.increment(Step { by: 10 }).await });
+    }
+
+    wait_for_dispatched(dispatch_target).await;
+    wait_for_full_mailbox(gate, actor_recipient).await;
+    reply_pause.wait_entered(unconsumed_replies_count).await;
+    (blocked_senders, held_replies)
+}
+
+/// Runs one complete simultaneous whole-deployment `AtCapacity` round (Design §4c):
+/// 1. Blocked mailbox senders on `HostedGated` (pure async via `EstablishedDelivery` to full `gate`).
+/// 2. Unconsumed replies held simultaneously at Calling Peer #2 (`VerifyHook::PauseReply`).
+/// 3. Genuinely retiring live TLS links + refused foreign mTLS handshake + aborted TCP `ClientHello`
+///    against the hosting listener, followed by full 4/4 link capacity recovery, all while (1) and (2)
+///    remain held!
+async fn run_whole_deployment_at_capacity_round() -> DeploymentCeiling {
+    let (socket, locator) = fresh_listen_addr();
+    let limits = whole_deployment_limits(&locator);
+    let ceiling = DeploymentCeiling::from_limits(&limits).expect("whole-deployment ceiling fits");
+    let wire = limits.wire;
+    let mailbox = limits.mailbox;
+    let calling_template = clone_network(
+        &limits.calling,
+        NetworkLayout::RouterClient {
+            connect: endpoints(&Holder::Caller, vec![locator.clone()]),
+        },
+    );
+
+    let StartedWholeHost {
+        host,
+        gate,
+        actor_recipient,
+    } = start_whole_deployment_host(limits.hosting, wire, mailbox).await;
+
+    let reply_pause = PauseGate::new(GateState::Holding);
+    let peers = ActivePeers {
+        first: start_client_from_template(
+            CALLER_A,
+            &calling_template,
+            &locator,
+            wire,
+            VerifyHook::PassThrough,
+        )
+        .await,
+        second: start_client_from_template(
+            CALLER_B,
+            &calling_template,
+            &locator,
+            wire,
+            VerifyHook::PauseReply {
+                gate: Arc::clone(&reply_pause),
+            },
+        )
+        .await,
+    };
+
+    // (1) Blocked mailbox senders on `HostedGated` and (2) unconsumed replies on `peers.second`.
+    let (blocked_senders, held_replies) =
+        hold_backpressure_and_replies(&peers, &gate, &actor_recipient, &reply_pause).await;
+
+    // (3) Retiring live TLS links + refused/aborted handshakes while (1) and (2) remain held.
+    exercise_retiring_and_refused_tls_links(socket, &locator, &calling_template, wire).await;
+
+    assert!(
+        matches!(
+            gate.try_send(&actor_recipient, GatedCall::Probe),
+            Err(TrySendError::Full(_))
+        ),
+        "HostedGated mailbox must still be full while TLS links retired"
+    );
+    assert_eq!(
+        reply_pause.count(),
+        2,
+        "unconsumed replies must still be held while TLS links retired"
+    );
+
+    // (4) Release gate + held replies concurrently and assert every single admitted call.
+    release_and_verify_held_workload(HeldWorkload {
+        gate,
+        reply_pause,
+        blocked_senders,
+        held_replies,
+        mailbox_slots: mailbox.get(),
+        gated_calls_count: 4,
+        unconsumed_replies_count: 2,
+    })
+    .await;
+
+    peers.second.shutdown().await.expect("peer 2 retires");
+    peers.first.shutdown().await.expect("peer 1 retires");
+    host.shutdown().await.expect("host retires");
+    ceiling
+}
+
+#[test]
+fn ceiling_derivation_rejects_overflow_on_every_arithmetic_step() {
+    assert_eq!(
+        offered(usize::MAX, Load::OverCapacity),
+        Err(CeilingOverflow)
+    );
+    assert_eq!(offered(usize::MAX, Load::AtCapacity), Ok(usize::MAX));
+
+    let (_socket, locator) = fresh_listen_addr();
+    let mut overflowing_reassembly = whole_deployment_limits(&locator);
+    overflowing_reassembly.hosting.reassembly_bytes = NonZeroUsize::MAX;
+    assert_eq!(
+        DeploymentCeiling::from_limits(&overflowing_reassembly),
+        Err(CeilingOverflow)
+    );
+
+    let mut overflowing_wire = whole_deployment_limits(&locator);
+    overflowing_wire.wire.input_bytes = NonZeroUsize::MAX;
+    assert_eq!(
+        DeploymentCeiling::from_limits(&overflowing_wire),
+        Err(CeilingOverflow)
+    );
+
+    let mut overflowing_pending = whole_deployment_limits(&locator);
+    overflowing_pending.hosting.max_pending_links = NonZeroUsize::MAX;
+    assert_eq!(
+        DeploymentCeiling::from_limits(&overflowing_pending),
+        Err(CeilingOverflow)
+    );
+}
+
+#[test]
+fn omitting_any_byte_budget_contributor_strictly_lowers_buffer_bytes() {
+    let (_socket, locator) = fresh_listen_addr();
+    let limits = whole_deployment_limits(&locator);
+    let full = DeploymentCeiling::from_limits(&limits).expect("full ceiling fits");
+    for contributor in [
+        ByteContributor::ReceiveBufferBytes,
+        ByteContributor::ReassemblyBytes,
+        ByteContributor::BatchBytes,
+        ByteContributor::MaxPendingLinks,
+        ByteContributor::HostingRetainedQueries,
+        ByteContributor::ProofBytes,
+        ByteContributor::TokenBytes,
+        ByteContributor::Mailbox,
+        ByteContributor::InputBytes,
+        ByteContributor::Nesting,
+        ByteContributor::ParserStates,
+        ByteContributor::HostInFlight,
+    ] {
+        let omitted =
+            DeploymentCeiling::derive(&limits, Some(contributor)).expect("omitted ceiling fits");
+        assert!(
+            omitted.buffer_bytes < full.buffer_bytes,
+            "omitting {contributor:?} must strictly lower buffer_bytes ({} vs {})",
+            omitted.buffer_bytes,
+            full.buffer_bytes
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_limit_enforces_at_capacity_and_refuses_over_capacity() {
+    timeout(SCENARIO_DEADLINE, async {
+        let (_socket, locator) = fresh_listen_addr();
+        let ceiling = DeploymentCeiling::from_limits(&limits_for_limit(Limit::Sessions, &locator))
+            .expect("sessions ceiling fits");
+        assert_eq!(ceiling.links, BOUND.get());
+
+        let at_cap = exercise_link_limit(
+            Limit::Sessions,
+            offered(ceiling.links, Load::AtCapacity).expect("at-capacity fits"),
+        )
+        .await;
+        assert_eq!(
+            at_cap,
+            LinkOutcome {
+                admitted: ceiling.links,
+                refused: 0,
+            }
+        );
+
+        let over_cap = exercise_link_limit(
+            Limit::Sessions,
+            offered(ceiling.links, Load::OverCapacity).expect("over-capacity fits"),
+        )
+        .await;
+        assert_eq!(
+            over_cap,
+            LinkOutcome {
+                admitted: ceiling.links,
+                refused: 1,
+            }
+        );
+    })
+    .await
+    .expect("sessions limit test finishes within deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_connections_limit_enforces_at_capacity_and_refuses_over_capacity() {
+    timeout(SCENARIO_DEADLINE, async {
+        let (_socket, locator) = fresh_listen_addr();
+        let ceiling =
+            DeploymentCeiling::from_limits(&limits_for_limit(Limit::TlsConnections, &locator))
+                .expect("tls connections ceiling fits");
+        assert_eq!(ceiling.links, BOUND.get());
+
+        let at_cap = exercise_link_limit(
+            Limit::TlsConnections,
+            offered(ceiling.links, Load::AtCapacity).expect("at-capacity fits"),
+        )
+        .await;
+        assert_eq!(
+            at_cap,
+            LinkOutcome {
+                admitted: ceiling.links,
+                refused: 0,
+            }
+        );
+
+        let over_cap = exercise_link_limit(
+            Limit::TlsConnections,
+            offered(ceiling.links, Load::OverCapacity).expect("over-capacity fits"),
+        )
+        .await;
+        assert_eq!(
+            over_cap,
+            LinkOutcome {
+                admitted: ceiling.links,
+                refused: 1,
+            }
+        );
+    })
+    .await
+    .expect("tls connections limit test finishes within deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calling_queries_limit_enforces_at_capacity_and_refuses_over_capacity() {
+    timeout(SCENARIO_DEADLINE, async {
+        let (_socket, locator) = fresh_listen_addr();
+        let ceiling =
+            DeploymentCeiling::from_limits(&limits_for_limit(Limit::CallingQueries, &locator))
+                .expect("calling queries ceiling fits");
+        assert_eq!(ceiling.queries, BOUND.get());
+
+        let at_cap = exercise_calling_queries(ceiling.queries, 0).await;
+        assert_eq!(
+            at_cap,
+            QueryOutcome {
+                succeeded: ceiling.queries,
+                refused_transport: 0,
+                uncertain_no_reply: 0,
+            }
+        );
+
+        let over_cap = exercise_calling_queries(ceiling.queries, 1).await;
+        assert_eq!(
+            over_cap,
+            QueryOutcome {
+                succeeded: ceiling.queries,
+                refused_transport: 1,
+                uncertain_no_reply: 0,
+            }
+        );
+    })
+    .await
+    .expect("calling queries limit test finishes within deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_in_flight_limit_enforces_at_capacity_and_drops_over_capacity_as_uncertain() {
+    timeout(SCENARIO_DEADLINE, async {
+        let (_socket, locator) = fresh_listen_addr();
+        let ceiling =
+            DeploymentCeiling::from_limits(&limits_for_limit(Limit::HostInFlight, &locator))
+                .expect("host in-flight ceiling fits");
+        assert_eq!(ceiling.host_in_flight, HOST_ROUTE_IN_FLIGHT.get());
+        assert_eq!(ceiling.queries, HOST_ROUTE_IN_FLIGHT.get());
+
+        let at_cap = exercise_host_in_flight(ceiling.host_in_flight, 0).await;
+        assert_eq!(
+            at_cap,
+            QueryOutcome {
+                succeeded: ceiling.host_in_flight,
+                refused_transport: 0,
+                uncertain_no_reply: 0,
+            }
+        );
+
+        let over_cap = exercise_host_in_flight(ceiling.host_in_flight, 1).await;
+        assert_eq!(
+            over_cap,
+            QueryOutcome {
+                succeeded: ceiling.host_in_flight,
+                refused_transport: 0,
+                uncertain_no_reply: 1,
+            }
+        );
+    })
+    .await
+    .expect("host in-flight limit test finishes within deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wire_input_bytes_limit_enforces_exact_at_capacity_and_refuses_over_capacity() {
+    timeout(SCENARIO_DEADLINE, async {
+        let (_socket, locator) = fresh_listen_addr();
+        let ceiling =
+            DeploymentCeiling::from_limits(&limits_for_limit(Limit::WireInputBytes, &locator))
+                .expect("wire input ceiling fits");
+        assert_eq!(ceiling.input_bytes, WIRE_INPUT_BOUND.get());
+
+        let at_cap = exercise_wire_input_bytes(
+            offered(ceiling.input_bytes, Load::AtCapacity).expect("at-capacity fits"),
+        )
+        .await;
+        match at_cap {
+            WireOutcome::Accepted {
+                payload_len,
+                protected_len,
+            } => {
+                assert!(payload_len > 0);
+                assert_eq!(protected_len, ceiling.input_bytes);
+            }
+            WireOutcome::RefusedInputBytes => {
+                panic!("exact ceiling.input_bytes payload must be accepted")
+            }
+        }
+
+        let over_cap = exercise_wire_input_bytes(
+            offered(ceiling.input_bytes, Load::OverCapacity).expect("over-capacity fits"),
+        )
+        .await;
+        assert_eq!(over_cap, WireOutcome::RefusedInputBytes);
+    })
+    .await
+    .expect("wire input bytes limit test finishes within deadline");
+}
+
+/// Defect inversion (Design §4a Part (a)): omitting any enforced limit from
+/// `DeploymentCeiling` overestimates capacity so driving the live `App` at the
+/// mis-derived `AtCapacity` load breaks the zero-refusal/zero-uncertainty oracle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn omitting_any_enforced_limit_breaks_the_live_deployment_oracle() {
+    timeout(Duration::from_secs(60), async {
+        let (_socket, locator) = fresh_listen_addr();
+
+        // 1. Omitting `hosting.max_sessions`
+        let sessions_limits = limits_for_limit(Limit::Sessions, &locator);
+        let true_sessions = DeploymentCeiling::from_limits(&sessions_limits).expect("fits");
+        let omitted_sessions =
+            DeploymentCeiling::omitting_enforced(&sessions_limits, Limit::Sessions).expect("fits");
+        assert!(omitted_sessions.links > true_sessions.links);
+        let observed = exercise_link_limit(Limit::Sessions, omitted_sessions.links).await;
+        assert!(
+            observed.refused > 0,
+            "omitting max_sessions must break the AtCapacity link oracle: {observed:?}"
+        );
+
+        // 2. Omitting `hosting.max_tls_connections`
+        let tls_limits = limits_for_limit(Limit::TlsConnections, &locator);
+        let true_tls = DeploymentCeiling::from_limits(&tls_limits).expect("fits");
+        let omitted_tls =
+            DeploymentCeiling::omitting_enforced(&tls_limits, Limit::TlsConnections).expect("fits");
+        assert!(omitted_tls.links > true_tls.links);
+        let observed = exercise_link_limit(Limit::TlsConnections, omitted_tls.links).await;
+        assert!(
+            observed.refused > 0,
+            "omitting max_tls_connections must break the AtCapacity link oracle: {observed:?}"
+        );
+
+        // 3. Omitting `calling.max_retained_queries`
+        let query_limits = limits_for_limit(Limit::CallingQueries, &locator);
+        let true_queries = DeploymentCeiling::from_limits(&query_limits).expect("fits");
+        let omitted_queries =
+            DeploymentCeiling::omitting_enforced(&query_limits, Limit::CallingQueries)
+                .expect("fits");
+        assert!(omitted_queries.queries > true_queries.queries);
+        let extra = omitted_queries
+            .queries
+            .checked_sub(true_queries.queries)
+            .expect("omitted exceeds true")
+            .min(1);
+        let observed = exercise_calling_queries(true_queries.queries, extra).await;
+        assert!(
+            observed.refused_transport > 0,
+            "omitting calling.max_retained_queries must break the AtCapacity oracle: {observed:?}"
+        );
+
+        // 4. Omitting `host_in_flight`
+        let host_limits = limits_for_limit(Limit::HostInFlight, &locator);
+        let true_host = DeploymentCeiling::from_limits(&host_limits).expect("fits");
+        let omitted_host =
+            DeploymentCeiling::omitting_enforced(&host_limits, Limit::HostInFlight).expect("fits");
+        assert!(omitted_host.queries > true_host.queries);
+        let observed = exercise_host_in_flight(true_host.host_in_flight, 1).await;
+        assert!(
+            observed.uncertain_no_reply > 0,
+            "omitting host_in_flight must break the AtCapacity oracle: {observed:?}"
+        );
+
+        // 5. Omitting `wire.input_bytes`
+        let wire_limits = limits_for_limit(Limit::WireInputBytes, &locator);
+        let true_wire = DeploymentCeiling::from_limits(&wire_limits).expect("fits");
+        let omitted_wire =
+            DeploymentCeiling::omitting_enforced(&wire_limits, Limit::WireInputBytes)
+                .expect("fits");
+        assert!(omitted_wire.input_bytes > true_wire.input_bytes);
+        let observed = exercise_wire_input_bytes(omitted_wire.input_bytes).await;
+        assert_eq!(
+            observed,
+            WireOutcome::RefusedInputBytes,
+            "omitting wire.input_bytes must break the AtCapacity wire oracle"
+        );
+    })
+    .await
+    .expect("enforced limit omission inversions finish within deadline");
+}
+
+async fn run_single_whole_deployment_envelope_check() {
+    let _profiler = dhat::Profiler::builder().testing().build();
+    let ceiling = timeout(SCENARIO_DEADLINE, run_whole_deployment_at_capacity_round())
+        .await
+        .expect("whole-deployment at-capacity scenario finishes within deadline");
+    let stats = dhat::HeapStats::get();
+    println!(
+        "whole-deployment peak heap: max_bytes={} curr_bytes={} ceiling_buffer_bytes={}",
+        stats.max_bytes, stats.curr_bytes, ceiling.buffer_bytes
+    );
+    assert!(
+        stats.max_bytes <= ceiling.buffer_bytes,
+        "peak deployment heap ({}) must fit inside DeploymentCeiling::buffer_bytes ({})",
+        stats.max_bytes,
+        ceiling.buffer_bytes
+    );
+}
+
+async fn run_whole_deployment_plateau_check() {
+    let _profiler = dhat::Profiler::builder().testing().build();
+    let ceiling_slot = Arc::new(Mutex::new(None));
+    let slot_for_rounds = Arc::clone(&ceiling_slot);
+    batches(&PLATEAU_SCHEDULE, async move |rounds| {
+        for _ in 0..rounds {
+            let ceiling = timeout(SCENARIO_DEADLINE, run_whole_deployment_at_capacity_round())
+                .await
+                .expect("plateau round finishes within deadline");
+            let mut guard = slot_for_rounds
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = Some(ceiling);
+        }
+    })
+    .await
+    .unwrap_or_else(|residue| {
+        panic!(
+            "whole-deployment workload left resources behind: baseline={:?} observed={:?}",
+            residue.baseline, residue.observed
+        )
+    });
+    let ceiling = {
+        let guard = ceiling_slot.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.expect("at least one plateau round recorded its ceiling")
+    };
+    let stats = dhat::HeapStats::get();
+    println!(
+        "whole-deployment plateau peak heap: max_bytes={} curr_bytes={} ceiling_buffer_bytes={}",
+        stats.max_bytes, stats.curr_bytes, ceiling.buffer_bytes
+    );
+    assert!(
+        stats.max_bytes <= ceiling.buffer_bytes,
+        "plateau peak deployment heap ({}) must fit inside DeploymentCeiling::buffer_bytes ({})",
+        stats.max_bytes,
+        ceiling.buffer_bytes
+    );
+}
+
+isolated_baseline!(
+    whole_deployment_at_capacity_holds_backpressure_unconsumed_replies_and_retiring_tls_links,
+    run_single_whole_deployment_envelope_check()
+);
+
+isolated_baseline!(
+    whole_deployment_at_capacity_returns_to_heap_and_descriptor_baseline,
+    run_whole_deployment_plateau_check()
+);
