@@ -5,14 +5,21 @@
 //! of its own binary via [`isolated_baseline!`].
 
 use core::time::Duration;
+use parking_lot::{Condvar, Mutex};
 use std::env::{self, VarError};
 use std::fs;
 use std::process::Command;
-use tokio::task;
+use std::sync::Barrier;
+use std::thread;
+use tokio::runtime::Builder;
 use tokio::time::{Instant, sleep};
 
 pub(crate) const QUIESCENCE_POLL: Duration = Duration::from_millis(20);
 const STEADY_POLLS: usize = 10;
+/// `parking_lot_core` sizes its global table to `(num_threads * 3).next_power_of_two()`;
+/// 22 concurrent threads grow it to 128 buckets (covering 42 live threads, well above
+/// the 64->128 step whose 8 224 B allocation would exceed `RECHECKED_GROWTH_BOUND_BYTES`).
+const PARKING_LOT_WARM_THREADS: usize = 22;
 const ROLE: &str = "BOMBAY_BASELINE_ROLE";
 pub(crate) const COMPLETED: &str = "isolated baseline completed";
 
@@ -135,13 +142,16 @@ async fn recheck(
 /// container that grows by doubling reallocates within that, and so does a
 /// steady leak; a one-time allocation stays flat. The batches that remain are
 /// then held to the new anchor. A held descriptor is never rechecked.
-pub(crate) async fn batches(schedule: &Schedule, run: impl AsyncFn(usize)) -> Result<(), Residue> {
+pub(crate) async fn batches(
+    schedule: &Schedule,
+    run: impl AsyncFn(usize),
+) -> Result<Baseline, Residue> {
     assert!(
         schedule.warm_up_rounds > 0,
         "warm-up rounds must be positive"
     );
     run(schedule.warm_up_rounds).await;
-    let baseline = settled(schedule.deadline).await;
+    let mut anchor = settled(schedule.deadline).await;
     let mut completed = schedule.warm_up_rounds;
     let plus_one = schedule
         .repeated_rounds
@@ -151,36 +161,65 @@ pub(crate) async fn batches(schedule: &Schedule, run: impl AsyncFn(usize)) -> Re
     while let Some(rounds) = remaining.next() {
         run(rounds).await;
         completed = completed.checked_add(rounds).expect("completed rounds fit");
-        let Err(residue) = quiesce(baseline, schedule.heap_growth_bytes, schedule.deadline).await
+        let Err(residue) = quiesce(anchor, schedule.heap_growth_bytes, schedule.deadline).await
         else {
             continue;
         };
-        let anchor = recheck(schedule, baseline, completed, residue, &run).await?;
+        anchor = recheck(schedule, anchor, completed, residue, &run).await?;
         for later in remaining.by_ref() {
             run(later).await;
             quiesce(anchor, schedule.heap_growth_bytes, schedule.deadline).await?;
         }
     }
-    Ok(())
+    Ok(anchor)
+}
+
+/// Pre-size `parking_lot_core`'s global hash table before creating the Tokio
+/// runtime or `dhat::Profiler` so first-time thread lock contention on
+/// `dhat::Alloc`, Tokio, or Zenoh never permanently grows the table
+/// mid-measurement.
+///
+/// Called on the single `--test-threads=1` child thread before any Tokio
+/// workers exist; each warm-up thread is spawned and parked one at a time so
+/// `dhat::Alloc`'s global `parking_lot::Mutex` stays strictly uncontended
+/// while `grow_hashtable` holds all bucket locks.
+fn warm_parking_lot() {
+    let ready = Barrier::new(2);
+    let done = Barrier::new(PARKING_LOT_WARM_THREADS + 1);
+    let mutex = Mutex::new(());
+    let condvar = Condvar::new();
+    thread::scope(|scope| {
+        for _ in 0..PARKING_LOT_WARM_THREADS {
+            let handle = scope.spawn(|| {
+                let mut guard = mutex.lock();
+                condvar.wait_for(&mut guard, Duration::ZERO);
+                drop(guard);
+                ready.wait();
+                done.wait();
+            });
+            ready.wait();
+            drop(handle);
+        }
+        done.wait();
+    });
 }
 
 /// Descriptor and heap counts are process-wide, so each measurement owns a process.
-pub(crate) async fn isolate(test: &'static str) -> IsolationRole {
+pub(crate) fn isolate(test: &'static str) -> IsolationRole {
     match env::var(ROLE) {
-        Ok(value) if value == test => return IsolationRole::Isolated,
+        Ok(value) if value == test => {
+            warm_parking_lot();
+            return IsolationRole::Isolated;
+        }
         Err(VarError::NotPresent) => {}
         other => panic!("unexpected baseline process role for {test}: {other:?}"),
     }
     let executable = env::current_exe().expect("the owning test executable");
-    let output = task::spawn_blocking(move || {
-        Command::new(executable)
-            .args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env(ROLE, test)
-            .output()
-            .expect("the isolated measurement runs")
-    })
-    .await
-    .expect("the isolated launcher task joins");
+    let output = Command::new(executable)
+        .args([test, "--exact", "--test-threads=1", "--nocapture"])
+        .env(ROLE, test)
+        .output()
+        .expect("the isolated measurement runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     print!("{stdout}");
@@ -191,15 +230,28 @@ pub(crate) async fn isolate(test: &'static str) -> IsolationRole {
     IsolationRole::Launcher
 }
 
+/// Run an isolated baseline measurement on a fresh two-worker Tokio runtime
+/// constructed after [`warm_parking_lot`].
+pub(crate) fn run_isolated<F: Future<Output = ()>>(body: F) {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the isolated baseline Tokio runtime builds");
+    runtime.block_on(async {
+        body.await;
+        println!("{COMPLETED}");
+    });
+}
+
 macro_rules! isolated_baseline {
     ($name:ident, $body:expr) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() {
-            match $crate::baseline::isolate(stringify!($name)).await {
+        #[test]
+        fn $name() {
+            match $crate::baseline::isolate(stringify!($name)) {
                 $crate::baseline::IsolationRole::Launcher => {}
                 $crate::baseline::IsolationRole::Isolated => {
-                    $body.await;
-                    println!("{}", $crate::baseline::COMPLETED);
+                    $crate::baseline::run_isolated($body);
                 }
             }
         }

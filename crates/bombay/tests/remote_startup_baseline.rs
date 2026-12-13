@@ -5,7 +5,7 @@
 mod baseline;
 mod network_support;
 
-use baseline::{QUIESCENCE_POLL, Residue, Schedule, batches, isolated_baseline, quiesce, settled};
+use baseline::{QUIESCENCE_POLL, Residue, Schedule, batches, isolated_baseline, quiesce};
 use bombay::remote::{
     CallOutput, DeploymentId, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
     NetworkLayout, NodeAid, NodeStartupRefusal, RemoteActor, RemoteCaller, key,
@@ -42,13 +42,25 @@ const HANDSHAKE_EXPIRY: Duration = Duration::from_secs(20);
 /// Heap growth allowed over the baseline. At most 64 bytes was measured on
 /// aarch64-darwin.
 const HEAP_GROWTH_BOUND_BYTES: usize = 1024;
-/// Largest growth that is rechecked instead of refused. A Linux coverage run
-/// grew 2 211 bytes in its last batch; the allocation has not been identified.
+/// Largest growth that is rechecked instead of refused. Linux coverage runs
+/// grew ~2.2 KiB once mid-batch (including `parking_lot_core`'s global hash
+/// table doubling from 16 to 32 buckets); one-time growth under this ceiling is
+/// rechecked over doubled rounds while steady leaks still fail.
 const RECHECKED_GROWTH_BOUND_BYTES: usize = 8 * 1024;
 
 const SCHEDULE: Schedule = Schedule {
     repeated_rounds: REPEATED_ROUNDS,
     warm_up_rounds: WARM_UP_ROUNDS,
+    heap_growth_bytes: HEAP_GROWTH_BOUND_BYTES,
+    rechecked_growth_bytes: RECHECKED_GROWTH_BOUND_BYTES,
+    deadline: QUIESCENCE_DEADLINE,
+};
+
+/// Positive-control schedule for the forgotten-opening inversion: same heap
+/// and recheck bounds as [`SCHEDULE`], with fewer rounds per batch.
+const DROPPED_OPENING_SCHEDULE: Schedule = Schedule {
+    repeated_rounds: 2,
+    warm_up_rounds: 2,
     heap_growth_bytes: HEAP_GROWTH_BOUND_BYTES,
     rechecked_growth_bytes: RECHECKED_GROWTH_BOUND_BYTES,
     deadline: QUIESCENCE_DEADLINE,
@@ -439,7 +451,7 @@ impl StartupFailure {
 
 async fn leaks_nothing(failure: StartupFailure) {
     let _profiler = dhat::Profiler::builder().testing().build();
-    batches(&SCHEDULE, async |rounds| failure.run(rounds).await)
+    let _baseline = batches(&SCHEDULE, async |rounds| failure.run(rounds).await)
         .await
         .unwrap_or_else(|residue| panic!("{failure:?} left resources behind: {residue:?}"));
 }
@@ -455,6 +467,7 @@ async fn allocating(completed: &Cell<usize>, at: &[usize], bytes: usize) -> Resu
         }
     })
     .await
+    .map(|_| ())
 }
 
 /// Inversions of the batch rule, and the one shape it must accept.
@@ -589,12 +602,13 @@ async fn dropped_opening() {
 /// checks that pass for a dropped handle must report what stays held.
 async fn forgotten_opening_is_detected() {
     let _profiler = dhat::Profiler::builder().testing().build();
-    dropped_opening().await;
-    let baseline = settled(QUIESCENCE_DEADLINE).await;
-    dropped_opening().await;
-    quiesce(baseline, HEAP_GROWTH_BOUND_BYTES, QUIESCENCE_DEADLINE)
-        .await
-        .expect("a dropped opening releases its resources");
+    let baseline = batches(&DROPPED_OPENING_SCHEDULE, async |rounds| {
+        for _ in 0..rounds {
+            dropped_opening().await;
+        }
+    })
+    .await
+    .expect("a dropped opening releases its resources");
     let listen = unused_address();
     let opening = zenoh::open(native_listener(listen)).start();
     bound(listen).await;
