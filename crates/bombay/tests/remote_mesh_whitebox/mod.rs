@@ -2294,3 +2294,5 @@ async fn host_runtime_discovery_survives_bad_replies_and_enforces_precedence_and
     .await
     .unwrap();
 }
+
+mod net1;

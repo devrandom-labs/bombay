@@ -19,8 +19,8 @@ use crate::domain::placement::Holder;
 use crate::entity::HostIdentity;
 use crate::ports::identity::{DeploymentMode, NodeAid, OperationPermission};
 use crate::remote_adapter::{
-    CallOutput, Exposure, ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshIdentity,
-    MeshStartupError, RemoteCaller, Responder,
+    CallOutput, Exposure, ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError,
+    MeshIdentity, MeshStartupError, RemoteCaller, Responder,
 };
 use crate::terminal::ShutdownReport;
 
@@ -150,14 +150,16 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
     }
 
     async fn close(running: MeshNode<Id>) -> Result<(), CloseFailure> {
-        let mut first = None;
+        let mut failure = None;
         for exposure in running.exposures.into_iter().rev() {
             if let Err(error) = exposure.withdraw().await {
-                first.get_or_insert(error);
+                MeshCloseError::combine(&mut failure, error);
             }
         }
-        let closed = running.mesh.close().await;
-        first.map_or(closed, Err)
+        if let Err(error) = running.mesh.close().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        failure.map_or(Ok(()), Err)
     }
 }
 
