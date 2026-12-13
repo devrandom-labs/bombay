@@ -262,6 +262,7 @@ fn layouts_preserve_addresses_credentials_and_the_fixed_profile() {
         assert_eq!(tls.use_public_pki(), &Some(false));
         assert_eq!(config.scouting().multicast().enabled(), &Some(false));
         assert_eq!(config.scouting().gossip().enabled(), &Some(false));
+        assert!(!config.adminspace().enabled());
         let multicast_listen = config
             .scouting()
             .multicast()
@@ -523,6 +524,8 @@ fn injected_endpoint_metadata_and_configuration_are_not_plain_addresses() {
         listen.addresses = vec![address.into()];
         let mut router_listen = listening();
         router_listen.addresses = vec![address.into()];
+        let mut router_connect = connecting();
+        router_connect.addresses = vec![address.into()];
         for (layout, expected_field) in [
             (NetworkLayout::Client { connect }, "connect/endpoints"),
             (
@@ -538,6 +541,13 @@ fn injected_endpoint_metadata_and_configuration_are_not_plain_addresses() {
                     connect: None,
                 },
                 "listen/endpoints",
+            ),
+            (
+                NetworkLayout::Router {
+                    listen: listening(),
+                    connect: Some(router_connect),
+                },
+                "connect/endpoints",
             ),
         ] {
             let network = Network { layout, ..peer() };
@@ -678,39 +688,73 @@ fn query_layouts() -> [NetworkLayout; 6] {
 
 #[test]
 fn role_constructors_select_each_layout_with_bounded_defaults() {
-    let client = Network::client(
-        connecting(),
-        CredentialSource::File("unopened-deployment-roots.pem".into()),
-    );
-    assert_eq!(
-        client.to_configuration().unwrap().mode(),
-        &Some(WhatAmI::Client)
-    );
-    let router = Network::router(
-        listening(),
-        Some(connecting()),
-        CredentialSource::File("unopened-deployment-roots.pem".into()),
-    );
-    let router_config = router.to_configuration().unwrap();
-    assert_eq!(router_config.mode(), &Some(WhatAmI::Router));
-    assert_eq!(
-        router_config
-            .listen()
-            .endpoints()
-            .get(WhatAmI::Router)
-            .unwrap()
-            .len(),
-        1
-    );
-    assert_eq!(
-        router_config
+    let roots = || CredentialSource::File("unopened-deployment-roots.pem".into());
+    let expected_connect = vec!["router.example.test:7447", "[::1]:7448"];
+    let expected_listen = vec!["[::]:7449"];
+
+    let cases = [
+        (
+            Network::client(connecting(), roots()),
+            WhatAmI::Client,
+            expected_connect.as_slice(),
+            &[][..],
+        ),
+        (
+            Network::peer(Some(listening()), Some(connecting()), roots()),
+            WhatAmI::Peer,
+            expected_connect.as_slice(),
+            expected_listen.as_slice(),
+        ),
+        (
+            Network::router(listening(), Some(connecting()), roots()),
+            WhatAmI::Router,
+            expected_connect.as_slice(),
+            expected_listen.as_slice(),
+        ),
+    ];
+
+    for (network, expected_mode, want_connect, want_listen) in cases {
+        assert_eq!(network.max_retained_queries.get(), 64);
+        assert_eq!(network.max_sessions.get(), 16);
+        assert_eq!(network.max_pending_links.get(), 16);
+        assert_eq!(network.max_tls_connections.get(), 16);
+        assert_eq!(network.batch_bytes.get(), 8_192);
+        assert_eq!(network.receive_buffer_bytes.get(), 1 << 20);
+        assert_eq!(network.reassembly_bytes.get(), 1 << 16);
+
+        let config = network.to_configuration().unwrap();
+        assert_eq!(config.mode(), &Some(expected_mode));
+        assert!(!config.adminspace().enabled());
+
+        let connect_endpoints = match config
             .connect()
             .endpoints()
-            .get(WhatAmI::Router)
+            .get(expected_mode)
             .unwrap()
-            .len(),
-        1
-    );
+            .as_slice()
+        {
+            [] => &[][..],
+            [EndPoints::Locators(group)] => {
+                assert_eq!(group.strategy, LocatorsStrategy::AllOf);
+                group.locators.as_slice()
+            }
+            _ => panic!("outgoing addresses must form one native all-of group"),
+        };
+        let actual_connect: Vec<_> = connect_endpoints
+            .iter()
+            .map(|endpoint| endpoint.address().to_string())
+            .collect();
+        let actual_listen: Vec<_> = config
+            .listen()
+            .endpoints()
+            .get(expected_mode)
+            .unwrap()
+            .iter()
+            .map(|endpoint| endpoint.address().to_string())
+            .collect();
+        assert_eq!(actual_connect, want_connect);
+        assert_eq!(actual_listen, want_listen);
+    }
 }
 
 #[test]

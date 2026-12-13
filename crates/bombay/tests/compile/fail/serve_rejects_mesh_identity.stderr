@@ -4,9 +4,9 @@ error[E0277]: `App::serve` is for single-node local HTTP applications; mesh node
 12 |             .serve(address, |_app| Router::new()),
    |              ^^^^^ this `App` is configured with a mesh identity
    |
-   = help: the trait `bombay::application::http::LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+   = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
    = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
-help: the trait `bombay::application::http::LocalHttp` is implemented for `()`
+help: the trait `LocalHttp` is implemented for `()`
   --> src/application/http.rs
    |
    | impl LocalHttp for () {}
@@ -26,9 +26,9 @@ error[E0277]: `App::serve` is for single-node local HTTP applications; mesh node
 9 |     drop(
   |     ^^^^ this `App` is configured with a mesh identity
   |
-  = help: the trait `bombay::application::http::LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+  = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
   = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
-help: the trait `bombay::application::http::LocalHttp` is implemented for `()`
+help: the trait `LocalHttp` is implemented for `()`
  --> src/application/http.rs
   |
   | impl LocalHttp for () {}
@@ -48,9 +48,9 @@ error[E0277]: `App::serve` is for single-node local HTTP applications; mesh node
 17 |             .serve(address, |_app| Router::new()),
    |              ^^^^^ this `App` is configured with a mesh identity
    |
-   = help: the trait `bombay::application::http::LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+   = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
    = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
-help: the trait `bombay::application::http::LocalHttp` is implemented for `()`
+help: the trait `LocalHttp` is implemented for `()`
   --> src/application/http.rs
    |
    | impl LocalHttp for () {}
@@ -70,9 +70,9 @@ error[E0277]: `App::serve` is for single-node local HTTP applications; mesh node
 14 |     drop(
    |     ^^^^ this `App` is configured with a mesh identity
    |
-   = help: the trait `bombay::application::http::LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+   = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
    = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
-help: the trait `bombay::application::http::LocalHttp` is implemented for `()`
+help: the trait `LocalHttp` is implemented for `()`
   --> src/application/http.rs
    |
    | impl LocalHttp for () {}

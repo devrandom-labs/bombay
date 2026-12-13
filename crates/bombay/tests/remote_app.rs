@@ -15,17 +15,19 @@ use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_listener;
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const NOBODY: &str = "EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const ROUTER: &str = "EHJvdXRlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const UPSTREAM_ROUTER: &str = "EHVwc3RyZWFtAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1";
 const FIRST_CLIENT: &str = "DGNsaWVudGEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECOND_CLIENT: &str = "DGNsaWVudGIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: u64 = 0x5eed;
 const BOUND: Duration = Duration::from_secs(30);
 const UNANSWERED: Duration = Duration::from_millis(750);
+const READY_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Debug, Default)]
 struct Counter {
@@ -424,103 +426,111 @@ async fn two_actors_exposed_under_one_protocol_are_refused_before_anything_start
     assert!(started.actors().is_empty());
 }
 
+/// Wait for Zenoh's asynchronous `DeclareQueryable` route propagation across
+/// router hops using a read-only `value()` query before issuing mutating calls.
+async fn await_counter_ready(counter: &RemoteRef<Counter, SimulatedMeshIdentity>) {
+    let probe = counter.clone().with_timeout(UNANSWERED);
+    loop {
+        match probe.value().await {
+            Ok(0) => return,
+            Err(
+                RemoteCallError::Refused(RemoteRefusal::Unreachable)
+                | RemoteCallError::Uncertain(RemoteUncertainty::NoReply),
+            ) => sleep(READY_POLL).await,
+            other => panic!("unexpected readiness probe outcome: {other:?}"),
+        }
+    }
+}
+
+fn free_localhost_address() -> String {
+    let reserved = reserve_listener();
+    let address = format!(
+        "localhost:{}",
+        reserved.local_addr().expect("the port is bound").port()
+    );
+    drop(reserved);
+    address
+}
+
+async fn assert_routed_increment(
+    remote: &RemoteRef<Counter, SimulatedMeshIdentity>,
+    target: &RunningApp<(bombay::remote::Exposed<Counter>, ()), (), Mesh>,
+    by: u64,
+    expected: u64,
+    label: &str,
+) {
+    assert_eq!(
+        remote.increment(Step { by }).await.expect(label),
+        Some(expected)
+    );
+    assert_eq!(
+        target
+            .actor::<Counter, _>()
+            .value()
+            .await
+            .expect("local value"),
+        expected
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbound_clients_call_each_other_and_the_router_through_an_embedded_router() {
     timeout(BOUND, async {
-        let reserved = reserve_listener();
-        let router_address = format!(
-            "localhost:{}",
-            reserved.local_addr().expect("the port is bound").port()
-        );
-        drop(reserved);
+        let router_address = free_localhost_address();
+        let router = exposed_node(
+            ROUTER,
+            Network::router(
+                endpoints(&Holder::Router, vec![router_address.clone()]),
+                None,
+                deployment_roots(),
+            ),
+            |identity| identity,
+        )
+        .await;
+        let first_client = exposed_node(
+            FIRST_CLIENT,
+            Network::client(
+                endpoints(&Holder::Caller, vec![router_address.clone()]),
+                deployment_roots(),
+            ),
+            |identity| identity,
+        )
+        .await;
+        let second_client = exposed_node(
+            SECOND_CLIENT,
+            Network::client(
+                endpoints(&Holder::Recipient, vec![router_address]),
+                deployment_roots(),
+            ),
+            |identity| identity.deny("type"),
+        )
+        .await;
 
-        let router_network = Network::router(
-            endpoints(&Holder::Router, vec![router_address.clone()]),
-            None,
-            deployment_roots(),
-        );
-        let first_client_network = Network::client(
-            endpoints(&Holder::Caller, vec![router_address.clone()]),
-            deployment_roots(),
-        );
-        let second_client_network = Network::client(
-            endpoints(&Holder::Recipient, vec![router_address]),
-            deployment_roots(),
-        );
+        let first_to_second = first_client.remote::<Counter>(aid(SECOND_CLIENT));
+        let second_to_first = second_client.remote::<Counter>(aid(FIRST_CLIENT));
+        let first_to_router = first_client.remote::<Counter>(aid(ROUTER));
+        let router_to_second = router.remote::<Counter>(aid(SECOND_CLIENT));
+        for target in [
+            &first_to_second,
+            &second_to_first,
+            &first_to_router,
+            &router_to_second,
+        ] {
+            await_counter_ready(target).await;
+        }
 
-        let router = exposed_node(ROUTER, router_network, |identity| identity).await;
-        let first_client =
-            exposed_node(FIRST_CLIENT, first_client_network, |identity| identity).await;
-        let second_client =
-            exposed_node(SECOND_CLIENT, second_client_network, |identity| identity).await;
-
-        assert_eq!(
-            first_client
-                .remote::<Counter>(aid(SECOND_CLIENT))
-                .increment(Step { by: 4 })
-                .await
-                .expect("first client calls second client through the router"),
-            Some(4)
+        assert_routed_increment(&first_to_second, &second_client, 4, 4, "client->client").await;
+        let denied = first_to_second.r#type().await;
+        assert!(
+            matches!(
+                denied,
+                Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
+            ),
+            "authenticated denial survives router forwarding: {denied:?}"
         );
-        assert_eq!(
-            second_client
-                .actor::<Counter, _>()
-                .value()
-                .await
-                .expect("second client local value"),
-            4
-        );
-
-        assert_eq!(
-            second_client
-                .remote::<Counter>(aid(FIRST_CLIENT))
-                .increment(Step { by: 9 })
-                .await
-                .expect("second client calls first client through the router"),
-            Some(9)
-        );
-        assert_eq!(
-            first_client
-                .actor::<Counter, _>()
-                .value()
-                .await
-                .expect("first client local value"),
-            9
-        );
-
-        assert_eq!(
-            first_client
-                .remote::<Counter>(aid(ROUTER))
-                .increment(Step { by: 5 })
-                .await
-                .expect("first client calls the router's own exposed actor"),
-            Some(5)
-        );
-        assert_eq!(
-            router
-                .actor::<Counter, _>()
-                .value()
-                .await
-                .expect("router local value"),
-            5
-        );
-
-        assert_eq!(
-            router
-                .remote::<Counter>(aid(SECOND_CLIENT))
-                .increment(Step { by: 3 })
-                .await
-                .expect("the router calls second client"),
-            Some(7)
-        );
-        assert_eq!(
-            second_client
-                .actor::<Counter, _>()
-                .value()
-                .await
-                .expect("second client updated local value"),
-            7
-        );
+        assert_routed_increment(&second_to_first, &first_client, 9, 9, "client->client").await;
+        assert_routed_increment(&first_to_router, &router, 5, 5, "client->router").await;
+        assert_routed_increment(&router_to_second, &second_client, 3, 7, "router->client").await;
 
         first_client.shutdown().await.expect("first client retires");
         second_client
@@ -531,6 +541,84 @@ async fn outbound_clients_call_each_other_and_the_router_through_an_embedded_rou
     })
     .await
     .expect("client-to-client routing through the embedded router finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_clients_route_across_chained_embedded_routers() {
+    timeout(BOUND, async {
+        let upstream_address = free_localhost_address();
+        let edge_address = free_localhost_address();
+
+        let upstream_router = exposed_node(
+            UPSTREAM_ROUTER,
+            Network::router(
+                endpoints(&Holder::Router, vec![upstream_address.clone()]),
+                None,
+                deployment_roots(),
+            ),
+            |identity| identity,
+        )
+        .await;
+        let edge_router = exposed_node(
+            ROUTER,
+            Network::router(
+                endpoints(&Holder::Recipient, vec![edge_address.clone()]),
+                Some(endpoints(&Holder::Caller, vec![upstream_address.clone()])),
+                deployment_roots(),
+            ),
+            |identity| identity,
+        )
+        .await;
+        let first_client = exposed_node(
+            FIRST_CLIENT,
+            Network::client(
+                endpoints(&Holder::Caller, vec![edge_address]),
+                deployment_roots(),
+            ),
+            |identity| identity,
+        )
+        .await;
+        let second_client = exposed_node(
+            SECOND_CLIENT,
+            Network::client(
+                endpoints(&Holder::Recipient, vec![upstream_address]),
+                deployment_roots(),
+            ),
+            |identity| identity,
+        )
+        .await;
+
+        let first_to_second = first_client.remote::<Counter>(aid(SECOND_CLIENT));
+        await_counter_ready(&first_to_second).await;
+        assert_eq!(
+            first_to_second
+                .increment(Step { by: 6 })
+                .await
+                .expect("first client calls second client across two mTLS routers"),
+            Some(6)
+        );
+        assert_eq!(
+            second_client
+                .actor::<Counter, _>()
+                .value()
+                .await
+                .expect("second client local value"),
+            6
+        );
+
+        first_client.shutdown().await.expect("first client retires");
+        second_client
+            .shutdown()
+            .await
+            .expect("second client retires");
+        edge_router.shutdown().await.expect("edge router retires");
+        upstream_router
+            .shutdown()
+            .await
+            .expect("upstream router retires");
+    })
+    .await
+    .expect("chained router forwarding finishes in bound");
 }
 
 #[test]

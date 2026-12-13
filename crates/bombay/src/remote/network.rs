@@ -289,6 +289,12 @@ impl Network {
             .set_enabled(Some(false))
             .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "scouting" })?;
         config
+            .adminspace
+            .set_enabled(false)
+            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+                field: "adminspace/enabled",
+            })?;
+        config
             .transport
             .link
             .set_protocols(Some(vec!["tls".into()]))
