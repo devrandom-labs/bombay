@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.0...bombay-rs-v0.13.1) - 2026-12-13
+
+### Other
+
+- *(durable)* enable serde and serde_json under bombay-rs durable feature ([#481](https://github.com/devrandom-labs/bombay/pull/481)) ([#870](https://github.com/devrandom-labs/bombay/pull/870))
+- *(remote)* update user-facing-api.md for Stop/Administer permissions and two-hop gateway forwarding ([#856](https://github.com/devrandom-labs/bombay/pull/856)) ([#866](https://github.com/devrandom-labs/bombay/pull/866))
+- *(runtime)* support BOMBAY_SIM_CASES and BOMBAY_SIM_ARTIFACT_DIR JSON artifacts ([#855](https://github.com/devrandom-labs/bombay/pull/855)) ([#864](https://github.com/devrandom-labs/bombay/pull/864))
+
 ## [0.13.0](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.12.2...bombay-rs-v0.13.0) - 2026-12-13
 
 ### Added
