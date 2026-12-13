@@ -3,7 +3,7 @@
 //! `RegisteredActor`/`RemoteActor` + `.expose()` + `app.remote::<A>(peer)` APIs over
 //! real mutual-TLS Zenoh TCP sockets.
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::env::{self, VarError};
@@ -391,6 +391,9 @@ impl ManagedParityCounter {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
+struct AdmittedToken;
+
+#[derive(Clone, Copy, Debug)]
 struct GateToken;
 
 #[derive(Clone, Copy, Debug)]
@@ -399,6 +402,7 @@ struct GatedReply {
     value: u64,
 }
 
+type AdmittedProtocol = MessageProtocol<MailAddr, AdmittedToken>;
 type GateProtocol = MessageProtocol<MailAddr, GateToken>;
 type GatedReplyProtocol = MessageProtocol<MailAddr, GatedReply>;
 
@@ -410,8 +414,8 @@ enum HoldStopMode {
 
 enum GatedCall {
     Increment {
+        call_id: u64,
         by: u64,
-        reply: oneshot::Sender<u64>,
     },
     Hold {
         call_id: u64,
@@ -419,12 +423,14 @@ enum GatedCall {
         unread: Option<oneshot::Sender<LocalCallError>>,
     },
     Value {
-        reply: oneshot::Sender<u64>,
+        call_id: u64,
     },
 }
 
 struct GatedProgress {
     replies: Mutex<BTreeMap<u64, oneshot::Sender<u64>>>,
+    next_call_id: AtomicU64,
+    committed_value: AtomicU64,
     enqueued_tx: watch::Sender<usize>,
     enqueued_rx: watch::Receiver<usize>,
     dispatched_tx: watch::Sender<usize>,
@@ -443,6 +449,8 @@ impl GatedProgress {
         let (admitted_tx, admitted_rx) = watch::channel(0_usize);
         Arc::new(Self {
             replies: Mutex::new(BTreeMap::new()),
+            next_call_id: AtomicU64::new(10_000),
+            committed_value: AtomicU64::new(0),
             enqueued_tx,
             enqueued_rx,
             dispatched_tx,
@@ -455,6 +463,10 @@ impl GatedProgress {
         })
     }
 
+    fn allocate_local_call_id(&self) -> u64 {
+        self.next_call_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     fn register_reply(&self, call_id: u64) -> oneshot::Receiver<u64> {
         let (tx, rx) = oneshot::channel();
         let mut map = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
@@ -463,6 +475,7 @@ impl GatedProgress {
     }
 
     fn deliver_reply(&self, reply: GatedReply) {
+        self.committed_value.store(reply.value, Ordering::Release);
         let sender = {
             let mut map = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
             map.remove(&reply.call_id)
@@ -515,23 +528,29 @@ fn peer_progress() -> &'static Arc<GatedProgress> {
 
 struct GatedCounterBehavior {
     value: u64,
+    admitted: EstablishedRecipient<AdmittedProtocol>,
     gate: EstablishedRecipient<GateProtocol>,
     replies: EstablishedRecipient<GatedReplyProtocol>,
     mode: HoldStopMode,
-    progress: Arc<GatedProgress>,
 }
 
 #[bombay::actor(sends = {
+    admitted: Vec<EstablishedDelivery<AdmittedProtocol>>,
     gate: Vec<EstablishedDelivery<GateProtocol>>,
     replies: Vec<EstablishedDelivery<GatedReplyProtocol>>,
 })]
 impl GatedCounterBehavior {
     fn receive(&mut self, call: GatedCall) -> BehaviorActed<Self> {
         match call {
-            GatedCall::Increment { by, reply } => {
+            GatedCall::Increment { call_id, by } => {
                 self.value = self.value.saturating_add(by);
-                let _sent = reply.send(self.value);
-                Ok(Actions::cont())
+                Ok(Actions::cont().send_replies(EstablishedDelivery::new(
+                    self.replies.clone(),
+                    GatedReply {
+                        call_id,
+                        value: self.value,
+                    },
+                )))
             }
             GatedCall::Hold {
                 call_id,
@@ -540,12 +559,15 @@ impl GatedCounterBehavior {
             } => {
                 drop(unread);
                 self.value = self.value.saturating_add(by);
-                self.progress.record_admitted();
                 let base = match self.mode {
                     HoldStopMode::StayRunning => Actions::cont(),
                     HoldStopMode::StopAfterFirst => Actions::stop(),
                 };
                 Ok(base
+                    .send_admitted(EstablishedDelivery::new(
+                        self.admitted.clone(),
+                        AdmittedToken,
+                    ))
                     .send_gate(EstablishedDelivery::new(self.gate.clone(), GateToken))
                     .send_replies(EstablishedDelivery::new(
                         self.replies.clone(),
@@ -555,9 +577,14 @@ impl GatedCounterBehavior {
                         },
                     )))
             }
-            GatedCall::Value { reply } => {
-                let _sent = reply.send(self.value);
-                Ok(Actions::cont())
+            GatedCall::Value { call_id } => {
+                Ok(Actions::cont().send_replies(EstablishedDelivery::new(
+                    self.replies.clone(),
+                    GatedReply {
+                        call_id,
+                        value: self.value,
+                    },
+                )))
             }
         }
     }
@@ -681,9 +708,11 @@ impl RemoteActor for HostedGatedParity {
         match call.method() {
             "increment" => {
                 let by: u64 = call.arguments().map_err(DispatchError::Arguments)?;
-                let (tx, rx) = oneshot::channel();
+                let progress = peer_progress();
+                let call_id = progress.allocate_local_call_id();
+                let rx = progress.register_reply(call_id);
                 ActorRef::local(actor)
-                    .send(GatedCall::Increment { by, reply: tx })
+                    .send(GatedCall::Increment { call_id, by })
                     .await?;
                 let value = rx
                     .await
@@ -692,9 +721,11 @@ impl RemoteActor for HostedGatedParity {
             }
             "hold" => dispatch_gated_hold(actor, call).await,
             "value" => {
-                let (tx, rx) = oneshot::channel();
+                let progress = peer_progress();
+                let call_id = progress.allocate_local_call_id();
+                let rx = progress.register_reply(call_id);
                 ActorRef::local(actor)
-                    .send(GatedCall::Value { reply: tx })
+                    .send(GatedCall::Value { call_id })
                     .await?;
                 let value = rx
                     .await
@@ -1038,6 +1069,7 @@ struct GatedHostSetup {
     app: GatedHostApp,
     gate: ExternalActor<GateProtocol>,
     prefilled: usize,
+    admitted_router: tokio::task::JoinHandle<()>,
     reply_router: tokio::task::JoinHandle<()>,
 }
 
@@ -1059,6 +1091,17 @@ async fn start_gated_host_with_sibling(
         builder = builder.mailbox_capacity(cap);
     }
     let builder = builder.test_identity(host_identity(addr, certs, HostPolicy::AllowAll));
+    let mut admitted_ext = builder
+        .external::<AdmittedProtocol>()
+        .expect("admitted external actor");
+    let admitted_recipient = admitted_ext.recipient();
+    let admitted_progress = Arc::clone(peer_progress());
+    let admitted_router = tokio::spawn(async move {
+        while let Some(envelope) = admitted_ext.receive().await {
+            let AdmittedToken = envelope.message;
+            admitted_progress.record_admitted();
+        }
+    });
     let gate = builder
         .external::<GateProtocol>()
         .expect("gate external actor");
@@ -1087,10 +1130,10 @@ async fn start_gated_host_with_sibling(
         .actor(
             HostedGatedParity(GatedCounterBehavior {
                 value: 0,
+                admitted: admitted_recipient,
                 gate: gate_recipient,
                 replies: reply_recipient,
                 mode,
-                progress: Arc::clone(peer_progress()),
             })
             .expose(),
         )
@@ -1102,14 +1145,17 @@ async fn start_gated_host_with_sibling(
         app,
         gate,
         prefilled,
+        admitted_router,
         reply_router,
     }
 }
 
 async fn read_gated_value(actor: &ActorRef<HostedGatedParity>) -> u64 {
-    let (tx, rx) = oneshot::channel();
+    let progress = peer_progress();
+    let call_id = progress.allocate_local_call_id();
+    let rx = progress.register_reply(call_id);
     ActorRef::local(actor)
-        .send(GatedCall::Value { reply: tx })
+        .send(GatedCall::Value { call_id })
         .await
         .expect("send local gated value");
     rx.await.expect("receive local gated value")
@@ -1172,6 +1218,7 @@ async fn run_lost_link_host(addr: &str, certs: &Path, generation: u8) {
         .shutdown_with_report()
         .await
         .expect("lost-link host shuts down cleanly");
+    setup.admitted_router.abort();
     setup.reply_router.abort();
     assert_eq!(
         report.assessment().retirement(),
@@ -1199,6 +1246,26 @@ async fn run_saturated_host(addr: &str, certs: &Path, generation: u8) {
     } else {
         run_saturated_host_gen2(addr, certs, generation).await;
     }
+}
+
+fn verify_saturated_gen1_report(report: &ShutdownReport, progress: &GatedProgress) -> u64 {
+    let gated_report = report
+        .actors()
+        .iter()
+        .find(|actor| actor.unread_count() == 2)
+        .expect("saturated gated actor reports exactly 2 unread messages");
+    assert_eq!(
+        gated_report.retirement().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        gated_report.retirement().failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
+    assert_eq!(progress.unread_local.load(Ordering::Acquire), 2);
+    assert_eq!(progress.closed_local.load(Ordering::Acquire), 1);
+    assert_eq!(progress.admitted_count.load(Ordering::Acquire), 1);
+    progress.committed_value.load(Ordering::Acquire)
 }
 
 async fn run_saturated_host_gen1(addr: &str, certs: &Path, generation: u8) {
@@ -1251,28 +1318,15 @@ async fn run_saturated_host_gen1(addr: &str, certs: &Path, generation: u8) {
         .await
         .expect("gen-1 shutdown joins")
         .expect("gen-1 shuts down cleanly");
+    setup.admitted_router.abort();
     setup.reply_router.abort();
-    let gated_report = report
-        .actors()
-        .iter()
-        .find(|actor| actor.unread_count() == 2)
-        .expect("saturated gated actor reports exactly 2 unread messages");
-    assert_eq!(
-        gated_report.retirement().retirement(),
-        RetirementAssessment::Established
-    );
-    assert_eq!(
-        gated_report.retirement().failures(),
-        ActorFailureAssessment::NoFailuresFound
-    );
-    assert_eq!(progress.unread_local.load(Ordering::Acquire), 2);
-    assert_eq!(progress.closed_local.load(Ordering::Acquire), 1);
+    let observed_committed = verify_saturated_gen1_report(&report, progress);
     emit_line(
         REPORT_PREFIX,
         &PeerReport {
             pid: std::process::id(),
             settlements: Vec::new(),
-            host_counter_after: 1,
+            host_counter_after: observed_committed,
             sibling_counter_after: 0,
             runtime_transition: RuntimeEpochTransition::Stable,
         },
@@ -1311,6 +1365,7 @@ async fn run_saturated_host_gen2(addr: &str, certs: &Path, generation: u8) {
         .shutdown_with_report()
         .await
         .expect("gen-2 host shuts down cleanly");
+    setup.admitted_router.abort();
     setup.reply_router.abort();
     assert_eq!(
         report.assessment().retirement(),
@@ -1440,12 +1495,11 @@ async fn caller_forged_proof(
     caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
     mode: &Arc<AtomicU8>,
 ) -> Vec<CallSettlement> {
-    let counter = caller
-        .remote::<ParityCounter>(parse_aid(HOST_AID))
-        .with_timeout(SHORT_TIMEOUT);
+    let counter = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
     await_counter_ready(&counter).await;
+    let forged_ref = counter.clone().with_timeout(SHORT_TIMEOUT);
     mode.store(ProofMode::Forged as u8, Ordering::Release);
-    let s1 = classify_outcome(counter.increment(9).await);
+    let s1 = classify_outcome(forged_ref.increment(9).await);
     mode.store(ProofMode::Authentic as u8, Ordering::Release);
     let s2 = classify_outcome(counter.increment(1).await);
     vec![s1, s2]
@@ -1459,11 +1513,10 @@ async fn caller_volatile_restart(
     let CallerCommand::CacheAndIncrement { by } = first_cmd else {
         panic!("expected CacheAndIncrement, got {first_cmd:?}");
     };
-    let stale_ref = caller
-        .remote::<ParityCounter>(parse_aid(HOST_AID))
-        .with_timeout(SHORT_TIMEOUT);
-    await_counter_ready(&stale_ref).await;
-    let s1 = classify_outcome(stale_ref.increment(by).await);
+    let live_ref = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
+    await_counter_ready(&live_ref).await;
+    let s1 = classify_outcome(live_ref.increment(by).await);
+    let stale_ref = live_ref.clone().with_timeout(SHORT_TIMEOUT);
     emit_line(
         EVENT_PREFIX,
         &PeerEvent {
@@ -1536,14 +1589,13 @@ async fn caller_lost_link(
     else {
         panic!("expected LostLinkStart, got {start_cmd:?}");
     };
-    let gated = caller
-        .remote::<HostedGatedParity>(parse_aid(HOST_AID))
-        .with_timeout(SHORT_TIMEOUT);
+    let gated = caller.remote::<HostedGatedParity>(parse_aid(HOST_AID));
     let sibling = caller.remote::<SiblingParityCounter>(parse_aid(HOST_AID));
     await_gated_ready(&gated).await;
     await_sibling_ready(&sibling).await;
     let s1 = classify_outcome(gated.increment(initial_by).await);
-    let s2 = classify_outcome(gated.hold(1, gated_by).await);
+    let short_gated = gated.clone().with_timeout(SHORT_TIMEOUT);
+    let s2 = classify_outcome(short_gated.hold(1, gated_by).await);
     emit_line(
         EVENT_PREFIX,
         &PeerEvent {

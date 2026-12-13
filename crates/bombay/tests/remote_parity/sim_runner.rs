@@ -24,6 +24,7 @@ use bombay_engine::{
     ActionsOf, ActiveEnvironment, Completion, Driver, DriverError, DriverRetirement, Environment,
 };
 use serde_json::{Value, json};
+use timers::TimerQueue;
 
 use crate::domain::auth::{ReplayWindow, RequestSequence};
 use crate::ports::identity::{
@@ -121,13 +122,12 @@ enum SimActorCommand {
 
 struct SimCounterBehavior {
     value: u64,
-    last_reply: Rc<RefCell<Option<u64>>>,
 }
 
 impl Behavior for SimCounterBehavior {
     type Protocol = MessageProtocol<MailAddr, SimActorCommand>;
     type Event = User<MailAddr, SimActorCommand>;
-    type Sends = Vec<Never>;
+    type Sends = Vec<u64>;
     type Ph = Never;
     type Error = Never;
     type Birth = NoBirths;
@@ -140,28 +140,21 @@ impl Behavior for SimCounterBehavior {
         match event.message {
             SimActorCommand::Increment(by) => {
                 self.value = self.value.saturating_add(by);
-                *self.last_reply.borrow_mut() = Some(self.value);
-                Ok(Actions::cont())
+                Ok(Actions::cont().with_send(self.value))
             }
             SimActorCommand::IncrementAndStop(by) => {
                 self.value = self.value.saturating_add(by);
-                *self.last_reply.borrow_mut() = Some(self.value);
-                Ok(Actions::stop())
+                Ok(Actions::stop().with_send(self.value))
             }
-            SimActorCommand::StopControl => {
-                *self.last_reply.borrow_mut() = Some(self.value);
-                Ok(Actions::stop())
-            }
-            SimActorCommand::ReadValue => {
-                *self.last_reply.borrow_mut() = Some(self.value);
-                Ok(Actions::cont())
-            }
+            SimActorCommand::StopControl => Ok(Actions::stop().with_send(self.value)),
+            SimActorCommand::ReadValue => Ok(Actions::cont().with_send(self.value)),
         }
     }
 }
 
 struct SimCounterEnv {
     inbox: Rc<RefCell<Option<SimActorCommand>>>,
+    last_reply: Rc<RefCell<Option<u64>>>,
 }
 
 impl ActiveEnvironment<SimCounterBehavior> for SimCounterEnv {
@@ -208,8 +201,10 @@ impl ActiveEnvironment<SimCounterBehavior> for SimCounterEnv {
             return;
         }
         if let Some(actions) = actions.take() {
-            assert_eq!(actions.sends, [] as [Never; 0]);
             assert!(actions.creates.is_empty());
+            if let Some(&reply) = actions.sends.last() {
+                *self.last_reply.borrow_mut() = Some(reply);
+            }
             *received = Some(Interpretation::Complete(Vec::new()));
         }
     }
@@ -293,7 +288,7 @@ impl Environment<SimCounterBehavior> for SimCounterEnv {
         let Some(actions) = actions.take() else {
             return;
         };
-        assert_eq!(actions.sends, [] as [Never; 0]);
+        assert_eq!(actions.sends, [] as [u64; 0]);
         assert!(actions.creates.is_empty());
         *received = Some(Ok((active, Interpretation::Complete(Vec::new()))));
     }
@@ -345,12 +340,10 @@ impl SimActorSlot {
     fn boot(mailbox_capacity: usize, gate: GateState) -> Self {
         let inbox = Rc::new(RefCell::new(None));
         let last_reply = Rc::new(RefCell::new(None));
-        let behavior = SimCounterBehavior {
-            value: 0,
-            last_reply: Rc::clone(&last_reply),
-        };
+        let behavior = SimCounterBehavior { value: 0 };
         let env = SimCounterEnv {
             inbox: Rc::clone(&inbox),
+            last_reply: Rc::clone(&last_reply),
         };
         let mut slot = Self {
             driver: Some(Driver::new(behavior, env)),
@@ -441,6 +434,14 @@ impl SimActorSlot {
         replies
     }
 
+    fn lifecycle(&self) -> ActorLifecycle {
+        if self.driver.is_some() {
+            ActorLifecycle::Active
+        } else {
+            ActorLifecycle::Retired
+        }
+    }
+
     fn value(&mut self) -> u64 {
         if self.driver.is_some()
             && self.gate == GateState::Open
@@ -491,6 +492,12 @@ enum CallMethod {
     Value,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActorLifecycle {
+    Active,
+    Retired,
+}
+
 #[derive(Clone, Debug)]
 struct OutboundCallSpec {
     target: Endpoint,
@@ -500,10 +507,23 @@ struct OutboundCallSpec {
     binding_runtime_override: Option<RuntimeSessionId>,
 }
 
+impl OutboundCallSpec {
+    fn authentic(target: Endpoint, actor: CallTargetActor, method: CallMethod) -> Self {
+        Self {
+            target,
+            actor,
+            method,
+            authenticity: ProofAuthenticity::Authentic,
+            binding_runtime_override: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ParitySimInput {
     SendCall(OutboundCallSpec),
     ReleasePrimaryGate,
+    ScheduleTimer { id: u8, at: Duration },
     ReadState,
 }
 
@@ -516,10 +536,20 @@ enum ParitySimObservation {
     HostState {
         primary: u64,
         sibling: u64,
+        primary_lifecycle: ActorLifecycle,
         unread_on_stop: usize,
         overflow_refused: usize,
     },
+    TimerFired(u8),
     StaleOrInvalidDropped,
+}
+
+struct ObservedHostState {
+    primary: u64,
+    sibling: u64,
+    primary_lifecycle: ActorLifecycle,
+    unread_on_stop: usize,
+    overflow_refused: usize,
 }
 
 struct OutstandingCall {
@@ -536,6 +566,7 @@ struct ParitySimHost {
     forged_identity: SimulatedMeshIdentity,
     sequence: RequestSequence,
     replay: ReplayWindow,
+    timers: TimerQueue<Duration, u8, u8>,
     primary: SimActorSlot,
     sibling: SimActorSlot,
     outstanding: BTreeMap<u64, OutstandingCall>,
@@ -914,6 +945,9 @@ impl ParitySimHost {
 
     fn expire_timeouts(&mut self, now: Duration, step: &mut HostStep<'_, ParitySimObservation>) {
         self.now = now;
+        while let Some(expired) = self.timers.pop_due(now) {
+            step.observe(ParitySimObservation::TimerFired(expired.key));
+        }
         let expired: Vec<u64> = self
             .outstanding
             .iter()
@@ -970,6 +1004,7 @@ impl SimHost for ParitySimHost {
             forged_identity,
             sequence: RequestSequence::default(),
             replay: ReplayWindow::new(REPLAY_CAPACITY),
+            timers: TimerQueue::new(),
             primary: SimActorSlot::boot(capacity, gate),
             sibling: SimActorSlot::boot(8, GateState::Open),
             outstanding: BTreeMap::new(),
@@ -989,12 +1024,20 @@ impl SimHost for ParitySimHost {
                     self.send_reply(&to, &binding, value, step);
                 }
             }
+            HostInput::Local(ParitySimInput::ScheduleTimer { id, at }) => {
+                let _token = self
+                    .timers
+                    .schedule(id, at, id)
+                    .expect("finite virtual timer schedule");
+            }
             HostInput::Local(ParitySimInput::ReadState) => {
+                let primary_lifecycle = self.primary.lifecycle();
                 let primary = self.primary.value();
                 let sibling = self.sibling.value();
                 step.observe(ParitySimObservation::HostState {
                     primary,
                     sibling,
+                    primary_lifecycle,
                     unread_on_stop: self.primary.unread_on_stop,
                     overflow_refused: self.primary.overflow_refused,
                 });
@@ -1189,7 +1232,7 @@ impl SimCluster {
         (old_ep.session().clone(), new_ep.session().clone())
     }
 
-    fn read_host_state(&mut self) -> (u64, u64, usize, usize) {
+    fn read_host_state(&mut self) -> ObservedHostState {
         let events = self
             .sim
             .advance(ScenarioInput::Local {
@@ -1203,13 +1246,20 @@ impl SimCluster {
                     ParitySimObservation::HostState {
                         primary,
                         sibling,
+                        primary_lifecycle,
                         unread_on_stop,
                         overflow_refused,
                     },
                 ..
             } = event
             {
-                return (primary, sibling, unread_on_stop, overflow_refused);
+                return ObservedHostState {
+                    primary,
+                    sibling,
+                    primary_lifecycle,
+                    unread_on_stop,
+                    overflow_refused,
+                };
             }
         }
         panic!("host must emit HostState observation")
@@ -1237,40 +1287,30 @@ fn run_authorized_round_trip() -> ParityTranscript {
     let host = cluster.endpoint(HOST_ID);
     let s1 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(3),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::Increment(3),
+        ),
     );
     let s2 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(4),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::Increment(4),
+        ),
     );
     let s3 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host,
-            actor: CallTargetActor::Sibling,
-            method: CallMethod::Increment(2),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(host, CallTargetActor::Sibling, CallMethod::Increment(2)),
     );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let state = cluster.read_host_state();
     ParityTranscript {
         case: ParityCase::AuthorizedRoundTrip,
         settlements: vec![s1, s2, s3],
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Stable,
         isolation: IsolationDomain::DeterministicSim,
     }
@@ -1281,30 +1321,22 @@ fn run_authenticated_denial() -> ParityTranscript {
     let host = cluster.endpoint(HOST_ID);
     let s1 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(10),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::Increment(10),
+        ),
     );
     let s2 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host,
-            actor: CallTargetActor::Sibling,
-            method: CallMethod::Increment(5),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(host, CallTargetActor::Sibling, CallMethod::Increment(5)),
     );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let state = cluster.read_host_state();
     ParityTranscript {
         case: ParityCase::AuthenticatedDenialPreservesState,
         settlements: vec![s1, s2],
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Stable,
         isolation: IsolationDomain::DeterministicSim,
     }
@@ -1316,29 +1348,24 @@ fn run_forged_proof() -> ParityTranscript {
     let s1 = cluster.call_and_settle(
         CALLER_ID,
         OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(9),
             authenticity: ProofAuthenticity::Forged,
-            binding_runtime_override: None,
+            ..OutboundCallSpec::authentic(
+                host.clone(),
+                CallTargetActor::Primary,
+                CallMethod::Increment(9),
+            )
         },
     );
     let s2 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host,
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(1),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(host, CallTargetActor::Primary, CallMethod::Increment(1)),
     );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let state = cluster.read_host_state();
     ParityTranscript {
         case: ParityCase::ForgedProofYieldsUncertainAndNoMutation,
         settlements: vec![s1, s2],
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Stable,
         isolation: IsolationDomain::DeterministicSim,
     }
@@ -1349,44 +1376,40 @@ fn run_volatile_restart() -> ParityTranscript {
     let gen1_host = cluster.endpoint(HOST_ID);
     let s1 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: gen1_host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(4),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            gen1_host,
+            CallTargetActor::Primary,
+            CallMethod::Increment(4),
+        ),
     );
     let (gen1_rt, gen2_rt) = cluster.restart_host();
     assert_ne!(gen1_rt, gen2_rt);
     let gen2_host = cluster.endpoint(HOST_ID);
-    // Stale traffic carrying gen-1 target runtime delivered to gen-2 must be fenced.
     let s2 = cluster.call_and_settle(
         CALLER_ID,
         OutboundCallSpec {
-            target: gen2_host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(99),
-            authenticity: ProofAuthenticity::Authentic,
             binding_runtime_override: Some(gen1_rt),
+            ..OutboundCallSpec::authentic(
+                gen2_host.clone(),
+                CallTargetActor::Primary,
+                CallMethod::Increment(99),
+            )
         },
     );
     let s3 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: gen2_host,
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(2),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            gen2_host,
+            CallTargetActor::Primary,
+            CallMethod::Increment(2),
+        ),
     );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let state = cluster.read_host_state();
     ParityTranscript {
         case: ParityCase::VolatileRestartAdvancesRuntimeAndFencesStaleTraffic,
         settlements: vec![s1, s2, s3],
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Advanced,
         isolation: IsolationDomain::DeterministicSim,
     }
@@ -1397,50 +1420,50 @@ fn run_authorized_stop() -> ParityTranscript {
     let host = cluster.endpoint(HOST_ID);
     let s1 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(3),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::Increment(3),
+        ),
     );
     let s2 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::TriggerStop,
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::TriggerStop,
+        ),
+    );
+    let after_denied = cluster.read_host_state();
+    assert_eq!(
+        after_denied.primary_lifecycle,
+        ActorLifecycle::Active,
+        "denied Stop must leave primary actor active"
     );
     let s3 = cluster.call_and_settle(
         ADMIN_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::TriggerStop,
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::TriggerStop,
+        ),
+    );
+    let after_authorized = cluster.read_host_state();
+    assert_eq!(
+        after_authorized.primary_lifecycle,
+        ActorLifecycle::Retired,
+        "authorized Stop must retire primary actor"
     );
     let s4 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host,
-            actor: CallTargetActor::Sibling,
-            method: CallMethod::Increment(5),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(host, CallTargetActor::Sibling, CallMethod::Increment(5)),
     );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let state = cluster.read_host_state();
     ParityTranscript {
         case: ParityCase::AuthorizedStopAndDeniedStopWithSiblingProgress,
         settlements: vec![s1, s2, s3, s4],
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Stable,
         isolation: IsolationDomain::DeterministicSim,
     }
@@ -1451,15 +1474,12 @@ fn run_lost_link() -> ParityTranscript {
     let host = cluster.endpoint(HOST_ID);
     let s1 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(2),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::Increment(2),
+        ),
     );
-    // Partition return link Host -> Caller after Host takes custody of increment(5).
     let _link = cluster
         .sim
         .advance(ScenarioInput::SetLink {
@@ -1471,13 +1491,11 @@ fn run_lost_link() -> ParityTranscript {
     let before = cluster.settlements.len();
     let req_packets = cluster.send_call(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Increment(5),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(
+            host.clone(),
+            CallTargetActor::Primary,
+            CallMethod::Increment(5),
+        ),
     );
     assert_eq!(req_packets.len(), 1);
     let drop_events = cluster.deliver_all();
@@ -1494,7 +1512,6 @@ fn run_lost_link() -> ParityTranscript {
     cluster.advance_past_deadline();
     let s2 = cluster.settlements[before].2;
 
-    // Restore link and confirm custody preserved without auto-resend.
     let _link = cluster
         .sim
         .advance(ScenarioInput::SetLink {
@@ -1505,20 +1522,14 @@ fn run_lost_link() -> ParityTranscript {
         .expect("restore return link");
     let s3 = cluster.call_and_settle(
         CALLER_ID,
-        OutboundCallSpec {
-            target: host,
-            actor: CallTargetActor::Sibling,
-            method: CallMethod::Increment(1),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
+        OutboundCallSpec::authentic(host, CallTargetActor::Sibling, CallMethod::Increment(1)),
     );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let state = cluster.read_host_state();
     ParityTranscript {
         case: ParityCase::LostLinkYieldsUncertainAndPreservesCustody,
         settlements: vec![s1, s2, s3],
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Stable,
         isolation: IsolationDomain::DeterministicSim,
     }
@@ -1558,22 +1569,32 @@ fn duplicate_and_delay(cluster: &mut SimCluster, packet: PacketId, until: Durati
 
 fn run_saturated_gen1_phase(cluster: &mut SimCluster) -> SaturatedGen1Artifacts {
     let gen1_host = cluster.endpoint(HOST_ID);
+    let delayed_until = CALL_DEADLINE * 3;
+    // Schedule a volatile gen-1 timer due after gen-2 restart to verify crash discards it.
+    let _timer = cluster
+        .sim
+        .advance(ScenarioInput::Local {
+            host: HOST_ID,
+            input: ParitySimInput::ScheduleTimer {
+                id: 1,
+                at: delayed_until,
+            },
+        })
+        .expect("schedule gen-1 volatile timer");
+
     let mut req_packets = Vec::new();
     for _ in 0..4 {
         let sent = cluster.send_call(
             CALLER_ID,
-            OutboundCallSpec {
-                target: gen1_host.clone(),
-                actor: CallTargetActor::Primary,
-                method: CallMethod::HoldAndStop(1),
-                authenticity: ProofAuthenticity::Authentic,
-                binding_runtime_override: None,
-            },
+            OutboundCallSpec::authentic(
+                gen1_host.clone(),
+                CallTargetActor::Primary,
+                CallMethod::HoldAndStop(1),
+            ),
         );
         req_packets.extend(sent);
     }
     assert_eq!(req_packets.len(), 4);
-    let delayed_until = CALL_DEADLINE * 3;
     let delayed_gen1_request = duplicate_and_delay(cluster, req_packets[0], delayed_until);
 
     for id in req_packets {
@@ -1611,10 +1632,11 @@ fn run_saturated_gen1_phase(cluster: &mut SimCluster) -> SaturatedGen1Artifacts 
         })
         .expect("deliver Call #1 reply");
     cluster.record_events(&deliver_reply);
-    let (gen1_primary, _, unread_on_stop, overflow_refused) = cluster.read_host_state();
-    assert_eq!(gen1_primary, 1);
-    assert_eq!(unread_on_stop, 2);
-    assert_eq!(overflow_refused, 1);
+    let gen1_state = cluster.read_host_state();
+    assert_eq!(gen1_state.primary, 1);
+    assert_eq!(gen1_state.primary_lifecycle, ActorLifecycle::Retired);
+    assert_eq!(gen1_state.unread_on_stop, 2);
+    assert_eq!(gen1_state.overflow_refused, 1);
     cluster.advance_past_deadline();
 
     let mut settlements: Vec<CallSettlement> = cluster
@@ -1632,6 +1654,69 @@ fn run_saturated_gen1_phase(cluster: &mut SimCluster) -> SaturatedGen1Artifacts 
     }
 }
 
+fn verify_gen2_live_call_rejects_stale_reply(
+    cluster: &mut SimCluster,
+    gen2_host: Endpoint,
+    stale_gen1_reply: PacketId,
+) -> CallSettlement {
+    let settled_before = cluster.settlements.len();
+    let gen2_req_packets = cluster.send_call(
+        CALLER_ID,
+        OutboundCallSpec::authentic(gen2_host, CallTargetActor::Primary, CallMethod::Value),
+    );
+    assert_eq!(gen2_req_packets.len(), 1);
+    let host_events = cluster
+        .sim
+        .advance(ScenarioInput::Packet {
+            id: gen2_req_packets[0],
+            action: PacketAction::Deliver,
+        })
+        .expect("deliver gen-2 Value request");
+    let gen2_reply_packet = host_events
+        .iter()
+        .find_map(|event| match event {
+            ScenarioEvent::Enqueued { packet, .. } => Some(*packet),
+            _ => None,
+        })
+        .expect("gen-2 Value reply enqueued");
+
+    // Deliver stale gen-1 reply WHILE CALLER_ID.outstanding holds the active gen-2 binding.
+    let stale_reply_events = cluster
+        .sim
+        .advance(ScenarioInput::Packet {
+            id: stale_gen1_reply,
+            action: PacketAction::Deliver,
+        })
+        .expect("deliver stale gen-1 reply against active gen-2 call");
+    cluster.record_events(&stale_reply_events);
+    assert_eq!(
+        cluster.settlements.len(),
+        settled_before,
+        "stale gen-1 reply must be rejected by active gen-2 correlation/verification"
+    );
+    assert!(
+        stale_reply_events.iter().any(|event| matches!(
+            event,
+            ScenarioEvent::Observed {
+                observation: ParitySimObservation::StaleOrInvalidDropped,
+                ..
+            }
+        )),
+        "rejected stale gen-1 reply must be explicitly dropped as StaleOrInvalidDropped"
+    );
+
+    let deliver_gen2_reply = cluster
+        .sim
+        .advance(ScenarioInput::Packet {
+            id: gen2_reply_packet,
+            action: PacketAction::Deliver,
+        })
+        .expect("deliver genuine gen-2 Value reply");
+    cluster.record_events(&deliver_gen2_reply);
+    assert_eq!(cluster.settlements.len(), settled_before + 1);
+    cluster.settlements[settled_before].2
+}
+
 fn run_saturated_shutdown() -> ParityTranscript {
     let mut cluster = SimCluster::boot(SimHostPolicy::SaturatedGatedGen1);
     let mut gen1 = run_saturated_gen1_phase(&mut cluster);
@@ -1645,6 +1730,16 @@ fn run_saturated_shutdown() -> ParityTranscript {
         .sim
         .advance(ScenarioInput::AdvanceMonotonic(cluster.now))
         .expect("advance to stale delivery time");
+    assert!(
+        !tick_events.iter().any(|event| matches!(
+            event,
+            ScenarioEvent::Observed {
+                observation: ParitySimObservation::TimerFired(_),
+                ..
+            }
+        )),
+        "volatile gen-1 host timer must not fire on gen-2 after crash/restart"
+    );
     cluster.record_events(&tick_events);
 
     let stale_req_events = cluster
@@ -1664,49 +1759,51 @@ fn run_saturated_shutdown() -> ParityTranscript {
         )),
         "stale gen-1 endpoint packet must be dropped as StaleDestination"
     );
-    let stale_reply_events = cluster
+
+    let stale_before = cluster.settlements.len();
+    let stale_call_packets = cluster.send_call(
+        CALLER_ID,
+        OutboundCallSpec {
+            binding_runtime_override: Some(gen1_rt),
+            ..OutboundCallSpec::authentic(
+                gen2_host.clone(),
+                CallTargetActor::Primary,
+                CallMethod::HoldAndStop(50),
+            )
+        },
+    );
+    assert_eq!(stale_call_packets.len(), 1);
+    let stale_call_events = cluster
         .sim
         .advance(ScenarioInput::Packet {
-            id: gen1.stale_gen1_reply,
+            id: stale_call_packets[0],
             action: PacketAction::Deliver,
         })
-        .expect("deliver stale gen-1 reply");
-    let settled_before = cluster.settlements.len();
-    cluster.record_events(&stale_reply_events);
-    assert_eq!(
-        cluster.settlements.len(),
-        settled_before,
-        "stale gen-1 reply must not settle any new call"
+        .expect("deliver stale gen-1 runtime call to gen-2");
+    assert!(
+        stale_call_events.iter().any(|event| matches!(
+            event,
+            ScenarioEvent::Observed {
+                observation: ParitySimObservation::StaleOrInvalidDropped,
+                ..
+            }
+        )),
+        "gen-2 must fence call bound to gen-1 runtime"
     );
+    cluster.advance_past_deadline();
+    assert_eq!(cluster.settlements.len(), stale_before + 1);
+    let stale_settlement = cluster.settlements[stale_before].2;
 
-    let stale_settlement = cluster.call_and_settle(
-        CALLER_ID,
-        OutboundCallSpec {
-            target: gen2_host.clone(),
-            actor: CallTargetActor::Primary,
-            method: CallMethod::HoldAndStop(50),
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: Some(gen1_rt),
-        },
-    );
-    let fresh_value = cluster.call_and_settle(
-        CALLER_ID,
-        OutboundCallSpec {
-            target: gen2_host,
-            actor: CallTargetActor::Primary,
-            method: CallMethod::Value,
-            authenticity: ProofAuthenticity::Authentic,
-            binding_runtime_override: None,
-        },
-    );
-    let (primary, sibling, _, _) = cluster.read_host_state();
+    let fresh_value =
+        verify_gen2_live_call_rejects_stale_reply(&mut cluster, gen2_host, gen1.stale_gen1_reply);
+    let state = cluster.read_host_state();
     gen1.settlements.push(stale_settlement);
     gen1.settlements.push(fresh_value);
     ParityTranscript {
         case: ParityCase::SaturatedShutdownAndStaleReplayIsolation,
         settlements: gen1.settlements,
-        host_counter_after: primary,
-        sibling_counter_after: sibling,
+        host_counter_after: state.primary,
+        sibling_counter_after: state.sibling,
         runtime_transition: RuntimeEpochTransition::Advanced,
         isolation: IsolationDomain::DeterministicSim,
     }

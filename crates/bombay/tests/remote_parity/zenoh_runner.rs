@@ -88,7 +88,7 @@ struct ChildGuard {
     label: String,
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout_rx: mpsc::Receiver<String>,
+    stdout_rx: Option<mpsc::Receiver<String>>,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<String>>,
     banner: ChildBanner,
@@ -145,7 +145,7 @@ impl ChildGuard {
             label: format!("{case:?}/{role_str}/gen{generation}"),
             child,
             stdin,
-            stdout_rx,
+            stdout_rx: Some(stdout_rx),
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
             banner: ChildBanner::Unseen,
@@ -155,18 +155,28 @@ impl ChildGuard {
 
     fn send_command<CommandPayload: Serialize>(&mut self, command: &CommandPayload) {
         let encoded = serde_json::to_string(command).expect("serialize peer command");
-        let Some(stdin) = self.stdin.as_mut() else {
+        let write_result = {
+            let Some(stdin) = self.stdin.as_mut() else {
+                let diagnostics = self.kill_and_collect_diagnostics();
+                panic!(
+                    "{}: stdin already closed before sending {encoded}\n{diagnostics}",
+                    self.label
+                );
+            };
+            writeln!(stdin, "{encoded}").and_then(|()| stdin.flush())
+        };
+        if let Err(error) = write_result {
+            let diagnostics = self.kill_and_collect_diagnostics();
             panic!(
-                "{}: stdin already closed before sending {encoded}",
+                "{}: failed to send command {encoded}: {error}\n{diagnostics}",
                 self.label
             );
-        };
-        writeln!(stdin, "{encoded}").expect("write peer command line");
-        stdin.flush().expect("flush peer command line");
+        }
     }
 
     fn next_stdout_line(&mut self) -> Option<String> {
-        match self.stdout_rx.recv_timeout(PHASE_TIMEOUT) {
+        let recv_result = self.stdout_rx.as_ref()?.recv_timeout(PHASE_TIMEOUT);
+        match recv_result {
             Ok(line) => {
                 if line.trim() == "running 0 tests" {
                     self.banner = ChildBanner::RunningZero;
@@ -232,6 +242,7 @@ impl ChildGuard {
         }
         drop(self.stdin.take());
         while self.next_stdout_line().is_some() {}
+        drop(self.stdout_rx.take());
         let status = self.child.wait().expect("wait for parity child");
         if let Some(handle) = self.stdout_thread.take() {
             drop(handle.join());
@@ -263,10 +274,23 @@ impl ChildGuard {
         })
     }
 
+    fn drain_and_close_stdout_rx(&mut self) {
+        if let Some(rx) = self.stdout_rx.take() {
+            for _ in 0..STDOUT_CHANNEL_CAPACITY {
+                let Ok(line) = rx.try_recv() else {
+                    break;
+                };
+                self.captured_stdout.push(line);
+            }
+            drop(rx);
+        }
+    }
+
     fn kill_and_collect_diagnostics(&mut self) -> String {
         drop(self.stdin.take());
         drop(self.child.kill());
         drop(self.child.wait());
+        self.drain_and_close_stdout_rx();
         if let Some(handle) = self.stdout_thread.take() {
             drop(handle.join());
         }
@@ -287,6 +311,7 @@ impl Drop for ChildGuard {
         drop(self.stdin.take());
         drop(self.child.kill());
         drop(self.child.wait());
+        self.drain_and_close_stdout_rx();
         if let Some(handle) = self.stdout_thread.take() {
             drop(handle.join());
         }
