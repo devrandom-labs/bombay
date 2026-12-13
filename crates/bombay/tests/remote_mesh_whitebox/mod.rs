@@ -19,6 +19,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use network_support::certificates::{Holder, deployment_roots, endpoints};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -34,6 +35,7 @@ use super::{
     REPLAY_SESSIONS, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
     Sealed, actor_key, json, node_key,
 };
+use crate::application::{App, DispatchError, RemoteActor};
 use crate::domain::auth::ReplayRefusal;
 use crate::ports::identity::{
     ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
@@ -2293,6 +2295,168 @@ async fn host_runtime_discovery_survives_bad_replies_and_enforces_precedence_and
     })
     .await
     .unwrap();
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct WhiteboxLegacyArgs {
+    old_amount: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct WhiteboxCurrentArgs {
+    new_delta: u64,
+    reason: String,
+}
+
+#[derive(Clone, Debug)]
+struct SharedProtoV2 {
+    state: u64,
+}
+
+#[bombay::actor(remote = "SharedProto")]
+impl SharedProtoV2 {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "remote actor arguments must be owned for wire deserialization"
+    )]
+    fn mutate(&mut self, args: WhiteboxCurrentArgs) -> u64 {
+        assert!(!args.reason.is_empty(), "v2 mutation requires a reason");
+        self.state = self.state.saturating_add(args.new_delta);
+        self.state
+    }
+
+    const fn health(&self) -> u64 {
+        self.state
+    }
+}
+
+async fn seal_shared_proto_call<Args: Serialize>(
+    caller: &Arc<Mesh<Double>>,
+    host_runtime: RuntimeSessionId,
+    method: &'static str,
+    args: &Args,
+) -> Sealed {
+    let binding = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), "SharedProto")
+        .binding(method, OperationPermission::Send, host_runtime, None)
+        .unwrap();
+    let protected = envelope::encode_request(&binding, args).unwrap();
+    caller
+        .seal(protected, ProofPurpose::Request, &binding)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_actor_dispatch_reports_exact_unknown_method_and_arguments_errors() {
+    let app = App::new()
+        .actor(SharedProtoV2 { state: 42 })
+        .start()
+        .await
+        .unwrap();
+    let actor = app.actor::<SharedProtoV2, _>();
+    let host = open(NODE, listening(), |double| double).await;
+    let caller = open(CALLER, listening(), |double| double).await;
+    let proto = ProtocolName::try_from(Box::from("SharedProto")).unwrap();
+
+    // 1. Unknown method: operation_permission rejects at Mesh::admit as Misrouted, and a
+    //    genuine Mesh::admit-minted InboundCall for the unknown method yields DispatchError::UnknownMethod.
+    assert_eq!(SharedProtoV2::operation_permission("removed_in_v2"), None);
+    let unknown_sealed =
+        seal_shared_proto_call(&caller, host.runtime.clone(), "removed_in_v2", &()).await;
+    let misrouted = host
+        .admit(
+            &unknown_sealed.protected,
+            &unknown_sealed.proof,
+            &proto,
+            SharedProtoV2::operation_permission,
+        )
+        .await;
+    assert!(matches!(misrouted, Err(InboundRefusal::Misrouted)));
+    let Admission::Call {
+        call: unknown_call, ..
+    } = host
+        .admit(
+            &unknown_sealed.protected,
+            &unknown_sealed.proof,
+            &proto,
+            |_method| Some(OperationPermission::Send),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected admitted call for unknown-method dispatch check");
+    };
+    let unknown_err = <SharedProtoV2 as RemoteActor>::dispatch(&actor, unknown_call).await;
+    assert!(
+        matches!(unknown_err, Err(DispatchError::UnknownMethod(ref name)) if name.as_ref() == "removed_in_v2"),
+        "expected DispatchError::UnknownMethod(\"removed_in_v2\"), got {unknown_err:?}"
+    );
+
+    // 2. Mismatched arguments: Mesh::admit accepts the valid method, and RemoteActor::dispatch
+    //    rejects with DispatchError::Arguments while leaving actor state untouched.
+    let bad_args_sealed = seal_shared_proto_call(
+        &caller,
+        host.runtime.clone(),
+        "mutate",
+        &(WhiteboxLegacyArgs { old_amount: 9 },),
+    )
+    .await;
+    let Admission::Call {
+        call: bad_args_call,
+        ..
+    } = host
+        .admit(
+            &bad_args_sealed.protected,
+            &bad_args_sealed.proof,
+            &proto,
+            SharedProtoV2::operation_permission,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected admitted call for mismatched-arguments dispatch check");
+    };
+    let args_err = <SharedProtoV2 as RemoteActor>::dispatch(&actor, bad_args_call).await;
+    assert!(
+        matches!(args_err, Err(DispatchError::Arguments(_))),
+        "expected DispatchError::Arguments, got {args_err:?}"
+    );
+    assert_eq!(actor.health().await.unwrap(), 42);
+
+    // 3. Control: valid v2 arguments dispatch cleanly and update state.
+    let valid_sealed = seal_shared_proto_call(
+        &caller,
+        host.runtime.clone(),
+        "mutate",
+        &(WhiteboxCurrentArgs {
+            new_delta: 5,
+            reason: "valid-v2".to_owned(),
+        },),
+    )
+    .await;
+    let Admission::Call {
+        call: valid_call, ..
+    } = host
+        .admit(
+            &valid_sealed.protected,
+            &valid_sealed.proof,
+            &proto,
+            SharedProtoV2::operation_permission,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected admitted call for valid-arguments control");
+    };
+    let output = <SharedProtoV2 as RemoteActor>::dispatch(&actor, valid_call)
+        .await
+        .unwrap();
+    assert_eq!(output.value, serde_json::json!(47));
+    assert_eq!(actor.health().await.unwrap(), 47);
+
+    caller.close().await.unwrap();
+    host.close().await.unwrap();
+    app.shutdown().await.unwrap();
 }
 
 mod net1;
