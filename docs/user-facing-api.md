@@ -157,8 +157,10 @@ A generated client method returns a `LocalCallError` when no value arrived:
 | --- | --- |
 | `Allocation` | No caller identity could be allocated; nothing was delivered |
 | `Closed` | The actor no longer admits messages; nothing was delivered |
-| `Refused(AdmissionRejection)` | A pool refused the call; no worker received it |
-| `Returned(QueuedReturnReason)` | A pool returned the queued call; no worker received it |
+| `Refused(AdmissionRejection)` | A FIFO pool refused the call; no worker received it |
+| `Returned(QueuedReturnReason)` | A FIFO pool returned the queued call; no worker received it |
+| `KeyedRefused(KeyedAdmissionRejection)` | A keyed pool refused the call; no worker received it |
+| `KeyedReturned(KeyedQueuedReturnReason)` | A keyed pool returned the queued call; no worker received it |
 | `Unread` | The actor retired with the call unread in its mailbox; the method never ran |
 | `Unanswered` | Nothing about execution |
 
@@ -166,8 +168,9 @@ A generated client method returns a `LocalCallError` when no value arrived:
 for instance by failing while running it. A method that panics answers its
 call as `Unanswered` and stops its actor; later calls return `Closed`,
 `stopped()` resolves, and `shutdown()` returns `Unclean`. A call still waiting
-in the mailbox when its actor stops is answered `Unread`, and a pool that
-shuts down returns its queued calls as `Returned(PoolShutdown)`.
+in the mailbox when its actor stops is answered `Unread`; a FIFO pool that
+shuts down returns its queued calls as `Returned(PoolShutdown)`, and a keyed
+pool returns its queued calls as `KeyedReturned(PoolShutdown)`.
 
 A call has no deadline of its own. Wrap it in `tokio::time::timeout` when one
 is needed; expiry proves nothing about whether the method ran. Dropping a call
@@ -206,12 +209,87 @@ app.shutdown().await?;
   mailbox capacity. A call the queue cannot hold fails with
   `LocalCallError::Refused(AdmissionRejection::BacklogFull)`.
 - `workers(0)` fails startup with `StartupError::NoWorkers`.
-- A worker whose method panics answers that call as `Unanswered` and retires;
-  the remaining workers keep serving.
+- By default, a worker whose method panics answers that call as `Unanswered`
+  and retires; the remaining workers keep serving. Call `.supervise()` (default
+  limit `Pooled::DEFAULT_RESTART_LIMIT`, matching
+  `Supervised::DEFAULT_RESTART_LIMIT`) or `.restart_limit(maximum, window)` to
+  restart failed workers from a clone of the registered state. The panicked
+  call still ends as `Unanswered` (never replayed); when a worker exhausts its
+  restart limit, the pool stops (`PoolFailureReaction::StopPool`) and
+  `stopped()` resolves.
 - A pool runs as two actors, its queue and the actor that settles call
   outcomes, so a shutdown report lists two rows for it.
 - `ActorRef::local(&pool).recipient()` is `None` for a pooled actor: its
   workers are reached only through the queue.
+
+### Keyed pools
+
+`actor.keyed_workers::<Key>(n)` registers `n` copies of a `Clone` method actor
+behind per-worker bounded queues with generation-exact affinity for a bounded
+keyspace, built on `bombay::pool::router`. Each key binds to one worker role
+selected by hashing the key; repeated calls for that key queue on its bound
+worker in order.
+
+```rust
+use core::num::NonZeroUsize;
+use bombay::prelude::*;
+
+#[derive(Clone, Default)]
+struct Shard {
+    count: u64,
+}
+
+#[bombay::actor]
+impl Shard {
+    fn bump(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+}
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new()
+    .actor(
+        Shard::default()
+            .keyed_workers::<String>(2)
+            .bindings(NonZeroUsize::new(16).expect("non-zero"))
+            .supervise(),
+    )
+    .start()
+    .await?;
+let shards: KeyedPoolRef<Shard, String> = app.keyed_pool();
+let alice = shards.for_key("alice");
+assert_eq!(alice.bump().await?, 1);
+assert_eq!(alice.bump().await?, 2);
+app.shutdown().await?;
+# Ok(())
+# }
+```
+
+- `KeyedPooled` is for bounded-keyspace shard affinity: `.bindings(capacity)`
+  bounds retained key-to-worker bindings (default
+  `KeyedPooled::DEFAULT_BINDING_CAPACITY = 1024`, no LRU eviction; excess new
+  keys fail with
+  `LocalCallError::KeyedRefused(KeyedAdmissionRejection::BindingCapacityExhausted)`).
+  For unbounded or evicting per-ID lifecycles, host an `#[mnesis::aggregate]`
+  with `App::store`; for explicit `rebalance` / `unbind` control, launch
+  `bombay::pool::router::new(...)` directly via `RunningApp::launch`.
+- `.backlog(calls)` bounds waiting calls in *each* worker role's queue
+  (defaulting to the application's mailbox capacity; overflow fails with
+  `LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)`).
+- Without `.supervise()` or `.restart_limit(maximum, window)`, a worker whose
+  method panics retires and subsequent calls for keys routed to that shard fail
+  with `LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleUnavailable)`
+  (or `NoRecoverableWorkers` if no worker remains). With `.supervise()` or
+  `.restart_limit(...)`, failed shards restart from a clone of the registered
+  state without replaying the panicked call, and exhausting the restart budget
+  stops the pool (`PoolFailureReaction::StopPool`) so `stopped()` resolves.
+- `app.keyed_pool::<Actor, Key, _>()` returns a cloneable
+  `KeyedPoolRef<Actor, Key>`, and `for_key(key)` projects a standard
+  `ActorRef<Actor>` whose `ActorRef::local(&actor).recipient()` is `None`.
+  Keyed pools omit `.expose()` under `remote` because remote dispatch carries
+  no routing key.
 
 ## Supervision
 
@@ -584,7 +662,8 @@ proves with a keyed SHA-256 digest for tests and examples.
 ## Imports and sources
 
 `bombay::prelude::*` holds the names the examples above use, among them
-`App`, `ActorRef`, `ActorExt`, `LocalCallError`, `Reply`, `StopOnShutdown`, with
+`App`, `ActorRef`, `ActorExt`, `KeyedPoolRef`, `LocalCallError`, `Reply`,
+`StopOnShutdown`, with
 `durable` `Decision`, `EntityRef`, `Hosted` and `StoreConfig`, with `remote`
 `MeshIdentity`, `RemoteActor`, `RemoteCallError` and `RemoteRef`, and the
 Behavior authoring vocabulary (`Actions`,
@@ -595,7 +674,7 @@ Behavior authoring vocabulary (`Actions`,
 | --- | --- | --- |
 | `App`, `RunningApp`, shutdown | [`application/mod.rs`](../crates/bombay/src/application/mod.rs) | [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Method actors, calls | [`application/actor.rs`](../crates/bombay/src/application/actor.rs), [`bombay-macros`](../crates/bombay-macros/src/lib.rs) | [counter](../examples/counter/src/main.rs) |
-| Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs) |
+| Pools | [`application/pool.rs`](../crates/bombay/src/application/pool.rs), [`application/keyed_pool.rs`](../crates/bombay/src/application/keyed_pool.rs) | [worker-pool](../examples/worker-pool/src/main.rs), [`tests/app.rs`](../crates/bombay/tests/app.rs) |
 | Supervision | [`application/supervision.rs`](../crates/bombay/src/application/supervision.rs) | [supervision](../examples/supervision/src/main.rs) |
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs) |

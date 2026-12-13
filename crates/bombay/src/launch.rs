@@ -689,7 +689,8 @@ pub(crate) struct ReportedJoin {
 
 /// Settles the user messages an actor's mailbox held unread at retirement,
 /// outside every transition, before they are kept as evidence.
-pub(crate) type SettleUnread<B> = fn(&mut Vec<User<MailAddr, BehaviorMessage<B>>>);
+pub(crate) type SettleUnread<B> =
+    Box<dyn FnOnce(&mut Vec<User<MailAddr, BehaviorMessage<B>>>) + Send>;
 
 /// Keep every unread message untouched.
 pub(crate) const fn keep_unread<Message>(_unread: &mut Vec<User<MailAddr, Message>>) {}
@@ -6162,7 +6163,7 @@ mod root_join_custody {
             unrelated.acknowledge_binding();
             let (other_publisher, other_report) = observe::pair();
             let (other_native, other_notification) =
-                ReportedTask::report(unrelated.task, other_publisher, keep_unread)
+                ReportedTask::report(unrelated.task, other_publisher, Box::new(keep_unread))
                     .finish()
                     .await;
             other_native
@@ -6236,7 +6237,7 @@ mod root_join_custody {
             let mut owned = Some(ReportedTask::report(
                 actor.task,
                 retirement_publisher,
-                keep_unread,
+                Box::new(keep_unread),
             ));
             let blocked = Arc::new(CoexistingRetirementWaiter {
                 attempts: AtomicUsize::new(0),
@@ -6440,7 +6441,8 @@ mod root_join_custody {
                 .as_mut()
                 .poll(&mut Context::from_waker(&report_waker));
             assert!(matches!(registered_report, Poll::Pending));
-            let reported = ReportedTask::report(actor.task, retirement_publisher, keep_unread);
+            let reported =
+                ReportedTask::report(actor.task, retirement_publisher, Box::new(keep_unread));
             let task_id = reported
                 .task
                 .as_ref()
@@ -6589,7 +6591,7 @@ mod root_join_custody {
             let mut report_wait = Box::pin(report.clone().into_future());
             let registered = report_wait.as_mut().poll(&mut Context::from_waker(&waker));
             assert!(matches!(registered, Poll::Pending));
-            let reported = ReportedTask::report(child.task, publisher, keep_unread);
+            let reported = ReportedTask::report(child.task, publisher, Box::new(keep_unread));
             let accepted = child.control.send(EventLayer::Owned(ShutdownRequested));
             accepted.expect("the exact child accepts ordinary shutdown");
             retirement

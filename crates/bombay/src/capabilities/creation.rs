@@ -504,7 +504,11 @@ where
                     .take()
                     .expect("fresh child installation awaits one binding acknowledgement");
                 let (retirement_publisher, retirement) = observe::pair();
-                let task = ReportedTask::report(installed.task, retirement_publisher, keep_unread);
+                let task = ReportedTask::report(
+                    installed.task,
+                    retirement_publisher,
+                    Box::new(keep_unread),
+                );
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,

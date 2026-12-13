@@ -6,6 +6,7 @@ mod aggregate;
 #[cfg(feature = "axum")]
 mod http;
 mod identity;
+mod keyed_pool;
 mod pool;
 mod registration;
 #[cfg(feature = "remote")]
@@ -26,6 +27,7 @@ pub use actor::{
 pub use aggregate::{AggregateHosting, AggregateRegistration, HasAggregate, HostedAggregate};
 #[cfg(feature = "axum")]
 pub use http::ServeError;
+pub use keyed_pool::{HasKeyedPool, KeyedPoolRef, KeyedPoolRegistration, KeyedPooled};
 pub use pool::Pooled;
 pub use registration::{
     ActorRegistration, HasActor, LaunchError, Registration, Registrations, StartupError,
@@ -275,7 +277,7 @@ impl<Actors, Store, Identity> fmt::Debug for App<Actors, Store, Identity> {
     }
 }
 
-type ShutdownRequest = Box<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
+pub(crate) type ShutdownRequest = Arc<dyn Fn() -> Result<(), ShutdownRejection> + Send + Sync>;
 #[cfg(feature = "durable")]
 pub(crate) type FamilyRetiring =
     Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = RetiredFamily> + Send>> + Send + Sync>;

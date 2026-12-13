@@ -28,11 +28,11 @@ use crate::topology::AppSpaces;
 /// whose store is `Store` and whose identity is `Identity`.
 ///
 /// Implemented for every [`RegisteredActor`], which runs as a single actor,
-/// for the [`Pooled`](crate::Pooled) and [`Supervised`](crate::Supervised)
-/// forms of a method actor, with the `durable` feature for every
-/// `#[mnesis::aggregate]` once the application has a store, and with the
-/// `remote` feature for an exposed actor once the application has an
-/// identity. `Kind` is always inferred.
+/// for the [`Pooled`](crate::Pooled), [`KeyedPooled`](crate::KeyedPooled) and
+/// [`Supervised`](crate::Supervised) forms of a method actor, with the
+/// `durable` feature for every `#[mnesis::aggregate]` once the application has
+/// a store, and with the `remote` feature for an exposed actor once the
+/// application has an identity. `Kind` is always inferred.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be registered on this `App`",
     label = "not an actor registration, an aggregate on an `App` without a store, or an exposed actor on an `App` without an identity",
@@ -424,7 +424,7 @@ where
         actor,
         registered.into_behavior(),
         host,
-        A::settle_unread,
+        Box::new(A::settle_unread),
         custody,
     )
     .await
@@ -458,7 +458,13 @@ where
         custody: &Custody,
     ) -> impl Future<Output = Result<StartedRoot<Self>, LaunchError>> + Send {
         let host = Arc::clone(&custody.host().spaces);
-        start_root_on::<_, _, Path>(actor_name::<Self>(), self, host, keep_unread, custody)
+        start_root_on::<_, _, Path>(
+            actor_name::<Self>(),
+            self,
+            host,
+            Box::new(keep_unread),
+            custody,
+        )
     }
 }
 
@@ -472,7 +478,13 @@ where
         custody: &Custody,
     ) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send {
         let (behavior, host) = hosted(self, custody);
-        start_root_on::<_, _, Path>(actor_name::<B>(), behavior, host, keep_unread, custody)
+        start_root_on::<_, _, Path>(
+            actor_name::<B>(),
+            behavior,
+            host,
+            Box::new(keep_unread),
+            custody,
+        )
     }
 }
 
@@ -529,7 +541,7 @@ where
         actor,
         address,
         termination: endpoint.termination_observation(),
-        request_shutdown: Box::new(move || {
+        request_shutdown: Arc::new(move || {
             <B as ShutdownLane<Path>>::request_shutdown(&root, &shutdown_control)
         }),
         retirement,

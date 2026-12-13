@@ -2,10 +2,12 @@
 
 use core::fmt;
 use core::future::{Future, poll_fn};
+use core::hash::Hash;
 use core::ops::Deref;
 use core::pin::pin;
 use core::task::Poll;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use behavior::{
     ActionItem, Actions, Behavior, BehaviorActed, EstablishedRecipient, InterpretItem,
@@ -13,8 +15,10 @@ use behavior::{
     NoReturnToEmitter, OwnedItem, Protocol, User,
 };
 use behavior_actors::pool::queue::{AdmissionRejection, QueuedReturnReason};
+use behavior_actors::pool::router::{KeyedAdmissionRejection, KeyedQueuedReturnReason};
 use behavior_actors::{FinalizeOnShutdown, StopOnShutdown};
 
+use super::keyed_pool::{KeyedPooled, KeyedSubmit};
 use super::pool::{PoolRoute, Pooled};
 use super::root::RootBehavior;
 use super::supervision::Supervised;
@@ -141,6 +145,16 @@ pub trait MethodCalls: Sized + Send + 'static {
         Pooled::new(self, count)
     }
 
+    /// Run `count` copies of this actor behind one keyed pool with per-worker
+    /// bounded queues and generation-exact affinity for a bounded keyspace.
+    fn keyed_workers<Key>(self, count: usize) -> KeyedPooled<Self, Key>
+    where
+        Self: Clone,
+        Key: Ord + Hash + Clone + Send + Sync + 'static,
+    {
+        KeyedPooled::new(self, count)
+    }
+
     /// Restart this actor from a clone of this state whenever it fails.
     fn supervise(self) -> Supervised<Self>
     where
@@ -215,6 +229,7 @@ pub struct LocalClient<A: RegisteredActor> {
 enum Target<A: RegisteredActor> {
     Actor(EstablishedRecipient<ProtocolOf<A>>),
     Pool(PoolRoute<MessageOf<A>>),
+    Keyed(Arc<dyn KeyedSubmit<MessageOf<A>>>),
 }
 
 impl<A: RegisteredActor> LocalClient<A> {
@@ -238,15 +253,25 @@ impl<A: RegisteredActor> LocalClient<A> {
         }
     }
 
+    pub(crate) fn keyed(
+        target: Arc<dyn KeyedSubmit<MessageOf<A>>>,
+        allocations: ApplicationAddresses,
+    ) -> Self {
+        Self {
+            target: Target::Keyed(target),
+            allocations,
+        }
+    }
+
     /// The exact recipient capability of a single or supervised actor.
     ///
-    /// `None` for a pooled actor: its workers are reached only through the
-    /// pool's queue.
+    /// `None` for a pooled or keyed-pool actor: its workers are reached only
+    /// through the pool.
     #[must_use]
     pub fn recipient(&self) -> Option<EstablishedRecipient<ProtocolOf<A>>> {
         match &self.target {
             Target::Actor(actor) => Some(actor.clone()),
-            Target::Pool(_) => None,
+            Target::Pool(_) | Target::Keyed(_) => None,
         }
     }
 }
@@ -279,6 +304,10 @@ where
                 let (refusal, _unobserved) = correlate();
                 pool.submit(origin, message, refusal).await
             }
+            Target::Keyed(keyed) => {
+                let (refusal, _unobserved) = correlate();
+                keyed.submit(origin, message, refusal).await
+            }
         }
     }
 
@@ -290,9 +319,11 @@ where
     ///
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`],
-    /// [`LocalCallError::Refused`] or [`LocalCallError::Returned`] when the
-    /// actor did not receive the message, or [`LocalCallError::Unanswered`]
-    /// when the actor ended the call without a value.
+    /// [`LocalCallError::Refused`], [`LocalCallError::Returned`],
+    /// [`LocalCallError::KeyedRefused`] or [`LocalCallError::KeyedReturned`]
+    /// when the actor did not receive the message, or
+    /// [`LocalCallError::Unanswered`] when the actor ended the call without a
+    /// value.
     pub async fn call<Value, Build>(&self, build: Build) -> Result<Value, LocalCallError>
     where
         Value: Send,
@@ -311,6 +342,11 @@ where
             Target::Pool(pool) => {
                 let (refusal, refused) = correlate();
                 pool.submit(origin, build(reply), refusal).await?;
+                await_pooled(refused, awaited, || ()).await
+            }
+            Target::Keyed(keyed) => {
+                let (refusal, refused) = correlate();
+                keyed.submit(origin, build(reply), refusal).await?;
                 await_pooled(refused, awaited, || ()).await
             }
         }
@@ -397,6 +433,7 @@ impl<A: RegisteredActor> Clone for LocalClient<A> {
             target: match &self.target {
                 Target::Actor(actor) => Target::Actor(actor.clone()),
                 Target::Pool(pool) => Target::Pool(pool.clone()),
+                Target::Keyed(keyed) => Target::Keyed(Arc::clone(keyed)),
             },
             allocations: self.allocations.clone(),
         }
@@ -414,10 +451,10 @@ impl<A: RegisteredActor> fmt::Debug for LocalClient<A> {
 
 /// Why a local call or send produced no value.
 ///
-/// `Allocation`, `Closed`, `Refused`, `Returned` and `Unread` prove the
-/// method never ran. `Unanswered` means the actor received the call and
-/// ended without answering it: it failed while handling the call, or
-/// dropped the call's reply.
+/// `Allocation`, `Closed`, `Refused`, `Returned`, `KeyedRefused`,
+/// `KeyedReturned` and `Unread` prove the method never ran. `Unanswered` means
+/// the actor received the call and ended without answering it: it failed while
+/// handling the call, or dropped the call's reply.
 #[derive(Debug, thiserror::Error)]
 pub enum LocalCallError {
     /// No caller identity could be allocated; nothing was delivered.
@@ -432,6 +469,12 @@ pub enum LocalCallError {
     /// The pool returned the queued call before any worker received it.
     #[error("the pool returned the queued call unassigned: {0:?}")]
     Returned(QueuedReturnReason),
+    /// The keyed pool refused the call at admission; no worker received it.
+    #[error("the keyed pool refused the call at admission: {0:?}")]
+    KeyedRefused(KeyedAdmissionRejection),
+    /// The keyed pool returned the queued call unassigned; no worker received it.
+    #[error("the keyed pool returned the queued call unassigned: {0:?}")]
+    KeyedReturned(KeyedQueuedReturnReason),
     /// The actor received the call and ended it without a value.
     #[error("the actor ended the call without answering")]
     Unanswered,

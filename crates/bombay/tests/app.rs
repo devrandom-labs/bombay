@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use bombay::behavior::{InterpreterRequests, MessageProtocol};
 use bombay::pool::queue::{AdmissionRejection, QueuedReturnReason};
+use bombay::pool::router::{KeyedAdmissionRejection, KeyedQueuedReturnReason};
 #[cfg(feature = "remote")]
 use bombay::ports::identity::{DeploymentId, NodeAid};
 use bombay::prelude::*;
@@ -21,11 +22,13 @@ use bombay::remote::Network;
 #[cfg(feature = "remote")]
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
-    ActorFailureAssessment, Answer, LaunchPhase, LocalClient, MessageOf, RetiredActor,
-    RetirementAssessment,
+    ActorFailureAssessment, Answer, KeyedPooled, LaunchPhase, LocalClient, MessageOf, Pooled,
+    RetiredActor, RetirementAssessment, Supervised,
 };
 use core::any::type_name;
 use core::future::{Future, poll_fn};
+use core::hash::{Hash, Hasher};
+use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -33,6 +36,7 @@ use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 #[cfg(feature = "remote")]
 use network_support::network::reserve_listener;
+use std::collections::hash_map::DefaultHasher;
 use tokio::sync::mpsc::{Receiver as AsyncReceiver, Sender as AsyncSender, channel};
 use tokio::task::JoinError;
 use tokio::time::timeout;
@@ -103,6 +107,9 @@ async fn a_method_actor_answers_each_call_with_its_method_result() {
 fn looking_up_an_unregistered_actor_does_not_compile() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/compile/fail/app_lookup_requires_registration.rs");
+    cases.compile_fail("tests/compile/fail/keyed_pool_lookup_requires_registration.rs");
+    cases.compile_fail("tests/compile/fail/keyed_pool_lookup_wrong_key_type.rs");
+    cases.compile_fail("tests/compile/fail/keyed_pool_not_plain_actor.rs");
 }
 
 /// Poll `future` exactly once: enough to admit a call into a mailbox with
@@ -276,6 +283,15 @@ impl Gate {
             .recv()
             .expect("the test releases each held call");
         call
+    }
+
+    fn fail(&mut self) -> u32 {
+        assert_eq!(
+            self.entered.max_capacity(),
+            usize::MAX,
+            "the gate worker was told to fail"
+        );
+        0
     }
 }
 
@@ -1110,4 +1126,531 @@ async fn an_actor_startup_refusal_closes_the_opened_mesh_and_releases_its_tls_po
     })
     .await
     .expect("startup refusal mesh close finishes in bound");
+}
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct OpaqueKey(u64);
+
+fn assert_boundary_traits<T: Send + Sync + Unpin>() {}
+
+fn hash_shard(key: &str, workers: usize) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let workers_u64 = u64::try_from(workers).expect("worker count fits in u64");
+    usize::try_from(hasher.finish() % workers_u64).expect("shard index fits in usize")
+}
+
+fn distinct_shard_keys(workers: usize) -> (String, String) {
+    let first = String::from("shard-0");
+    let first_shard = hash_shard(&first, workers);
+    for index in 1..1024_u64 {
+        let candidate = format!("shard-{index}");
+        if hash_shard(&candidate, workers) != first_shard {
+            return (first, candidate);
+        }
+    }
+    panic!("two distinct shards must exist for {workers} workers");
+}
+
+#[test]
+fn pool_and_keyed_pool_boundary_types_implement_send_sync_unpin_clone_and_debug() {
+    assert_boundary_traits::<Pooled<Counter>>();
+    assert_boundary_traits::<KeyedPooled<Counter, String>>();
+    assert_boundary_traits::<KeyedPooled<Counter, OpaqueKey>>();
+    assert_boundary_traits::<KeyedPoolRef<Counter, String>>();
+    assert_boundary_traits::<KeyedPoolRef<Counter, OpaqueKey>>();
+    assert_boundary_traits::<LocalCallError>();
+
+    assert_eq!(
+        KeyedPooled::<Counter, String>::DEFAULT_BINDING_CAPACITY.get(),
+        1024
+    );
+    assert_eq!(
+        Pooled::<Counter>::DEFAULT_RESTART_LIMIT,
+        Supervised::<Counter>::DEFAULT_RESTART_LIMIT
+    );
+    assert_eq!(
+        KeyedPooled::<Counter, String>::DEFAULT_RESTART_LIMIT,
+        Supervised::<Counter>::DEFAULT_RESTART_LIMIT
+    );
+
+    let pooled = Counter::default()
+        .keyed_workers::<OpaqueKey>(2)
+        .bindings(NonZeroUsize::new(8).expect("non-zero"))
+        .backlog(4)
+        .supervise();
+    let cloned = pooled.clone();
+    assert!(format!("{cloned:?}").contains("KeyedPooled"));
+}
+
+#[tokio::test]
+async fn a_supervised_pool_replaces_failed_workers_without_replaying_the_failed_call() {
+    let app = App::new()
+        .actor(Counter { value: 10 }.workers(1).supervise())
+        .start()
+        .await
+        .expect("the application starts");
+    let pool = app.actor::<Counter, _>();
+
+    assert_eq!(pool.increment(3).await.expect("initial increment"), 13);
+    assert!(matches!(pool.fail().await, Err(LocalCallError::Unanswered)));
+    assert_eq!(pool.value().await.expect("replacement worker serves"), 10);
+
+    let report = app
+        .shutdown_with_report()
+        .await
+        .expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+}
+
+#[tokio::test]
+async fn a_supervised_pool_stops_once_worker_restarts_exceed_the_limit() {
+    let (runs, mut ran) = channel(2);
+    let app = App::new()
+        .actor(
+            Fragile { runs }
+                .workers(1)
+                .restart_limit(1, Duration::from_secs(60)),
+        )
+        .start()
+        .await
+        .expect("the application starts");
+    let fragile = app.actor::<Fragile, _>();
+
+    let stopped = app.stopped();
+    tokio::pin!(stopped);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stopped => break,
+            failed = fragile.run() => assert!(failed.is_err(), "the method always panics"),
+        }
+    }
+    drop(fragile);
+    let report = app
+        .shutdown_with_report()
+        .await
+        .expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+    let mut count = 0_u32;
+    while ran.recv().await.is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn a_keyed_pool_of_zero_workers_refuses_startup() {
+    let refused = App::new()
+        .actor(Counter::default().keyed_workers::<String>(0))
+        .start()
+        .await
+        .expect_err("a keyed pool needs at least one worker");
+    let StartupError::NoWorkers { actor, started } = refused else {
+        panic!("expected a pool without workers, got {refused:?}");
+    };
+    assert_eq!(actor, type_name::<Counter>());
+    assert!(started.actors().is_empty());
+}
+
+#[tokio::test]
+async fn registering_a_keyed_pool_for_a_duplicate_actor_refuses_startup() {
+    let plain_then_keyed = App::new()
+        .actor(Counter::default())
+        .actor(Counter::default().keyed_workers::<String>(2))
+        .start()
+        .await
+        .expect_err("plain and keyed registrations of one actor conflict");
+    let StartupError::DuplicateActor { actor, started } = plain_then_keyed else {
+        panic!("expected DuplicateActor, got {plain_then_keyed:?}");
+    };
+    assert_eq!(actor, type_name::<Counter>());
+    assert!(started.actors().is_empty());
+
+    let fifo_then_keyed = App::new()
+        .actor(Counter::default().workers(2))
+        .actor(Counter::default().keyed_workers::<String>(2))
+        .start()
+        .await
+        .expect_err("FIFO and keyed registrations of one actor conflict");
+    let StartupError::DuplicateActor { actor, started } = fifo_then_keyed else {
+        panic!("expected DuplicateActor, got {fifo_then_keyed:?}");
+    };
+    assert_eq!(actor, type_name::<Counter>());
+    assert!(started.actors().is_empty());
+
+    let two_keyed = App::new()
+        .actor(Counter::default().keyed_workers::<String>(2))
+        .actor(Counter::default().keyed_workers::<u64>(2))
+        .start()
+        .await
+        .expect_err("two keyed registrations of one actor conflict even across key types");
+    let StartupError::DuplicateActor { actor, started } = two_keyed else {
+        panic!("expected DuplicateActor, got {two_keyed:?}");
+    };
+    assert_eq!(actor, type_name::<Counter>());
+    assert!(started.actors().is_empty());
+}
+
+#[tokio::test]
+async fn a_keyed_pool_routes_each_key_with_affinity_and_enforces_binding_capacity() {
+    let app = App::new()
+        .actor(
+            Counter::default()
+                .keyed_workers::<String>(2)
+                .bindings(NonZeroUsize::new(1).expect("non-zero")),
+        )
+        .start()
+        .await
+        .expect("the application starts");
+    let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    assert!(format!("{shards:?}").contains("KeyedPoolRef"));
+
+    let alpha = shards.for_key("alpha");
+    assert!(ActorRef::local(&alpha).recipient().is_none());
+    assert_eq!(alpha.increment(3).await.expect("first alpha call"), 3);
+    assert_eq!(
+        shards
+            .clone()
+            .for_key("alpha")
+            .increment(4)
+            .await
+            .expect("second alpha call stays on same worker"),
+        7
+    );
+
+    let refused = shards
+        .for_key("beta")
+        .value()
+        .await
+        .expect_err("binding capacity of 1 refuses a second distinct key");
+    assert!(
+        matches!(
+            refused,
+            LocalCallError::KeyedRefused(KeyedAdmissionRejection::BindingCapacityExhausted)
+        ),
+        "expected BindingCapacityExhausted, got {refused:?}"
+    );
+    assert_eq!(alpha.value().await.expect("alpha remains bound"), 7);
+
+    app.shutdown()
+        .await
+        .expect("the keyed pool retires cleanly with retained bindings");
+}
+
+#[tokio::test]
+async fn a_temporary_keyed_pool_retires_a_panicking_shard_and_refuses_its_key() {
+    let (failing_key, healthy_key) = distinct_shard_keys(2);
+    let app = App::new()
+        .actor(Counter::default().keyed_workers::<String>(2))
+        .start()
+        .await
+        .expect("the application starts");
+    let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    let doomed = shards.for_key(failing_key);
+    let healthy = shards.for_key(healthy_key);
+
+    assert_eq!(healthy.increment(2).await.expect("healthy shard"), 2);
+    assert!(matches!(
+        doomed.fail().await,
+        Err(LocalCallError::Unanswered)
+    ));
+
+    // Wait until the router processes the retired worker's ChildStopped notice.
+    let refused = timeout(Duration::from_secs(5), async {
+        loop {
+            match doomed.value().await {
+                Err(LocalCallError::KeyedRefused(reason)) => return reason,
+                other => {
+                    assert!(
+                        matches!(
+                            other,
+                            Err(LocalCallError::Unanswered | LocalCallError::Unread)
+                        ),
+                        "unexpected response while shard retires: {other:?}"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("retired shard refuses calls in bound");
+    assert_eq!(refused, KeyedAdmissionRejection::RoleUnavailable);
+    assert_eq!(
+        healthy
+            .increment(5)
+            .await
+            .expect("other shard keeps serving"),
+        7
+    );
+
+    let report = app
+        .shutdown_with_report()
+        .await
+        .expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+}
+
+#[tokio::test]
+async fn a_supervised_keyed_pool_replaces_failed_workers_without_replaying_the_failed_call() {
+    let app = App::new()
+        .actor(Counter { value: 5 }.keyed_workers::<String>(1).supervise())
+        .start()
+        .await
+        .expect("the application starts");
+    let shards: KeyedPoolRef<Counter, String> = app.keyed_pool();
+    let alpha = shards.for_key("alpha");
+
+    assert_eq!(alpha.increment(4).await.expect("initial increment"), 9);
+    assert!(matches!(
+        alpha.fail().await,
+        Err(LocalCallError::Unanswered)
+    ));
+    assert_eq!(alpha.value().await.expect("replacement shard serves"), 5);
+
+    let report = app
+        .shutdown_with_report()
+        .await
+        .expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+}
+
+#[tokio::test]
+async fn a_supervised_keyed_pool_stops_once_worker_restarts_exceed_the_limit() {
+    let (runs, mut ran) = channel(2);
+    let app = App::new()
+        .actor(
+            Fragile { runs }
+                .keyed_workers::<String>(1)
+                .restart_limit(1, Duration::from_secs(60)),
+        )
+        .start()
+        .await
+        .expect("the application starts");
+    let shards: KeyedPoolRef<Fragile, String> = app.keyed_pool();
+    let fragile = shards.for_key("alpha");
+
+    let stopped = app.stopped();
+    tokio::pin!(stopped);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut stopped => break,
+            failed = fragile.run() => assert!(failed.is_err(), "the method always panics"),
+        }
+    }
+    drop((fragile, shards));
+    let report = app
+        .shutdown_with_report()
+        .await
+        .expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
+    let mut count = 0_u32;
+    while ran.recv().await.is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutting_a_keyed_pool_down_returns_its_queued_call_and_finishes_in_flight_work() {
+    let Gates {
+        gate,
+        mut entered,
+        release,
+    } = gates();
+    let app = App::new()
+        .actor(gate.keyed_workers::<String>(1).backlog(1))
+        .start()
+        .await
+        .expect("the application starts");
+    let shards: KeyedPoolRef<Gate, String> = app.keyed_pool();
+    let alpha = shards.for_key("alpha");
+
+    let held = tokio::spawn({
+        let alpha = alpha.clone();
+        async move { alpha.pass(1).await }
+    });
+    assert_eq!(entered.recv().await, Some(1));
+
+    let mut queued = Box::pin(alpha.pass(2));
+    assert!(poll_once(&mut queued).await.is_pending());
+
+    // A third call proves the second waits in the single role's backlog.
+    let refused = alpha.pass(3).await.expect_err("role backlog is full");
+    assert!(
+        matches!(
+            refused,
+            LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)
+        ),
+        "expected RoleBacklogFull, got {refused:?}"
+    );
+
+    let mut shutdown = Box::pin(app.shutdown_with_report());
+    assert!(poll_once(&mut shutdown).await.is_pending());
+    release.send(()).expect("the first call is held");
+
+    let returned = timeout(Duration::from_secs(10), queued)
+        .await
+        .expect("the queued call is settled")
+        .expect_err("the keyed pool returned the queued call");
+    assert!(
+        matches!(
+            returned,
+            LocalCallError::KeyedReturned(KeyedQueuedReturnReason::PoolShutdown)
+        ),
+        "expected KeyedReturned(PoolShutdown), got {returned:?}"
+    );
+    assert_eq!(held.await.expect("caller").expect("the held call"), 1);
+
+    let report = shutdown.await.expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::NoFailuresFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_keyed_pool_early_stop_settles_unadmitted_submissions_as_unread() {
+    let (held_key, fail_key) = distinct_shard_keys(2);
+    let Gates {
+        gate,
+        mut entered,
+        release,
+    } = gates();
+    let app = App::new()
+        .actor(
+            gate.keyed_workers::<String>(2)
+                .backlog(1)
+                .restart_limit(0, Duration::from_secs(60)),
+        )
+        .start()
+        .await
+        .expect("the application starts");
+    let shards: KeyedPoolRef<Gate, String> = app.keyed_pool();
+    let held_shard = shards.for_key(held_key);
+    let failing_shard = shards.for_key(fail_key);
+
+    // Hold shard A in flight and queue one follow-up call behind it.
+    let held = tokio::spawn({
+        let held_shard = held_shard.clone();
+        async move { held_shard.pass(1).await }
+    });
+    assert_eq!(entered.recv().await, Some(1));
+
+    let mut queued = Box::pin(held_shard.pass(2));
+    assert!(poll_once(&mut queued).await.is_pending());
+    let overflow = held_shard.pass(3).await.expect_err("role backlog is full");
+    assert!(
+        matches!(
+            overflow,
+            LocalCallError::KeyedRefused(KeyedAdmissionRejection::RoleBacklogFull)
+        ),
+        "expected RoleBacklogFull, got {overflow:?}"
+    );
+
+    // Panic shard B with restart_limit(0): KeyedPool enters Retiring immediately
+    // while shard A is still held, returning queued call 2 as PoolShutdown.
+    assert!(matches!(
+        failing_shard.fail().await,
+        Err(LocalCallError::Unanswered)
+    ));
+    let returned = timeout(Duration::from_secs(5), queued)
+        .await
+        .expect("queued call returns when early StopPool begins retiring")
+        .expect_err("queued call was not executed");
+    assert!(
+        matches!(
+            returned,
+            LocalCallError::KeyedReturned(KeyedQueuedReturnReason::PoolShutdown)
+        ),
+        "expected KeyedReturned(PoolShutdown), got {returned:?}"
+    );
+
+    // Submit call 99 while KeyedPool is proven to be Retiring: 0.34.0 diagnoses
+    // Retiring commands instead of emitting Accepted/Rejected, so pending_admission
+    // keeps strong PoolJob custody until early retirement stops KeyedPoolOutcomes.
+    let mut unadmitted = Box::pin(held_shard.pass(99));
+    assert!(poll_once(&mut unadmitted).await.is_pending());
+
+    // Release in-flight call 1 so KeyedPool finishes Retiring BEFORE app.shutdown().
+    release.send(()).expect("call 1 is held");
+    assert_eq!(
+        held.await
+            .expect("caller")
+            .expect("in-flight call completes"),
+        1
+    );
+
+    let settled = timeout(Duration::from_secs(5), unadmitted)
+        .await
+        .expect("early KeyedPool stop settles unadmitted submissions promptly before app.shutdown")
+        .expect_err("unadmitted call was never executed");
+    assert!(
+        matches!(settled, LocalCallError::Unread),
+        "expected LocalCallError::Unread, got {settled:?}"
+    );
+    timeout(Duration::from_secs(5), app.stopped())
+        .await
+        .expect("app.stopped wakes on early StopPool");
+
+    let report = app
+        .shutdown_with_report()
+        .await
+        .expect("every actor is joined");
+    assert_eq!(report.actors().len(), 2);
+    assert_eq!(
+        report.assessment().retirement(),
+        RetirementAssessment::Established
+    );
+    assert_eq!(
+        report.assessment().failures(),
+        ActorFailureAssessment::FailuresFound
+    );
 }
