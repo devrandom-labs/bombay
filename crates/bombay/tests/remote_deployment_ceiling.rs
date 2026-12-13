@@ -1126,13 +1126,14 @@ async fn exercise_query_limit(
         .checked_add(admitted_succeeded)
         .expect("count fits");
 
-    // Prove only the admitted calls executed on `Counter` (no silent extra execution).
+    // Prove only the admitted calls executed on `Counter` (querying the local
+    // host actor directly avoids racing caller-side Zenoh `ReplyFinal` permit release).
     let expected_value = u64::try_from(admitted_count).expect("admitted count fits u64");
     assert_eq!(
-        counter
+        host.actor::<Counter, _>()
             .value()
             .await
-            .expect("final counter value after query limit test"),
+            .expect("final host counter value after query limit test"),
         expected_value,
         "extra calls beyond {limit:?} must never execute on Counter"
     );
