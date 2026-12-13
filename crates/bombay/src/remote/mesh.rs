@@ -1090,18 +1090,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             forwarding,
             send_key,
         } = self.resolve_route().await?;
-        let binding = match self.binding(method, permission, host_runtime, forwarding) {
-            Ok(binding) => binding,
-            Err(error) => {
-                if matches!(
-                    error,
-                    RemoteCallError::Refused(RemoteRefusal::Forwarding(_))
-                ) {
-                    self.forget_route_runtimes();
-                }
-                return Err(error);
-            }
-        };
+        let binding = self.binding(method, permission, host_runtime, forwarding)?;
         let protected = envelope::encode_request(&binding, &arguments)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Encode(cause)))?;
         if protected.len() > self.mesh.limits.input_bytes.get() {
@@ -1148,7 +1137,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 }
             }
         }
-        self.forget_route_runtimes();
+        self.forget_route_runtimes(&binding.target.runtime, binding.forwarding.as_ref());
         Err(RemoteCallError::Uncertain(
             first_uncertainty.unwrap_or(RemoteUncertainty::NoReply),
         ))
@@ -1216,8 +1205,11 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             .mesh
             .discover_via_gateway(gateway, &self.target, self.timeout)
             .await?;
-        *runtimes.lock().unwrap_or_else(PoisonError::into_inner) = Some(discovered.clone());
-        Ok(discovered)
+        let selected = {
+            let mut guard = runtimes.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get_or_insert(discovered).clone()
+        };
+        Ok(selected)
     }
 
     async fn host_runtime(
@@ -1237,38 +1229,59 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             .native()
             .get(String::from(route))
             .target(QueryTarget::BestMatching)
+            .consolidation(ConsolidationMode::None)
+            .congestion_control(CongestionControl::Drop)
             .timeout(self.timeout)
             .await
             .map_err(|cause| refused(RemoteRefusal::Transport(cause)))?;
-        let reply = replies
-            .recv_async()
-            .await
-            .map_err(|_closed| refused(RemoteRefusal::Unreachable))?;
-        let sample = reply
-            .result()
-            .map_err(|_failed| refused(RemoteRefusal::Unreachable))?;
-        if sample.payload().len() > self.mesh.limits.input_bytes.get() {
-            return Err(refused(RemoteRefusal::Unreachable));
+        let max_bytes = self.mesh.limits.input_bytes.get();
+        let mut invalid_name = None;
+        while let Ok(reply) = replies.recv_async().await {
+            match decode_host_runtime(&reply, max_bytes) {
+                Ok(runtime) => {
+                    let selected = {
+                        let mut cached = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                        cached.get_or_insert(runtime).clone()
+                    };
+                    return Ok(selected);
+                }
+                Err(DiscoveryReplyRefusal::InvalidName(cause)) => {
+                    invalid_name.get_or_insert(cause);
+                }
+                Err(DiscoveryReplyRefusal::Unreachable) => {}
+            }
         }
-        let text = String::from_utf8(sample.payload().to_bytes().into_owned())
-            .map_err(|_not_text| refused(RemoteRefusal::Unreachable))?;
-        let runtime = RuntimeSessionId::try_from(text.into_boxed_str()).map_err(|cause| {
-            refused(RemoteRefusal::Name {
+        Err(refused(invalid_name.map_or(
+            RemoteRefusal::Unreachable,
+            |cause| RemoteRefusal::Name {
                 field: "host_runtime",
                 cause,
-            })
-        })?;
-        *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(runtime.clone());
-        Ok(runtime)
+            },
+        )))
     }
 
-    fn forget_route_runtimes(&self) {
+    fn forget_route_runtimes(
+        &self,
+        stale_host: &RuntimeSessionId,
+        stale_forwarding: Option<&ForwardingProvenance>,
+    ) {
         match &self.route {
             CallRoute::Direct { host_runtime } => {
-                *host_runtime.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                let mut cached = host_runtime.lock().unwrap_or_else(PoisonError::into_inner);
+                if cached.as_ref() == Some(stale_host) {
+                    *cached = None;
+                }
             }
             CallRoute::Forwarded { runtimes, .. } => {
-                *runtimes.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                let stale_gateway =
+                    stale_forwarding.map(|provenance| &provenance.last_hop().runtime);
+                let mut cached = runtimes.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(current) = cached.as_ref()
+                    && &current.target_runtime == stale_host
+                    && stale_gateway.is_some_and(|gateway| &current.gateway_runtime == gateway)
+                {
+                    *cached = None;
+                }
             }
         }
     }
@@ -1313,10 +1326,12 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             authority_revision: identity.authority_revision(&self.target),
             forwarding,
         };
-        if let Some(ref provenance) = binding.forwarding {
-            provenance
-                .validate_for_request(&binding, ForwardingLimits::two_hop())
-                .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Forwarding(cause)))?;
+        if let Some(ref provenance) = binding.forwarding
+            && let Err(cause) =
+                provenance.validate_for_request(&binding, ForwardingLimits::two_hop())
+        {
+            self.forget_route_runtimes(&binding.target.runtime, binding.forwarding.as_ref());
+            return Err(RemoteCallError::Refused(RemoteRefusal::Forwarding(cause)));
         }
         binding.sequence = self
             .mesh
@@ -1341,6 +1356,28 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 .map_err(|cause| Settled::Uncertain(RemoteUncertainty::Envelope(cause))),
         }
     }
+}
+
+/// Why one discovery reply did not yield a valid host runtime session identifier.
+enum DiscoveryReplyRefusal {
+    Unreachable,
+    InvalidName(IdentityNameError),
+}
+
+fn decode_host_runtime(
+    reply: &Reply,
+    max_bytes: usize,
+) -> Result<RuntimeSessionId, DiscoveryReplyRefusal> {
+    let sample = reply
+        .result()
+        .map_err(|_failed| DiscoveryReplyRefusal::Unreachable)?;
+    if sample.payload().len() > max_bytes {
+        return Err(DiscoveryReplyRefusal::Unreachable);
+    }
+    let payload = sample.payload().to_bytes();
+    let text =
+        core::str::from_utf8(&payload).map_err(|_not_text| DiscoveryReplyRefusal::Unreachable)?;
+    RuntimeSessionId::try_from(Box::<str>::from(text)).map_err(DiscoveryReplyRefusal::InvalidName)
 }
 
 /// How a sent call ended without a value.
