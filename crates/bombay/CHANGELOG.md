@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.12.1...bombay-rs-v0.12.2) - 2026-12-13
+
+### Fixed
+
+- *(adapters)* pre-warm parking_lot table and run forgotten-opening control through batches ([#833](https://github.com/devrandom-labs/bombay/pull/833)) ([#839](https://github.com/devrandom-labs/bombay/pull/839))
+
+### Other
+
+- *(runtime)* add live KeyedPool adversarial runtime witnesses ([#468](https://github.com/devrandom-labs/bombay/pull/468)) ([#834](https://github.com/devrandom-labs/bombay/pull/834))
+
 ## [0.12.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.12.0...bombay-rs-v0.12.1) - 2026-12-13
 
 ### Added
