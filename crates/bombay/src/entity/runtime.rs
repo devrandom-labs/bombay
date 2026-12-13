@@ -2,7 +2,6 @@
 
 use core::future::Future;
 use core::hash::Hash;
-use core::mem;
 #[cfg(feature = "durable")]
 use core::num::NonZeroUsize;
 use core::pin::Pin;
@@ -15,13 +14,16 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 #[cfg(feature = "durable")]
 use tokio::sync::Semaphore;
 
-use crate::observe::{AffineObservation, Observation, Publisher, affine_pair, pair};
+use crate::observe::{AffineObservation, Publisher, affine_pair};
 
 use super::directory::{InstalledEffectSource, InstalledSlotDecision, Slot, SlotRow};
+use super::lifecycle::{PendingSlotRetirement, SlotDrainDisposition};
+use super::task_group::{CompletedShutdown, EntityTaskGroup, EntityTaskRecord, JoinPhase};
 use super::{
     ActivationId, DirectoryConfig, DirectoryError, DispatchId, DrainFailure, DrainStage, EntityId,
-    LifecycleEdge, LifecyclePhase, LocalDirectory, Refusal, RetirementMode, SlotEffect, SlotEvent,
-    TransitionEvidence,
+    EntityShutdown, EntityShutdownDisposition, FailedDelivery, FailedRetirement, LifecycleEdge,
+    LifecyclePhase, LocalDirectory, Refusal, RetirementMode, SlotEffect, SlotEvent,
+    TransitionEvidence, UnsettledEntity,
 };
 
 /// Exact-incarnation capabilities returned by transactional activation.
@@ -166,40 +168,55 @@ struct PendingCommand<O, C> {
     publisher: Publisher<Result<(), AdmissionFailure<C>>>,
 }
 
-/// Local stable-routing facade used by applications.
-pub struct EntityRuntime<I, C, R>
-where
-    R: LocalEntityRuntime<I, C>,
-{
-    inner: Arc<RuntimeState<I, C, R>>,
+#[cfg(feature = "durable")]
+pub(super) enum WorkRequest {
+    Register(tokio::task::JoinHandle<()>),
+    Drain,
 }
 
-pub(super) struct Runtime<
-    Id,
-    Command,
-    Port,
-    Origin,
-    Endpoint,
-    Lease,
-    Task,
-    TaskFailure,
-    RetirementFailure,
-> {
-    directory: LocalDirectory<Id, PendingCommand<Origin, Command>, Endpoint, Lease>,
+#[cfg(feature = "durable")]
+pub(super) struct DurableWorkBinding {
+    pub(super) jobs: Arc<Semaphore>,
+    pub(super) family: Box<dyn Fn(WorkRequest) + Send + Sync>,
+}
+
+#[cfg(feature = "durable")]
+pub(super) trait DurableFamilyControl<Id>: Send + Sync {
+    fn bind_work(
+        self: Arc<Self>,
+        id: EntityId<Id>,
+        activation: ActivationId,
+    ) -> Option<DurableWorkBinding>;
+}
+
+/// Local stable-routing facade used by applications.
+pub struct EntityRuntime<Id, Command, Port>
+where
+    Port: LocalEntityRuntime<Id, Command>,
+{
+    inner: Arc<Runtime<Id, Command, Port>>,
+}
+
+pub(super) struct Runtime<Id, Command, Port>
+where
+    Port: LocalEntityRuntime<Id, Command>,
+{
+    directory:
+        LocalDirectory<Id, PendingCommand<Port::Origin, Command>, Port::Endpoint, Port::Lease>,
     port: Port,
     admission: Mutex<EntityAdmission>,
-    tasks: RuntimeTasks<Id, Command, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure>,
+    tasks: RuntimeTasks<Id, Command, Port>,
 }
 
-type RuntimeTasks<Id, Command, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure> = Arc<
+type RuntimeTasks<Id, Command, Port> = Arc<
     EntityTaskGroup<
-        Task,
-        TaskFailure,
-        SlotRow<Id, Slot<PendingCommand<Origin, Command>, Endpoint, Lease>>,
+        <Port as LocalEntityRuntime<Id, Command>>::Task,
+        <Port as LocalEntityRuntime<Id, Command>>::TaskFailure,
+        SlotRow<Id, RuntimeSlot<Id, Command, Port>>,
         RetirementRecord<
             Id,
-            Slot<PendingCommand<Origin, Command>, Endpoint, Lease>,
-            RetirementFailure,
+            RuntimeSlot<Id, Command, Port>,
+            <Port as LocalEntityRuntime<Id, Command>>::RetirementFailure,
         >,
     >,
 >;
@@ -210,59 +227,12 @@ type RuntimeSlot<Id, Command, Port> = Slot<
     <Port as LocalEntityRuntime<Id, Command>>::Lease,
 >;
 
-pub(super) type RuntimeState<I, C, R> = Runtime<
-    I,
-    C,
-    R,
-    <R as LocalEntityRuntime<I, C>>::Origin,
-    <R as LocalEntityRuntime<I, C>>::Endpoint,
-    <R as LocalEntityRuntime<I, C>>::Lease,
-    <R as LocalEntityRuntime<I, C>>::Task,
-    <R as LocalEntityRuntime<I, C>>::TaskFailure,
-    <R as LocalEntityRuntime<I, C>>::RetirementFailure,
->;
-#[cfg_attr(
-    not(feature = "durable"),
-    expect(
-        dead_code,
-        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-    )
-)]
-type RuntimeReceptionist<I, C, R> = EntityReceptionist<
-    I,
-    C,
-    R,
-    <R as LocalEntityRuntime<I, C>>::Origin,
-    <R as LocalEntityRuntime<I, C>>::Endpoint,
-    <R as LocalEntityRuntime<I, C>>::Lease,
-    <R as LocalEntityRuntime<I, C>>::Task,
-    <R as LocalEntityRuntime<I, C>>::TaskFailure,
-    <R as LocalEntityRuntime<I, C>>::RetirementFailure,
->;
-
-#[cfg_attr(
-    not(feature = "durable"),
-    expect(
-        dead_code,
-        reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-    )
-)]
-pub(crate) struct EntityReceptionist<
-    I,
-    C,
-    R,
-    Origin,
-    Endpoint,
-    Lease,
-    Task,
-    TaskFailure,
-    RetirementFailure,
-> {
-    #[expect(
-        clippy::type_complexity,
-        reason = "the private receptionist retains exact runtime task and join-failure types"
-    )]
-    inner: Arc<Runtime<I, C, R, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure>>,
+#[cfg(feature = "durable")]
+pub(crate) struct EntityReceptionist<Id, Command, Port>
+where
+    Port: LocalEntityRuntime<Id, Command>,
+{
+    inner: Arc<Runtime<Id, Command, Port>>,
 }
 
 enum EntityAdmission {
@@ -278,391 +248,21 @@ struct RetirementRecord<Id, DirectorySlot, Failure> {
     failure: Failure,
 }
 
-struct EntityTaskGroup<Task, TaskFailure, Family, Retirement> {
-    state: Mutex<EntityTaskState<Task, TaskFailure, Family, Retirement>>,
-    #[cfg(feature = "durable")]
-    jobs: Option<Arc<Semaphore>>,
-}
-
-enum EntityTaskState<Task, TaskFailure, Family, Retirement> {
-    Open {
-        active: usize,
-        idle_epoch: Option<(Publisher<()>, Observation<()>)>,
-        tasks: Vec<EntityTaskRecord<Task, TaskFailure>>,
-        shutdown: ShutdownClaimPhase,
-        drain: FamilyDrainPhase<Family>,
-        retired: Vec<Family>,
-        retirements: Vec<Retirement>,
-    },
-    Closed,
-}
-
-enum ShutdownClaimPhase {
-    Available,
-    Claimed,
-}
-
-enum FamilyDrainPhase<Family> {
-    NotStarted,
-    Started {
-        represented: usize,
-        rows: Vec<Family>,
-    },
-}
-
-enum EntityTaskRecord<Task, TaskFailure> {
-    Lifecycle(Task),
-    #[cfg(feature = "durable")]
-    Durable(Task),
-    Joined,
-    Failed(TaskFailure),
-}
-
-#[derive(Clone, Copy)]
-enum JoinPhase {
-    Lifecycle,
-    #[cfg(feature = "durable")]
-    AfterRetirement,
-}
-
-struct EntityShutdownClaim<Task, TaskFailure, Family, Retirement> {
-    group: Arc<EntityTaskGroup<Task, TaskFailure, Family, Retirement>>,
-    tasks: Vec<EntityTaskRecord<Task, TaskFailure>>,
-}
-
-struct EntityTaskGuard<Task, TaskFailure, Family, Retirement> {
-    group: Arc<EntityTaskGroup<Task, TaskFailure, Family, Retirement>>,
-}
-
-/// Exact result of one family shutdown request.
-#[derive(Debug)]
-pub enum EntityShutdown<TaskFailure, RetirementFailure, I> {
-    /// All owned task joins completed; every original represented slot is inactive.
-    Settled {
-        represented: usize,
-        entities: Vec<EntityId<I>>,
-    },
-    /// Another caller owns or already received this affine shutdown result.
-    AlreadyClaimed,
-    /// Available rows and actual failures; no destroyed state is reconstructed.
-    Unsettled {
-        represented: usize,
-        #[expect(
-            clippy::type_complexity,
-            reason = "unsettled family rows retain original keys, activation disposition and retirement failures"
-        )]
-        entities: Vec<(
-            EntityId<I>,
-            Result<(), Option<ActivationId>>,
-            Vec<(ActivationId, RetirementMode, RetirementFailure)>,
-        )>,
-        failures: Vec<TaskFailure>,
-    },
-}
-
-impl<Task, TaskFailure, Family, Retirement> EntityTaskGroup<Task, TaskFailure, Family, Retirement> {
-    fn new(#[cfg(feature = "durable")] capacity: Option<NonZeroUsize>) -> Self {
-        Self {
-            #[cfg(feature = "durable")]
-            jobs: capacity.map(|capacity| Arc::new(Semaphore::new(capacity.get()))),
-            state: Mutex::new(EntityTaskState::Open {
-                active: 0,
-                idle_epoch: None,
-                tasks: Vec::new(),
-                shutdown: ShutdownClaimPhase::Available,
-                drain: FamilyDrainPhase::NotStarted,
-                retired: Vec::new(),
-                retirements: Vec::new(),
-            }),
-        }
-    }
-
-    fn begin(self: &Arc<Self>) -> EntityTaskGuard<Task, TaskFailure, Family, Retirement> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open {
-            active, idle_epoch, ..
-        } = &mut *state
-        else {
-            panic!("entity lifecycle task scheduled after family shutdown");
-        };
-        if *active == 0 {
-            *idle_epoch = Some(pair());
-        }
-        *active = active
-            .checked_add(1)
-            .expect("entity lifecycle task count exhausted");
-        EntityTaskGuard {
-            group: Arc::clone(self),
-        }
-    }
-
-    fn claim(
-        self: &Arc<Self>,
-    ) -> Option<EntityShutdownClaim<Task, TaskFailure, Family, Retirement>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match &mut *state {
-            EntityTaskState::Open { shutdown, .. } => match shutdown {
-                ShutdownClaimPhase::Available => {
-                    *shutdown = ShutdownClaimPhase::Claimed;
-                    Some(EntityShutdownClaim {
-                        group: Arc::clone(self),
-                        tasks: Vec::new(),
-                    })
-                }
-                ShutdownClaimPhase::Claimed => None,
-            },
-            EntityTaskState::Closed => None,
-        }
-    }
-
-    fn track(&self, task: Task) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open { tasks, .. } = &mut *state else {
-            panic!("entity lifecycle task registered after family shutdown");
-        };
-        tasks.push(EntityTaskRecord::Lifecycle(task));
-    }
-
-    async fn wait_idle(&self) {
-        loop {
-            let observation = {
-                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                match &*state {
-                    EntityTaskState::Open { idle_epoch, .. } => idle_epoch
-                        .as_ref()
-                        .map(|(_, observation)| observation.clone()),
-                    EntityTaskState::Closed => None,
-                }
-            };
-            let Some(observation) = observation else {
-                return;
-            };
-            observation.await;
-        }
-    }
-
-    fn finish(&self) {
-        let publisher = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let EntityTaskState::Open {
-                active, idle_epoch, ..
-            } = &mut *state
-            else {
-                panic!("entity lifecycle task completed after family shutdown");
-            };
-            *active = active
-                .checked_sub(1)
-                .expect("entity lifecycle task completed without registration");
-            (*active == 0)
-                .then(|| idle_epoch.take().map(|(publisher, _)| publisher))
-                .flatten()
-        };
-        if let Some(publisher) = publisher {
-            publisher.complete(());
-        }
-    }
-
-    fn retirement_failed(&self, retirement: Retirement) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open { retirements, .. } = &mut *state else {
-            panic!("retirement failure returned after task owner closed");
-        };
-        retirements.push(retirement);
-    }
-
-    fn retain_retired(&self, row: Family, matches: impl Fn(&Retirement) -> bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open {
-            retired,
-            retirements,
-            ..
-        } = &mut *state
-        else {
-            panic!("original family row removed after task owner closed");
-        };
-        // A successful live notification explicitly discharged its original key.
-        // Only still-owned failure custody keeps a removed live row here.
-        if retirements.iter().any(matches) {
-            retired.push(row);
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open {
-            active,
-            idle_epoch,
-            tasks,
-            shutdown,
-            ..
-        } = &*state
-        else {
-            return;
-        };
-        assert_eq!(*active, 0, "entity lifecycle tasks remain at shutdown");
-        assert!(idle_epoch.is_none(), "idle entity epoch was not discharged");
-        assert!(
-            tasks.is_empty(),
-            "entity lifecycle task handles remain at shutdown"
-        );
-        assert!(matches!(shutdown, ShutdownClaimPhase::Claimed));
-        *state = EntityTaskState::Closed;
-    }
-}
-
-impl<Task, TaskFailure, Family, Retirement>
-    EntityShutdownClaim<Task, TaskFailure, Family, Retirement>
+impl<Id, Command, Port> Clone for EntityRuntime<Id, Command, Port>
+where
+    Port: LocalEntityRuntime<Id, Command>,
 {
-    fn record_drain(&self, take: impl FnOnce() -> Vec<Family>) {
-        let mut state = self
-            .group
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open { drain, .. } = &mut *state else {
-            panic!("family drain requested after shutdown");
-        };
-        if matches!(drain, FamilyDrainPhase::NotStarted) {
-            let rows = take();
-            *drain = FamilyDrainPhase::Started {
-                represented: rows.len(),
-                rows,
-            };
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
         }
-    }
-
-    fn rows(&self, copy: impl Fn(&Family) -> Family) -> Vec<Family> {
-        let state = self
-            .group
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open {
-            drain: FamilyDrainPhase::Started { rows, .. },
-            ..
-        } = &*state
-        else {
-            panic!("family rows requested before drain");
-        };
-        rows.iter().map(copy).collect()
-    }
-
-    fn take_tasks(&mut self) -> &mut [EntityTaskRecord<Task, TaskFailure>] {
-        let mut state = self
-            .group
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open {
-            tasks,
-            shutdown: ShutdownClaimPhase::Claimed,
-            ..
-        } = &mut *state
-        else {
-            panic!("only the family shutdown claimant can take lifecycle tasks");
-        };
-        self.tasks.append(tasks);
-        &mut self.tasks
-    }
-
-    fn complete(mut self) -> (usize, Vec<Family>, Vec<Retirement>, Vec<TaskFailure>) {
-        let mut failures = Vec::new();
-        for task in self.tasks.drain(..) {
-            match task {
-                EntityTaskRecord::Failed(failure) => failures.push(failure),
-                EntityTaskRecord::Joined => {}
-                EntityTaskRecord::Lifecycle(_) => panic!("unjoined lifecycle task at shutdown"),
-                #[cfg(feature = "durable")]
-                EntityTaskRecord::Durable(_) => panic!("unjoined durable job at shutdown"),
-            }
-        }
-        let (represented, rows, retirements) = {
-            let mut state = self
-                .group
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let EntityTaskState::Open {
-                drain,
-                retired,
-                retirements,
-                ..
-            } = &mut *state
-            else {
-                panic!("family shutdown completed twice");
-            };
-            let FamilyDrainPhase::Started {
-                represented,
-                mut rows,
-            } = mem::replace(drain, FamilyDrainPhase::NotStarted)
-            else {
-                panic!("family shutdown without owned rows");
-            };
-            rows.append(retired);
-            (represented, rows, mem::take(retirements))
-        };
-        self.group.close();
-        (represented, rows, retirements, failures)
     }
 }
 
 #[cfg(feature = "durable")]
-impl<Family, Retirement>
-    EntityTaskGroup<tokio::task::JoinHandle<()>, tokio::task::JoinError, Family, Retirement>
-{
-    fn track_durable(&self, handle: tokio::task::JoinHandle<()>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let EntityTaskState::Open { tasks, .. } = &mut *state else {
-            panic!("durable job registered after family shutdown");
-        };
-        if let Some(index) = tasks.iter().position(
-            |record| matches!(record, EntityTaskRecord::Durable(job) if job.is_finished()),
-        ) {
-            let EntityTaskRecord::Durable(job) = &mut tasks[index] else {
-                panic!("the finished durable job remains owned by the family");
-            };
-            // A finished Tokio task can still yield on its cooperative budget.
-            // Poll the borrowed handle so the family retains it on Pending.
-            match futures_util::FutureExt::now_or_never(job) {
-                Some(Ok(())) => drop(tasks.remove(index)),
-                Some(Err(failure)) => tasks[index] = EntityTaskRecord::Failed(failure),
-                None => {}
-            }
-        }
-        tasks.push(EntityTaskRecord::Durable(handle));
-    }
-}
-
-impl<Task, TaskFailure, Family, Retirement> Drop
-    for EntityShutdownClaim<Task, TaskFailure, Family, Retirement>
-{
-    fn drop(&mut self) {
-        let mut state = self
-            .group
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let EntityTaskState::Open {
-            tasks, shutdown, ..
-        } = &mut *state
-        {
-            tasks.append(&mut self.tasks);
-            *shutdown = ShutdownClaimPhase::Available;
-        }
-    }
-}
-
-impl<Task, TaskFailure, Family, Retirement> Drop
-    for EntityTaskGuard<Task, TaskFailure, Family, Retirement>
-{
-    fn drop(&mut self) {
-        self.group.finish();
-    }
-}
-
-impl<I, C, R> Clone for EntityRuntime<I, C, R>
+impl<Id, Command, Port> Clone for EntityReceptionist<Id, Command, Port>
 where
-    R: LocalEntityRuntime<I, C>,
+    Port: LocalEntityRuntime<Id, Command>,
 {
     fn clone(&self) -> Self {
         Self {
@@ -671,29 +271,45 @@ where
     }
 }
 
-impl<I, C, R, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure> Clone
-    for EntityReceptionist<I, C, R, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure>
+#[cfg(feature = "durable")]
+impl<Id, Command, Port> EntityRuntime<Id, Command, Port>
+where
+    Id: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Port: LocalEntityRuntime<
+            Id,
+            Command,
+            Task = tokio::task::JoinHandle<()>,
+            TaskFailure = tokio::task::JoinError,
+        >,
 {
-    fn clone(&self) -> Self {
+    pub(super) fn new_cyclic(
+        config: DirectoryConfig,
+        capacity: NonZeroUsize,
+        port: impl FnOnce(Weak<dyn DurableFamilyControl<Id>>) -> Port,
+    ) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
+            inner: Arc::new_cyclic(|family: &Weak<Runtime<Id, Command, Port>>| {
+                let control: Weak<dyn DurableFamilyControl<Id>> = family.clone();
+                Runtime::new(config, port(control), Some(capacity))
+            }),
         }
     }
 }
 
-impl<I, C, R> EntityRuntime<I, C, R>
+impl<Id, Command, Port> EntityRuntime<Id, Command, Port>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<I, C>,
+    Id: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Port: LocalEntityRuntime<Id, Command>,
 {
     /// Construct stable local entity routing over an actor-runtime port.
     ///
     /// Directory sizing has already been validated before the port transfers.
     #[must_use]
-    pub fn new(config: DirectoryConfig, runtime_port: R) -> Self {
+    pub fn new(config: DirectoryConfig, runtime_port: Port) -> Self {
         Self {
-            inner: Arc::new(RuntimeState::new(
+            inner: Arc::new(Runtime::new(
                 config,
                 runtime_port,
                 #[cfg(feature = "durable")]
@@ -703,26 +319,7 @@ where
     }
 
     #[cfg(feature = "durable")]
-    pub(super) fn new_cyclic(
-        config: DirectoryConfig,
-        capacity: NonZeroUsize,
-        port: impl FnOnce(&Weak<RuntimeState<I, C, R>>) -> R,
-    ) -> Self {
-        Self {
-            inner: Arc::new_cyclic(|family| {
-                RuntimeState::new(config, port(family), Some(capacity))
-            }),
-        }
-    }
-
-    #[cfg_attr(
-        not(feature = "durable"),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
-    pub(crate) fn receptionist(&self) -> RuntimeReceptionist<I, C, R> {
+    pub(crate) fn receptionist(&self) -> EntityReceptionist<Id, Command, Port> {
         EntityReceptionist {
             inner: Arc::clone(&self.inner),
         }
@@ -745,19 +342,19 @@ where
     /// directory identity invariant.
     pub async fn admit(
         &self,
-        origin: R::Origin,
-        entity_id: EntityId<I>,
-        command: C,
-    ) -> Result<(), AdmissionFailure<C>> {
+        origin: Port::Origin,
+        entity_id: EntityId<Id>,
+        command: Command,
+    ) -> Result<(), AdmissionFailure<Command>> {
         self.dispatch(origin, entity_id, command)?.await
     }
 
     fn dispatch(
         &self,
-        origin: R::Origin,
-        entity_id: EntityId<I>,
-        command: C,
-    ) -> Result<DispatchWait<I, C, R>, AdmissionFailure<C>> {
+        origin: Port::Origin,
+        entity_id: EntityId<Id>,
+        command: Command,
+    ) -> Result<DispatchWait<Id, Command, Port>, AdmissionFailure<Command>> {
         let (observation, activation_id, dispatch_id) = {
             let admission = self
                 .inner
@@ -817,7 +414,7 @@ where
         clippy::too_many_lines,
         reason = "one affine shutdown claim joins all owned tasks before consuming original family rows"
     )]
-    pub async fn shutdown(&self) -> EntityShutdown<R::TaskFailure, R::RetirementFailure, I> {
+    pub async fn shutdown(&self) -> EntityShutdown<Port::TaskFailure, Port::RetirementFailure, Id> {
         {
             let mut admission = self
                 .inner
@@ -843,25 +440,33 @@ where
             let retirement = slot.close_family();
             self.inner
                 .interpret_closed_slot(DirectoryArc::clone(id), DirectoryArc::clone(slot));
-            if let Some((activation, endpoint, lease, fence)) = retirement {
+            if let Some(PendingSlotRetirement {
+                activation_id: activation,
+                endpoint,
+                lease,
+                drain,
+            }) = retirement
+            {
                 let runtime = Arc::clone(&self.inner);
                 let id = DirectoryArc::clone(id);
                 let slot = DirectoryArc::clone(slot);
                 self.inner.spawn_owned(async move {
-                    let mode = match fence {
-                        Ok(()) => match runtime.port.fence(endpoint).await {
-                            Ok(()) => RetirementMode::Graceful,
-                            Err(failure) => RetirementMode::Forced(DrainFailure {
-                                stage: match failure {
-                                    FenceFailure::Enqueue => DrainStage::FenceEnqueue,
-                                    FenceFailure::Acknowledgement => {
-                                        DrainStage::FenceAcknowledgement
-                                    }
-                                },
-                                outstanding_reservations: 0,
-                            }),
-                        },
-                        Err(failure) => RetirementMode::Forced(failure),
+                    let mode = match drain {
+                        SlotDrainDisposition::FenceRequired => {
+                            match runtime.port.fence(endpoint).await {
+                                Ok(()) => RetirementMode::Graceful,
+                                Err(failure) => RetirementMode::Forced(DrainFailure {
+                                    stage: match failure {
+                                        FenceFailure::Enqueue => DrainStage::FenceEnqueue,
+                                        FenceFailure::Acknowledgement => {
+                                            DrainStage::FenceAcknowledgement
+                                        }
+                                    },
+                                    outstanding_reservations: 0,
+                                }),
+                            }
+                        }
+                        SlotDrainDisposition::Forced(failure) => RetirementMode::Forced(failure),
                     };
                     runtime
                         .retire_owned(SlotRow { id, slot }, activation, lease, mode)
@@ -884,11 +489,16 @@ where
         // Retiring the actors can release their waits while durable jobs still own replies.
         #[cfg(feature = "durable")]
         Self::join_owned(claim.take_tasks(), JoinPhase::AfterRetirement).await;
-        let (represented, rows, mut retirements, failures) = claim.complete();
+        let CompletedShutdown {
+            represented,
+            rows,
+            mut retirements,
+            failures,
+        } = claim.complete();
         let mut entities = Vec::new();
         for SlotRow { id, slot } in rows {
-            let disposition = slot.retirement_disposition();
-            let receipts = retirements
+            let disposition = slot.shutdown_disposition();
+            let retirement_failures = retirements
                 .extract_if(.., |record| {
                     record
                         .slot
@@ -901,14 +511,22 @@ where
                          mode,
                          failure,
                          ..
-                     }| (activation, mode, failure),
+                     }| FailedRetirement {
+                        activation,
+                        mode,
+                        failure,
+                    },
                 )
                 .collect();
             // No reference to a key escapes a completed lifecycle task or callback.
             let Ok(id) = DirectoryArc::try_unwrap(id) else {
                 panic!("original family key still owned after all task joins");
             };
-            entities.push((id, disposition, receipts));
+            entities.push(UnsettledEntity {
+                id,
+                disposition,
+                retirement_failures,
+            });
         }
         for RetirementRecord {
             id,
@@ -925,16 +543,24 @@ where
             let Ok(id) = DirectoryArc::try_unwrap(id) else {
                 panic!("transient retirement key still owned after task joins");
             };
-            entities.push((id, Ok(()), vec![(activation, mode, failure)]));
+            entities.push(UnsettledEntity {
+                id,
+                disposition: EntityShutdownDisposition::Inactive,
+                retirement_failures: vec![FailedRetirement {
+                    activation,
+                    mode,
+                    failure,
+                }],
+            });
         }
         if failures.is_empty()
-            && entities
-                .iter()
-                .all(|(_, disposition, receipts)| disposition.is_ok() && receipts.is_empty())
+            && entities.iter().all(|entity| {
+                entity.disposition.is_inactive() && entity.retirement_failures.is_empty()
+            })
         {
             EntityShutdown::Settled {
                 represented,
-                entities: entities.into_iter().map(|(id, _, _)| id).collect(),
+                entities: entities.into_iter().map(|entity| entity.id).collect(),
             }
         } else {
             EntityShutdown::Unsettled {
@@ -945,7 +571,10 @@ where
         }
     }
 
-    async fn join_owned(tasks: &mut [EntityTaskRecord<R::Task, R::TaskFailure>], phase: JoinPhase) {
+    async fn join_owned(
+        tasks: &mut [EntityTaskRecord<Port::Task, Port::TaskFailure>],
+        phase: JoinPhase,
+    ) {
         for task in tasks {
             let handle = match task {
                 EntityTaskRecord::Lifecycle(handle) if matches!(phase, JoinPhase::Lifecycle) => {
@@ -959,7 +588,7 @@ where
                 }
                 _ => continue,
             };
-            *task = match R::join(handle).await {
+            *task = match Port::join(handle).await {
                 Ok(()) => EntityTaskRecord::Joined,
                 Err(failure) => EntityTaskRecord::Failed(failure),
             };
@@ -977,7 +606,7 @@ where
     )]
     pub(crate) async fn retire_entity(
         &self,
-        entity_id: &EntityId<I>,
+        entity_id: &EntityId<Id>,
     ) -> Result<RetirementMode, EntityRetirementError> {
         let observation = {
             let admission = self
@@ -1003,7 +632,7 @@ where
     /// # Panics
     ///
     /// Panics if directory synchronization was poisoned.
-    pub fn passivate(&self, entity_id: &EntityId<I>) -> Passivation {
+    pub fn passivate(&self, entity_id: &EntityId<Id>) -> Passivation {
         let admission = self
             .inner
             .admission
@@ -1033,26 +662,17 @@ where
     }
 }
 
-impl<I, C, R, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure>
-    EntityReceptionist<I, C, R, Origin, Endpoint, Lease, Task, TaskFailure, RetirementFailure>
+#[cfg(feature = "durable")]
+impl<Id, Command, Port> EntityReceptionist<Id, Command, Port>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<
-            I,
-            C,
-            Origin = Origin,
-            Endpoint = Endpoint,
-            Lease = Lease,
-            Task = Task,
-            TaskFailure = TaskFailure,
-            RetirementFailure = RetirementFailure,
-        >,
+    Id: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Port: LocalEntityRuntime<Id, Command>,
 {
     #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
     pub(crate) async fn shutdown_for_test(
         &self,
-    ) -> EntityShutdown<TaskFailure, RetirementFailure, I> {
+    ) -> EntityShutdown<Port::TaskFailure, Port::RetirementFailure, Id> {
         EntityRuntime {
             inner: Arc::clone(&self.inner),
         }
@@ -1060,19 +680,12 @@ where
         .await
     }
 
-    #[cfg_attr(
-        not(feature = "durable"),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
     pub(crate) async fn admit(
         &self,
-        origin: Origin,
-        entity_id: EntityId<I>,
-        command: C,
-    ) -> Result<(), AdmissionFailure<C>> {
+        origin: Port::Origin,
+        entity_id: EntityId<Id>,
+        command: Command,
+    ) -> Result<(), AdmissionFailure<Command>> {
         EntityRuntime {
             inner: Arc::clone(&self.inner),
         }
@@ -1080,16 +693,9 @@ where
         .await
     }
 
-    #[cfg_attr(
-        not(feature = "durable"),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
     pub(crate) async fn retire_entity(
         &self,
-        entity_id: &EntityId<I>,
+        entity_id: &EntityId<Id>,
     ) -> Result<RetirementMode, EntityRetirementError> {
         EntityRuntime {
             inner: Arc::clone(&self.inner),
@@ -1098,14 +704,7 @@ where
         .await
     }
 
-    #[cfg_attr(
-        not(feature = "durable"),
-        expect(
-            dead_code,
-            reason = "only aggregate hosting reaches this, and aggregate hosting needs the durable feature"
-        )
-    )]
-    pub(crate) fn passivate(&self, entity_id: &EntityId<I>) -> Passivation {
+    pub(crate) fn passivate(&self, entity_id: &EntityId<Id>) -> Passivation {
         EntityRuntime {
             inner: Arc::clone(&self.inner),
         }
@@ -1113,34 +712,34 @@ where
     }
 }
 
-pub(crate) struct DispatchWait<Identity, Command, Runtime>
+pub(crate) struct DispatchWait<Identity, Command, Port>
 where
     Identity: Clone + Eq + Hash + Send + Sync + 'static,
     Command: Send + 'static,
-    Runtime: LocalEntityRuntime<Identity, Command>,
+    Port: LocalEntityRuntime<Identity, Command>,
 {
     observation: AffineObservation<Result<(), AdmissionFailure<Command>>>,
     entity_id: EntityId<Identity>,
     activation_id: Option<ActivationId>,
     dispatch_id: DispatchId,
-    runtime: Weak<RuntimeState<Identity, Command, Runtime>>,
+    runtime: Weak<Runtime<Identity, Command, Port>>,
 }
 
 // The observation owns its pinned state in a heap-stable slot and is Unpin.
 // No other field is projected as pinned or refers into this future.
-impl<Identity, Command, Runtime> Unpin for DispatchWait<Identity, Command, Runtime>
+impl<Identity, Command, Port> Unpin for DispatchWait<Identity, Command, Port>
 where
     Identity: Clone + Eq + Hash + Send + Sync + 'static,
     Command: Send + 'static,
-    Runtime: LocalEntityRuntime<Identity, Command>,
+    Port: LocalEntityRuntime<Identity, Command>,
 {
 }
 
-impl<Identity, Command, Runtime> Future for DispatchWait<Identity, Command, Runtime>
+impl<Identity, Command, Port> Future for DispatchWait<Identity, Command, Port>
 where
     Identity: Clone + Eq + Hash + Send + Sync + 'static,
     Command: Send + 'static,
-    Runtime: LocalEntityRuntime<Identity, Command>,
+    Port: LocalEntityRuntime<Identity, Command>,
 {
     type Output = Result<(), AdmissionFailure<Command>>;
 
@@ -1157,11 +756,11 @@ where
     }
 }
 
-impl<Identity, Command, Runtime> Drop for DispatchWait<Identity, Command, Runtime>
+impl<Identity, Command, Port> Drop for DispatchWait<Identity, Command, Port>
 where
     Identity: Clone + Eq + Hash + Send + Sync + 'static,
     Command: Send + 'static,
-    Runtime: LocalEntityRuntime<Identity, Command>,
+    Port: LocalEntityRuntime<Identity, Command>,
 {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.upgrade()
@@ -1183,15 +782,15 @@ where
     }
 }
 
-impl<I, C, R> RuntimeState<I, C, R>
+impl<Id, Command, Port> Runtime<Id, Command, Port>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<I, C>,
+    Id: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Port: LocalEntityRuntime<Id, Command>,
 {
     fn new(
         config: DirectoryConfig,
-        port: R,
+        port: Port,
         #[cfg(feature = "durable")] jobs: Option<NonZeroUsize>,
     ) -> Self {
         Self {
@@ -1206,17 +805,7 @@ where
     }
 
     #[cfg(feature = "durable")]
-    pub(super) fn has_activation(&self, id: &EntityId<I>, activation: ActivationId) -> bool {
-        self.directory.current_activation(id) == Some(activation)
-    }
-
-    #[cfg(feature = "durable")]
-    pub(super) fn durable_permits(&self) -> Option<Arc<Semaphore>> {
-        self.tasks.jobs.clone()
-    }
-
-    #[cfg(feature = "durable")]
-    pub(super) fn drain_activation(self: &Arc<Self>, id: &EntityId<I>, activation: ActivationId) {
+    fn drain_activation(self: &Arc<Self>, id: &EntityId<Id>, activation: ActivationId) {
         let admission = self
             .admission
             .lock()
@@ -1228,7 +817,12 @@ where
 
     fn interpret(
         self: &Arc<Self>,
-        decision: InstalledSlotDecision<I, PendingCommand<R::Origin, C>, R::Endpoint, R::Lease>,
+        decision: InstalledSlotDecision<
+            Id,
+            PendingCommand<Port::Origin, Command>,
+            Port::Endpoint,
+            Port::Lease,
+        >,
     ) {
         let InstalledSlotDecision {
             entity_id, target, ..
@@ -1244,14 +838,10 @@ where
         }
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "slot dispatch retains the exact command origin, endpoint and lease types"
-    )]
     fn interpret_slot(
         self: &Arc<Self>,
-        id: DirectoryArc<EntityId<I>>,
-        slot: DirectoryArc<Slot<PendingCommand<R::Origin, C>, R::Endpoint, R::Lease>>,
+        id: DirectoryArc<EntityId<Id>>,
+        slot: DirectoryArc<RuntimeSlot<Id, Command, Port>>,
     ) {
         slot.dispatch_pending(&|effect| {
             self.interpret_effect(
@@ -1264,14 +854,10 @@ where
         drop(id);
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "closed slot dispatch retains the exact command origin, endpoint and lease types"
-    )]
     fn interpret_closed_slot(
         self: &Arc<Self>,
-        id: DirectoryArc<EntityId<I>>,
-        slot: DirectoryArc<Slot<PendingCommand<R::Origin, C>, R::Endpoint, R::Lease>>,
+        id: DirectoryArc<EntityId<Id>>,
+        slot: DirectoryArc<RuntimeSlot<Id, Command, Port>>,
     ) {
         slot.dispatch_pending(&|effect| {
             match effect {
@@ -1295,9 +881,9 @@ where
     )]
     fn interpret_effect(
         self: &Arc<Self>,
-        id: DirectoryArc<EntityId<I>>,
-        slot: Option<DirectoryArc<RuntimeSlot<I, C, R>>>,
-        effect: SlotEffect<PendingCommand<R::Origin, C>, R::Endpoint, R::Lease>,
+        id: DirectoryArc<EntityId<Id>>,
+        slot: Option<DirectoryArc<RuntimeSlot<Id, Command, Port>>>,
+        effect: SlotEffect<PendingCommand<Port::Origin, Command>, Port::Endpoint, Port::Lease>,
     ) {
         match effect {
             SlotEffect::StartActivation { activation_id } => {
@@ -1350,14 +936,14 @@ where
                             publisher.complete(Ok(()));
                             None
                         }
-                        Err(command) => Some((
+                        Err(command) => Some(FailedDelivery {
                             dispatch_id,
-                            PendingCommand {
+                            command: PendingCommand {
                                 origin,
                                 command,
                                 publisher,
                             },
-                        )),
+                        }),
                     };
                     if let Some(slot) = slot {
                         slot.submit_owned(SlotEvent::DeliveryResolved {
@@ -1365,7 +951,11 @@ where
                             failure,
                         });
                         runtime.interpret_slot(id, slot);
-                    } else if let Some((dispatch_id, pending)) = failure {
+                    } else if let Some(FailedDelivery {
+                        dispatch_id,
+                        command: pending,
+                    }) = failure
+                    {
                         Self::reject(dispatch_id, pending, Refusal::Unavailable);
                     }
                 });
@@ -1445,7 +1035,7 @@ where
         }
     }
 
-    fn reject(_: DispatchId, pending: PendingCommand<R::Origin, C>, reason: Refusal) {
+    fn reject(_: DispatchId, pending: PendingCommand<Port::Origin, Command>, reason: Refusal) {
         pending.publisher.complete(Err(AdmissionFailure::Refused {
             command: pending.command,
             reason,
@@ -1454,9 +1044,9 @@ where
 
     async fn retire_owned(
         self: &Arc<Self>,
-        row: SlotRow<I, RuntimeSlot<I, C, R>>,
+        row: SlotRow<Id, RuntimeSlot<Id, Command, Port>>,
         activation: ActivationId,
-        lease: R::Lease,
+        lease: Port::Lease,
         mode: RetirementMode,
     ) {
         let SlotRow { id, slot } = row;
@@ -1488,22 +1078,39 @@ where
 }
 
 #[cfg(feature = "durable")]
-impl<I, C, R> RuntimeState<I, C, R>
+impl<Id, Command, Port> DurableFamilyControl<Id> for Runtime<Id, Command, Port>
 where
-    I: Clone + Eq + Hash + Send + Sync + 'static,
-    C: Send + 'static,
-    R: LocalEntityRuntime<
-            I,
-            C,
+    Id: Clone + Eq + Hash + Send + Sync + 'static,
+    Command: Send + 'static,
+    Port: LocalEntityRuntime<
+            Id,
+            Command,
             Task = tokio::task::JoinHandle<()>,
             TaskFailure = tokio::task::JoinError,
         >,
 {
-    pub(super) fn durable_registration(
-        &self,
-    ) -> impl Fn(tokio::task::JoinHandle<()>) + Send + Sync + 'static {
+    fn bind_work(
+        self: Arc<Self>,
+        id: EntityId<Id>,
+        activation: ActivationId,
+    ) -> Option<DurableWorkBinding> {
+        if self.directory.current_activation(&id) != Some(activation) {
+            return None;
+        }
+        let jobs = self.tasks.durable_permits()?;
         let tasks = Arc::clone(&self.tasks);
-        move |task| tasks.track_durable(task)
+        let weak = Arc::downgrade(&self);
+        Some(DurableWorkBinding {
+            jobs,
+            family: Box::new(move |request| match request {
+                WorkRequest::Register(task) => tasks.track_durable(task),
+                WorkRequest::Drain => {
+                    if let Some(runtime) = weak.upgrade() {
+                        runtime.drain_activation(&id, activation);
+                    }
+                }
+            }),
+        })
     }
 }
 
@@ -1520,7 +1127,7 @@ mod tests {
     use crate::entity::family::EntityMetricState;
     use crate::entity::{
         ActivationId, DirectoryConfig, EntityCapacity, EntityDefinition, EntityId, EntityShutdown,
-        RetirementMode,
+        EntityShutdownDisposition, RetirementMode,
     };
     use crate::interface::ActorInterface;
     use crate::topology::AppSpaces;
@@ -1713,8 +1320,11 @@ mod tests {
         };
         assert_eq!(represented, 1);
         assert_eq!(entities.len(), 1);
-        assert!(matches!(entities[0].1, Err(Some(_))));
-        assert!(entities[0].2.is_empty());
+        assert!(matches!(
+            entities[0].disposition,
+            EntityShutdownDisposition::Unretired(_)
+        ));
+        assert!(entities[0].retirement_failures.is_empty());
         assert_eq!(failures.len(), 1);
         let cause = failures
             .pop()

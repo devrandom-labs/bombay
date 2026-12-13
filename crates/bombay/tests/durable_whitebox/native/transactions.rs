@@ -1663,7 +1663,7 @@ async fn a_real_apply_panic_keeps_the_confirmed_original_result() {
     let family = timeout(DEADLINE, app)
         .await
         .expect("panic application settles");
-    let (shutdown, _, _) = family.into_parts();
+    let shutdown = family.into_parts().shutdown;
     let crate::entity::EntityShutdown::Unsettled { mut failures, .. } = shutdown else {
         panic!("native detached job retains its original panic");
     };

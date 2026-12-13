@@ -15,7 +15,8 @@ use tokio::sync::Notify;
 
 use bombay::entity::{
     Activated, ActivationId, AdmissionFailure, DirectoryConfig, EntityId, EntityRuntime,
-    EntityShutdown, FenceFailure, LocalEntityRuntime, Passivation, Refusal, RetirementMode,
+    EntityShutdown, EntityShutdownDisposition, FenceFailure, LocalEntityRuntime, Passivation,
+    Refusal, RetirementMode, UnsettledEntity,
 };
 
 #[derive(Clone, Default)]
@@ -595,10 +596,17 @@ async fn family_shutdown_preserves_retirement_task_failure() {
     };
     assert_eq!(represented, 1);
     assert_eq!(returned_entities.len(), 1);
-    let (id, disposition, receipts) = &returned_entities[0];
+    let UnsettledEntity {
+        id,
+        disposition,
+        retirement_failures,
+    } = &returned_entities[0];
     assert_eq!(id, &EntityId::new(41));
-    assert!(matches!(disposition, Err(Some(_))));
-    assert_eq!(receipts.len(), 0);
+    assert!(matches!(
+        disposition,
+        EntityShutdownDisposition::Unretired(_)
+    ));
+    assert_eq!(retirement_failures.len(), 0);
     assert_eq!(failures.len(), 1);
     let failure = failures.pop().expect("one failed retirement task");
     let original_task = task
@@ -662,10 +670,17 @@ async fn family_shutdown_preserves_cancelled_retirement_task() {
     };
     assert_eq!(represented, 1);
     assert_eq!(returned_entities.len(), 1);
-    let (id, disposition, receipts) = &returned_entities[0];
+    let UnsettledEntity {
+        id,
+        disposition,
+        retirement_failures,
+    } = &returned_entities[0];
     assert_eq!(id, &EntityId::new(41));
-    assert!(matches!(disposition, Err(Some(_))));
-    assert_eq!(receipts.len(), 0);
+    assert!(matches!(
+        disposition,
+        EntityShutdownDisposition::Unretired(_)
+    ));
+    assert_eq!(retirement_failures.len(), 0);
     assert_eq!(failures.len(), 1);
     let failure = failures.pop().expect("one canceled retirement task");
     assert!(failure.is_cancelled());

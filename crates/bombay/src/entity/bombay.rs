@@ -16,8 +16,6 @@ use communication::Config;
 use std::sync::Weak;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
-#[cfg(feature = "durable")]
-use tokio::task::JoinHandle;
 
 use crate::ActorRetirementReport;
 use crate::address::{ApplicationAddresses, MailAddr};
@@ -36,7 +34,7 @@ use crate::topology::{AppSpaces, Hosts};
 use super::HydrationTiming;
 use super::family::{EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure};
 #[cfg(feature = "durable")]
-use super::runtime::Runtime;
+use super::runtime::{DurableFamilyControl, WorkRequest};
 use super::{
     Activated, ActivationId, EntityActivationError, EntityId, FenceFailure, LocalEntityRuntime,
     RetirementMode,
@@ -211,12 +209,6 @@ pub(crate) struct EntityWork {
 }
 
 #[cfg(feature = "durable")]
-enum WorkRequest {
-    Register(JoinHandle<()>),
-    Drain,
-}
-
-#[cfg(feature = "durable")]
 #[derive(Clone)]
 pub(crate) struct Scans {
     permits: Arc<Semaphore>,
@@ -275,7 +267,7 @@ where
     #[cfg(feature = "durable")]
     identity: Option<Arc<HostIdentity>>,
     #[cfg(feature = "durable")]
-    family: Weak<NativeFamily<D>>,
+    family: Option<Weak<dyn DurableFamilyControl<D::Id>>>,
 }
 
 impl<D> Clone for BombayEntityRuntime<D>
@@ -324,22 +316,9 @@ where
         #[cfg(feature = "durable")]
         identity: None,
         #[cfg(feature = "durable")]
-        family: Weak::new(),
+        family: None,
     }
 }
-
-#[cfg(feature = "durable")]
-type NativeFamily<D> = Runtime<
-    <D as EntityDefinition>::Id,
-    BehaviorMessage<<D as EntityDefinition>::Behavior>,
-    BombayEntityRuntime<D>,
-    MailAddr,
-    ActorRef<<<D as EntityDefinition>::Behavior as Behavior>::Protocol>,
-    NativeEntityLease<D>,
-    tokio::task::JoinHandle<()>,
-    tokio::task::JoinError,
-    EntityRetirementFailure,
->;
 
 impl<D> BombayEntityRuntime<D>
 where
@@ -352,8 +331,8 @@ where
     }
 
     #[cfg(feature = "durable")]
-    pub(super) fn bind_family(mut self, family: &Weak<NativeFamily<D>>) -> Self {
-        self.family = family.clone();
+    pub(super) fn bind_family(mut self, family: Weak<dyn DurableFamilyControl<D::Id>>) -> Self {
+        self.family = Some(family);
         self
     }
 
@@ -363,29 +342,17 @@ where
 
     #[cfg(feature = "durable")]
     fn entity_work(&self, id: EntityId<D::Id>, activation: ActivationId) -> Option<WorkLaunch> {
-        let family = self.family.upgrade()?;
-        if !family.has_activation(&id, activation) {
-            return None;
-        }
-        let register = family.durable_registration();
-        let jobs = family.durable_permits()?;
-        let weak = self.family.clone();
+        let family = self.family.as_ref()?.upgrade()?;
+        let binding = family.bind_work(id, activation)?;
         let (cancellation, retirement) = pair();
         Some(WorkLaunch {
             cancellation,
             work: EntityWork {
                 activation,
                 retirement,
-                family: Box::new(move |request| match request {
-                    WorkRequest::Register(task) => register(task),
-                    WorkRequest::Drain => {
-                        if let Some(family) = weak.upgrade() {
-                            family.drain_activation(&id, activation);
-                        }
-                    }
-                }),
+                family: binding.family,
                 executor: self.executor.clone(),
-                jobs,
+                jobs: binding.jobs,
                 identity: self.identity.clone(),
                 scans: Scans {
                     permits: Arc::clone(&self.hydrations),

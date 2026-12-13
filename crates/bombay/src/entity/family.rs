@@ -12,26 +12,23 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 
 use behavior::{
-    AllocationRejection, Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
+    AllocationRejection, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
     ClassifySettlement, Here, InjectEvent, Never, Protocol,
 };
 use behavior_actors::ShutdownRequested;
 
 use crate::address::MailAddr;
 use crate::launch::{LaunchPhase, LaunchRefusal, SpawnError};
-use crate::local::endpoint::ActorRef;
 use crate::terminal::RetirementNotificationError;
 use crate::termination::ActorRetirementReport;
 use crate::topology::AppSpaces;
 
+#[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+use super::EntityShutdown;
 #[cfg(feature = "durable")]
 use super::bombay::HydrationHost;
-use super::bombay::{
-    BombayEntityRuntime, EntityHost, NativeEntity, NativeEntityLease, bombay_entity_runtime,
-};
+use super::bombay::{BombayEntityRuntime, EntityHost, NativeEntity, bombay_entity_runtime};
 use super::runtime::EntityReceptionist;
-#[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
-use super::runtime::EntityShutdown;
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRetirementError,
     EntityRuntime, FamilyRetirement, Passivation, RetirementMode,
@@ -410,12 +407,6 @@ type ReceptionistFor<D> = EntityReceptionist<
     <D as EntityDefinition>::Id,
     BehaviorMessage<<D as EntityDefinition>::Behavior>,
     BombayEntityRuntime<D>,
-    MailAddr,
-    ActorRef<<<D as EntityDefinition>::Behavior as Behavior>::Protocol>,
-    NativeEntityLease<D>,
-    tokio::task::JoinHandle<()>,
-    JoinError,
-    EntityRetirementFailure,
 >;
 
 /// Cloneable receptionist for one application-installed native family.
