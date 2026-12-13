@@ -190,6 +190,7 @@ jobs:
               bombay-example-axum
               bombay-example-counter
               bombay-example-durable-entity
+              bombay-example-keyed-pool
               bombay-example-remote-counter
               bombay-example-supervision
               bombay-example-worker-pool
@@ -267,6 +268,7 @@ jobs:
             bombay-example-actor-templates \
             bombay-example-axum bombay-example-counter \
             bombay-example-durable-entity \
+            bombay-example-keyed-pool \
             bombay-example-remote-counter \
             bombay-example-supervision bombay-example-worker-pool \
             bombay-minimum-compiler bombay-minimum-remote \

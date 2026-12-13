@@ -446,6 +446,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-example-keyed-pool"
+version = "0.1.0"
+dependencies = [
+ "bombay-rs",
+ "tokio",
+]
+
+[[package]]
 name = "bombay-example-remote-counter"
 version = "0.1.0"
 dependencies = [

@@ -5,6 +5,7 @@ members = [
     "examples/actor-templates",
     "examples/axum",
     "examples/counter",
+    "examples/keyed-pool",
     "examples/remote-counter",
     "examples/supervision",
     "examples/worker-pool",
