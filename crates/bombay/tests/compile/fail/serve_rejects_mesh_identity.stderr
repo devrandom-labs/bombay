@@ -1,0 +1,87 @@
+error[E0277]: `App::serve` is for single-node local HTTP applications; mesh nodes interact through Zenoh messages
+  --> tests/compile/fail/serve_rejects_mesh_identity.rs:12:14
+   |
+12 |             .serve(address, |_app| Router::new()),
+   |              ^^^^^ this `App` is configured with a mesh identity
+   |
+   = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+   = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
+help: the trait `LocalHttp` is implemented for `()`
+  --> src/application/http.rs
+   |
+   | impl LocalHttp for () {}
+   | ^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `bombay::application::http::<impl bombay::App<Actors, Store, Identity>>::serve`
+  --> src/application/http.rs
+   |
+   |     pub async fn serve(
+   |                  ----- required by a bound in this associated function
+...
+   |         Identity: LocalHttp,
+   |                   ^^^^^^^^^ required by this bound in `bombay::application::http::<impl App<Actors, Store, Identity>>::serve`
+
+error[E0277]: `App::serve` is for single-node local HTTP applications; mesh nodes interact through Zenoh messages
+ --> tests/compile/fail/serve_rejects_mesh_identity.rs:9:5
+  |
+9 |     drop(
+  |     ^^^^ this `App` is configured with a mesh identity
+  |
+  = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+  = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
+help: the trait `LocalHttp` is implemented for `()`
+ --> src/application/http.rs
+  |
+  | impl LocalHttp for () {}
+  | ^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `bombay::application::http::<impl bombay::App<Actors, Store, Identity>>::serve`
+ --> src/application/http.rs
+  |
+  |     pub async fn serve(
+  |                  ----- required by a bound in this associated function
+...
+  |         Identity: LocalHttp,
+  |                   ^^^^^^^^^ required by this bound in `bombay::application::http::<impl App<Actors, Store, Identity>>::serve`
+
+error[E0277]: `App::serve` is for single-node local HTTP applications; mesh nodes interact through Zenoh messages
+  --> tests/compile/fail/serve_rejects_mesh_identity.rs:17:14
+   |
+17 |             .serve(address, |_app| Router::new()),
+   |              ^^^^^ this `App` is configured with a mesh identity
+   |
+   = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+   = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
+help: the trait `LocalHttp` is implemented for `()`
+  --> src/application/http.rs
+   |
+   | impl LocalHttp for () {}
+   | ^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `bombay::application::http::<impl bombay::App<Actors, Store, Identity>>::serve`
+  --> src/application/http.rs
+   |
+   |     pub async fn serve(
+   |                  ----- required by a bound in this associated function
+...
+   |         Identity: LocalHttp,
+   |                   ^^^^^^^^^ required by this bound in `bombay::application::http::<impl App<Actors, Store, Identity>>::serve`
+
+error[E0277]: `App::serve` is for single-node local HTTP applications; mesh nodes interact through Zenoh messages
+  --> tests/compile/fail/serve_rejects_mesh_identity.rs:14:5
+   |
+14 |     drop(
+   |     ^^^^ this `App` is configured with a mesh identity
+   |
+   = help: the trait `LocalHttp` is not implemented for `ConfiguredIdentity<SimulatedMeshIdentity>`
+   = note: remove `.identity(...)` to serve local HTTP with Axum (leaving HTTP routing across instances to Kubernetes or a load balancer), or call `.start().await` on a mesh `App`
+help: the trait `LocalHttp` is implemented for `()`
+  --> src/application/http.rs
+   |
+   | impl LocalHttp for () {}
+   | ^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `bombay::application::http::<impl bombay::App<Actors, Store, Identity>>::serve`
+  --> src/application/http.rs
+   |
+   |     pub async fn serve(
+   |                  ----- required by a bound in this associated function
+...
+   |         Identity: LocalHttp,
+   |                   ^^^^^^^^^ required by this bound in `bombay::application::http::<impl App<Actors, Store, Identity>>::serve`

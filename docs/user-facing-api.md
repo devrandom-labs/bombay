@@ -94,7 +94,7 @@ the message-level `LocalClient`.
 | `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
 | `.external::<P>()` | Establish one external mailbox before startup |
 | `.start().await` | Start registrations in call order |
-| `.serve(address, router).await` | With `axum`: bind, start actors, serve HTTP until stop, and shut down |
+| `.serve(address, router).await` | With `axum` (single-node, no `.identity(..)`): bind, start actors, serve HTTP until stop, and shut down |
 
 Each `.actor` call extends the application's type, so
 `RunningApp` knows every registration at compile time. Name the actor in the
@@ -493,12 +493,16 @@ App::new()
 # fn main() {}
 ```
 
-`App::serve(address, |app| router)` binds the listener before any actor
-starts, starts the application, builds the `bombay::http::Router` from the
-running application, and serves until `stopped()` resolves. It then shuts the
-application down. `ServeError` distinguishes `Bind`, `Startup`, `Serve` and
-`Shutdown`; a serving failure still shuts the application down and carries
-that result.
+`App::serve(address, |app| router)` is strictly for single-node local HTTP
+applications (leaving HTTP routing across instances to Kubernetes or an
+external load balancer). Mesh nodes communicate natively through Zenoh actor
+messages, so combining `.identity(..)` (or `.test_identity(..)`) with
+`.serve(..)` does not compile; call `.start().await` on a mesh `App`. `serve`
+binds the listener before any actor starts, starts the application, builds the
+`bombay::http::Router` from the running application, and serves until
+`stopped()` resolves. It then shuts the application down. `ServeError`
+distinguishes `Bind`, `Startup`, `Serve` and `Shutdown`; a serving failure
+still shuts the application down and carries that result.
 
 ## Remote actors (`remote`)
 
@@ -540,10 +544,23 @@ mTLS Zenoh mesh as one node. `identity` implements `bombay::remote::MeshIdentity
 the node AID, deployment, tenant, `Network`, assurance, wire limits
 (`DEFAULT_MESH_WIRE_LIMITS` allows a 16 KiB proof), request/reply proof
 protection and verification, and an optional `authorize_inbound` hook.
+`Network` exposes all three first-class Zenoh mesh roles (`NetworkLayout`):
+
+- `Network::client(connect, deployment_roots)` (`NetworkLayout::Client`) —
+  outbound-only edge/NAT'd client dialing routers or peers over mTLS with no
+  listening port, while still exposing actors addressable by its `NodeAid`.
+- `Network::peer(listen, connect, deployment_roots)` (`NetworkLayout::Peer`) —
+  peer-to-peer mesh node listening, connecting, or both.
+- `Network::router(listen, connect, deployment_roots)` (`NetworkLayout::Router`) —
+  embedded mTLS Zenoh router forwarding traffic between clients and peers (and
+  optionally dialing upstream routers) while optionally hosting its own exposed
+  Bombay actors in the same `App`.
+
 `.identity(..)` is callable once and selects `DeploymentMode::Production`,
 which refuses an identity whose assurance is `SimulatedTestOnly`; the provider
 never chooses its own mode. Tests and examples opt in to simulated proofs with
-`App::new().test_identity(identity)` (`DeploymentMode::ExplicitTest`).
+`App::new().test_identity(identity)` (`DeploymentMode::ExplicitTest`). A meshed
+`App` starts with `.start().await` and cannot call `App::serve`.
 
 `#[bombay::actor(remote)]` (or `remote = "name"`) on a method actor also
 implements `RemoteActor`. Arguments and outputs travel as JSON, so each must
