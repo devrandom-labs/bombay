@@ -758,6 +758,7 @@ async fn bidirectional_crossfire_under_minimum_mailbox_capacity() {
 enum CycleOutcome {
     InnerTimedOut,
     UnexpectedSuccess(u64),
+    UnexpectedProtection,
     UnexpectedRefusal,
     UnexpectedDenied,
     UnexpectedOtherUncertainty,
@@ -865,11 +866,10 @@ impl Beta {
                         RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
                     )) => CycleOutcome::InnerTimedOut,
                     Ok(count) => CycleOutcome::UnexpectedSuccess(count),
+                    Err(RemoteCallError::Protection(_)) => CycleOutcome::UnexpectedProtection,
                     Err(RemoteCallError::Refused(_)) => CycleOutcome::UnexpectedRefusal,
                     Err(RemoteCallError::Denied(_)) => CycleOutcome::UnexpectedDenied,
-                    Err(RemoteCallError::Uncertain(_) | RemoteCallError::Protection(_)) => {
-                        CycleOutcome::UnexpectedOtherUncertainty
-                    }
+                    Err(RemoteCallError::Uncertain(_)) => CycleOutcome::UnexpectedOtherUncertainty,
                 }
             })
         })
@@ -970,19 +970,18 @@ async fn reentrant_sibling_succeeds_and_self_cycle_times_out_cleanly() {
         assert_eq!(cycle_reply, Ok(CycleOutcome::InnerTimedOut));
 
         // Post-cycle liveness & Law 2 proof: queued reenter() drained once Alpha unblocked.
+        let alpha_reenters = beta_to_alpha.ping().await.expect("Alpha stays live");
         assert_eq!(
-            beta_to_alpha.ping().await.expect("Alpha stays live"),
-            1,
+            alpha_reenters, 1,
             "Law 2 proof: timed-out inner reenter() drained from Alpha's mailbox after unblock"
         );
-        assert_eq!(
-            beta_to_gamma
-                .echo_and_add(1)
-                .await
-                .expect("Gamma stays live"),
-            101
-        );
-        assert_eq!(alpha_to_beta.ping().await.expect("Beta stays live"), 1);
+        let gamma_reply = beta_to_gamma
+            .echo_and_add(1)
+            .await
+            .expect("Gamma stays live");
+        assert_eq!(gamma_reply, 101);
+        let beta_reply = alpha_to_beta.ping().await.expect("Beta stays live");
+        assert_eq!(beta_reply, 1);
 
         assert_clean_shutdown(node_a, "reentrancy node_a").await;
         assert_clean_shutdown(node_b, "reentrancy node_b").await;
@@ -1340,13 +1339,11 @@ async fn assert_proof_bytes_edges(
         "16385-byte request proof must be refused as WireLimits(ProofBytes): {request_oversized:?}"
     );
     caller_control.set_proof_sizing(ProofSizing::Natural);
-    assert_eq!(
-        probe_ref
-            .echo_count()
-            .await
-            .expect("recovery after oversized request proof"),
-        request_exact
-    );
+    let recovered_req = probe_ref
+        .echo_count()
+        .await
+        .expect("recovery after oversized request proof");
+    assert_eq!(recovered_req, request_exact);
 
     // Reply proof_bytes: exact 16_384 succeeds, 16_385 fails Uncertain(WireLimits(ProofBytes)).
     host_control.set_proof_sizing(ProofSizing::Padded(max_proof));
@@ -1367,13 +1364,11 @@ async fn assert_proof_bytes_edges(
         "16385-byte reply proof must fail as Uncertain(WireLimits(ProofBytes)): {reply_oversized:?}"
     );
     host_control.set_proof_sizing(ProofSizing::Natural);
-    assert_eq!(
-        probe_ref
-            .echo_count()
-            .await
-            .expect("recovery after oversized reply proof"),
-        reply_exact
-    );
+    let recovered_reply = probe_ref
+        .echo_count()
+        .await
+        .expect("recovery after oversized reply proof");
+    assert_eq!(recovered_reply, reply_exact);
 }
 
 type WireProbeHostApp =
@@ -1646,13 +1641,12 @@ async fn protocol_version_and_schema_skew_stays_bounded_and_healthy() {
             ),
             "mismatched argument fields must resolve Uncertain(NoReply): {bad_args:?}"
         );
-        assert_eq!(
-            host.actor::<proto_v2::SharedProto, _>()
-                .health()
-                .await
-                .expect("host local health after bad args"),
-            42
-        );
+        let local_health = host
+            .actor::<proto_v2::SharedProto, _>()
+            .health()
+            .await
+            .expect("host local health after bad args");
+        assert_eq!(local_health, 42);
 
         // 3. Incompatible reply shape -> Uncertain(Envelope(Malformed(_))).
         let bad_reply = skew_ref.clone().with_timeout(SHORT_TIMEOUT).fetch().await;
@@ -1726,11 +1720,11 @@ async fn verify_midflight_caller_future_drop() {
     assert_eq!(ticket, 7);
 
     handle.abort();
+    let cancelled = handle
+        .await
+        .expect_err("aborted caller task returns JoinError");
     assert!(
-        handle
-            .await
-            .expect_err("aborted caller task returns JoinError")
-            .is_cancelled(),
+        cancelled.is_cancelled(),
         "caller future must observe cancellation before gate release"
     );
 
@@ -1762,11 +1756,7 @@ fn spawn_shutdown_race_workers(
             loop {
                 match worker_ref.increment(1).await {
                     Ok(_) => worker_ok.notify_one(),
-                    Err(RemoteCallError::Refused(_) | RemoteCallError::Uncertain(_)) => {
-                        if *worker_phase.borrow() == LoadPhase::Stopping {
-                            break;
-                        }
-                    }
+                    Err(RemoteCallError::Refused(_) | RemoteCallError::Uncertain(_)) => {}
                     Err(unexpected) => {
                         panic!("unexpected load-task error during shutdown race: {unexpected:?}");
                     }
