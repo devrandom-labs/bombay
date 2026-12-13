@@ -5,6 +5,7 @@
 //! outcome, keeping uncertainty explicit.
 
 mod envelope;
+mod forwarding;
 mod ingress;
 mod mesh;
 mod network;
@@ -12,6 +13,8 @@ mod session;
 mod startup;
 
 pub use envelope::{EnvelopeError, request_binding};
+pub(crate) use forwarding::ForwardingMode;
+pub use forwarding::{DEFAULT_DISCOVERY_TIMEOUT, ForwardingConfig, ForwardingConfigError};
 pub use ingress::{IngressError, try_retain};
 pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, InboundCall, MeshCloseError,
