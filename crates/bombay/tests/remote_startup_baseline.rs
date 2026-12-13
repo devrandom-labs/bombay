@@ -8,7 +8,7 @@ mod network_support;
 use baseline::{QUIESCENCE_POLL, Residue, Schedule, batches, isolated_baseline, quiesce};
 use bombay::remote::{
     CallOutput, DeploymentId, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, NodeAid, NodeStartupRefusal, OperationPermission, RemoteActor, RemoteCaller,
+    NetworkLayout, NodeAid, OperationPermission, RemoteActor, RemoteCaller, TransportStartupError,
     key,
 };
 use bombay::testing::SimulatedMeshIdentity;
@@ -181,7 +181,7 @@ fn mismatched_key_at(address: SocketAddr) -> Network {
     })
 }
 
-async fn refused_open(configuration: Network) -> NodeStartupRefusal {
+async fn refused_open(configuration: Network) -> TransportStartupError {
     let opening = timeout(
         QUIESCENCE_DEADLINE,
         App::new()
@@ -211,7 +211,7 @@ async fn tls_refusal() {
     let address = unused_address();
     let cause = refused_open(mismatched_key_at(address)).await;
     assert!(
-        matches!(cause, NodeStartupRefusal::Open { .. }),
+        matches!(cause, TransportStartupError::Open { .. }),
         "a mismatched key is a native open refusal: {cause}"
     );
     rebind(address).expect("the refused TLS listener port is free");
@@ -222,7 +222,7 @@ async fn bind_refusal() {
     let address = holder.local_addr().expect("the held listener address");
     let cause = refused_open(listening_at(address)).await;
     assert!(
-        matches!(cause, NodeStartupRefusal::Open { .. }),
+        matches!(cause, TransportStartupError::Open { .. }),
         "a held port is a native open refusal: {cause}"
     );
     drop(holder);

@@ -675,7 +675,7 @@ actors sharing one protocol name are refused at start
 through `app.actor::<A, _>()`.
 
 `app.remote::<A>(peer_aid)`, where `peer_aid` is a `bombay::remote::NodeAid`
-(re-exported with `DeploymentId` from `bombay::ports::identity`), returns a
+(re-exported with `AuthorizationDenial` and `DeploymentId` from `bombay::ports::identity`), returns a
 cloneable `RemoteRef` that dereferences to a typed client with one async method
 per actor method. `.with_timeout(duration)` overrides the default call wait
 (`DEFAULT_CALL_TIMEOUT`), and `.via(gateway_aid)` routes every call on that

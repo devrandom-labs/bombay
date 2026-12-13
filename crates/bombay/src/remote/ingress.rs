@@ -8,15 +8,19 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 ///
 /// Native callback originals are static; diagnostics omit their payloads and
 /// expose the actual native cause through `Error::source`.
-pub enum IngressError<Original: 'static> {
+pub(super) enum IngressError<Original: 'static> {
     /// No count charge was acquired; the original remains unqueued.
     Capacity {
+        #[allow(
+            dead_code,
+            reason = "retains ownership of the unqueued original until the caller drops it"
+        )]
         original: Original,
         cause: TryAcquireError,
     },
     /// The channel refused the original and its acquired count charge.
     Queue {
-        cause: TrySendError<(Original, OwnedSemaphorePermit)>,
+        cause: TrySendError<Charged<Original>>,
     },
 }
 
@@ -53,38 +57,14 @@ impl<Original: 'static> fmt::Debug for IngressError<Original> {
     }
 }
 
-/// Transfer one original and its count charge without waiting or copying it.
-///
-/// `capacity` counts queued, active and acquired-but-unread originals across
-/// the channels sharing it. Keep each received `(original, permit)` intact
-/// until that original is disposed; tuple destruction disposes it first.
-/// Dequeue and provider completion do not themselves release the charge.
-/// A channel refusal retains the charge beside the refused original.
-///
-/// This is ingress retention, not authentication or actor-mailbox admission.
-/// The caller selects the capacity and owns both existing Tokio primitives.
-/// Unpacking early or cloning an original can defeat this count discipline.
-/// Native allocations, bytes, producer tasks and verification are not bounded
-/// by this operation. It introduces no defaults, waits or background work.
-///
-/// # Errors
-/// Returns the exact original with its native capacity failure, or the native
-/// channel failure containing that original and its still-owned count charge.
-pub fn try_retain<Original: 'static>(
-    ingress: &Sender<(Original, OwnedSemaphorePermit)>,
-    capacity: &Arc<Semaphore>,
-    original: Original,
-) -> Result<(), IngressError<Original>> {
-    let Charged { original, permit } = charge(capacity, original)?;
-    ingress
-        .try_send((original, permit))
-        .map_err(|cause| IngressError::Queue { cause })
-}
-
 /// One retained original with the count charge it holds until disposed.
 pub(super) struct Charged<Original> {
     // Field order keeps the charge through disposal of the original.
     pub(super) original: Original,
+    #[allow(
+        dead_code,
+        reason = "held for RAII drop order until the original is disposed"
+    )]
     pub(super) permit: OwnedSemaphorePermit,
 }
 
@@ -98,7 +78,12 @@ fn charge<Original: 'static>(
     }
 }
 
-/// [`try_retain`] into a queue of named [`Charged`] originals.
+/// Transfer one original and its count charge without waiting or copying it.
+///
+/// `capacity` counts queued, active and acquired-but-unread originals across
+/// the channels sharing it. Keep each received [`Charged`] intact until that
+/// original is disposed; field order disposes the original before its permit.
+/// A channel refusal retains the charge beside the refused original.
 pub(super) fn try_retain_charged<Original: 'static>(
     ingress: &Sender<Charged<Original>>,
     capacity: &Arc<Semaphore>,
@@ -106,14 +91,5 @@ pub(super) fn try_retain_charged<Original: 'static>(
 ) -> Result<(), IngressError<Original>> {
     ingress
         .try_send(charge(capacity, original)?)
-        .map_err(|cause| IngressError::Queue {
-            cause: match cause {
-                TrySendError::Full(Charged { original, permit }) => {
-                    TrySendError::Full((original, permit))
-                }
-                TrySendError::Closed(Charged { original, permit }) => {
-                    TrySendError::Closed((original, permit))
-                }
-            },
-        })
+        .map_err(|cause| IngressError::Queue { cause })
 }

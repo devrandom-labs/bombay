@@ -85,13 +85,13 @@ pub mod remote {
     pub use crate::domain::wire::key;
     pub use crate::ports::identity::{DeploymentId, NodeAid};
     pub use crate::remote_adapter::{
-        CallOutput, ConnectionEndpoints, CredentialSource, DEFAULT_CALL_TIMEOUT,
-        DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, ForwardingConfig,
-        ForwardingConfigError, ForwardingHop, ForwardingLimits, ForwardingProvenance,
-        ForwardingRefusal, InboundCall, IngressError, MeshCloseError, MeshIdentity,
-        MeshStartupError, Metadata, Network, NetworkLayout, NodeStartupRefusal,
-        OperationPermission, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, json,
-        request_binding, try_retain,
+        AuthorizationDenial, CallOutput, ConnectionEndpoints, CredentialSource,
+        DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, EnvelopeError,
+        ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
+        ForwardingProvenance, ForwardingRefusal, InboundCall, MeshCloseError, MeshIdentity,
+        MeshStartupError, Network, NetworkLayout, OperationPermission, RemoteCallError,
+        RemoteCaller, RemoteRefusal, RemoteUncertainty, TransportStartupError, json,
+        request_binding,
     };
 }
 mod retirement;
