@@ -774,7 +774,7 @@ mod tests {
     use core::future::{Future, ready};
     use std::sync::{Arc, Mutex};
 
-    use behavior::Never;
+    use behavior::{AllocationRejection, Never};
     use behavior_actors::lifecycle::StopOnShutdown;
     use tokio::task::yield_now;
 
@@ -782,7 +782,7 @@ mod tests {
     use crate::entity::HostIdentity;
     use crate::launch::LaunchPhase;
     use crate::prelude::*;
-    use crate::termination::RetirementAssessment;
+    use crate::termination::{ActorFailureAssessment, RetirementAssessment};
 
     use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
     use super::registration::StartRegistrations;
@@ -916,6 +916,190 @@ mod tests {
         assert_eq!(
             *events.lock().expect("no event writer panicked"),
             ["mesh-open", "mesh-close", "actor-retire"]
+        );
+    }
+
+    struct AllocationPoolMember {
+        events: EventLog,
+        live_worker: bool,
+        liveness: Arc<()>,
+    }
+
+    impl AllocationPoolMember {
+        fn template(events: EventLog, liveness: Arc<()>) -> Self {
+            Self {
+                events,
+                live_worker: false,
+                liveness,
+            }
+        }
+    }
+
+    impl Clone for AllocationPoolMember {
+        fn clone(&self) -> Self {
+            Self {
+                events: Arc::clone(&self.events),
+                live_worker: true,
+                liveness: Arc::clone(&self.liveness),
+            }
+        }
+    }
+
+    #[crate::actor]
+    impl AllocationPoolMember {
+        fn recorded(&self) -> usize {
+            self.events.lock().expect("no event writer panicked").len()
+        }
+    }
+
+    impl Drop for AllocationPoolMember {
+        fn drop(&mut self) {
+            if self.live_worker {
+                self.events
+                    .lock()
+                    .expect("no event writer panicked")
+                    .push("pool-retire");
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct AllocationSupervisedMember {
+        events: EventLog,
+        _liveness: Arc<()>,
+    }
+
+    #[crate::actor]
+    impl AllocationSupervisedMember {
+        fn recorded(&self) -> usize {
+            self.events.lock().expect("no event writer panicked").len()
+        }
+    }
+
+    impl Drop for AllocationSupervisedMember {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .expect("no event writer panicked")
+                .push("supervised-retire");
+        }
+    }
+
+    struct FourthActor {
+        value: u8,
+    }
+
+    #[crate::actor]
+    impl FourthActor {
+        const fn ping(&self) -> u8 {
+            self.value
+        }
+    }
+
+    #[tokio::test]
+    async fn allocation_exhaustion_at_fourth_registration_retires_started_registrations_in_reverse_order()
+     {
+        // First measure the exact number of local addresses consumed by registrations #1..#3.
+        let baseline = App::new();
+        let probe_addresses = baseline.allocations.clone();
+        let baseline_app = baseline
+            .actor(StartedActor {
+                events: EventLog::default(),
+            })
+            .actor(AllocationPoolMember::template(EventLog::default(), Arc::new(())).workers(2))
+            .actor(
+                AllocationSupervisedMember {
+                    events: EventLog::default(),
+                    _liveness: Arc::new(()),
+                }
+                .supervise(),
+            )
+            .start()
+            .await
+            .expect("baseline #1..#3 start");
+        let consumed = probe_addresses
+            .allocate()
+            .expect("baseline allocator not exhausted")
+            .0
+            - 1;
+        baseline_app
+            .shutdown()
+            .await
+            .expect("baseline app retires cleanly");
+
+        // Now cap allocations to exactly `consumed` so registration #4 hits AllocationRejection::Exhausted.
+        let events = EventLog::default();
+        let pool_live = Arc::new(());
+        let supervised_live = Arc::new(());
+        let app = App {
+            actors: (),
+            store: (),
+            identity: (),
+            allocations: ApplicationAddresses::from_next(u64::MAX - consumed),
+            mailbox_capacity: MailboxCapacity::default(),
+        };
+        let refused = app
+            .actor(StartedActor {
+                events: Arc::clone(&events),
+            })
+            .actor(
+                AllocationPoolMember::template(Arc::clone(&events), Arc::clone(&pool_live))
+                    .workers(2),
+            )
+            .actor(
+                AllocationSupervisedMember {
+                    events: Arc::clone(&events),
+                    _liveness: Arc::clone(&supervised_live),
+                }
+                .supervise(),
+            )
+            .actor(FourthActor { value: 1 })
+            .start()
+            .await
+            .expect_err("4th registration must hit address allocation ceiling");
+        let StartupError::Allocation {
+            actor,
+            rejection,
+            started,
+        } = refused
+        else {
+            panic!("expected StartupError::Allocation, got {refused:?}");
+        };
+        assert_eq!(actor, core::any::type_name::<FourthActor>());
+        assert_eq!(rejection, AllocationRejection::Exhausted);
+        // Singleton (1) + Pool (2) + Supervised (1) = 4 started actors.
+        assert_eq!(started.actors().len(), 4);
+        assert_eq!(
+            started.assessment().retirement(),
+            RetirementAssessment::Established
+        );
+        assert_eq!(
+            started.assessment().failures(),
+            ActorFailureAssessment::NoFailuresFound
+        );
+        assert_eq!(Arc::strong_count(&pool_live), 1);
+        assert_eq!(Arc::strong_count(&supervised_live), 1);
+
+        let recorded = events.lock().expect("no event writer panicked").clone();
+        let last_supervised = recorded
+            .iter()
+            .rposition(|entry| *entry == "supervised-retire")
+            .expect("supervised retired");
+        let first_pool = recorded
+            .iter()
+            .position(|entry| *entry == "pool-retire")
+            .expect("pool retired");
+        let last_pool = recorded
+            .iter()
+            .rposition(|entry| *entry == "pool-retire")
+            .expect("pool retired");
+        let singleton = recorded
+            .iter()
+            .position(|entry| *entry == "actor-retire")
+            .expect("singleton retired");
+        assert!(
+            last_supervised < first_pool && last_pool < singleton,
+            "allocation rollback must retire in reverse order, got {recorded:?}"
         );
     }
 }
