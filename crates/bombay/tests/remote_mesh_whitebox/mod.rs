@@ -33,7 +33,7 @@ use super::super::key_cases::refused_keys;
 use super::{
     Admission, CallOutput, CallRoute, InboundCall, InboundRefusal, Mesh, MeshIdentity,
     REPLAY_SESSIONS, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
-    Sealed, actor_key, json,
+    Sealed, actor_key, json, node_key,
 };
 use crate::domain::auth::ReplayRefusal;
 use crate::ports::identity::{
@@ -1512,24 +1512,54 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
     caller_node.close().await.unwrap();
 }
 
+/// Wait until `session`'s Zenoh routing table observes a matching queryable for `key`.
+async fn await_route_ready(session: &zenoh::Session, key: &str) {
+    let querier = session.declare_querier(key).await.unwrap();
+    let matching = querier.matching_listener().await.unwrap();
+    if !querier.matching_status().await.unwrap().matching() {
+        while !matching.recv_async().await.unwrap().matching() {}
+    }
+    matching.undeclare().await.unwrap();
+    querier.undeclare().await.unwrap();
+}
+
+/// Wait until both hops (`caller -> gateway` and `gateway -> target`) have propagated their
+/// discovery and serving queryables across Zenoh's routing tables.
+async fn await_two_hop_routes_ready(caller: &Node, gateway: &Node, target: &Node) {
+    let dep = deployment();
+    let target_aid = target.identity.node_aid();
+    let gateway_aid = gateway.identity.node_aid();
+    let target_node_key = String::from(node_key(&dep, target_aid).unwrap());
+    let target_actor_key = String::from(actor_key(&dep, target_aid, PROTOCOL).unwrap());
+    let gw_discover_key = String::from(gateway_discover_key(&dep, gateway_aid).unwrap());
+    let gw_forward_key = String::from(gateway_forward_key(&dep, gateway_aid).unwrap());
+    await_route_ready(gateway.session.native(), &target_node_key).await;
+    await_route_ready(gateway.session.native(), &target_actor_key).await;
+    await_route_ready(caller.session.native(), &gw_discover_key).await;
+    await_route_ready(caller.session.native(), &gw_forward_key).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denial_replay_from_seq_zero_onto_seq_one_is_uncertain_unverified() {
     timeout(BOUND, async {
         // AUTH-07: replaying target-signed Denial from seq=0 onto seq=1 returns Uncertain(Unverified).
         let meshes = Meshes::linked(|double| double, |double| double).await;
-        let route = actor_key(
-            meshes.host.identity.deployment(),
-            meshes.host.identity.node_aid(),
-            PROTOCOL,
-        )
-        .unwrap();
+        let route = String::from(
+            actor_key(
+                meshes.host.identity.deployment(),
+                meshes.host.identity.node_aid(),
+                PROTOCOL,
+            )
+            .unwrap(),
+        );
         let queryable = meshes
             .host
             .session
             .native()
-            .declare_queryable(String::from(route))
+            .declare_queryable(route.clone())
             .await
             .unwrap();
+        await_route_ready(meshes.caller.session.native(), &route).await;
         let host = Arc::clone(&meshes.host);
         let server = tokio::spawn(async move {
             let first = queryable.recv_async().await.unwrap();
@@ -1681,6 +1711,7 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_two_hop_routes_ready(&caller_node, &gateway, &target).await;
 
         let fwd_caller =
             RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
@@ -1763,6 +1794,7 @@ async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() 
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_two_hop_routes_ready(&caller_node, &gateway, &target).await;
         let pair = Meshes {
             host: Arc::clone(&target),
             caller: Arc::clone(&caller_node),
@@ -1839,21 +1871,25 @@ async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified
         let gw_addr = reserved_address();
         let rogue_gateway = open(GATEWAY, listening_at(gw_addr.clone()), |d| d).await;
 
-        let discover_key = gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap();
-        let forward_key = gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap();
+        let discover_key =
+            String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
+        let forward_key =
+            String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
         let discover_q = rogue_gateway
             .session
             .native()
-            .declare_queryable(String::from(discover_key))
+            .declare_queryable(discover_key.clone())
             .await
             .unwrap();
         let forward_q = rogue_gateway
             .session
             .native()
-            .declare_queryable(String::from(forward_key))
+            .declare_queryable(forward_key.clone())
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_route_ready(caller_node.session.native(), &discover_key).await;
+        await_route_ready(caller_node.session.native(), &forward_key).await;
 
         let gw_clone = Arc::clone(&rogue_gateway);
         let gw_task = tokio::spawn(async move {

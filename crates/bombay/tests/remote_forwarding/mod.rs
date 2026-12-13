@@ -464,7 +464,7 @@ impl MeshIdentity for DelegatedIdentity {
         match self.policy {
             GatewayPolicy::AllowAll => Ok(()),
             GatewayPolicy::RefuseForwarding => {
-                self.forwarding_refusals.fetch_add(1, Ordering::Relaxed);
+                self.forwarding_refusals.fetch_add(1, Ordering::Release);
                 Err(ForwardingRefusal::PolicyDenied)
             }
         }
@@ -799,11 +799,16 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
             .via(aid(GATEWAY_AID))
             .with_timeout(SHORT_TIMEOUT);
 
-        // Retry only on Unreachable while gateway discovery propagation settles, then prove
-        // the request actually reached authorize_forwarding and dropped unanswered.
+        // Retry while gateway discovery/forward queryables finish propagating over mTLS,
+        // then prove the request actually reached authorize_forwarding and dropped unanswered.
         let blocked = loop {
             match vault.deposit(10).await {
                 Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => {
+                    sleep(POLL_STEP).await;
+                }
+                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+                    if refusals.load(Ordering::Acquire) == 0 =>
+                {
                     sleep(POLL_STEP).await;
                 }
                 outcome => break outcome,
@@ -817,7 +822,7 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
             "gateway policy refusal must drop unanswered, never fabricate Denied: {blocked:?}"
         );
         assert!(
-            refusals.load(Ordering::Relaxed) >= 1,
+            refusals.load(Ordering::Acquire) >= 1,
             "forwarded request must have reached authorize_forwarding"
         );
         let balance = target
