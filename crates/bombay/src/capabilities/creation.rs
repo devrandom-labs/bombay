@@ -11,7 +11,7 @@ use crate::capabilities::{
     ActionInterpreter, ApplicationCapabilities, ApplicationCapabilityInputs,
 };
 use crate::launch::{
-    ActorSpace, OwnedActor, OwnedTask, ReportedTask, SpawnError, StartingActor, keep_unread,
+    ActorSpace, OwnedActor, OwnedTask, ReportedTask, SpawnError, StartingActor, dispose_unread,
     spawn_owned_execution,
 };
 use crate::local::endpoint::InstalledActor;
@@ -504,7 +504,8 @@ where
                     .take()
                     .expect("fresh child installation awaits one binding acknowledgement");
                 let (retirement_publisher, retirement) = observe::pair();
-                let task = ReportedTask::report(installed.task, retirement_publisher, keep_unread);
+                let task =
+                    ReportedTask::report(installed.task, retirement_publisher, dispose_unread);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
