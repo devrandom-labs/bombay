@@ -951,7 +951,7 @@ async fn panics_preserve_submission_progress_and_the_original_join_failure() {
     };
     assert_eq!(failures.len(), 3);
     assert!(failures.iter().all(tokio::task::JoinError::is_panic));
-    let (shutdown, _, _) = family.into_parts();
+    let shutdown = family.into_parts().shutdown;
     let EntityShutdown::Unsettled { failures, .. } = shutdown else {
         panic!("family hands over its original join errors");
     };

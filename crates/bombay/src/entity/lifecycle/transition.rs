@@ -51,8 +51,8 @@ mod tests {
     use super::TransitionEvidence::{Ignored, SelfLoop, Traversed};
     use super::*;
     use crate::entity::{
-        ActivationId, DispatchId, DrainFailure, DrainStage, Refusal, RetirementMode, SlotEffect,
-        SlotEvent,
+        ActivationId, DispatchId, DrainFailure, DrainStage, FailedDelivery, Refusal,
+        RetirementMode, SlotEffect, SlotEvent,
     };
 
     fn activation(value: u64) -> ActivationId {
@@ -175,11 +175,17 @@ mod tests {
             },
             Input::DeliveryFailedCurrent => SlotEvent::DeliveryResolved {
                 activation_id: activation(1),
-                failure: Some((dispatch(3), 3)),
+                failure: Some(FailedDelivery {
+                    dispatch_id: dispatch(3),
+                    command: 3,
+                }),
             },
             Input::DeliveryFailedStale => SlotEvent::DeliveryResolved {
                 activation_id: activation(2),
-                failure: Some((dispatch(3), 3)),
+                failure: Some(FailedDelivery {
+                    dispatch_id: dispatch(3),
+                    command: 3,
+                }),
             },
             Input::BeginDrainCurrent => SlotEvent::BeginDrain {
                 activation_id: activation(1),

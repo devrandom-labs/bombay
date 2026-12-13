@@ -769,7 +769,7 @@ async fn a_warm_forward_hit_keeps_its_receipt_when_the_cached_aggregate_panics_o
         live.retire().await
     };
     let family = timeout(DEADLINE, run).await.expect("native family joins");
-    let (shutdown, _, _) = family.into_parts();
+    let shutdown = family.into_parts().shutdown;
     assert_detached_panic(shutdown, "cached aggregate disposal");
 }
 
@@ -810,7 +810,7 @@ async fn definitive_write_refusals_survive_panicking_cached_aggregate_disposal()
             live.retire().await
         };
         let family = timeout(DEADLINE, run).await.expect("native family joins");
-        let (shutdown, _, _) = family.into_parts();
+        let shutdown = family.into_parts().shutdown;
         assert_detached_panic(shutdown, "cached aggregate disposal");
     }
 }
@@ -854,7 +854,7 @@ async fn replay_regression_survives_panicking_replayed_root_disposal() {
         live.retire().await
     };
     let family = timeout(DEADLINE, run).await.expect("native family joins");
-    let (shutdown, _, _) = family.into_parts();
+    let shutdown = family.into_parts().shutdown;
     assert_detached_panic(shutdown, "cached aggregate disposal");
 }
 

@@ -17,9 +17,9 @@ pub(crate) mod durable;
 #[cfg(feature = "durable")]
 mod family;
 mod lifecycle;
-#[cfg(feature = "durable")]
 mod retirement;
 mod runtime;
+mod task_group;
 
 #[cfg(feature = "durable")]
 pub(crate) use bombay::EntityHost;
@@ -44,14 +44,17 @@ pub use family::{
 };
 pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
-    ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, LifecycleEdge, LifecyclePhase,
-    Refusal, RetirementMode, SlotEvent, TransitionEvidence,
+    ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, FailedDelivery, LifecycleEdge,
+    LifecyclePhase, Refusal, RetirementMode, SlotEvent, TransitionEvidence,
+};
+pub use retirement::{
+    EntityShutdown, EntityShutdownDisposition, FailedRetirement, UnsettledEntity,
 };
 #[cfg(feature = "durable")]
-pub use retirement::FamilyRetirement;
+pub use retirement::{FamilyRetirement, FamilyRetirementParts};
 pub use runtime::{
-    Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, EntityShutdown,
-    FenceFailure, LocalEntityRuntime, Passivation,
+    Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
+    LocalEntityRuntime, Passivation,
 };
 
 /// A stable, typed identifier for a logical entity.

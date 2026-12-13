@@ -12,7 +12,7 @@ use std::thread;
 
 use bombay::entity::{
     ActivationId, DirectoryConfig, DispatchId, DrainFailure, DrainStage, EffectInterpreter,
-    EntityId, LocalDirectory, Refusal, RetirementMode,
+    EntityId, FailedDelivery, LocalDirectory, Refusal, RetirementMode,
 };
 
 type Directory = LocalDirectory<u64, u64, u64, u64>;
@@ -694,7 +694,14 @@ fn late_failed_delivery_into_retiring_returns_the_command() {
     let (activation_id, reserved) = activate_and_reserve(&directory, &runtime, entity_id);
 
     directory.interpret(
-        directory.delivery_resolved(&entity_id, activation_id, Some((reserved, 2))),
+        directory.delivery_resolved(
+            &entity_id,
+            activation_id,
+            Some(FailedDelivery {
+                dispatch_id: reserved,
+                command: 2,
+            }),
+        ),
         &runtime,
     );
 
@@ -715,7 +722,14 @@ fn late_failed_delivery_after_removal_returns_the_command() {
     assert!(directory.is_empty());
 
     directory.interpret(
-        directory.delivery_resolved(&entity_id, activation_id, Some((reserved, 2))),
+        directory.delivery_resolved(
+            &entity_id,
+            activation_id,
+            Some(FailedDelivery {
+                dispatch_id: reserved,
+                command: 2,
+            }),
+        ),
         &runtime,
     );
 
