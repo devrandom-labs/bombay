@@ -312,6 +312,8 @@ impl lists `rustc` prints:
   disambiguates `mnesis_store::Json`), which is ignored when `axum` is absent.
   `remote_app` compile-fail snapshots hold both with and without `durable`.
 
-## License
+## License & Contributing
 
-Licensed under either of MIT or Apache-2.0, at your option.
+Licensed under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`); see [LICENSE](LICENSE). Commercial and proprietary licensing is reserved exclusively by DevRandom.
+
+100% of copyright in this repository is held by DevRandom (Joel DSouza). External pull requests are **never** merged without a signed **Copyright Assignment Agreement** transferring full copyright ownership to DevRandom (contributors retain no ownership right or commercial veto over accepted contributions). See [CONTRIBUTING.md](CONTRIBUTING.md).
