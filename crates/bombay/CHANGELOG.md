@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.1...bombay-rs-v0.13.2) - 2026-12-13
+
+### Added
+
+- feat!(domain): add sans-IO discovery RouteCache, ProofSubject, and wire codec ([#475](https://github.com/devrandom-labs/bombay/pull/475)) ([#873](https://github.com/devrandom-labs/bombay/pull/873))
+
+### Other
+
+- refactor!(remote): distill bombay::remote exports and remote-counter polish ([#860](https://github.com/devrandom-labs/bombay/pull/860)) ([#867](https://github.com/devrandom-labs/bombay/pull/867))
+
 ## [0.13.1](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.0...bombay-rs-v0.13.1) - 2026-12-13
 
 ### Other
