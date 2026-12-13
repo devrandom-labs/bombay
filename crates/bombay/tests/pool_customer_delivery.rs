@@ -439,7 +439,8 @@ fn assert_batch_outcomes(
             KeyedOutcome::Accepted {
                 submission, job, ..
             } => {
-                assert!(accepted_subs.insert(submission.get()));
+                let inserted = accepted_subs.insert(submission.get());
+                assert!(inserted, "duplicate Accepted submission {submission:?}");
                 accepted_jobs.push(job);
             }
             KeyedOutcome::Completed {
@@ -452,7 +453,8 @@ fn assert_batch_outcomes(
                 submission, reason, ..
             } => {
                 assert_eq!(reason, KeyedAdmissionRejection::UnknownSelectedRole);
-                assert!(rejected_subs.insert(submission.get()));
+                let inserted = rejected_subs.insert(submission.get());
+                assert!(inserted, "duplicate Rejected submission {submission:?}");
             }
             KeyedOutcome::ReturnedQueued { .. } | KeyedOutcome::ReturnedAssigned { .. } => {
                 panic!("unexpected returned outcome during slow-customer backpressure")
@@ -886,7 +888,8 @@ async fn trigger_closed_logical_rejected(
 ///
 /// Note: `CustomerDelivery::ReturnToEmitter = NoReturnToEmitter` in `bombay-behavior-actors 0.34.0`,
 /// so rejected customer deliveries surface through `ItemSettlement::Rejected` ->
-/// `ActorFailureAssessment::FailuresFound` rather than `KeyedDiagnostic` (verified empty).
+/// `ActorFailureAssessment::FailuresFound` rather than `KeyedDiagnostic` (verified: only the
+/// expected `BindingRemoved` shutdown diagnostics arrive).
 async fn verify_isolated_closed_variant(variant: ClosedVariant) {
     let CapabilityHost {
         sender,
