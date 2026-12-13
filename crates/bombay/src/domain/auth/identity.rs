@@ -10,7 +10,9 @@ use cesr::core::matter::error::{MatterBuildError, ValidationError};
 use cesr::core::matter::matter::Matter;
 use keri_events::{BasicPrefix, Identifier, Said};
 
-use super::{DelegationChain, GrantRefusal, ReplayRefusal};
+use super::{
+    DelegationChain, ForwardingProvenance, ForwardingRefusal, GrantRefusal, ReplayRefusal,
+};
 
 const MAX_IDENTITY_BYTES: usize = 256;
 
@@ -268,7 +270,8 @@ impl PartialOrd for PrincipalAid {
 ///
 /// Accepts a basic key prefix or a self-addressing identifier. Text must be
 /// exactly one qualified Base64 CESR frame of at most 256 bytes. The identity
-/// provider establishes key authority.
+/// provider establishes key authority. Ordering uses CESR code, raw bytes and
+/// soft field.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeAid(Identifier<'static>);
 
@@ -300,6 +303,18 @@ impl NodeAid {
     #[must_use]
     pub fn to_qb64(&self) -> String {
         identifier_qb64(&self.0)
+    }
+}
+
+impl Ord for NodeAid {
+    fn cmp(&self, other: &Self) -> Ordering {
+        identifier_order(&self.0).cmp(&identifier_order(&other.0))
+    }
+}
+
+impl PartialOrd for NodeAid {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -401,6 +416,8 @@ pub struct ActorHost {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProofPurpose {
     Request,
+    /// Gateway hop attestation over the original request bytes and proof.
+    Forward,
     Reply,
     Denial,
 }
@@ -446,6 +463,7 @@ pub struct RequestBinding {
     pub sequence: u64,
     pub grant_issuer: PrincipalAid,
     pub authority_revision: u64,
+    pub forwarding: Option<ForwardingProvenance>,
 }
 
 /// The request and the purpose expected by a verifier.
@@ -514,6 +532,8 @@ impl<Cause> fmt::Debug for VerificationFailure<Cause> {
 #[derive(Debug)]
 pub enum ProofEvidence {
     Request(DelegationChain),
+    /// Gateway hop attestation carries no delegation chain and cannot authorize execution.
+    Forward,
     Reply,
     Denial,
 }
@@ -585,6 +605,7 @@ impl VerifiedEvidence {
     pub fn purpose(&self) -> ProofPurpose {
         match self.proof() {
             ProofEvidence::Request(_) => ProofPurpose::Request,
+            ProofEvidence::Forward => ProofPurpose::Forward,
             ProofEvidence::Reply => ProofPurpose::Reply,
             ProofEvidence::Denial => ProofPurpose::Denial,
         }
@@ -647,6 +668,7 @@ pub enum AuthorizationRefusal<Cause = Infallible> {
     Unavailable(Option<Cause>),
     Delegation(GrantRefusal),
     Replay(ReplayRefusal),
+    Forwarding(ForwardingRefusal),
 }
 
 impl<Cause> fmt::Debug for AuthorizationRefusal<Cause> {
@@ -666,6 +688,7 @@ impl<Cause> fmt::Debug for AuthorizationRefusal<Cause> {
                 .finish(),
             Self::Delegation(cause) => formatter.debug_tuple("Delegation").field(cause).finish(),
             Self::Replay(cause) => formatter.debug_tuple("Replay").field(cause).finish(),
+            Self::Forwarding(cause) => formatter.debug_tuple("Forwarding").field(cause).finish(),
         }
     }
 }

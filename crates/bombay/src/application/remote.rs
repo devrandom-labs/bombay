@@ -17,7 +17,7 @@ use super::{App, Custody, Pooled, Registrations, RunningApp, Supervised};
 use crate::domain::placement::Holder;
 #[cfg(feature = "durable")]
 use crate::entity::HostIdentity;
-use crate::ports::identity::{DeploymentMode, NodeAid};
+use crate::ports::identity::{DeploymentMode, NodeAid, OperationPermission};
 use crate::remote_adapter::{
     CallOutput, Exposure, InboundCall, Mesh, MeshIdentity, MeshStartupError, RemoteCaller,
     Responder,
@@ -195,6 +195,10 @@ pub trait RemoteActor: RegisteredActor {
 
     /// The typed client projected by [`RemoteRef`].
     type RemoteClient<Id: MeshIdentity>: From<RemoteCaller<Id>> + Clone + Send + Sync + 'static;
+
+    /// The native operation permission required by `method`, or `None` when
+    /// `method` is not exposed by this actor.
+    fn operation_permission(method: &str) -> Option<OperationPermission>;
 
     /// Run one verified call on the local actor and encode its output.
     fn dispatch(

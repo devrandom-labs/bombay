@@ -57,6 +57,7 @@ pub(super) fn binding(from: &Endpoint, target: ActorHost, sequence: u64) -> Requ
         sequence,
         grant_issuer: issuer(),
         authority_revision: REVISION,
+        forwarding: None,
     }
 }
 
@@ -359,6 +360,7 @@ impl Provider {
         }
         let proof = match record.purpose {
             ProofPurpose::Request => ProofEvidence::Request(delegation(request)),
+            ProofPurpose::Forward => ProofEvidence::Forward,
             ProofPurpose::Reply => ProofEvidence::Reply,
             ProofPurpose::Denial => ProofEvidence::Denial,
         };

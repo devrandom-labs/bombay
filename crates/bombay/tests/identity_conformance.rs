@@ -147,16 +147,18 @@ const CASES: [GrantScenario; 6] = [
 fn purpose_kind(purpose: ProofPurpose) -> u8 {
     match purpose {
         ProofPurpose::Request => 0x1a,
+        ProofPurpose::Forward => 0x4d,
         ProofPurpose::Reply => 0x2b,
         ProofPurpose::Denial => 0x3c,
     }
 }
 
-fn expected_payload(purpose: ProofPurpose, transcript: &IdentityTranscript) -> &[u8] {
+fn expected_payload(purpose: ProofPurpose, transcript: &IdentityTranscript) -> Option<&[u8]> {
     match purpose {
-        ProofPurpose::Request => &transcript.request,
-        ProofPurpose::Reply => &transcript.reply,
-        ProofPurpose::Denial => EXPECTED_DENIAL,
+        ProofPurpose::Request => Some(&transcript.request),
+        ProofPurpose::Forward => None,
+        ProofPurpose::Reply => Some(&transcript.reply),
+        ProofPurpose::Denial => Some(EXPECTED_DENIAL),
     }
 }
 
@@ -186,13 +188,13 @@ impl IdentityPort for TranscriptProvider {
 impl TranscriptProvider {
     fn sign(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, TestError> {
         let purpose = input.binding.purpose;
-        if self.role != signer(purpose) {
+        if signer(purpose) != Some(self.role) {
             return Err(TestError::Transcript);
         }
         for (index, case) in (0_u8..).zip(CASES) {
             let transcript = self.authority.transcript(case).map_err(TestError::Setup)?;
             if &transcript.binding == input.binding.request
-                && expected_payload(purpose, &transcript) == input.protected
+                && expected_payload(purpose, &transcript) == Some(input.protected)
             {
                 let policy = self
                     .authority
@@ -241,12 +243,16 @@ impl TranscriptProvider {
             }
             _ => return Err(VerificationFailure::Invalid(InvalidEvidence::Binding)),
         };
-        if self.role == signer(purpose) || kind != purpose_kind(purpose) {
+        if signer(purpose).is_none()
+            || signer(purpose) == Some(self.role)
+            || kind != purpose_kind(purpose)
+        {
             return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
         }
         let bytes = match (self.request_bytes, purpose) {
             (RequestBytes::Unchecked, ProofPurpose::Request) => input.protected,
-            _ => expected_payload(purpose, &transcript),
+            _ => expected_payload(purpose, &transcript)
+                .ok_or(VerificationFailure::Invalid(InvalidEvidence::Purpose))?,
         };
         if input.protected != bytes {
             return Err(invalid());
@@ -270,6 +276,7 @@ impl TranscriptProvider {
                     )))
                 })?)
             }
+            ProofPurpose::Forward => ProofEvidence::Forward,
             ProofPurpose::Reply => ProofEvidence::Reply,
             ProofPurpose::Denial => ProofEvidence::Denial,
         };
@@ -282,11 +289,11 @@ impl TranscriptProvider {
     }
 }
 
-fn signer(purpose: ProofPurpose) -> IdentityRole {
-    if purpose == ProofPurpose::Request {
-        IdentityRole::Caller
-    } else {
-        IdentityRole::Host
+fn signer(purpose: ProofPurpose) -> Option<IdentityRole> {
+    match purpose {
+        ProofPurpose::Request => Some(IdentityRole::Caller),
+        ProofPurpose::Forward => None,
+        ProofPurpose::Reply | ProofPurpose::Denial => Some(IdentityRole::Host),
     }
 }
 

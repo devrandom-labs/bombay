@@ -809,7 +809,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         self
     }
 
-    /// Call `method` on the target actor and wait for its verified reply.
+    /// Call `method` on the target actor with `OperationPermission::Send` and wait for its verified reply.
     ///
     /// # Errors
     /// Returns [`RemoteCallError`]; only its `Uncertain` variant leaves
@@ -823,11 +823,31 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         Arguments: Serialize + Send,
         Output: DeserializeOwned,
     {
+        self.call_with_permission(method, OperationPermission::Send, arguments)
+            .await
+    }
+
+    /// Call `method` on the target actor with the declared [`OperationPermission`]
+    /// and wait for its verified reply.
+    ///
+    /// # Errors
+    /// Returns [`RemoteCallError`]; only its `Uncertain` variant leaves
+    /// execution unknown.
+    pub async fn call_with_permission<Arguments, Output>(
+        &self,
+        method: &'static str,
+        permission: OperationPermission,
+        arguments: Arguments,
+    ) -> Result<Output, RemoteCallError<Id::Error>>
+    where
+        Arguments: Serialize + Send,
+        Output: DeserializeOwned,
+    {
         if self.mesh.identity.assurance() != self.mesh.assurance {
             return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
         }
         let host_runtime = self.host_runtime().await?;
-        let binding = self.binding(method, host_runtime)?;
+        let binding = self.binding(method, permission, host_runtime)?;
         let protected = envelope::encode_request(&binding, &arguments)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Encode(cause)))?;
         if protected.len() > self.mesh.limits.input_bytes.get() {
@@ -935,6 +955,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
     fn binding(
         &self,
         method: &'static str,
+        permission: OperationPermission,
         host_runtime: RuntimeSessionId,
     ) -> Result<RequestBinding, RemoteCallError<Id::Error>> {
         let named = |field, cause| RemoteCallError::Refused(RemoteRefusal::Name { field, cause });
@@ -961,7 +982,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 protocol,
                 operation: Operation {
                     name: operation,
-                    permission: OperationPermission::Send,
+                    permission,
                 },
             },
             target: ActorHost {
@@ -972,6 +993,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             sequence,
             grant_issuer: self.mesh.caller.principal.clone(),
             authority_revision: 0,
+            forwarding: None,
         })
     }
 

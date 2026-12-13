@@ -134,6 +134,7 @@ impl Default for FakeIdentityFixture {
                 .parse()
                 .expect("valid fixture identifier"),
             authority_revision: BROKER_REVISION,
+            forwarding: None,
         };
         let issuers = active_issuers(&permitted);
         let bindings = SCENARIOS.map(|scenario| {
@@ -408,10 +409,11 @@ impl Deref for FakeAuthorityGuard<'_> {
     }
 }
 
-fn signer(purpose: ProofPurpose) -> IdentityRole {
+fn signer(purpose: ProofPurpose) -> Option<IdentityRole> {
     match purpose {
-        ProofPurpose::Request => IdentityRole::Caller,
-        ProofPurpose::Reply | ProofPurpose::Denial => IdentityRole::Host,
+        ProofPurpose::Request => Some(IdentityRole::Caller),
+        ProofPurpose::Forward => None,
+        ProofPurpose::Reply | ProofPurpose::Denial => Some(IdentityRole::Host),
     }
 }
 
@@ -442,7 +444,7 @@ impl FakeIdentityProvider {
     fn issue_proof(&self, input: ProtectionInput<'_>) -> Result<Box<[u8]>, FakeIdentityError> {
         let mut state = lock(&self.state)?;
         let binding = input.binding.request;
-        if self.role != signer(input.binding.purpose) || !state.bindings.contains(binding) {
+        if signer(input.binding.purpose) != Some(self.role) || !state.bindings.contains(binding) {
             return Err(FakeIdentityError::Scenario);
         }
         if input.protected.len() > MAX_PROTECTED_BYTES {
@@ -459,6 +461,7 @@ impl FakeIdentityProvider {
                     .delegation(binding)
                     .map_err(FakeIdentityError::Delegation)?,
             ),
+            ProofPurpose::Forward => return Err(FakeIdentityError::Scenario),
             ProofPurpose::Reply => ProofEvidence::Reply,
             ProofPurpose::Denial => ProofEvidence::Denial,
         };
@@ -499,6 +502,7 @@ impl FakeIdentityProvider {
         }
         let purpose = match record.claims.proof {
             ProofEvidence::Request(_) => ProofPurpose::Request,
+            ProofEvidence::Forward => ProofPurpose::Forward,
             ProofEvidence::Reply => ProofPurpose::Reply,
             ProofEvidence::Denial => ProofPurpose::Denial,
         };
@@ -520,7 +524,7 @@ impl FakeIdentityProvider {
                 }
             }
         }
-        if signer(purpose) == self.role {
+        if signer(purpose).is_none() || signer(purpose) == Some(self.role) {
             return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
         }
         if record.claims.epoch != state.epoch || state.now >= record.claims.expires_at {

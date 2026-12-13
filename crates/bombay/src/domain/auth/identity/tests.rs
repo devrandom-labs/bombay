@@ -13,7 +13,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use super::super::{
-    DelegationChain, DelegationGrant, DelegationLimits, EvidenceIssuer, GrantId, GrantParent,
+    DelegationChain, DelegationGrant, DelegationLimits, EvidenceIssuer, ForwardingRefusal, GrantId,
+    GrantParent,
 };
 use super::{
     ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
@@ -59,6 +60,7 @@ fn binding() -> RequestBinding {
             .parse::<PrincipalAid>()
             .unwrap(),
         authority_revision: 12,
+        forwarding: None,
     }
 }
 
@@ -115,6 +117,7 @@ fn evidence_retains_purpose_exact_claims_and_its_receiving_identity() {
     let test_issuer = EvidenceIssuer::new(IdentityAssurance::SimulatedTestOnly);
     for (proof, purpose) in [
         (ProofEvidence::Request(chain), ProofPurpose::Request),
+        (ProofEvidence::Forward, ProofPurpose::Forward),
         (ProofEvidence::Reply, ProofPurpose::Reply),
         (ProofEvidence::Denial, ProofPurpose::Denial),
     ] {
@@ -189,6 +192,13 @@ fn authorization_diagnostics_redact_policy_causes_and_keep_the_original() {
         panic!("expected the original typed policy cause");
     };
     assert_eq!(cause, "private-policy-marker");
+    assert_eq!(
+        format!(
+            "{:?}",
+            AuthorizationRefusal::<String>::Forwarding(ForwardingRefusal::PolicyDenied)
+        ),
+        "Forwarding(PolicyDenied)"
+    );
 }
 
 fn material<Code: CesrCode>(code: Code, raw: Vec<u8>) -> Matter<'static, Code> {
@@ -393,6 +403,35 @@ fn principal_order_distinguishes_cesr_codes_and_payloads() {
     };
     let digest = |code| {
         PrincipalAid::try_from(Identifier::SelfAddressing(Said::from_matter(material(
+            code,
+            vec![1; 32],
+        ))))
+        .unwrap()
+    };
+
+    assert_distinct_keys(
+        basic(VerKeyCode::Ed25519, 1),
+        basic(VerKeyCode::Ed25519N, 1),
+    );
+    assert_distinct_keys(
+        basic(VerKeyCode::Ed25519, 1),
+        digest(DigestCode::Blake3_256),
+    );
+    assert_distinct_keys(digest(DigestCode::Blake3_256), digest(DigestCode::SHA2_256));
+    assert_distinct_keys(basic(VerKeyCode::Ed25519, 1), basic(VerKeyCode::Ed25519, 2));
+}
+
+#[test]
+fn node_order_distinguishes_cesr_codes_and_payloads() {
+    let basic = |code, octet| {
+        NodeAid::try_from(Identifier::Basic(BasicPrefix::from_matter(material(
+            code,
+            vec![octet; 32],
+        ))))
+        .unwrap()
+    };
+    let digest = |code| {
+        NodeAid::try_from(Identifier::SelfAddressing(Said::from_matter(material(
             code,
             vec![1; 32],
         ))))
