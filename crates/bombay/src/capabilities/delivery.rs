@@ -1254,3 +1254,7 @@ mod child_input_custody {
         drop((shutdown_initialization, actions));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/capabilities_whitebox/assign_worker.rs"]
+mod assign_worker_tests;
