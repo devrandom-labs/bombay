@@ -289,7 +289,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 continue;
             }
             let bytes = sample.payload().to_bytes();
-            if let Ok(discovered) = envelope::decode_gateway_discovery(&bytes) {
+            if let Ok(discovered) = envelope::decode_gateway_discovery(&bytes)
+                && discovered.gateway_runtime != discovered.target_runtime
+                && &discovered.gateway_runtime != self.runtime_ref()
+            {
                 return Ok(discovered);
             }
         }

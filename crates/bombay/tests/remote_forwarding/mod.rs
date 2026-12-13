@@ -4,8 +4,9 @@
 //! `bombay-minimum-remote` (MSRV 1.96) execute these scenarios automatically.
 
 use core::convert::Infallible;
-use core::future::{Future, ready};
+use core::future::Future;
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -16,9 +17,10 @@ use bombay::ports::identity::{
     DelegationLimits, DelegationRoot, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, ForwardingRefusal, GrantId, GrantParent, HostedActor, HostingGrant,
     Identity, IdentityAssurance, IdentityPort, InvalidEvidence, IssuerAuthority, NodeAid,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProofEvidence, ProtectionInput,
-    ProtocolName, RequestBinding, RequestScope, ScopedActorId, TenantId, VerificationContext,
-    VerificationEpoch, VerificationFailure, VerificationInput,
+    Operation, OperationName, OperationPermission, PrincipalAid, ProofBinding, ProofEvidence,
+    ProofPurpose, ProtectionInput, ProtocolName, RequestBinding, RequestScope, ScopedActorId,
+    TenantId, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    VerifiedEvidence,
 };
 use bombay::prelude::*;
 use bombay::remote::{
@@ -74,6 +76,12 @@ impl Vault {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GatewayPolicy {
+    AllowAll,
+    RefuseForwarding,
+}
+
 #[derive(Clone, Debug)]
 struct ObservedInbound {
     caller_principal: PrincipalAid,
@@ -83,65 +91,17 @@ struct ObservedInbound {
     forwarding: Option<ForwardingProvenance>,
 }
 
-/// Real `DelegationChain::authorize`-enforcing test identity built on `SimulatedMeshIdentity`.
-#[derive(Debug)]
-struct DelegatedIdentity {
+/// Real `Identity::verify` + `Identity::authorize` (`DelegationChain::authorize` + `HostingGrant` +
+/// `ForwardingProvenance`) test provider built on `SimulatedMeshIdentity`.
+struct DelegatedPort {
     inner: SimulatedMeshIdentity,
     issuer: PrincipalAid,
     revision: u64,
     grants: BTreeSet<(PrincipalAid, OperationPermission)>,
-    refuse_forwarding: bool,
-    observed: Arc<Mutex<Vec<ObservedInbound>>>,
+    verified_claims: Arc<Mutex<Vec<Arc<EvidenceClaims>>>>,
 }
 
-impl DelegatedIdentity {
-    fn new(
-        node: &str,
-        network: Network,
-        grants: BTreeSet<(PrincipalAid, OperationPermission)>,
-    ) -> Self {
-        Self {
-            inner: SimulatedMeshIdentity::new(aid(node), deployment(), network, SECRET),
-            issuer: principal(ROOT_ISSUER_AID),
-            revision: 7,
-            grants,
-            refuse_forwarding: false,
-            observed: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    fn with_observed(mut self, observed: Arc<Mutex<Vec<ObservedInbound>>>) -> Self {
-        self.observed = observed;
-        self
-    }
-
-    const fn refusing_forwarding(mut self) -> Self {
-        self.refuse_forwarding = true;
-        self
-    }
-
-    fn all_vault_scopes(binding: &RequestBinding) -> BTreeSet<RequestScope> {
-        let mut scopes = BTreeSet::new();
-        for (method, permission) in [
-            ("balance", OperationPermission::Send),
-            ("deposit", OperationPermission::Send),
-            ("halt", OperationPermission::Stop),
-            ("reset", OperationPermission::Administer),
-        ] {
-            scopes.insert(RequestScope {
-                tenant: binding.scope.tenant.clone(),
-                actor: binding.scope.actor.clone(),
-                protocol: ProtocolName::try_from(Box::<str>::from("Vault"))
-                    .expect("valid protocol"),
-                operation: Operation {
-                    name: OperationName::try_from(Box::<str>::from(method)).expect("valid method"),
-                    permission,
-                },
-            });
-        }
-        scopes
-    }
-
+impl DelegatedPort {
     fn delegation_for(&self, binding: &RequestBinding) -> DelegationChain {
         let mut scopes = BTreeSet::new();
         for &(ref subject, permission) in &self.grants {
@@ -204,47 +164,192 @@ impl DelegatedIdentity {
     }
 }
 
-/// Minimal `IdentityPort` backing `Identity::authorize_outgoing` inside `authorize_inbound`.
-struct PolicyCheckPort;
-
-impl IdentityPort for PolicyCheckPort {
-    type Error = Infallible;
+impl IdentityPort for DelegatedPort {
+    type Error = SimulatedProofError;
 
     fn assurance(&self) -> IdentityAssurance {
-        IdentityAssurance::SimulatedTestOnly
+        self.inner.assurance()
     }
 
     fn verify<'a>(
         &'a self,
-        _input: VerificationInput<'a>,
-    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Infallible>>> + 'a
+        input: VerificationInput<'a>,
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>>> + 'a
     {
-        ready(Err(VerificationFailure::Invalid(InvalidEvidence::Proof(
-            None,
-        ))))
+        let verified = self.inner.verify(input);
+        let is_inbound = matches!(input.context, VerificationContext::InboundRequest { .. });
+        let parsed_binding = if is_inbound {
+            request_binding(input.protected).ok()
+        } else {
+            None
+        };
+        async move {
+            let claims = verified.await?;
+            let result = if is_inbound {
+                let Some(binding) = parsed_binding else {
+                    return Err(VerificationFailure::Invalid(InvalidEvidence::Proof(None)));
+                };
+                let chain = self.delegation_for(&binding);
+                Arc::new(EvidenceClaims {
+                    binding,
+                    epoch: VerificationEpoch(0),
+                    expires_at: AuthorityTime(u64::MAX),
+                    proof: ProofEvidence::Request(chain),
+                })
+            } else {
+                claims
+            };
+            self.verified_claims
+                .lock()
+                .expect("verified claims lock")
+                .push(Arc::clone(&result));
+            Ok(result)
+        }
     }
 
     fn protect<'a>(
         &'a self,
-        _input: ProtectionInput<'a>,
-    ) -> impl Future<Output = Result<Box<[u8]>, Infallible>> + 'a {
-        ready(Ok(Box::<[u8]>::default()))
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, SimulatedProofError>> + 'a {
+        self.inner.protect(input)
     }
 }
 
-struct SnapshotPolicy {
-    snapshot: AuthoritySnapshot,
+struct DynamicVaultPolicy {
+    issuer: PrincipalAid,
+    revision: u64,
 }
 
-impl AuthorizationPolicy for SnapshotPolicy {
+impl AuthorizationPolicy for DynamicVaultPolicy {
     type Error = Infallible;
-    type Guard<'a> = &'a AuthoritySnapshot;
+    type Guard<'a> = Box<AuthoritySnapshot>;
 
     fn current<'a>(
         &'a self,
-        _request: &RequestBinding,
+        request: &RequestBinding,
     ) -> Result<Self::Guard<'a>, AuthorizationRefusal<Infallible>> {
-        Ok(&self.snapshot)
+        let mut scopes = BTreeSet::new();
+        for (method, permission) in [
+            ("balance", OperationPermission::Send),
+            ("deposit", OperationPermission::Send),
+            ("halt", OperationPermission::Stop),
+            ("reset", OperationPermission::Administer),
+        ] {
+            scopes.insert(RequestScope {
+                tenant: request.scope.tenant.clone(),
+                actor: request.scope.actor.clone(),
+                protocol: ProtocolName::try_from(Box::<str>::from("Vault"))
+                    .expect("valid protocol"),
+                operation: Operation {
+                    name: OperationName::try_from(Box::<str>::from(method)).expect("valid method"),
+                    permission,
+                },
+            });
+        }
+        Ok(Box::new(AuthoritySnapshot {
+            epoch: VerificationEpoch(0),
+            now: AuthorityTime(1),
+            caller: CallerAuthority::Current,
+            hosting: HostingGrant {
+                deployment: request.deployment.clone(),
+                target: HostedActor {
+                    actor: request.scope.actor.clone(),
+                    placement: request.target.clone(),
+                },
+                controller_revision: 0,
+                expires_at: AuthorityTime(u64::MAX),
+            },
+            root: DelegationRoot {
+                deployment: request.deployment.clone(),
+                issuer: self.issuer.clone(),
+                expires_at: AuthorityTime(u64::MAX),
+                depth: DelegationDepth::Exactly(NonZeroUsize::MIN),
+                scopes,
+            },
+            issuers: BTreeMap::from([
+                (
+                    self.issuer.clone(),
+                    IssuerAuthority::Active {
+                        revision: self.revision,
+                    },
+                ),
+                (
+                    request.scope.actor.controller.clone(),
+                    IssuerAuthority::Active { revision: 0 },
+                ),
+            ]),
+            local_delegation: None,
+        }))
+    }
+}
+
+/// Real `Identity::verify` + `Identity::authorize` mesh identity enforcing the exact
+/// `DelegationChain` carried in `claims.proof`.
+struct DelegatedIdentity {
+    inner: SimulatedMeshIdentity,
+    issuer: PrincipalAid,
+    revision: u64,
+    identity: Identity<DelegatedPort, DynamicVaultPolicy>,
+    verified_claims: Arc<Mutex<Vec<Arc<EvidenceClaims>>>>,
+    receipts: Mutex<Vec<VerifiedEvidence>>,
+    policy: GatewayPolicy,
+    forwarding_refusals: Arc<AtomicUsize>,
+    observed: Arc<Mutex<Vec<ObservedInbound>>>,
+}
+
+impl DelegatedIdentity {
+    fn new(
+        node: &str,
+        network: Network,
+        grants: BTreeSet<(PrincipalAid, OperationPermission)>,
+    ) -> Self {
+        let issuer = principal(ROOT_ISSUER_AID);
+        let revision = 7;
+        let verified_claims = Arc::new(Mutex::new(Vec::new()));
+        let port = DelegatedPort {
+            inner: SimulatedMeshIdentity::new(
+                aid(node),
+                deployment(),
+                Network::peer(None, None, deployment_roots()),
+                SECRET,
+            ),
+            issuer: issuer.clone(),
+            revision,
+            grants,
+            verified_claims: Arc::clone(&verified_claims),
+        };
+        let identity = Identity::new(
+            DeploymentMode::ExplicitTest,
+            deployment(),
+            port,
+            DynamicVaultPolicy {
+                issuer: issuer.clone(),
+                revision,
+            },
+        )
+        .expect("explicit test identity constructs");
+        Self {
+            inner: SimulatedMeshIdentity::new(aid(node), deployment(), network, SECRET),
+            issuer,
+            revision,
+            identity,
+            verified_claims,
+            receipts: Mutex::new(Vec::new()),
+            policy: GatewayPolicy::AllowAll,
+            forwarding_refusals: Arc::new(AtomicUsize::new(0)),
+            observed: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn with_observed(mut self, observed: Arc<Mutex<Vec<ObservedInbound>>>) -> Self {
+        self.observed = observed;
+        self
+    }
+
+    fn with_policy(mut self, policy: GatewayPolicy, refusals: Arc<AtomicUsize>) -> Self {
+        self.policy = policy;
+        self.forwarding_refusals = refusals;
+        self
     }
 }
 
@@ -286,35 +391,33 @@ impl MeshIdentity for DelegatedIdentity {
         self.inner.protect(input)
     }
 
-    fn verify<'a>(
+    async fn verify<'a>(
         &'a self,
         input: VerificationInput<'a>,
-    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>>>
-    + Send
-    + 'a {
-        let verified = self.inner.verify(input);
-        let is_inbound = matches!(input.context, VerificationContext::InboundRequest { .. });
-        let parsed_binding = if is_inbound {
-            request_binding(input.protected).ok()
-        } else {
-            None
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        let evidence = self.identity.verify(input).await?;
+        let claims = {
+            let mut claims_list = self.verified_claims.lock().expect("verified claims lock");
+            let position = claims_list
+                .iter()
+                .rposition(|candidate| {
+                    &candidate.binding == evidence.binding()
+                        && matches!(
+                            (&candidate.proof, evidence.proof()),
+                            (ProofEvidence::Request(_), ProofEvidence::Request(_))
+                                | (ProofEvidence::Forward, ProofEvidence::Forward)
+                                | (ProofEvidence::Reply, ProofEvidence::Reply)
+                                | (ProofEvidence::Denial, ProofEvidence::Denial)
+                        )
+                })
+                .ok_or(VerificationFailure::Invalid(InvalidEvidence::Proof(None)))?;
+            claims_list.remove(position)
         };
-        async move {
-            let claims = verified.await?;
-            if is_inbound {
-                let Some(binding) = parsed_binding else {
-                    return Err(VerificationFailure::Invalid(InvalidEvidence::Proof(None)));
-                };
-                let chain = self.delegation_for(&binding);
-                return Ok(Arc::new(EvidenceClaims {
-                    binding,
-                    epoch: VerificationEpoch(0),
-                    expires_at: AuthorityTime(u64::MAX),
-                    proof: ProofEvidence::Request(chain),
-                }));
-            }
-            Ok(claims)
+        if matches!(evidence.proof(), ProofEvidence::Request(_)) {
+            let mut receipts = self.receipts.lock().expect("receipts lock");
+            receipts.push(evidence);
         }
+        Ok(claims)
     }
 
     fn authorize_inbound(
@@ -322,52 +425,25 @@ impl MeshIdentity for DelegatedIdentity {
         claims: &EvidenceClaims,
         request: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
-        if !matches!(claims.proof, ProofEvidence::Request(_)) || &claims.binding != request {
+        let receipt = {
+            let mut receipts = self.receipts.lock().expect("receipts lock");
+            let position = receipts
+                .iter()
+                .rposition(|evidence| evidence.binding() == request)
+                .ok_or(AuthorizationDenial::Forbidden)?;
+            receipts.remove(position)
+        };
+        if receipt.binding() != &claims.binding {
             return Err(AuthorizationDenial::Forbidden);
         }
-        let snapshot = AuthoritySnapshot {
-            epoch: VerificationEpoch(0),
-            now: AuthorityTime(1),
-            caller: CallerAuthority::Current,
-            hosting: HostingGrant {
-                deployment: request.deployment.clone(),
-                target: HostedActor {
-                    actor: request.scope.actor.clone(),
-                    placement: request.target.clone(),
+        self.identity
+            .authorize(
+                &receipt,
+                ProofBinding {
+                    purpose: ProofPurpose::Request,
+                    request,
                 },
-                controller_revision: 0,
-                expires_at: AuthorityTime(u64::MAX),
-            },
-            root: DelegationRoot {
-                deployment: request.deployment.clone(),
-                issuer: self.issuer.clone(),
-                expires_at: AuthorityTime(u64::MAX),
-                depth: DelegationDepth::Exactly(NonZeroUsize::MIN),
-                scopes: Self::all_vault_scopes(request),
-            },
-            issuers: BTreeMap::from([
-                (
-                    self.issuer.clone(),
-                    IssuerAuthority::Active {
-                        revision: self.revision,
-                    },
-                ),
-                (
-                    request.scope.actor.controller.clone(),
-                    IssuerAuthority::Active { revision: 0 },
-                ),
-            ]),
-            local_delegation: Some(self.delegation_for(&claims.binding)),
-        };
-        let identity = Identity::new(
-            DeploymentMode::ExplicitTest,
-            request.deployment.clone(),
-            PolicyCheckPort,
-            SnapshotPolicy { snapshot },
-        )
-        .map_err(|_startup| AuthorizationDenial::Forbidden)?;
-        identity
-            .authorize_outgoing(request)
+            )
             .map_err(|_refusal| AuthorizationDenial::Forbidden)?;
         let mut observed = self.observed.lock().expect("observed lock");
         observed.push(ObservedInbound {
@@ -385,10 +461,12 @@ impl MeshIdentity for DelegatedIdentity {
         _claims: &EvidenceClaims,
         _request: &RequestBinding,
     ) -> Result<(), ForwardingRefusal> {
-        if self.refuse_forwarding {
-            Err(ForwardingRefusal::PolicyDenied)
-        } else {
-            Ok(())
+        match self.policy {
+            GatewayPolicy::AllowAll => Ok(()),
+            GatewayPolicy::RefuseForwarding => {
+                self.forwarding_refusals.fetch_add(1, Ordering::Relaxed);
+                Err(ForwardingRefusal::PolicyDenied)
+            }
         }
     }
 }
@@ -439,12 +517,6 @@ async fn await_vault_ready(vault: &RemoteRef<Vault, DelegatedIdentity>) {
             other => panic!("unexpected readiness probe result: {other:?}"),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum GatewayPolicy {
-    AllowAll,
-    RefuseForwarding,
 }
 
 type TargetApp = RunningApp<
@@ -505,8 +577,9 @@ async fn start_gateway(
     grants: BTreeSet<(PrincipalAid, OperationPermission)>,
     config: Option<ForwardingConfig>,
     policy: GatewayPolicy,
+    refusals: Arc<AtomicUsize>,
 ) -> PeerApp {
-    let mut identity = DelegatedIdentity::new(
+    let identity = DelegatedIdentity::new(
         GATEWAY_AID,
         Network::peer(
             Some(endpoints(&Holder::Router, vec![listen_addr])),
@@ -514,10 +587,8 @@ async fn start_gateway(
             deployment_roots(),
         ),
         grants,
-    );
-    if policy == GatewayPolicy::RefuseForwarding {
-        identity = identity.refusing_forwarding();
-    }
+    )
+    .with_policy(policy, refusals);
     let app = App::new().test_identity(identity);
     match config {
         Some(cfg) => app.with_forwarding(cfg).start().await,
@@ -546,6 +617,7 @@ async fn direct_call_and_disabled_gateway_are_unreachable_without_direct_link() 
             grants.clone(),
             None,
             GatewayPolicy::AllowAll,
+            Arc::new(AtomicUsize::new(0)),
         )
         .await;
         let caller = start_caller(CALLER_AID, gw_addr, grants).await;
@@ -700,6 +772,7 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
         let grants = default_grants();
         let target_addr = free_address();
         let gw_addr = free_address();
+        let refusals = Arc::new(AtomicUsize::new(0));
 
         let target = start_target(
             TARGET_AID,
@@ -717,16 +790,25 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
                     .expect("valid forwarding config"),
             ),
             GatewayPolicy::RefuseForwarding,
+            Arc::clone(&refusals),
         )
         .await;
         let caller = start_caller(CALLER_AID, gw_addr, grants).await;
-
-        let blocked = caller
+        let vault = caller
             .remote::<Vault>(aid(TARGET_AID))
             .via(aid(GATEWAY_AID))
-            .with_timeout(SHORT_TIMEOUT)
-            .deposit(10)
-            .await;
+            .with_timeout(SHORT_TIMEOUT);
+
+        // Retry only on Unreachable while gateway discovery propagation settles, then prove
+        // the request actually reached authorize_forwarding and dropped unanswered.
+        let blocked = loop {
+            match vault.deposit(10).await {
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => {
+                    sleep(POLL_STEP).await;
+                }
+                outcome => break outcome,
+            }
+        };
         assert!(
             matches!(
                 blocked,
@@ -734,14 +816,16 @@ async fn gateway_policy_refusal_drops_unanswered_never_fabricating_denial() {
             ),
             "gateway policy refusal must drop unanswered, never fabricate Denied: {blocked:?}"
         );
-        assert_eq!(
-            target
-                .actor::<Vault, _>()
-                .balance()
-                .await
-                .expect("local balance"),
-            0
+        assert!(
+            refusals.load(Ordering::Relaxed) >= 1,
+            "forwarded request must have reached authorize_forwarding"
         );
+        let balance = target
+            .actor::<Vault, _>()
+            .balance()
+            .await
+            .expect("local balance");
+        assert_eq!(balance, 0);
 
         caller.shutdown().await.expect("caller retires");
         policy_gw.shutdown().await.expect("policy gateway retires");
@@ -779,6 +863,7 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
             grants.clone(),
             Some(ForwardingConfig::standard()),
             GatewayPolicy::AllowAll,
+            Arc::new(AtomicUsize::new(0)),
         )
         .await;
         let caller = start_caller(CALLER_AID, gw_addr, grants.clone()).await;
@@ -793,8 +878,10 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
         await_vault_ready(&ref_one).await;
         await_vault_ready(&ref_two).await;
 
-        assert_eq!(ref_one.deposit(11).await.expect("T1 deposit"), 11);
-        assert_eq!(ref_two.deposit(22).await.expect("T2 deposit"), 22);
+        let t1_balance = ref_one.deposit(11).await.expect("T1 deposit");
+        let t2_balance = ref_two.deposit(22).await.expect("T2 deposit");
+        assert_eq!(t1_balance, 11);
+        assert_eq!(t2_balance, 22);
 
         // Shut down target_one -> next call ends Uncertain and clears cached route runtimes.
         target_one.shutdown().await.expect("target one retires");
@@ -817,10 +904,8 @@ async fn two_hop_gateway_routes_same_sequence_to_distinct_targets_and_recovers_a
         .await;
 
         await_vault_ready(&ref_one).await;
-        assert_eq!(
-            ref_one.deposit(7).await.expect("rediscovered T1 deposit"),
-            7
-        );
+        let recovered_balance = ref_one.deposit(7).await.expect("rediscovered T1 deposit");
+        assert_eq!(recovered_balance, 7);
 
         caller.shutdown().await.expect("caller retires");
         gateway.shutdown().await.expect("gateway retires");

@@ -31,9 +31,9 @@ use super::super::forwarding::{
 };
 use super::super::key_cases::refused_keys;
 use super::{
-    Admission, CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, REPLAY_SESSIONS,
-    RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
-    json,
+    Admission, CallOutput, CallRoute, InboundCall, InboundRefusal, Mesh, MeshIdentity,
+    REPLAY_SESSIONS, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
+    Sealed, actor_key, json,
 };
 use crate::domain::auth::ReplayRefusal;
 use crate::ports::identity::{
@@ -310,7 +310,10 @@ impl Meshes {
     /// A reference to the host's `Counter` that already knows its runtime.
     fn counter(&self) -> RemoteCaller<Double> {
         let caller = RemoteCaller::new(Arc::clone(&self.caller), NODE.parse().unwrap(), PROTOCOL);
-        *caller.host_runtime.lock().unwrap() = Some(self.host.runtime.clone());
+        let CallRoute::Direct { ref host_runtime } = caller.route else {
+            panic!("direct route expected");
+        };
+        *host_runtime.lock().unwrap() = Some(self.host.runtime.clone());
         caller
     }
 
@@ -1251,7 +1254,7 @@ async fn two_hop_admit_accepts_valid_forwarded_call_and_rejects_replay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_hop_admit_rejects_bypass_forged_caller_tampering_and_invalid_hops() {
+async fn two_hop_admit_rejects_bypass_forged_caller_and_invalid_hops() {
     let meshes = Meshes::open(|identity| identity).await;
     let gateway_node = open(GATEWAY, listening_at(reserved_address()), |double| double).await;
     let provenance =
@@ -1312,25 +1315,7 @@ async fn two_hop_admit_rejects_bypass_forged_caller_tampering_and_invalid_hops()
         "{forged_caller:?}"
     );
 
-    // 4. Compromised gateway tampering with payload arguments after caller signed fails closed.
-    let tampered_protected = envelope::encode_request(&binding, &(999_u64,)).unwrap();
-    let tampered_frame =
-        seal_hop2_frame(&gateway_node, &binding, &tampered_protected, &origin.proof).await;
-    let tampered = meshes
-        .host
-        .admit(
-            &tampered_protected,
-            &tampered_frame,
-            &protocol(),
-            counter_permission,
-        )
-        .await;
-    assert!(
-        matches!(tampered, Err(InboundRefusal::Unverified(_))),
-        "{tampered:?}"
-    );
-
-    // 5. CallerAsGateway and TargetAsGateway bindings fail closed as InboundRefusal::Forwarding.
+    // 4. CallerAsGateway and TargetAsGateway bindings fail closed as InboundRefusal::Forwarding.
     for (bad_gw, expected_refusal) in [
         (CALLER, ForwardingRefusal::CallerAsGateway),
         (NODE, ForwardingRefusal::TargetAsGateway),
@@ -1361,6 +1346,87 @@ async fn two_hop_admit_rejects_bypass_forged_caller_tampering_and_invalid_hops()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hop_admit_rejects_payload_path_tampering_and_wrong_gateway_proof() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let gateway_node = open(GATEWAY, listening_at(reserved_address()), |double| double).await;
+    let provenance =
+        ForwardingProvenance::single_hop(GATEWAY.parse().unwrap(), gateway_node.runtime.clone());
+    let binding = meshes.binding_for(NODE, "halt", OperationPermission::Stop, Some(provenance));
+    let origin = meshes.sealed(&binding).await;
+
+    // 1. Compromised gateway tampering with payload arguments after caller signed fails closed.
+    let tampered_protected = envelope::encode_request(&binding, &(999_u64,)).unwrap();
+    let tampered_frame =
+        seal_hop2_frame(&gateway_node, &binding, &tampered_protected, &origin.proof).await;
+    let tampered = meshes
+        .host
+        .admit(
+            &tampered_protected,
+            &tampered_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(tampered, Err(InboundRefusal::Unverified(_))),
+        "{tampered:?}"
+    );
+
+    // 2. Forwarding-path rewrite (substituting OTHER_GATEWAY with original origin_proof) fails closed.
+    let mut path_tampered_binding = binding.clone();
+    path_tampered_binding.forwarding = Some(ForwardingProvenance::single_hop(
+        OTHER_GATEWAY.parse().unwrap(),
+        runtime("other-gw-rt"),
+    ));
+    let path_tampered_bytes = envelope::encode_request(&path_tampered_binding, &(3_u64,)).unwrap();
+    let path_tampered_frame = seal_hop2_frame(
+        &gateway_node,
+        &path_tampered_binding,
+        &path_tampered_bytes,
+        &origin.proof,
+    )
+    .await;
+    let path_tampered = meshes
+        .host
+        .admit(
+            &path_tampered_bytes,
+            &path_tampered_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(path_tampered, Err(InboundRefusal::Unverified(_))),
+        "forwarding-path rewrite must fail closed: {path_tampered:?}"
+    );
+
+    // 3. Wrong-gateway proof (signed for OTHER_GATEWAY binding, presented against GATEWAY binding) fails closed.
+    let wrong_gw_frame = seal_hop2_frame(
+        &gateway_node,
+        &path_tampered_binding,
+        &origin.protected,
+        &origin.proof,
+    )
+    .await;
+    let wrong_gw = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &wrong_gw_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(wrong_gw, Err(InboundRefusal::Unverified(_))),
+        "wrong-gateway attestation must fail closed: {wrong_gw:?}"
+    );
+
+    gateway_node.close().await.unwrap();
+    meshes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
     let distinct_principal: PrincipalAid = OTHER_GATEWAY.parse().unwrap();
     let root_issuer: PrincipalAid = ROOT_ISSUER.parse().unwrap();
@@ -1372,7 +1438,10 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
     .await;
 
     let direct = RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL);
-    *direct.host_runtime.lock().unwrap() = Some(runtime("stale-direct-rt"));
+    let CallRoute::Direct { ref host_runtime } = direct.route else {
+        panic!("direct route expected");
+    };
+    *host_runtime.lock().unwrap() = Some(runtime("stale-direct-rt"));
 
     // Self-node as gateway fails pre-send before any discovery traffic.
     let self_node_err = direct
@@ -1422,9 +1491,12 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
         "{target_gw_err:?}"
     );
 
-    // Switching to .via() allocates a fresh host_runtime cache instead of inheriting direct's cache.
+    // Switching to .via() allocates a fresh atomic route cache instead of inheriting direct's cache.
     let forwarded_caller = direct.via(GATEWAY.parse().unwrap());
-    assert!(forwarded_caller.host_runtime.lock().unwrap().is_none());
+    let CallRoute::Forwarded { ref runtimes, .. } = forwarded_caller.route else {
+        panic!("forwarded route expected");
+    };
+    assert!(runtimes.lock().unwrap().is_none());
 
     let bound = forwarded_caller
         .binding(
@@ -1507,7 +1579,13 @@ async fn denial_replay_from_seq_zero_onto_seq_one_is_uncertain_unverified() {
     .unwrap();
 }
 
-async fn spawn_eclipse_target(target: &Node, hop2_hits: Arc<Mutex<u64>>) -> JoinHandle<()> {
+/// Keep a target queryable serving every Hop 2 query until `stop` fires, sending a
+/// forged reply followed by a genuine target-signed reply on each query and counting hits.
+async fn spawn_eclipse_target(
+    target: &Node,
+    hop2_hits: Arc<Mutex<u64>>,
+    mut stop: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
     let target_route = actor_key(
         target.identity.deployment(),
         target.identity.node_aid(),
@@ -1522,28 +1600,60 @@ async fn spawn_eclipse_target(target: &Node, hop2_hits: Arc<Mutex<u64>>) -> Join
         .unwrap();
     let target_clone = Arc::clone(target);
     tokio::spawn(async move {
-        let query = target_q.recv_async().await.unwrap();
-        {
-            let mut hits = hop2_hits.lock().unwrap();
-            *hits = hits.checked_add(1).unwrap();
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                received = target_q.recv_async() => {
+                    let Ok(query) = received else { break };
+                    {
+                        let mut hits = hop2_hits.lock().unwrap();
+                        *hits = hits.checked_add(1).unwrap();
+                    }
+                    let binding = request_binding(&query.payload().unwrap().to_bytes()).unwrap();
+                    let reply_bytes = envelope::encode_reply(&binding, &Value::from(77_u64)).unwrap();
+                    drop(
+                        query
+                            .reply(query.key_expr().clone(), reply_bytes.clone())
+                            .attachment(b"rogue-forged-proof".to_vec())
+                            .await,
+                    );
+                    let genuine = target_clone
+                        .seal(reply_bytes, ProofPurpose::Reply, &binding)
+                        .await
+                        .unwrap();
+                    drop(
+                        query
+                            .reply(query.key_expr().clone(), genuine.protected)
+                            .attachment(genuine.proof.into_vec())
+                            .await,
+                    );
+                }
+            }
         }
-        let binding = request_binding(&query.payload().unwrap().to_bytes()).unwrap();
-        let reply_bytes = envelope::encode_reply(&binding, &Value::from(77_u64)).unwrap();
-        query
-            .reply(query.key_expr().clone(), reply_bytes.clone())
-            .attachment(b"rogue-forged-proof".to_vec())
-            .await
-            .unwrap();
-        let genuine = target_clone
-            .seal(reply_bytes, ProofPurpose::Reply, &binding)
-            .await
-            .unwrap();
-        query
-            .reply(query.key_expr().clone(), genuine.protected)
-            .attachment(genuine.proof.into_vec())
-            .await
-            .unwrap();
     })
+}
+
+async fn send_raw_forward(
+    caller_node: &Node,
+    protected: Vec<u8>,
+    proof: Vec<u8>,
+) -> Result<(), ()> {
+    let gw_fwd_key = gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap();
+    let replies = caller_node
+        .session
+        .native()
+        .get(String::from(gw_fwd_key))
+        .payload(protected)
+        .attachment(proof)
+        .target(zenoh::query::QueryTarget::BestMatching)
+        .timeout(Duration::from_millis(200))
+        .await
+        .unwrap();
+    if replies.recv_async().await.is_ok() {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1552,6 +1662,10 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         let gw_addr = reserved_address();
         let target_addr = reserved_address();
         let target = open(NODE, listening_at(target_addr.clone()), |d| d).await;
+        let hop2_hits = Arc::new(Mutex::new(0_u64));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        // Declare target queryable BEFORE opening gateway so Hop 2 route is active immediately.
+        let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits), stop_rx).await;
         let gateway = open(
             GATEWAY,
             Network::peer(
@@ -1566,19 +1680,17 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
             .expose_gateway(ForwardingConfig::standard())
             .await
             .unwrap();
-        let hop2_hits = Arc::new(Mutex::new(0_u64));
-        let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits)).await;
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
 
         let fwd_caller =
             RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
                 .via(GATEWAY.parse().unwrap());
-        let outcome = fwd_caller.call::<_, u64>("value", ()).await;
-        assert_eq!(outcome.unwrap(), 77);
-        target_task.await.unwrap();
+        let first = fwd_caller.call::<_, u64>("value", ()).await;
+        assert_eq!(first.unwrap(), 77);
+        assert_eq!(*hop2_hits.lock().unwrap(), 1);
 
-        // Replay exact seq=0 forwarded request directly at gateway/forward:
-        // GatewayReplayGuard drops it before touching Target (hop2_hits stays 1).
+        // Replay exact seq=0 forwarded request 3 times while target_q is STILL LIVE:
+        // GatewayReplayGuard drops every duplicate before touching Target (hop2_hits stays 1).
         let mut seq_zero = Meshes {
             host: Arc::clone(&target),
             caller: Arc::clone(&caller_node),
@@ -1598,20 +1710,118 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
             .seal(replay_protected, ProofPurpose::Request, &seq_zero)
             .await
             .unwrap();
-        let gw_fwd_key = gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap();
-        let burst = caller_node
-            .session
-            .native()
-            .get(String::from(gw_fwd_key))
-            .payload(replay_sealed.protected)
-            .attachment(replay_sealed.proof.into_vec())
-            .target(zenoh::query::QueryTarget::BestMatching)
-            .timeout(Duration::from_millis(250))
-            .await
-            .unwrap();
-        assert!(burst.recv_async().await.is_err());
+        for _ in 0..3 {
+            let outcome = send_raw_forward(
+                &caller_node,
+                replay_sealed.protected.clone(),
+                replay_sealed.proof.to_vec(),
+            )
+            .await;
+            assert!(outcome.is_err(), "replayed seq=0 burst must be dropped");
+        }
         assert_eq!(*hop2_hits.lock().unwrap(), 1);
 
+        // Prove target remained reachable throughout the burst with a fresh forwarded seq=1 call.
+        let second = fwd_caller.call::<_, u64>("value", ()).await;
+        assert_eq!(second.unwrap(), 77);
+        assert_eq!(*hop2_hits.lock().unwrap(), 2);
+
+        stop_tx.send(()).unwrap();
+        target_task.await.unwrap();
+        for exposure in gw_exposures.into_iter().rev() {
+            exposure.withdraw().await.unwrap();
+        }
+        caller_node.close().await.unwrap();
+        gateway.close().await.unwrap();
+        target.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() {
+    timeout(BOUND, async {
+        let gw_addr = reserved_address();
+        let target_addr = reserved_address();
+        let target = open(NODE, listening_at(target_addr.clone()), |d| d).await;
+        let hop2_hits = Arc::new(Mutex::new(0_u64));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits), stop_rx).await;
+        let gateway = open(
+            GATEWAY,
+            Network::peer(
+                Some(endpoints(&Holder::Router, vec![gw_addr.clone()])),
+                Some(endpoints(&Holder::Caller, vec![target_addr])),
+                deployment_roots(),
+            ),
+            |d| d,
+        )
+        .await;
+        let gw_exposures = gateway
+            .expose_gateway(ForwardingConfig::standard())
+            .await
+            .unwrap();
+        let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        let pair = Meshes {
+            host: Arc::clone(&target),
+            caller: Arc::clone(&caller_node),
+        };
+
+        // 1. Direct envelope (forwarding: None), 2. Wrong gateway AID, 3. Stale gateway runtime.
+        let bad_cases = [
+            None,
+            Some(ForwardingProvenance::single_hop(
+                OTHER_GATEWAY.parse().unwrap(),
+                gateway.runtime.clone(),
+            )),
+            Some(ForwardingProvenance::single_hop(
+                GATEWAY.parse().unwrap(),
+                runtime("stale-gw-runtime"),
+            )),
+        ];
+        for bad_forwarding in bad_cases {
+            let binding =
+                pair.binding_for(NODE, "value", OperationPermission::Send, bad_forwarding);
+            let sealed = pair.sealed(&binding).await;
+            let dropped =
+                send_raw_forward(&caller_node, sealed.protected, sealed.proof.into_vec()).await;
+            assert!(dropped.is_err(), "invalid hop must be dropped by gateway");
+        }
+
+        // 4. Valid gateway hop but forged origin_proof -> dropped before touching Target.
+        let valid_binding = pair.binding_for(
+            NODE,
+            "value",
+            OperationPermission::Send,
+            Some(ForwardingProvenance::single_hop(
+                GATEWAY.parse().unwrap(),
+                gateway.runtime.clone(),
+            )),
+        );
+        let valid_protected = envelope::encode_request(&valid_binding, &()).unwrap();
+        let forged_dropped = send_raw_forward(
+            &caller_node,
+            valid_protected,
+            b"forged-origin-proof".to_vec(),
+        )
+        .await;
+        assert!(
+            forged_dropped.is_err(),
+            "forged origin proof must be dropped"
+        );
+        assert_eq!(*hop2_hits.lock().unwrap(), 0);
+
+        // Positive control: genuine forwarded call reaches Target (proving gateway + target are live).
+        let fwd_caller =
+            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+                .via(GATEWAY.parse().unwrap());
+        let ok = fwd_caller.call::<_, u64>("value", ()).await;
+        assert_eq!(ok.unwrap(), 77);
+        assert_eq!(*hop2_hits.lock().unwrap(), 1);
+
+        stop_tx.send(()).unwrap();
+        target_task.await.unwrap();
         for exposure in gw_exposures.into_iter().rev() {
             exposure.withdraw().await.unwrap();
         }

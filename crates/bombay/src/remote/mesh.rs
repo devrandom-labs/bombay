@@ -27,7 +27,9 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget, Queryable, Reply};
 
-use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
+use super::envelope::{
+    self, DecodedRequest, DiscoveredForwardRoute, EnvelopeError, ForwardedProofs,
+};
 use super::forwarding::gateway_forward_key;
 use super::ingress::{Charged, try_retain_charged};
 use super::key::{self, QueryKey};
@@ -987,10 +989,12 @@ async fn answer<Id: MeshIdentity, R: Responder>(
 /// Whether a [`RemoteCaller`] reaches its target directly or through a two-hop gateway.
 #[derive(Clone)]
 enum CallRoute {
-    Direct,
+    Direct {
+        host_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
+    },
     Forwarded {
         gateway: NodeAid,
-        gateway_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
+        runtimes: Arc<Mutex<Option<DiscoveredForwardRoute>>>,
     },
 }
 
@@ -1007,8 +1011,6 @@ pub struct RemoteCaller<Id: MeshIdentity> {
     protocol: &'static str,
     timeout: Duration,
     route: CallRoute,
-    // The target's discovered runtime, forgotten after any uncertain call.
-    host_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
 }
 
 impl<Id: MeshIdentity> RemoteCaller<Id> {
@@ -1018,8 +1020,9 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             target,
             protocol,
             timeout: DEFAULT_CALL_TIMEOUT,
-            route: CallRoute::Direct,
-            host_runtime: Arc::default(),
+            route: CallRoute::Direct {
+                host_runtime: Arc::default(),
+            },
         }
     }
 
@@ -1030,7 +1033,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
 
     /// Route calls through the authenticated forwarding gateway `gateway` (`C -> G -> T`).
     ///
-    /// Allocates a fresh target runtime cache so switching routes never reuses another route's state.
+    /// Allocates a fresh runtime cache so switching routes never reuses another route's state.
     #[must_use]
     pub fn via(self, gateway: NodeAid) -> Self {
         Self {
@@ -1040,9 +1043,8 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             timeout: self.timeout,
             route: CallRoute::Forwarded {
                 gateway,
-                gateway_runtime: Arc::default(),
+                runtimes: Arc::default(),
             },
-            host_runtime: Arc::default(),
         }
     }
 
@@ -1154,8 +1156,8 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
 
     async fn resolve_route(&self) -> Result<ResolvedRoute, RemoteCallError<Id::Error>> {
         match &self.route {
-            CallRoute::Direct => {
-                let host_runtime = self.host_runtime().await?;
+            CallRoute::Direct { host_runtime } => {
+                let host_runtime = self.host_runtime(host_runtime).await?;
                 let send_key =
                     actor_key(self.mesh.identity.deployment(), &self.target, self.protocol)
                         .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
@@ -1165,20 +1167,16 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                     send_key,
                 })
             }
-            CallRoute::Forwarded {
-                gateway,
-                gateway_runtime,
-            } => {
+            CallRoute::Forwarded { gateway, runtimes } => {
                 self.check_gateway_distinct(gateway)?;
-                let (gw_runtime, host_runtime) =
-                    self.forwarded_runtimes(gateway, gateway_runtime).await?;
+                let discovered = self.forwarded_runtimes(gateway, runtimes).await?;
                 let send_key = gateway_forward_key(self.mesh.identity.deployment(), gateway)
                     .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
                 Ok(ResolvedRoute {
-                    host_runtime,
+                    host_runtime: discovered.target_runtime,
                     forwarding: Some(ForwardingProvenance::single_hop(
                         gateway.clone(),
-                        gw_runtime,
+                        discovered.gateway_runtime,
                     )),
                     send_key,
                 })
@@ -1205,40 +1203,28 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
     async fn forwarded_runtimes(
         &self,
         gateway: &NodeAid,
-        gateway_runtime: &Mutex<Option<RuntimeSessionId>>,
-    ) -> Result<(RuntimeSessionId, RuntimeSessionId), RemoteCallError<Id::Error>> {
-        let cached_host = self
-            .host_runtime
+        runtimes: &Mutex<Option<DiscoveredForwardRoute>>,
+    ) -> Result<DiscoveredForwardRoute, RemoteCallError<Id::Error>> {
+        let cached = runtimes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let cached_gateway = gateway_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let (Some(gw), Some(target)) = (cached_gateway, cached_host) {
-            return Ok((gw, target));
+        if let Some(discovered) = cached {
+            return Ok(discovered);
         }
         let discovered = self
             .mesh
             .discover_via_gateway(gateway, &self.target, self.timeout)
             .await?;
-        *gateway_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(discovered.gateway_runtime.clone());
-        *self
-            .host_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(discovered.target_runtime.clone());
-        Ok((discovered.gateway_runtime, discovered.target_runtime))
+        *runtimes.lock().unwrap_or_else(PoisonError::into_inner) = Some(discovered.clone());
+        Ok(discovered)
     }
 
-    async fn host_runtime(&self) -> Result<RuntimeSessionId, RemoteCallError<Id::Error>> {
-        let known = self
-            .host_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+    async fn host_runtime(
+        &self,
+        cache: &Mutex<Option<RuntimeSessionId>>,
+    ) -> Result<RuntimeSessionId, RemoteCallError<Id::Error>> {
+        let known = cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(runtime) = known {
             return Ok(runtime);
         }
@@ -1272,25 +1258,18 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 cause,
             })
         })?;
-        *self
-            .host_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(runtime.clone());
+        *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(runtime.clone());
         Ok(runtime)
     }
 
     fn forget_route_runtimes(&self) {
-        *self
-            .host_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        if let CallRoute::Forwarded {
-            gateway_runtime, ..
-        } = &self.route
-        {
-            *gateway_runtime
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
+        match &self.route {
+            CallRoute::Direct { host_runtime } => {
+                *host_runtime.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            CallRoute::Forwarded { runtimes, .. } => {
+                *runtimes.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
         }
     }
 
@@ -1386,7 +1365,6 @@ impl<Id: MeshIdentity> Clone for RemoteCaller<Id> {
             protocol: self.protocol,
             timeout: self.timeout,
             route: self.route.clone(),
-            host_runtime: Arc::clone(&self.host_runtime),
         }
     }
 }
