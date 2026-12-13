@@ -36,3 +36,7 @@ pub use crate::ports::identity::{
 #[cfg(all(test, not(bombay_layer_check)))]
 #[path = "../../tests/remote_key_support/cases.rs"]
 mod key_cases;
+
+#[cfg(all(test, not(bombay_layer_check)))]
+#[path = "../../tests/remote_parity/mod.rs"]
+mod parity;
