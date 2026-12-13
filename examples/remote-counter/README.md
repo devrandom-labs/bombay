@@ -36,6 +36,7 @@ standard input closes.
 | The call ran and replied | `counter value: N` | 0 |
 | Provably not run: startup, TLS, discovery or denial refused | `counter refused: ...` | 1 |
 | May have run: no verified reply within `WAIT_MS` | `counter uncertain: ...` | 2 |
+| The call ran and replied, but local shutdown failed | `counter value: N` / `counter shutdown refused: ...` | 3 |
 
 A customer with a foreign certificate is refused before anything is sent. A
 customer proving with the wrong secret is dropped unanswered by the server and

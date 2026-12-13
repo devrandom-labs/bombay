@@ -15,7 +15,6 @@ mod startup;
 pub use envelope::{EnvelopeError, request_binding};
 pub(crate) use forwarding::ForwardingMode;
 pub use forwarding::{DEFAULT_DISCOVERY_TIMEOUT, ForwardingConfig, ForwardingConfigError};
-pub use ingress::{IngressError, try_retain};
 pub use mesh::{
     CallOutput, DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, InboundCall, MeshCloseError,
     MeshIdentity, MeshStartupError, RemoteCallError, RemoteCaller, RemoteRefusal,
@@ -26,16 +25,16 @@ pub(crate) use mesh::{Exposure, Mesh, Responder};
 pub(crate) use mesh::{Retaining, actor_key, retaining};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 pub(crate) use session::TransportSession;
-pub use startup::NodeStartupRefusal;
+pub use startup::TransportStartupError;
 
-pub use crate::domain::wire::{Metadata, discovery, json, key};
+pub use crate::domain::wire::{discovery, json, key};
 pub use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
-    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, CompatibilityRefusal,
-    CompatibilityRequirement, DirectRoute, DiscoveryEpoch, ForwardingHop, ForwardingLimits,
-    ForwardingProvenance, ForwardingRefusal, ForwardingSupport, NodeAdvertisement,
-    OperationPermission, RouteCache, RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate,
-    WithdrawalUpdate,
+    AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
+    CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DirectRoute, DiscoveryEpoch,
+    ForwardingHop, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport,
+    IdentityStartupError, NodeAdvertisement, NodeAid, OperationPermission, RouteCache,
+    RouteCacheConfig, RouteResolution, RouteTime, RouteUpdate, WithdrawalUpdate,
 };
 
 #[cfg(all(test, not(bombay_layer_check)))]

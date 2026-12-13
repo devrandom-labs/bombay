@@ -33,7 +33,7 @@ exclude = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.96"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-only"
 repository = "https://github.com/devrandom-labs/bombay"
 
 [workspace.dependencies]

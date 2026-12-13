@@ -1,6 +1,6 @@
 //! Explicit application networking inputs and private native configuration.
 
-use super::startup::NodeStartupRefusal;
+use super::startup::TransportStartupError;
 use serde::Deserialize;
 use serde_json::Value;
 use std::fmt;
@@ -136,7 +136,7 @@ impl Network {
         clippy::too_many_lines,
         reason = "one coherent connection profile preserves every supplied direction and credential"
     )]
-    pub(super) fn to_configuration(&self) -> Result<Config, NodeStartupRefusal> {
+    pub(super) fn to_configuration(&self) -> Result<Config, TransportStartupError> {
         let (mode, connect, listen) = match &self.layout {
             NetworkLayout::Client { connect } => (WhatAmI::Client, Some(connect), None),
             NetworkLayout::Peer { connect, listen } => {
@@ -147,17 +147,17 @@ impl Network {
             }
         };
         if connect.is_none() && listen.is_none() {
-            return Err(NodeStartupRefusal::Unsupported {
+            return Err(TransportStartupError::Unsupported {
                 field: "connect/listen/endpoints",
             });
         }
         if self.batch_bytes.get() < MIN_BATCH_BYTES {
-            return Err(NodeStartupRefusal::Unsupported {
+            return Err(TransportStartupError::Unsupported {
                 field: "transport/link/tx/batch_size",
             });
         }
         if self.max_pending_links.get() == usize::MAX {
-            return Err(NodeStartupRefusal::Unsupported {
+            return Err(TransportStartupError::Unsupported {
                 field: "transport/unicast/accept_pending",
             });
         }
@@ -166,31 +166,31 @@ impl Network {
         let mut config = Config::default();
         config
             .set_id(None)
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "id" })?;
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported { field: "id" })?;
         config
             .set_mode(Some(mode))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "mode" })?;
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported { field: "mode" })?;
         config
             .set_queries_max_retained(Some(self.max_retained_queries))
-            .map_err(|_rejected_setting| NodeStartupRefusal::QueryLimitExcessive)?;
+            .map_err(|_rejected_setting| TransportStartupError::QueryLimitExcessive)?;
         let transport = &mut config.transport;
         transport
             .unicast
             .set_max_sessions(self.max_sessions.get())
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/unicast/max_sessions",
             })?;
         transport
             .unicast
             .set_accept_pending(self.max_pending_links.get())
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/unicast/accept_pending",
             })?;
         transport
             .link
             .tx
             .set_batch_size(self.batch_bytes.get())
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tx/batch_size",
             })?;
         transport
@@ -199,21 +199,21 @@ impl Network {
             .queue
             .size
             .set_data(DATA_BATCHES)
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tx/queue/size/data",
             })?;
         transport
             .link
             .rx
             .set_unicast_buffer_limit(Some(self.receive_buffer_bytes))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/rx/unicast_buffer_limit",
             })?;
         transport
             .link
             .rx
             .set_max_message_size(self.reassembly_bytes.get())
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/rx/max_message_size",
             })?;
         // This removes native refill waiting, not SDK locks or serialization.
@@ -225,7 +225,7 @@ impl Network {
             .congestion_control
             .drop
             .set_wait_before_drop(0)
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tx/queue/congestion_control/drop/wait_before_drop",
             })?;
         // Normal network replies inherit this query policy; local Get must set its own.
@@ -247,7 +247,7 @@ impl Network {
                 qos: None,
                 payload_size: None,
             }])
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "qos/network",
             })?;
         let outgoing = match connect {
@@ -264,62 +264,68 @@ impl Network {
         config
             .connect
             .set_endpoints(ModeDependentValue::Unique(outgoing))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "connect/endpoints",
             })?;
         config
             .listen
             .set_endpoints(ModeDependentValue::Unique(incoming))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "listen/endpoints",
             })?;
         config
             .scouting
             .multicast
             .set_enabled(Some(false))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "scouting" })?;
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "scouting",
+            })?;
         config
             .scouting
             .multicast
             .set_listen(Some(ModeDependentValue::Unique(false)))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "scouting" })?;
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "scouting",
+            })?;
         config
             .scouting
             .gossip
             .set_enabled(Some(false))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field: "scouting" })?;
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
+                field: "scouting",
+            })?;
         config
             .adminspace
             .set_enabled(false)
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "adminspace/enabled",
             })?;
         config
             .transport
             .link
             .set_protocols(Some(vec!["tls".into()]))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/protocols",
             })?;
         let tls = &mut config.transport.link.tls;
         tls.set_max_connections(Some(self.max_tls_connections))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tls/max_connections",
             })?;
         tls.set_enable_mtls(Some(true))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "enable_mtls",
             })?;
         tls.set_max_credential_file_bytes(Some(MAX_CREDENTIAL_FILE_BYTES))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tls/max_credential_file_bytes",
             })?;
         tls.set_verify_name_on_connect(Some(true))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "verify_name_on_connect",
             })?;
         tls.set_use_public_pki(Some(false))
-            .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported {
+            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "use_public_pki",
             })?;
         self.deployment_roots.declare(
@@ -361,20 +367,20 @@ impl Network {
 }
 
 impl ConnectionEndpoints {
-    fn endpoints(&self, field: &'static str) -> Result<Vec<EndPoint>, NodeStartupRefusal> {
+    fn endpoints(&self, field: &'static str) -> Result<Vec<EndPoint>, TransportStartupError> {
         if self.addresses.is_empty() {
-            return Err(NodeStartupRefusal::Unsupported { field });
+            return Err(TransportStartupError::Unsupported { field });
         }
         self.addresses
             .iter()
             .map(|address| {
                 let endpoint = EndPoint::new("tls", address.as_str(), "", "")
-                    .map_err(|cause| NodeStartupRefusal::Address { field, cause })?;
+                    .map_err(|cause| TransportStartupError::Address { field, cause })?;
                 if endpoint.address().as_ref() != address
                     || !endpoint.metadata().is_empty()
                     || !endpoint.config().is_empty()
                 {
-                    return Err(NodeStartupRefusal::Unsupported { field });
+                    return Err(TransportStartupError::Unsupported { field });
                 }
                 Ok(endpoint)
             })
@@ -392,20 +398,20 @@ impl CredentialSource {
             &mut TLSConf,
             Option<SecretValue>,
         ) -> Result<Option<SecretValue>, Option<SecretValue>>,
-    ) -> Result<(), NodeStartupRefusal> {
+    ) -> Result<(), TransportStartupError> {
         match self {
             Self::File(path) => {
                 let path = path
                     .to_str()
-                    .ok_or(NodeStartupRefusal::CredentialPath { field })?;
+                    .ok_or(TransportStartupError::CredentialPath { field })?;
                 file(tls, Some(path.to_owned()))
-                    .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field })?;
+                    .map_err(|_rejected_setting| TransportStartupError::Unsupported { field })?;
             }
             Self::Base64(encoded) => {
                 let secret = SecretValue::deserialize(Value::String(encoded.to_string()))
-                    .map_err(|cause| NodeStartupRefusal::CredentialValue { field, cause })?;
+                    .map_err(|cause| TransportStartupError::CredentialValue { field, cause })?;
                 base64(tls, Some(secret))
-                    .map_err(|_rejected_setting| NodeStartupRefusal::Unsupported { field })?;
+                    .map_err(|_rejected_setting| TransportStartupError::Unsupported { field })?;
             }
         }
         Ok(())

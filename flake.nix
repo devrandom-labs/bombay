@@ -394,7 +394,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test actor_interface --test fixed_supervisor_recovery -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery -- --nocapture
                 ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
@@ -407,7 +407,7 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_ingress --test remote_metadata --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test actor_interface --test fixed_supervisor_recovery
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test actor_interface --test fixed_supervisor_recovery
                 ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
               '';
             }
@@ -694,6 +694,40 @@
           };
           driver-law-evidence = self.checks.${system}.bombay-driver-law-evidence;
           actor-execution-law-evidence = self.checks.${system}.bombay-actor-execution-law-evidence;
+          # Offline Crane-cached bombay-rs --lib test binary for SIM-10 campaigns.
+          sim-campaign = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              pnameSuffix = "-sim-campaign";
+              nativeBuildInputs = [ pkgs.jq ];
+              buildPhaseCargoCommand = ''
+                cargoWithProfile test --locked --no-run -p bombay-rs --lib --message-format=json-render-diagnostics \
+                  > "$TMPDIR/sim-campaign-artifacts.json"
+                bin="$(jq -ers '
+                  [
+                    .[]
+                    | select(
+                        .reason == "compiler-artifact"
+                        and .target.name == "bombay"
+                        and (.target.kind | index("lib") != null)
+                        and .profile.test == true
+                        and (.executable | type == "string")
+                      )
+                    | .executable
+                  ]
+                  | if length == 1 then
+                      .[0]
+                    else
+                      error("expected one bombay-rs --lib test binary, found \(length)")
+                    end
+                ' "$TMPDIR/sim-campaign-artifacts.json")"
+                test -x "$bin"
+                install -Dm755 "$bin" "$out/bin/bombay-sim-campaign"
+              '';
+              doCheck = false;
+            }
+          );
           coverage = craneLib.cargoLlvmCov (
             commonArgs
             // {

@@ -1,6 +1,6 @@
 //! Configuration mapping and finite native ingress controls; no full service-lifetime proof.
 
-use super::super::startup::NodeStartupRefusal;
+use super::super::startup::TransportStartupError;
 use super::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 use serde_json::{Value, json};
 use std::error::Error;
@@ -101,19 +101,19 @@ fn unsupported_transport_limits_refuse_before_opening() {
     let excessive_tls = excessive_tls.to_configuration();
     assert!(matches!(
         undersized,
-        Err(NodeStartupRefusal::Unsupported {
+        Err(TransportStartupError::Unsupported {
             field: "transport/link/tx/batch_size"
         })
     ));
     assert!(matches!(
         excessive,
-        Err(NodeStartupRefusal::Unsupported {
+        Err(TransportStartupError::Unsupported {
             field: "transport/unicast/accept_pending"
         })
     ));
     assert!(matches!(
         excessive_tls,
-        Err(NodeStartupRefusal::Unsupported {
+        Err(TransportStartupError::Unsupported {
             field: "transport/link/tls/max_connections"
         })
     ));
@@ -383,7 +383,7 @@ fn mixed_credential_sources_preserve_each_selection_and_refused_original() {
     assert_eq!(before_refusal, after_refusal);
     assert!(matches!(
         refusal,
-        NodeStartupRefusal::Address {
+        TransportStartupError::Address {
             field: "connect/endpoints",
             ..
         }
@@ -507,7 +507,7 @@ fn empty_directions_and_absent_peer_connections_refuse_without_consuming_inputs(
         let after = originals(&network);
         assert_eq!(before, after);
         assert!(
-            matches!(refusal, NodeStartupRefusal::Unsupported { field } if field == expected_field)
+            matches!(refusal, TransportStartupError::Unsupported { field } if field == expected_field)
         );
     }
 }
@@ -556,7 +556,7 @@ fn injected_endpoint_metadata_and_configuration_are_not_plain_addresses() {
             let after = originals(&network);
             assert_eq!(before, after);
             assert!(
-                matches!(refusal, NodeStartupRefusal::Unsupported { field } if field == expected_field)
+                matches!(refusal, TransportStartupError::Unsupported { field } if field == expected_field)
             );
         }
     }
@@ -580,7 +580,7 @@ fn native_address_failures_preserve_the_actual_error_source_and_input() {
         let source = refusal
             .source()
             .expect("the native endpoint failure remains available");
-        let NodeStartupRefusal::Address { field, cause } = &refusal else {
+        let TransportStartupError::Address { field, cause } = &refusal else {
             panic!("native endpoint grammar owns this refusal");
         };
         let display = refusal.to_string();
@@ -598,7 +598,7 @@ fn native_address_failures_preserve_the_actual_error_source_and_input() {
         );
         assert_eq!(
             debug,
-            "NodeStartupRefusal(network address construction failed: connect/endpoints)"
+            "TransportStartupError(network address construction failed: connect/endpoints)"
         );
         assert_ne!(display, native_display);
     }
@@ -618,7 +618,10 @@ fn native_query_capacity_accepts_the_maximum_and_refuses_one_beyond() {
         Semaphore::MAX_PERMITS
     );
     assert_eq!(before, after);
-    assert!(matches!(refusal, NodeStartupRefusal::QueryLimitExcessive));
+    assert!(matches!(
+        refusal,
+        TransportStartupError::QueryLimitExcessive
+    ));
 }
 
 #[cfg(unix)]
@@ -653,7 +656,7 @@ fn non_utf8_credential_paths_preserve_all_five_original_allocations() {
         let after = originals(&network);
         assert_eq!(before, after);
         assert!(
-            matches!(refusal, NodeStartupRefusal::CredentialPath { field } if field == expected_field)
+            matches!(refusal, TransportStartupError::CredentialPath { field } if field == expected_field)
         );
     }
 }

@@ -4,8 +4,8 @@ use serde_json::Error as JsonError;
 use std::error::Error;
 use tokio::runtime::{RuntimeFlavor, TryCurrentError};
 
-/// Why the mesh session did not open.
-pub enum NodeStartupRefusal {
+/// Why the mesh transport session did not open.
+pub enum TransportStartupError {
     /// A supplied direction or generated setting cannot use the selected profile.
     Unsupported { field: &'static str },
     /// A credential file path cannot be represented without changing its bytes.
@@ -30,11 +30,11 @@ pub enum NodeStartupRefusal {
     HostFlavor { flavor: RuntimeFlavor },
 }
 
-impl fmt::Display for NodeStartupRefusal {
+impl fmt::Display for TransportStartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported { field } => {
-                write!(formatter, "unsupported Node connection setting: {field}")
+                write!(formatter, "unsupported mesh transport setting: {field}")
             }
             Self::CredentialPath { field } => {
                 write!(formatter, "unsupported credential path encoding: {field}")
@@ -48,29 +48,29 @@ impl fmt::Display for NodeStartupRefusal {
             Self::QueryLimitExcessive => {
                 formatter.write_str("retained query capacity exceeds the native supported maximum")
             }
-            Self::Open { .. } => formatter.write_str("native Node startup failed"),
+            Self::Open { .. } => formatter.write_str("native mesh transport startup failed"),
             Self::Host { cause } => write!(
                 formatter,
-                "the Node requires an entered Tokio runtime: {cause}"
+                "the mesh transport requires an entered Tokio runtime: {cause}"
             ),
             Self::HostFlavor { flavor } => write!(
                 formatter,
-                "the Node requires a multithreaded Tokio runtime, received {flavor:?}"
+                "the mesh transport requires a multithreaded Tokio runtime, received {flavor:?}"
             ),
         }
     }
 }
 
-impl fmt::Debug for NodeStartupRefusal {
+impl fmt::Debug for TransportStartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_tuple("NodeStartupRefusal")
+            .debug_tuple("TransportStartupError")
             .field(&format_args!("{self}"))
             .finish()
     }
 }
 
-impl Error for NodeStartupRefusal {
+impl Error for TransportStartupError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Open { cause } | Self::Address { cause, .. } => Some(cause.as_ref()),

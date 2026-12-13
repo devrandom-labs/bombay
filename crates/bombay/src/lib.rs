@@ -82,20 +82,19 @@ pub mod remote {
         ConfiguredIdentity, DispatchError, Exposed, ExposedRegistration, Meshed, RemoteActor,
         RemoteRef,
     };
-    pub use crate::domain::wire::key;
-    pub use crate::ports::identity::{DeploymentId, NodeAid};
     pub use crate::remote_adapter::{
         AdvertisedProtocol, AdvertisementEndpoint, AdvertisementError, AdvertisementLimits,
-        AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, CallOutput,
-        CompatibilityRefusal, CompatibilityRequirement, ConnectionEndpoints, CredentialSource,
-        DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, DirectRoute,
-        DiscoveryEpoch, EnvelopeError, ForwardingConfig, ForwardingConfigError, ForwardingHop,
-        ForwardingLimits, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, InboundCall,
-        IngressError, MeshCloseError, MeshIdentity, MeshStartupError, Metadata, Network,
-        NetworkLayout, NodeAdvertisement, NodeStartupRefusal, OperationPermission, RemoteCallError,
-        RemoteCaller, RemoteRefusal, RemoteUncertainty, RouteCache, RouteCacheConfig,
-        RouteResolution, RouteTime, RouteUpdate, WithdrawalUpdate, discovery, json,
-        request_binding, try_retain,
+        AdvertisementRoute, AdvertisementVersion, AdvertisementWithdrawal, AuthorizationDenial,
+        CallOutput, CompatibilityRefusal, CompatibilityRequirement, ConnectionEndpoints,
+        CredentialSource, DEFAULT_CALL_TIMEOUT, DEFAULT_DISCOVERY_TIMEOUT,
+        DEFAULT_MESH_WIRE_LIMITS, DeploymentId, DirectRoute, DiscoveryEpoch, EnvelopeError,
+        ForwardingConfig, ForwardingConfigError, ForwardingHop, ForwardingLimits,
+        ForwardingProvenance, ForwardingRefusal, ForwardingSupport, IdentityStartupError,
+        InboundCall, MeshCloseError, MeshIdentity, MeshStartupError, Network, NetworkLayout,
+        NodeAdvertisement, NodeAid, OperationPermission, RemoteCallError, RemoteCaller,
+        RemoteRefusal, RemoteUncertainty, RouteCache, RouteCacheConfig, RouteResolution, RouteTime,
+        RouteUpdate, TransportStartupError, WithdrawalUpdate, discovery, json, key,
+        request_binding,
     };
 }
 mod retirement;

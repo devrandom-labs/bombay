@@ -91,6 +91,7 @@ the message-level `LocalClient`.
 | `.store(store)` | With `durable`: the event store every aggregate uses |
 | `.identity(identity)` | With `remote`: join the deployment's mTLS mesh in production mode |
 | `.test_identity(identity)` | With `remote`: join the mTLS mesh allowing simulated test proofs |
+| `.enable_forwarding()` / `.with_forwarding(config)` | With `remote` (after `.identity(..)` / `.test_identity(..)`): expose two-hop authenticated gateway forwarding routes |
 | `.actor(registration)` | Register an actor, pool, supervised actor, exposed remote actor (`.expose()`), or aggregate |
 | `.external::<P>()` | Establish one external mailbox before startup |
 | `.start().await` | Start registrations in call order |
@@ -601,6 +602,17 @@ impl Counter {
         self.value += by;
         self.value
     }
+
+    #[bombay(permission = "stop")]
+    fn halt(&mut self) -> u64 {
+        self.value
+    }
+
+    #[bombay(permission = "administer")]
+    fn reset(&mut self, value: u64) -> u64 {
+        self.value = value;
+        self.value
+    }
 }
 
 # pub async fn run(identity: impl MeshIdentity, peer: NodeAid) -> Result<(), Box<dyn std::error::Error>> {
@@ -621,7 +633,8 @@ app.shutdown().await?;
 mTLS Zenoh mesh as one node. `identity` implements `bombay::remote::MeshIdentity`:
 the node AID, deployment, tenant, `Network`, assurance, wire limits
 (`DEFAULT_MESH_WIRE_LIMITS` allows a 16 KiB proof), request/reply proof
-protection and verification, and an optional `authorize_inbound` hook.
+protection and verification, and optional `authorize_inbound`,
+`authorize_forwarding`, `grant_issuer` and `authority_revision` hooks.
 `Network` exposes all three first-class Zenoh mesh roles (`NetworkLayout`):
 
 - `Network::client(connect, deployment_roots)` (`NetworkLayout::Client`) —
@@ -645,36 +658,125 @@ implements `RemoteActor`. Arguments and outputs travel as JSON, so each must
 implement `serde::Serialize` and `serde::Deserialize`. Every `&self` /
 `&mut self` method of that impl is callable by every verified peer, so an impl
 mixing `pub` and private methods does not compile: keep private helpers in a
-separate `impl` block. `.actor(actor.expose())`, `.actor(actor.workers(n).expose())`
-or `.actor(actor.supervise().expose())` declares the actor's route once the
+separate `impl` block. Methods default to `OperationPermission::Send`
+(`#[bombay(permission = "send")]`); annotate privileged methods with
+`#[bombay(permission = "stop")]` (`OperationPermission::Stop`) or
+`#[bombay(permission = "administer")]` (`OperationPermission::Administer`) so
+caller requests (`RemoteCaller::call_with_permission`) and host route checks
+(`RemoteActor::operation_permission`) both bind that permission.
+`#[bombay(permission = ...)]` is rejected on non-remote actors and on items
+other than `&self` / `&mut self` methods, and remote method names cannot shadow
+`RemoteRef`'s `with_timeout` or `via`.
+`.actor(actor.expose())`, `.actor(actor.workers(n).expose())` or
+`.actor(actor.supervise().expose())` declares the actor's route once the
 application starts; without an identity it does not compile, and two exposed
 actors sharing one protocol name are refused at start
 (`StartupError::DuplicateProtocol`). The exposed actor stays reachable locally
 through `app.actor::<A, _>()`.
 
 `app.remote::<A>(peer_aid)`, where `peer_aid` is a `bombay::remote::NodeAid`
-(re-exported with `DeploymentId` from `bombay::ports::identity`), returns a
-cloneable `RemoteRef` that dereferences
-to a typed client with one async method per actor method. Each returns
+(re-exported from `bombay::ports::identity` alongside `AuthorizationDenial`,
+`DeploymentId`, `ForwardingHop`, `ForwardingLimits`, `ForwardingProvenance`,
+`ForwardingRefusal`, `IdentityStartupError` and `OperationPermission`), returns a
+cloneable `RemoteRef` that dereferences to a typed client with one async method
+per actor method. `.with_timeout(duration)` overrides the default call wait
+(`DEFAULT_CALL_TIMEOUT`), and `.via(gateway_aid)` routes every call on that
+reference through a two-hop authenticated forwarding gateway (`C -> G -> T`),
+allocating a fresh target runtime cache so switching routes never reuses
+another route's cached runtime. Each method returns
 `Result<Output, RemoteCallError<_>>`:
 
 - `Protection`, `Refused` and `Denied` prove the method did not run (`Denied`
-  is the host's authenticated denial).
+  is the target host's authenticated denial; pre-send forwarding provenance
+  failures return `Refused(RemoteRefusal::Forwarding(_))`).
 - `Uncertain` means it may have run: the request left this node and no
   verified reply arrived within the reference's timeout (`with_timeout`).
 
+Gateway forwarding is disabled by default. A meshed node opts in with
+`App::enable_forwarding()` (using `ForwardingConfig::standard()`, which pairs
+`DEFAULT_CALL_TIMEOUT` for Hop 2 with `DEFAULT_DISCOVERY_TIMEOUT` for target
+discovery) or `App::with_forwarding(config)` with validated timeouts from
+`ForwardingConfig::new(forward_timeout, discovery_timeout)`:
+
+```rust,no_run
+# #[cfg(feature = "remote")]
+# mod forwarding_example {
+use core::time::Duration;
+use bombay::prelude::*;
+use bombay::remote::{ForwardingConfig, NodeAid};
+
+#[derive(Default)]
+struct Counter {
+    value: u64,
+}
+
+#[bombay::actor(remote)]
+impl Counter {
+    #[bombay(permission = "administer")]
+    fn reset(&mut self, value: u64) -> u64 {
+        self.value = value;
+        self.value
+    }
+}
+
+# pub async fn run(
+#     gateway_identity: impl MeshIdentity,
+#     custom_gateway_identity: impl MeshIdentity,
+#     caller_identity: impl MeshIdentity,
+#     gateway: NodeAid,
+#     target: NodeAid,
+# ) -> Result<(), Box<dyn std::error::Error>> {
+let gateway_app = App::new()
+    .identity(gateway_identity)
+    .enable_forwarding()
+    .start()
+    .await?;
+let custom_gateway = App::new()
+    .identity(custom_gateway_identity)
+    .with_forwarding(ForwardingConfig::new(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+    )?)
+    .start()
+    .await?;
+let caller_app = App::new().identity(caller_identity).start().await?;
+let _ = caller_app.remote::<Counter>(target).via(gateway).reset(0).await?;
+caller_app.shutdown().await?;
+custom_gateway.shutdown().await?;
+gateway_app.shutdown().await?;
+# Ok(())
+# }
+# }
+# fn main() {}
+```
+
 Before verification the host checks the request's route and scope: its
-deployment, node, runtime, tenant, controller, actor name, protocol and `Send`
-permission. Each request carries a sequence, monotonic per target runtime,
-that the host checks against its replay window before `authorize_inbound`
-and reserves only for an authorized call, so a denied caller claims no replay
-session. A refused request is dropped unanswered. A caller keeps reading
-replies past any unverifiable one until a verified reply or denial arrives.
-Discovery is unauthenticated: a deployment member answering for another
-node's AID can black-hole calls to it (they end `Uncertain`) but cannot forge
-a reply. Shutdown withdraws every route, answering accepted calls, closes the
-session and then retires the actors. `bombay::testing::SimulatedMeshIdentity`
-proves with a keyed SHA-256 digest for tests and examples.
+deployment, node, runtime, tenant, controller, actor name, protocol and the
+method's declared `OperationPermission` (`Send` by default, or `Stop` /
+`Administer` from `#[bombay(permission = ...)]`; unknown methods and permission
+mismatches are dropped unanswered). On a forwarded call, the gateway checks
+deployment and two-hop `ForwardingProvenance`, verifies the original caller's
+request proof, filters duplicate bursts through its bounded replay guard,
+consults `authorize_forwarding` (dropping refused relays unanswered rather than
+fabricating `Denied`), countersigns the unmodified request bytes and origin
+proof with `bombay::ports::identity::ProofPurpose::Forward`, and relays the
+target's first verified reply or denial verbatim. The target validates the
+two-hop provenance, verifies both the gateway attestation and the original
+caller's proof, checks its replay window against the original caller session
+(never substituting the gateway), and runs `authorize_inbound` with the
+original caller's `EvidenceClaims` and `RequestBinding` (`request.caller`,
+`request.forwarding`) before passing the admitted `InboundCall`
+(`InboundCall::caller`, `InboundCall::forwarding`) to `RemoteActor::dispatch`. Each request
+carries a sequence, monotonic per target runtime, that the host checks against
+its replay window before `authorize_inbound` and reserves only for an
+authorized call, so a denied caller claims no replay session. A refused request
+is dropped unanswered. A caller keeps reading replies past any unverifiable one
+until a verified reply or denial arrives. Discovery is unauthenticated: a
+deployment member answering for another node's AID can black-hole calls to it
+(they end `Uncertain`) but cannot forge a reply. Shutdown withdraws every
+route, answering accepted calls, closes the session and then retires the
+actors. `bombay::testing::SimulatedMeshIdentity` proves with a keyed SHA-256
+digest for tests and examples.
 
 ## Imports and sources
 
@@ -696,4 +798,4 @@ Behavior authoring vocabulary (`Actions`,
 | Templates | [`actors/actor_ext.rs`](../crates/bombay/src/actors/actor_ext.rs) | [actor-templates](../examples/actor-templates/src/main.rs) |
 | Aggregates | [`durable/aggregate.rs`](../crates/bombay/src/durable/aggregate.rs), [`application/aggregate.rs`](../crates/bombay/src/application/aggregate.rs) | [durable-entity](../examples/durable-entity/src/main.rs), [`tests/aggregate.rs`](../crates/bombay/tests/aggregate.rs) |
 | HTTP | [`application/http.rs`](../crates/bombay/src/application/http.rs) | [axum](../examples/axum/src/main.rs) |
-| Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |
+| Remote | [`application/remote.rs`](../crates/bombay/src/application/remote.rs), [`remote/mesh.rs`](../crates/bombay/src/remote/mesh.rs), [`remote/forwarding.rs`](../crates/bombay/src/remote/forwarding.rs) | [remote-counter](../examples/remote-counter/src/main.rs), [`tests/remote_app.rs`](../crates/bombay/tests/remote_app.rs) |
