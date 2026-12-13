@@ -24,26 +24,33 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use super::super::forwarding::{
+    DEFAULT_DISCOVERY_TIMEOUT, ForwardedKey, ForwardingConfig, ForwardingConfigError,
+    GatewayReplayGuard, ReplayAdmission, gateway_discover_key, gateway_forward_key,
+};
 use super::super::key_cases::refused_keys;
 use super::{
-    Admission, CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, REPLAY_SESSIONS,
-    RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
-    json,
+    Admission, CallOutput, CallRoute, InboundCall, InboundRefusal, Mesh, MeshIdentity,
+    REPLAY_SESSIONS, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
+    Sealed, actor_key, json, node_key,
 };
 use crate::domain::auth::ReplayRefusal;
 use crate::ports::identity::{
-    ActorName, AuthorizationDenial, DeploymentId, DeploymentMode, EvidenceClaims,
-    IdentityAssurance, NodeAid, OperationPermission, PrincipalAid, ProofBinding, ProofEvidence,
-    ProofPurpose, ProtectionInput, ProtocolName, RequestBinding, RuntimeSessionId, TenantId,
-    VerificationFailure, VerificationInput,
+    ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
+    ForwardingProvenance, ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission,
+    PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtectionInput, ProtocolName,
+    RequestBinding, RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
-use crate::remote::{DEFAULT_MESH_WIRE_LIMITS, Network, request_binding};
-use crate::remote_adapter::envelope;
+use crate::remote::{DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, Network, request_binding};
+use crate::remote_adapter::envelope::{self, EnvelopeError, ForwardedProofs};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 
 const NODE: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const OTHER: &str = "EG5vYm9keQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const GATEWAY: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const OTHER_GATEWAY: &str = "EGdhdGV3YXktMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const ROOT_ISSUER: &str = "EHJvb3QtYXV0aG9yaXR5AAAAAAAAAAAAAAAAAAAAAAAA";
 const PROTOCOL: &str = "Counter";
 const BOUND: Duration = Duration::from_secs(30);
 
@@ -62,6 +69,9 @@ struct Double {
     inner: SimulatedMeshIdentity,
     limits: json::Limits,
     conduct: Conduct,
+    principal_override: Option<PrincipalAid>,
+    grant_issuer_override: Option<PrincipalAid>,
+    authority_revision_override: u64,
 }
 
 impl Double {
@@ -74,6 +84,17 @@ impl Double {
         self.conduct = conduct;
         self
     }
+
+    fn principal_as(mut self, principal: PrincipalAid) -> Self {
+        self.principal_override = Some(principal);
+        self
+    }
+
+    fn issued_by(mut self, issuer: PrincipalAid, revision: u64) -> Self {
+        self.grant_issuer_override = Some(issuer);
+        self.authority_revision_override = revision;
+        self
+    }
 }
 
 impl MeshIdentity for Double {
@@ -81,6 +102,22 @@ impl MeshIdentity for Double {
 
     fn node_aid(&self) -> &NodeAid {
         self.inner.node_aid()
+    }
+
+    fn principal(&self) -> PrincipalAid {
+        self.principal_override
+            .clone()
+            .unwrap_or_else(|| self.inner.principal())
+    }
+
+    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
+        self.grant_issuer_override
+            .clone()
+            .unwrap_or_else(|| self.inner.grant_issuer(target))
+    }
+
+    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+        self.authority_revision_override
     }
 
     fn deployment(&self) -> &DeploymentId {
@@ -175,12 +212,24 @@ async fn open(node: &str, network: Network, configure: impl FnOnce(Double) -> Do
         inner: SimulatedMeshIdentity::new(node.parse().unwrap(), deployment(), network, 7),
         limits: DEFAULT_MESH_WIRE_LIMITS,
         conduct: Conduct::Honest,
+        principal_override: None,
+        grant_issuer_override: None,
+        authority_revision_override: 0,
     };
     Arc::new(
         Mesh::open(configure(identity), DeploymentMode::ExplicitTest)
             .await
             .unwrap(),
     )
+}
+
+fn counter_permission(method: &str) -> Option<OperationPermission> {
+    match method {
+        "increment" | "value" => Some(OperationPermission::Send),
+        "halt" => Some(OperationPermission::Stop),
+        "reconfigure" => Some(OperationPermission::Administer),
+        _ => None,
+    }
 }
 
 /// The host admitting and a distinct caller sealing, as a delegation requires.
@@ -226,12 +275,22 @@ impl Meshes {
     }
 
     fn binding(&self, target: &str, method: &'static str) -> RequestBinding {
+        self.binding_for(target, method, OperationPermission::Send, None)
+    }
+
+    fn binding_for(
+        &self,
+        target: &str,
+        method: &'static str,
+        permission: OperationPermission,
+        forwarding: Option<ForwardingProvenance>,
+    ) -> RequestBinding {
         RemoteCaller::new(
             Arc::clone(&self.caller),
             target.parse::<NodeAid>().unwrap(),
             PROTOCOL,
         )
-        .binding(method, OperationPermission::Send, self.host.runtime.clone())
+        .binding(method, permission, self.host.runtime.clone(), forwarding)
         .unwrap()
     }
 
@@ -248,14 +307,22 @@ impl Meshes {
         request: &Sealed,
     ) -> Result<Admission, InboundRefusal<SimulatedProofError>> {
         self.host
-            .admit(&request.protected, &request.proof, &protocol())
+            .admit(
+                &request.protected,
+                &request.proof,
+                &protocol(),
+                counter_permission,
+            )
             .await
     }
 
     /// A reference to the host's `Counter` that already knows its runtime.
     fn counter(&self) -> RemoteCaller<Double> {
         let caller = RemoteCaller::new(Arc::clone(&self.caller), NODE.parse().unwrap(), PROTOCOL);
-        *caller.host_runtime.lock().unwrap() = Some(self.host.runtime.clone());
+        let CallRoute::Direct { ref host_runtime } = caller.route else {
+            panic!("direct route expected");
+        };
+        *host_runtime.lock().unwrap() = Some(self.host.runtime.clone());
         caller
     }
 
@@ -323,7 +390,12 @@ async fn a_request_for_another_node_or_protocol_is_misrouted() {
     let other = ProtocolName::try_from(Box::<str>::from("Other")).unwrap();
     let misrouted = meshes
         .host
-        .admit(&request.protected, &request.proof, &other)
+        .admit(
+            &request.protected,
+            &request.proof,
+            &other,
+            counter_permission,
+        )
         .await;
     assert!(
         matches!(misrouted, Err(InboundRefusal::Misrouted)),
@@ -384,7 +456,7 @@ async fn a_tampered_proof_is_unverified_and_reserves_nothing() {
 
     let unverified = meshes
         .host
-        .admit(&request.protected, &forged, &protocol())
+        .admit(&request.protected, &forged, &protocol(), counter_permission)
         .await;
     assert!(
         matches!(unverified, Err(InboundRefusal::Unverified(_))),
@@ -480,7 +552,12 @@ async fn requests_beyond_the_identity_s_wire_limits_are_refused_on_both_sides() 
     };
     let inbound = small
         .host
-        .admit(&request.protected, &request.proof, &protocol())
+        .admit(
+            &request.protected,
+            &request.proof,
+            &protocol(),
+            counter_permission,
+        )
         .await;
     assert!(
         matches!(
@@ -541,6 +618,10 @@ struct Counting {
 
 impl Responder for Counting {
     type Error = Infallible;
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        counter_permission(method)
+    }
 
     fn respond(
         &self,
@@ -797,6 +878,10 @@ struct Gated {
 impl Responder for Gated {
     type Error = Infallible;
 
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        counter_permission(method)
+    }
+
     fn respond(
         &self,
         _call: InboundCall,
@@ -877,4 +962,986 @@ fn the_default_wire_limits_fit_a_proof_of_16_kib() {
             ..json::Limits::standard()
         }
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_forwarding_roundtrip_direct_wire_compatibility_and_malformed_frames() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let direct = meshes.binding(NODE, "increment");
+    let direct_bytes = envelope::encode_request(&direct, &(3_u64,)).unwrap();
+    let direct_text = core::str::from_utf8(&direct_bytes).unwrap();
+    assert!(!direct_text.contains("\"forwarding\""));
+    assert_eq!(request_binding(&direct_bytes).unwrap(), direct);
+
+    let provenance = ForwardingProvenance::single_hop(GATEWAY.parse().unwrap(), runtime("gw-rt"));
+    let forwarded = meshes.binding_for(
+        NODE,
+        "increment",
+        OperationPermission::Send,
+        Some(provenance),
+    );
+    let forwarded_bytes = envelope::encode_request(&forwarded, &(3_u64,)).unwrap();
+    assert_eq!(request_binding(&forwarded_bytes).unwrap(), forwarded);
+
+    // Empty forwarding array and depth > 1 fail closed at decode.
+    let mut empty_json: Value = serde_json::from_slice(&forwarded_bytes).unwrap();
+    empty_json["bombay"]["forwarding"] = serde_json::json!([]);
+    let empty_err = request_binding(&serde_json::to_vec(&empty_json).unwrap());
+    assert!(
+        matches!(
+            empty_err,
+            Err(EnvelopeError::Forwarding(ForwardingRefusal::Empty))
+        ),
+        "{empty_err:?}"
+    );
+
+    let mut deep_json: Value = serde_json::from_slice(&forwarded_bytes).unwrap();
+    deep_json["bombay"]["forwarding"] = serde_json::json!([
+        {"gateway": GATEWAY, "runtime": "gw-1"},
+        {"gateway": OTHER_GATEWAY, "runtime": "gw-2"}
+    ]);
+    let deep_err = request_binding(&serde_json::to_vec(&deep_json).unwrap());
+    assert!(
+        matches!(
+            deep_err,
+            Err(EnvelopeError::Forwarding(ForwardingRefusal::TooDeep))
+        ),
+        "{deep_err:?}"
+    );
+
+    // Attestation & Hop 2 proof framing roundtrip + fail-closed checks.
+    let attestation = envelope::encode_forward_attestation(b"req", b"sig").unwrap();
+    assert!(attestation.starts_with(b"bombay/forward/v1\0"));
+    assert!(matches!(
+        envelope::encode_forward_attestation(b"", b"sig"),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    assert!(matches!(
+        envelope::encode_forward_attestation(b"req", b""),
+        Err(EnvelopeError::ProofFrame)
+    ));
+
+    let framed = envelope::encode_forwarded_proofs(b"origin-sig", b"gw-sig").unwrap();
+    let decoded = envelope::decode_forwarded_proofs(&framed).unwrap();
+    assert_eq!(
+        decoded,
+        ForwardedProofs {
+            origin: b"origin-sig",
+            gateway: b"gw-sig",
+        }
+    );
+    assert!(matches!(
+        envelope::encode_forwarded_proofs(b"", b"gw"),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    assert!(matches!(
+        envelope::encode_forwarded_proofs(b"orig", b""),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    let mut bad_version = framed.clone();
+    bad_version[0] = 2;
+    assert!(matches!(
+        envelope::decode_forwarded_proofs(&bad_version),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    assert!(matches!(
+        envelope::decode_forwarded_proofs(&framed[..framed.len() - 1]),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    let mut trailing = framed.clone();
+    trailing.push(0);
+    assert!(matches!(
+        envelope::decode_forwarded_proofs(&trailing),
+        Err(EnvelopeError::ProofFrame)
+    ));
+
+    // Atomic gateway discovery framing roundtrip + invalid runtime rejection.
+    let gw_rt = runtime("gw-rt");
+    let target_rt = runtime("target-rt");
+    let encoded_disc = envelope::encode_gateway_discovery(&gw_rt, &target_rt).unwrap();
+    let decoded_disc = envelope::decode_gateway_discovery(&encoded_disc).unwrap();
+    assert_eq!(decoded_disc.gateway_runtime, gw_rt);
+    assert_eq!(decoded_disc.target_runtime, target_rt);
+    assert!(matches!(
+        envelope::decode_gateway_discovery(br#"{"gateway_runtime":"","target_runtime":"ok"}"#),
+        Err(EnvelopeError::Name {
+            field: "gateway_runtime",
+            ..
+        })
+    ));
+
+    meshes.close().await;
+}
+
+#[test]
+fn forwarding_config_and_gateway_keys_invariants() {
+    assert_eq!(
+        ForwardingConfig::new(Duration::ZERO, DEFAULT_DISCOVERY_TIMEOUT),
+        Err(ForwardingConfigError::ZeroForwardTimeout)
+    );
+    assert_eq!(
+        ForwardingConfig::new(DEFAULT_CALL_TIMEOUT, Duration::ZERO),
+        Err(ForwardingConfigError::ZeroDiscoveryTimeout)
+    );
+    let standard = ForwardingConfig::default();
+    assert_eq!(standard, ForwardingConfig::standard());
+    assert_eq!(standard.forward_timeout(), DEFAULT_CALL_TIMEOUT);
+    assert_eq!(standard.discovery_timeout(), DEFAULT_DISCOVERY_TIMEOUT);
+
+    let dep = deployment();
+    let gw: NodeAid = GATEWAY.parse().unwrap();
+    let discover_key = String::from(gateway_discover_key(&dep, &gw).unwrap());
+    let forward_key = String::from(gateway_forward_key(&dep, &gw).unwrap());
+    assert!(discover_key.starts_with("bombay/v1-gw/"));
+    assert!(forward_key.starts_with("bombay/v1-gw/"));
+    assert_ne!(
+        discover_key,
+        String::from(actor_key(&dep, &gw, "discover").unwrap())
+    );
+    assert_ne!(
+        forward_key,
+        String::from(actor_key(&dep, &gw, "forward").unwrap())
+    );
+}
+
+#[test]
+fn gateway_replay_guard_scopes_targets_and_evicts_fifo() {
+    let mut guard = GatewayReplayGuard::new(NonZeroUsize::new(2).unwrap());
+    let caller = CallerSession {
+        principal: CALLER.parse().unwrap(),
+        runtime: runtime("caller-rt"),
+    };
+    let k_t1 = ForwardedKey {
+        caller: caller.clone(),
+        target_runtime: runtime("target-1"),
+        sequence: 0,
+    };
+    let k_t2 = ForwardedKey {
+        caller: caller.clone(),
+        target_runtime: runtime("target-2"),
+        sequence: 0,
+    };
+    let k_t3 = ForwardedKey {
+        caller,
+        target_runtime: runtime("target-3"),
+        sequence: 0,
+    };
+    assert!(!guard.contains(&k_t1));
+    let first_t1 = guard.record(k_t1.clone());
+    assert_eq!(first_t1, ReplayAdmission::Fresh);
+    assert!(guard.contains(&k_t1));
+    let dup_t1 = guard.record(k_t1.clone());
+    assert_eq!(dup_t1, ReplayAdmission::Duplicate);
+    // Distinct target_runtime with same (caller, seq=0) must not collide.
+    let first_t2 = guard.record(k_t2.clone());
+    assert_eq!(first_t2, ReplayAdmission::Fresh);
+    // Recording a 3rd entry at capacity 2 evicts the oldest (k_t1) while retaining k_t2.
+    let first_t3 = guard.record(k_t3.clone());
+    assert_eq!(first_t3, ReplayAdmission::Fresh);
+    assert!(!guard.contains(&k_t1));
+    assert!(guard.contains(&k_t2));
+    assert!(guard.contains(&k_t3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn net13_per_operation_permissions_admit_matching_and_refuse_downgrades() {
+    let meshes = Meshes::open(|identity| identity).await;
+
+    let stop_binding = meshes.binding_for(NODE, "halt", OperationPermission::Stop, None);
+    let stop_admitted = meshes.admitted(&meshes.sealed(&stop_binding).await).await;
+    assert!(
+        matches!(stop_admitted, Ok(Admission::Call { .. })),
+        "{stop_admitted:?}"
+    );
+
+    let admin_binding =
+        meshes.binding_for(NODE, "reconfigure", OperationPermission::Administer, None);
+    let admin_admitted = meshes.admitted(&meshes.sealed(&admin_binding).await).await;
+    assert!(
+        matches!(admin_admitted, Ok(Admission::Call { .. })),
+        "{admin_admitted:?}"
+    );
+
+    for (method, wrong_permission) in [
+        ("halt", OperationPermission::Send),
+        ("reconfigure", OperationPermission::Send),
+        ("reconfigure", OperationPermission::Stop),
+        ("unknown_method", OperationPermission::Send),
+    ] {
+        let downgraded = meshes.binding_for(NODE, method, wrong_permission, None);
+        let refused = meshes.admitted(&meshes.sealed(&downgraded).await).await;
+        assert!(
+            matches!(refused, Err(InboundRefusal::Misrouted)),
+            "{method}/{wrong_permission:?}: {refused:?}"
+        );
+    }
+
+    meshes.close().await;
+}
+
+async fn seal_hop2_frame(
+    gateway_node: &Node,
+    binding: &RequestBinding,
+    origin_protected: &[u8],
+    origin_proof: &[u8],
+) -> Vec<u8> {
+    let forward_bytes =
+        envelope::encode_forward_attestation(origin_protected, origin_proof).unwrap();
+    let gw_proof = gateway_node
+        .identity
+        .protect(ProtectionInput {
+            protected: &forward_bytes,
+            binding: ProofBinding {
+                purpose: ProofPurpose::Forward,
+                request: binding,
+            },
+        })
+        .await
+        .unwrap();
+    envelope::encode_forwarded_proofs(origin_proof, &gw_proof).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hop_admit_accepts_valid_forwarded_call_and_rejects_replay() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let gateway_node = open(GATEWAY, listening_at(reserved_address()), |double| double).await;
+    let provenance =
+        ForwardingProvenance::single_hop(GATEWAY.parse().unwrap(), gateway_node.runtime.clone());
+    let binding = meshes.binding_for(
+        NODE,
+        "halt",
+        OperationPermission::Stop,
+        Some(provenance.clone()),
+    );
+    let origin = meshes.sealed(&binding).await;
+    let hop2_attachment =
+        seal_hop2_frame(&gateway_node, &binding, &origin.protected, &origin.proof).await;
+
+    let admitted = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &hop2_attachment,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    let Ok(Admission::Call {
+        binding: admitted_binding,
+        call,
+    }) = admitted
+    else {
+        panic!("valid two-hop request should admit: {admitted:?}");
+    };
+    assert_eq!(admitted_binding, binding);
+    assert_eq!(call.caller(), &binding.caller);
+    assert_eq!(call.forwarding(), Some(&provenance));
+    assert_eq!(call.method(), "halt");
+
+    let replayed = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &hop2_attachment,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(
+            replayed,
+            Err(InboundRefusal::Replay(ReplayRefusal::Replayed))
+        ),
+        "{replayed:?}"
+    );
+
+    gateway_node.close().await.unwrap();
+    meshes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hop_admit_rejects_bypass_forged_caller_and_invalid_hops() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let gateway_node = open(GATEWAY, listening_at(reserved_address()), |double| double).await;
+    let provenance =
+        ForwardingProvenance::single_hop(GATEWAY.parse().unwrap(), gateway_node.runtime.clone());
+    let binding = meshes.binding_for(NODE, "halt", OperationPermission::Stop, Some(provenance));
+    let origin = meshes.sealed(&binding).await;
+    let hop2_attachment =
+        seal_hop2_frame(&gateway_node, &binding, &origin.protected, &origin.proof).await;
+
+    // 1. Bypassed gateway (raw origin_proof without Hop 2 frame) fails closed.
+    let raw_bypass = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &origin.proof,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(
+            raw_bypass,
+            Err(InboundRefusal::Envelope(EnvelopeError::ProofFrame))
+        ),
+        "{raw_bypass:?}"
+    );
+
+    // 2. Bypassed gateway (Hop 2 frame with forged gateway_proof) fails closed.
+    let forged_gw_frame = envelope::encode_forwarded_proofs(&origin.proof, b"forged-gw").unwrap();
+    let forged_gw = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &forged_gw_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(forged_gw, Err(InboundRefusal::Unverified(_))),
+        "{forged_gw:?}"
+    );
+
+    // 3. Compromised gateway forging caller=C (valid gateway proof, forged origin proof) fails closed.
+    let forged_origin_frame =
+        seal_hop2_frame(&gateway_node, &binding, &origin.protected, b"forged-origin").await;
+    let forged_caller = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &forged_origin_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(forged_caller, Err(InboundRefusal::Unverified(_))),
+        "{forged_caller:?}"
+    );
+
+    // 4. CallerAsGateway and TargetAsGateway bindings fail closed as InboundRefusal::Forwarding.
+    for (bad_gw, expected_refusal) in [
+        (CALLER, ForwardingRefusal::CallerAsGateway),
+        (NODE, ForwardingRefusal::TargetAsGateway),
+    ] {
+        let mut bad_binding = binding.clone();
+        bad_binding.forwarding = Some(ForwardingProvenance::single_hop(
+            bad_gw.parse().unwrap(),
+            runtime("bad-gw-rt"),
+        ));
+        let bad_bytes = envelope::encode_request(&bad_binding, &(3_u64,)).unwrap();
+        let refused = meshes
+            .host
+            .admit(
+                &bad_bytes,
+                &hop2_attachment,
+                &protocol(),
+                counter_permission,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(InboundRefusal::Forwarding(cause)) if cause == expected_refusal),
+            "{bad_gw}: {refused:?}"
+        );
+    }
+
+    gateway_node.close().await.unwrap();
+    meshes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hop_admit_rejects_payload_path_tampering_and_wrong_gateway_proof() {
+    let meshes = Meshes::open(|identity| identity).await;
+    let gateway_node = open(GATEWAY, listening_at(reserved_address()), |double| double).await;
+    let provenance =
+        ForwardingProvenance::single_hop(GATEWAY.parse().unwrap(), gateway_node.runtime.clone());
+    let binding = meshes.binding_for(NODE, "halt", OperationPermission::Stop, Some(provenance));
+    let origin = meshes.sealed(&binding).await;
+
+    // 1. Compromised gateway tampering with payload arguments after caller signed fails closed.
+    let tampered_protected = envelope::encode_request(&binding, &(999_u64,)).unwrap();
+    let tampered_frame =
+        seal_hop2_frame(&gateway_node, &binding, &tampered_protected, &origin.proof).await;
+    let tampered = meshes
+        .host
+        .admit(
+            &tampered_protected,
+            &tampered_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(tampered, Err(InboundRefusal::Unverified(_))),
+        "{tampered:?}"
+    );
+
+    // 2. Forwarding-path rewrite (substituting OTHER_GATEWAY with original origin_proof) fails closed.
+    let mut path_tampered_binding = binding.clone();
+    path_tampered_binding.forwarding = Some(ForwardingProvenance::single_hop(
+        OTHER_GATEWAY.parse().unwrap(),
+        runtime("other-gw-rt"),
+    ));
+    let path_tampered_bytes = envelope::encode_request(&path_tampered_binding, &(3_u64,)).unwrap();
+    let path_tampered_frame = seal_hop2_frame(
+        &gateway_node,
+        &path_tampered_binding,
+        &path_tampered_bytes,
+        &origin.proof,
+    )
+    .await;
+    let path_tampered = meshes
+        .host
+        .admit(
+            &path_tampered_bytes,
+            &path_tampered_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(path_tampered, Err(InboundRefusal::Unverified(_))),
+        "forwarding-path rewrite must fail closed: {path_tampered:?}"
+    );
+
+    // 3. Wrong-gateway proof (signed for OTHER_GATEWAY binding, presented against GATEWAY binding) fails closed.
+    let wrong_gw_frame = seal_hop2_frame(
+        &gateway_node,
+        &path_tampered_binding,
+        &origin.protected,
+        &origin.proof,
+    )
+    .await;
+    let wrong_gw = meshes
+        .host
+        .admit(
+            &origin.protected,
+            &wrong_gw_frame,
+            &protocol(),
+            counter_permission,
+        )
+        .await;
+    assert!(
+        matches!(wrong_gw, Err(InboundRefusal::Unverified(_))),
+        "wrong-gateway attestation must fail closed: {wrong_gw:?}"
+    );
+
+    gateway_node.close().await.unwrap();
+    meshes.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
+    let distinct_principal: PrincipalAid = OTHER_GATEWAY.parse().unwrap();
+    let root_issuer: PrincipalAid = ROOT_ISSUER.parse().unwrap();
+    let caller_node = open(CALLER, listening_at(reserved_address()), |double| {
+        double
+            .principal_as(distinct_principal.clone())
+            .issued_by(root_issuer.clone(), 42)
+    })
+    .await;
+
+    let direct = RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL);
+    let CallRoute::Direct { ref host_runtime } = direct.route else {
+        panic!("direct route expected");
+    };
+    *host_runtime.lock().unwrap() = Some(runtime("stale-direct-rt"));
+
+    // Self-node as gateway fails pre-send before any discovery traffic.
+    let self_node_err = direct
+        .clone()
+        .via(CALLER.parse().unwrap())
+        .call::<_, u64>("value", ())
+        .await;
+    assert!(
+        matches!(
+            self_node_err,
+            Err(RemoteCallError::Refused(RemoteRefusal::Forwarding(
+                ForwardingRefusal::CallerAsGateway
+            )))
+        ),
+        "{self_node_err:?}"
+    );
+
+    // Caller principal (distinct from node_aid) as gateway also fails pre-send.
+    let self_principal_err = direct
+        .clone()
+        .via(OTHER_GATEWAY.parse().unwrap())
+        .call::<_, u64>("value", ())
+        .await;
+    assert!(
+        matches!(
+            self_principal_err,
+            Err(RemoteCallError::Refused(RemoteRefusal::Forwarding(
+                ForwardingRefusal::CallerAsGateway
+            )))
+        ),
+        "{self_principal_err:?}"
+    );
+
+    // Target as gateway fails pre-send.
+    let target_gw_err = direct
+        .clone()
+        .via(NODE.parse().unwrap())
+        .call::<_, u64>("value", ())
+        .await;
+    assert!(
+        matches!(
+            target_gw_err,
+            Err(RemoteCallError::Refused(RemoteRefusal::Forwarding(
+                ForwardingRefusal::TargetAsGateway
+            )))
+        ),
+        "{target_gw_err:?}"
+    );
+
+    // Switching to .via() allocates a fresh atomic route cache instead of inheriting direct's cache.
+    let forwarded_caller = direct.via(GATEWAY.parse().unwrap());
+    let CallRoute::Forwarded { ref runtimes, .. } = forwarded_caller.route else {
+        panic!("forwarded route expected");
+    };
+    assert!(runtimes.lock().unwrap().is_none());
+
+    let bound = forwarded_caller
+        .binding(
+            "value",
+            OperationPermission::Send,
+            runtime("target-rt"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(bound.grant_issuer, root_issuer);
+    assert_eq!(bound.authority_revision, 42);
+
+    caller_node.close().await.unwrap();
+}
+
+/// Wait until `session`'s Zenoh routing table observes a matching queryable for `key`.
+async fn await_route_ready(session: &zenoh::Session, key: &str) {
+    let querier = session.declare_querier(key).await.unwrap();
+    let matching = querier.matching_listener().await.unwrap();
+    if !querier.matching_status().await.unwrap().matching() {
+        while !matching.recv_async().await.unwrap().matching() {}
+    }
+    matching.undeclare().await.unwrap();
+    querier.undeclare().await.unwrap();
+}
+
+/// Wait until both hops (`caller -> gateway` and `gateway -> target`) have propagated their
+/// discovery and serving queryables across Zenoh's routing tables.
+async fn await_two_hop_routes_ready(caller: &Node, gateway: &Node, target: &Node) {
+    let dep = deployment();
+    let target_aid = target.identity.node_aid();
+    let gateway_aid = gateway.identity.node_aid();
+    let target_node_key = String::from(node_key(&dep, target_aid).unwrap());
+    let target_actor_key = String::from(actor_key(&dep, target_aid, PROTOCOL).unwrap());
+    let gw_discover_key = String::from(gateway_discover_key(&dep, gateway_aid).unwrap());
+    let gw_forward_key = String::from(gateway_forward_key(&dep, gateway_aid).unwrap());
+    await_route_ready(gateway.session.native(), &target_node_key).await;
+    await_route_ready(gateway.session.native(), &target_actor_key).await;
+    await_route_ready(caller.session.native(), &gw_discover_key).await;
+    await_route_ready(caller.session.native(), &gw_forward_key).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denial_replay_from_seq_zero_onto_seq_one_is_uncertain_unverified() {
+    timeout(BOUND, async {
+        // AUTH-07: replaying target-signed Denial from seq=0 onto seq=1 returns Uncertain(Unverified).
+        let meshes = Meshes::linked(|double| double, |double| double).await;
+        let route = String::from(
+            actor_key(
+                meshes.host.identity.deployment(),
+                meshes.host.identity.node_aid(),
+                PROTOCOL,
+            )
+            .unwrap(),
+        );
+        let queryable = meshes
+            .host
+            .session
+            .native()
+            .declare_queryable(route.clone())
+            .await
+            .unwrap();
+        await_route_ready(meshes.caller.session.native(), &route).await;
+        let host = Arc::clone(&meshes.host);
+        let server = tokio::spawn(async move {
+            let first = queryable.recv_async().await.unwrap();
+            let first_binding = request_binding(&first.payload().unwrap().to_bytes()).unwrap();
+            let Sealed { protected, proof } = host
+                .seal(
+                    AuthorizationDenial::Forbidden.protected_bytes().to_vec(),
+                    ProofPurpose::Denial,
+                    &first_binding,
+                )
+                .await
+                .unwrap();
+            first
+                .reply(first.key_expr().clone(), protected.clone())
+                .attachment(proof.to_vec())
+                .await
+                .unwrap();
+
+            let second = queryable.recv_async().await.unwrap();
+            second
+                .reply(second.key_expr().clone(), protected)
+                .attachment(proof.into_vec())
+                .await
+                .unwrap();
+        });
+        let caller = meshes.counter();
+        let first_outcome = caller.call::<_, u64>("increment", (1_u64,)).await;
+        assert!(
+            matches!(
+                first_outcome,
+                Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))
+            ),
+            "{first_outcome:?}"
+        );
+        let replayed_denial = caller.call::<_, u64>("increment", (1_u64,)).await;
+        assert!(
+            matches!(
+                replayed_denial,
+                Err(RemoteCallError::Uncertain(RemoteUncertainty::Unverified(_)))
+            ),
+            "{replayed_denial:?}"
+        );
+        server.await.unwrap();
+        meshes.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Keep a target queryable serving every Hop 2 query until `stop` fires, sending a
+/// forged reply followed by a genuine target-signed reply on each query and counting hits.
+async fn spawn_eclipse_target(
+    target: &Node,
+    hop2_hits: Arc<Mutex<u64>>,
+    mut stop: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    let target_route = actor_key(
+        target.identity.deployment(),
+        target.identity.node_aid(),
+        PROTOCOL,
+    )
+    .unwrap();
+    let target_q = target
+        .session
+        .native()
+        .declare_queryable(String::from(target_route))
+        .await
+        .unwrap();
+    let target_clone = Arc::clone(target);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                received = target_q.recv_async() => {
+                    let Ok(query) = received else { break };
+                    {
+                        let mut hits = hop2_hits.lock().unwrap();
+                        *hits = hits.checked_add(1).unwrap();
+                    }
+                    let binding = request_binding(&query.payload().unwrap().to_bytes()).unwrap();
+                    let reply_bytes = envelope::encode_reply(&binding, &Value::from(77_u64)).unwrap();
+                    drop(
+                        query
+                            .reply(query.key_expr().clone(), reply_bytes.clone())
+                            .attachment(b"rogue-forged-proof".to_vec())
+                            .await,
+                    );
+                    let genuine = target_clone
+                        .seal(reply_bytes, ProofPurpose::Reply, &binding)
+                        .await
+                        .unwrap();
+                    drop(
+                        query
+                            .reply(query.key_expr().clone(), genuine.protected)
+                            .attachment(genuine.proof.into_vec())
+                            .await,
+                    );
+                }
+            }
+        }
+    })
+}
+
+async fn send_raw_forward(
+    caller_node: &Node,
+    protected: Vec<u8>,
+    proof: Vec<u8>,
+) -> Result<(), ()> {
+    let gw_fwd_key = gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap();
+    let replies = caller_node
+        .session
+        .native()
+        .get(String::from(gw_fwd_key))
+        .payload(protected)
+        .attachment(proof)
+        .target(zenoh::query::QueryTarget::BestMatching)
+        .timeout(Duration::from_millis(200))
+        .await
+        .unwrap();
+    if replies.recv_async().await.is_ok() {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst() {
+    timeout(BOUND, async {
+        let gw_addr = reserved_address();
+        let target_addr = reserved_address();
+        let target = open(NODE, listening_at(target_addr.clone()), |d| d).await;
+        let hop2_hits = Arc::new(Mutex::new(0_u64));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        // Declare target queryable BEFORE opening gateway so Hop 2 route is active immediately.
+        let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits), stop_rx).await;
+        let gateway = open(
+            GATEWAY,
+            Network::peer(
+                Some(endpoints(&Holder::Router, vec![gw_addr.clone()])),
+                Some(endpoints(&Holder::Caller, vec![target_addr])),
+                deployment_roots(),
+            ),
+            |d| d,
+        )
+        .await;
+        let gw_exposures = gateway
+            .expose_gateway(ForwardingConfig::standard())
+            .await
+            .unwrap();
+        let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_two_hop_routes_ready(&caller_node, &gateway, &target).await;
+
+        let fwd_caller =
+            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+                .via(GATEWAY.parse().unwrap());
+        let first = fwd_caller.call::<_, u64>("value", ()).await;
+        assert_eq!(first.unwrap(), 77);
+        assert_eq!(*hop2_hits.lock().unwrap(), 1);
+
+        // Replay exact seq=0 forwarded request 3 times while target_q is STILL LIVE:
+        // GatewayReplayGuard drops every duplicate before touching Target (hop2_hits stays 1).
+        let mut seq_zero = Meshes {
+            host: Arc::clone(&target),
+            caller: Arc::clone(&caller_node),
+        }
+        .binding_for(
+            NODE,
+            "value",
+            OperationPermission::Send,
+            Some(ForwardingProvenance::single_hop(
+                GATEWAY.parse().unwrap(),
+                gateway.runtime.clone(),
+            )),
+        );
+        seq_zero.sequence = 0;
+        let replay_protected = envelope::encode_request(&seq_zero, &()).unwrap();
+        let replay_sealed = caller_node
+            .seal(replay_protected, ProofPurpose::Request, &seq_zero)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let outcome = send_raw_forward(
+                &caller_node,
+                replay_sealed.protected.clone(),
+                replay_sealed.proof.to_vec(),
+            )
+            .await;
+            assert!(outcome.is_err(), "replayed seq=0 burst must be dropped");
+        }
+        assert_eq!(*hop2_hits.lock().unwrap(), 1);
+
+        // Prove target remained reachable throughout the burst with a fresh forwarded seq=1 call.
+        let second = fwd_caller.call::<_, u64>("value", ()).await;
+        assert_eq!(second.unwrap(), 77);
+        assert_eq!(*hop2_hits.lock().unwrap(), 2);
+
+        stop_tx.send(()).unwrap();
+        target_task.await.unwrap();
+        for exposure in gw_exposures.into_iter().rev() {
+            exposure.withdraw().await.unwrap();
+        }
+        caller_node.close().await.unwrap();
+        gateway.close().await.unwrap();
+        target.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() {
+    timeout(BOUND, async {
+        let gw_addr = reserved_address();
+        let target_addr = reserved_address();
+        let target = open(NODE, listening_at(target_addr.clone()), |d| d).await;
+        let hop2_hits = Arc::new(Mutex::new(0_u64));
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits), stop_rx).await;
+        let gateway = open(
+            GATEWAY,
+            Network::peer(
+                Some(endpoints(&Holder::Router, vec![gw_addr.clone()])),
+                Some(endpoints(&Holder::Caller, vec![target_addr])),
+                deployment_roots(),
+            ),
+            |d| d,
+        )
+        .await;
+        let gw_exposures = gateway
+            .expose_gateway(ForwardingConfig::standard())
+            .await
+            .unwrap();
+        let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_two_hop_routes_ready(&caller_node, &gateway, &target).await;
+        let pair = Meshes {
+            host: Arc::clone(&target),
+            caller: Arc::clone(&caller_node),
+        };
+
+        // 1. Direct envelope (forwarding: None), 2. Wrong gateway AID, 3. Stale gateway runtime.
+        let bad_cases = [
+            None,
+            Some(ForwardingProvenance::single_hop(
+                OTHER_GATEWAY.parse().unwrap(),
+                gateway.runtime.clone(),
+            )),
+            Some(ForwardingProvenance::single_hop(
+                GATEWAY.parse().unwrap(),
+                runtime("stale-gw-runtime"),
+            )),
+        ];
+        for bad_forwarding in bad_cases {
+            let binding =
+                pair.binding_for(NODE, "value", OperationPermission::Send, bad_forwarding);
+            let sealed = pair.sealed(&binding).await;
+            let dropped =
+                send_raw_forward(&caller_node, sealed.protected, sealed.proof.into_vec()).await;
+            assert!(dropped.is_err(), "invalid hop must be dropped by gateway");
+        }
+
+        // 4. Valid gateway hop but forged origin_proof -> dropped before touching Target.
+        let valid_binding = pair.binding_for(
+            NODE,
+            "value",
+            OperationPermission::Send,
+            Some(ForwardingProvenance::single_hop(
+                GATEWAY.parse().unwrap(),
+                gateway.runtime.clone(),
+            )),
+        );
+        let valid_protected = envelope::encode_request(&valid_binding, &()).unwrap();
+        let forged_dropped = send_raw_forward(
+            &caller_node,
+            valid_protected,
+            b"forged-origin-proof".to_vec(),
+        )
+        .await;
+        assert!(
+            forged_dropped.is_err(),
+            "forged origin proof must be dropped"
+        );
+        assert_eq!(*hop2_hits.lock().unwrap(), 0);
+
+        // Positive control: genuine forwarded call reaches Target (proving gateway + target are live).
+        let fwd_caller =
+            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+                .via(GATEWAY.parse().unwrap());
+        let ok = fwd_caller.call::<_, u64>("value", ()).await;
+        assert_eq!(ok.unwrap(), 77);
+        assert_eq!(*hop2_hits.lock().unwrap(), 1);
+
+        stop_tx.send(()).unwrap();
+        target_task.await.unwrap();
+        for exposure in gw_exposures.into_iter().rev() {
+            exposure.withdraw().await.unwrap();
+        }
+        caller_node.close().await.unwrap();
+        gateway.close().await.unwrap();
+        target.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified() {
+    timeout(BOUND, async {
+        let gw_addr = reserved_address();
+        let rogue_gateway = open(GATEWAY, listening_at(gw_addr.clone()), |d| d).await;
+
+        let discover_key =
+            String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
+        let forward_key =
+            String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
+        let discover_q = rogue_gateway
+            .session
+            .native()
+            .declare_queryable(discover_key.clone())
+            .await
+            .unwrap();
+        let forward_q = rogue_gateway
+            .session
+            .native()
+            .declare_queryable(forward_key.clone())
+            .await
+            .unwrap();
+        let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
+        await_route_ready(caller_node.session.native(), &discover_key).await;
+        await_route_ready(caller_node.session.native(), &forward_key).await;
+
+        let gw_clone = Arc::clone(&rogue_gateway);
+        let gw_task = tokio::spawn(async move {
+            let disc = discover_q.recv_async().await.unwrap();
+            let encoded =
+                envelope::encode_gateway_discovery(&gw_clone.runtime, &runtime("target-rt"))
+                    .unwrap();
+            disc.reply(disc.key_expr().clone(), encoded).await.unwrap();
+
+            // Receive caller's forwarded request and answer with a forged Ok(999) signed with
+            // the gateway's own proof (or wrong signer) instead of Target's authentic Denial.
+            let fwd = forward_q.recv_async().await.unwrap();
+            let binding = request_binding(&fwd.payload().unwrap().to_bytes()).unwrap();
+            let fake_reply = envelope::encode_reply(&binding, &Value::from(999_u64)).unwrap();
+            let wrong_purpose_proof = gw_clone
+                .identity
+                .protect(ProtectionInput {
+                    protected: &fake_reply,
+                    binding: ProofBinding {
+                        purpose: ProofPurpose::Forward,
+                        request: &binding,
+                    },
+                })
+                .await
+                .unwrap();
+            fwd.reply(fwd.key_expr().clone(), fake_reply)
+                .attachment(wrong_purpose_proof.into_vec())
+                .await
+                .unwrap();
+        });
+
+        let outcome = RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
+            .via(GATEWAY.parse().unwrap())
+            .call::<_, u64>("value", ())
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(RemoteCallError::Uncertain(RemoteUncertainty::Unverified(_)))
+            ),
+            "compromised gateway reply swap must be rejected as Uncertain(Unverified): {outcome:?}"
+        );
+        gw_task.await.unwrap();
+        caller_node.close().await.unwrap();
+        rogue_gateway.close().await.unwrap();
+    })
+    .await
+    .unwrap();
 }

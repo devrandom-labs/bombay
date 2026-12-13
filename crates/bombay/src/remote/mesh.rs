@@ -27,17 +27,21 @@ use tokio::task::{JoinError, JoinHandle, JoinSet};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget, Queryable, Reply};
 
-use super::envelope::{self, DecodedRequest, EnvelopeError};
+use super::envelope::{
+    self, DecodedRequest, DiscoveredForwardRoute, EnvelopeError, ForwardedProofs,
+};
+use super::forwarding::gateway_forward_key;
 use super::ingress::{Charged, try_retain_charged};
 use super::key::{self, QueryKey};
 use super::{Network, NodeStartupRefusal, TransportSession, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::ports::identity::{
     ActorHost, ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode,
-    EvidenceClaims, IdentityAssurance, IdentityNameError, IdentityStartupError, NodeAid, Operation,
-    OperationName, OperationPermission, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose,
-    ProtectionInput, ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId,
-    TenantId, VerificationContext, VerificationFailure, VerificationInput, check_assurance,
+    EvidenceClaims, ForwardingLimits, ForwardingProvenance, ForwardingRefusal, IdentityAssurance,
+    IdentityNameError, IdentityStartupError, NodeAid, Operation, OperationName,
+    OperationPermission, PrincipalAid, ProofBinding, ProofEvidence, ProofPurpose, ProtectionInput,
+    ProtocolName, RequestBinding, RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+    VerificationContext, VerificationFailure, VerificationInput, check_assurance,
 };
 
 const KEY_PREFIX: &str = "bombay/v1";
@@ -66,10 +70,22 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`request_binding`](crate::remote::request_binding)).
 ///
 /// `verify` must also check that the proof's signer is the one its purpose
-/// names: `binding.caller.principal` for a request, `binding.target.node` for
-/// a reply or denial. The claims carry no signer for the mesh to check, so a
-/// provider that accepts any deployment member's signature lets that member
-/// forge replies and denials.
+/// names: `binding.caller.principal` for a request,
+/// `binding.forwarding.last_hop().gateway` for a forwarding attestation
+/// (`ProofPurpose::Forward`), and `binding.target.node` for a reply or denial.
+/// The claims carry no signer for the mesh to check, so a provider that
+/// accepts any deployment member's signature lets that member forge replies,
+/// denials, or gateway attestations.
+///
+/// The protected buffer passed to `protect`/`verify` for
+/// [`ProofPurpose::Forward`] is bounded by
+/// `26 + wire_limits().input_bytes + wire_limits().proof_bytes`; providers
+/// must not reject `Forward` inputs solely because they exceed `input_bytes`.
+///
+/// `verify` must also enforce freshness, epoch, and expiry directly for
+/// `Forward`, `Reply`, and `Denial` proofs (returning
+/// [`VerificationFailure::Stale`]), because [`authorize_inbound`](Self::authorize_inbound)
+/// receives only the original caller's `Request` claims.
 ///
 /// The provider never selects its own deployment mode: `App::identity` runs
 /// it in [`DeploymentMode::Production`], which refuses simulated proofs, and
@@ -84,6 +100,16 @@ pub trait MeshIdentity: Send + Sync + 'static {
     /// The principal this node's outgoing calls act as: by default the node itself.
     fn principal(&self) -> PrincipalAid {
         PrincipalAid::from(self.node_aid().clone())
+    }
+
+    /// Issuer of this caller's delegation for calls to `target`. Defaults to [`Self::principal`].
+    fn grant_issuer(&self, _target: &NodeAid) -> PrincipalAid {
+        self.principal()
+    }
+
+    /// Current authority revision of [`Self::grant_issuer`] for calls to `target`. Defaults to `0`.
+    fn authority_revision(&self, _target: &NodeAid) -> u64 {
+        0
     }
 
     /// The deployment every peer of this node belongs to.
@@ -131,6 +157,23 @@ pub trait MeshIdentity: Send + Sync + 'static {
         _claims: &EvidenceClaims,
         _request: &RequestBinding,
     ) -> Result<(), AuthorizationDenial> {
+        Ok(())
+    }
+
+    /// Decide whether this gateway node may relay a verified forwarded request.
+    ///
+    /// Gateway routing checks `request.deployment == self.deployment()` and
+    /// delegates tenant, caller, and target filtering here. Returning `Err(_)`
+    /// drops the request unanswered so the caller observes `Uncertain`, never
+    /// a gateway-fabricated `Denied`.
+    ///
+    /// # Errors
+    /// Returns the forwarding refusal that drops the relay.
+    fn authorize_forwarding(
+        &self,
+        _claims: &EvidenceClaims,
+        _request: &RequestBinding,
+    ) -> Result<(), ForwardingRefusal> {
         Ok(())
     }
 }
@@ -227,6 +270,9 @@ pub enum RemoteRefusal {
         /// The name validator's refusal.
         cause: IdentityNameError,
     },
+    /// Forwarding provenance failed pre-send validation.
+    #[error("the forwarded route was refused")]
+    Forwarding(#[source] ForwardingRefusal),
 }
 
 /// What is known about a sent request whose outcome is unknown.
@@ -260,6 +306,8 @@ pub enum RemoteUncertainty<ProviderError: Error + 'static> {
 pub struct InboundCall {
     method: Box<str>,
     arguments: Value,
+    caller: CallerSession,
+    forwarding: Option<ForwardingProvenance>,
 }
 
 impl InboundCall {
@@ -267,6 +315,18 @@ impl InboundCall {
     #[must_use]
     pub fn method(&self) -> &str {
         &self.method
+    }
+
+    /// The verified original caller session (never substituted with a gateway).
+    #[must_use]
+    pub const fn caller(&self) -> &CallerSession {
+        &self.caller
+    }
+
+    /// Validated forwarding provenance when this call arrived through a gateway.
+    #[must_use]
+    pub const fn forwarding(&self) -> Option<&ForwardingProvenance> {
+        self.forwarding.as_ref()
     }
 
     /// Decode the call's arguments as the method's argument tuple.
@@ -298,6 +358,8 @@ impl CallOutput {
 pub(crate) trait Responder: Send + Sync + 'static {
     type Error: Error + Send + Sync + 'static;
 
+    fn required_permission(&self, method: &str) -> Option<OperationPermission>;
+
     fn respond(
         &self,
         call: InboundCall,
@@ -306,15 +368,19 @@ pub(crate) trait Responder: Send + Sync + 'static {
 
 /// Why an inbound query was dropped unanswered.
 #[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "a dropped query keeps its exact cause for whitebox inspection; the peer learns nothing"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "a dropped query keeps its exact cause for whitebox inspection; the peer learns nothing"
+    )
 )]
 pub(crate) enum InboundRefusal<ProviderError> {
     Assurance,
     WireLimits(json::Error),
     Envelope(EnvelopeError),
     Misrouted,
+    Forwarding(ForwardingRefusal),
     Unverified(VerificationFailure<ProviderError>),
     Claims,
     Replay(ReplayRefusal),
@@ -357,14 +423,14 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
 }
 
 /// A declared route and the bounded queue of the queries it retains.
-struct Retaining {
-    queryable: Queryable<()>,
-    queue: mpsc::Receiver<Charged<Query>>,
+pub(super) struct Retaining {
+    pub(super) queryable: Queryable<()>,
+    pub(super) queue: mpsc::Receiver<Charged<Query>>,
 }
 
 /// Declare `route`, retaining at most [`IN_FLIGHT`] queries without
 /// blocking the transport's receive path.
-async fn retaining(
+pub(super) async fn retaining(
     session: &TransportSession,
     route: QueryKey,
 ) -> Result<Retaining, MeshStartupError> {
@@ -433,7 +499,7 @@ async fn reply_runtime(retained: &Charged<Query>, runtime: &[u8]) {
     );
 }
 
-fn node_key(deployment: &DeploymentId, node: &NodeAid) -> Result<QueryKey, key::Error> {
+pub(super) fn node_key(deployment: &DeploymentId, node: &NodeAid) -> Result<QueryKey, key::Error> {
     QueryKey::try_from(format!(
         "{KEY_PREFIX}/{}/{}",
         deployment.as_str(),
@@ -441,7 +507,7 @@ fn node_key(deployment: &DeploymentId, node: &NodeAid) -> Result<QueryKey, key::
     ))
 }
 
-fn actor_key(
+pub(super) fn actor_key(
     deployment: &DeploymentId,
     node: &NodeAid,
     protocol: &str,
@@ -509,6 +575,26 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.runtime
     }
 
+    pub(super) const fn identity_ref(&self) -> &Id {
+        &self.identity
+    }
+
+    pub(super) const fn session_ref(&self) -> &TransportSession {
+        &self.session
+    }
+
+    pub(super) const fn runtime_ref(&self) -> &RuntimeSessionId {
+        &self.runtime
+    }
+
+    pub(super) const fn limits_ref(&self) -> &json::Limits {
+        &self.limits
+    }
+
+    pub(super) fn assurance_matches(&self) -> bool {
+        self.identity.assurance() == self.assurance
+    }
+
     /// Withdraw runtime discovery and close the session.
     pub(crate) async fn close(&self) -> Result<(), MeshCloseError> {
         let discovery = self
@@ -566,6 +652,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         protected: &[u8],
         proof: &[u8],
         protocol: &ProtocolName,
+        required_permission: impl FnOnce(&str) -> Option<OperationPermission>,
     ) -> Result<Admission, InboundRefusal<Id::Error>> {
         if self.identity.assurance() != self.assurance {
             return Err(InboundRefusal::Assurance);
@@ -573,23 +660,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
         json::check(protected, proof, &self.limits).map_err(InboundRefusal::WireLimits)?;
         let DecodedRequest { binding, arguments } =
             envelope::decode_request(protected).map_err(InboundRefusal::Envelope)?;
-        if !self.routes_here(&binding, protocol) {
+        let expected_permission = required_permission(binding.scope.operation.name.as_str());
+        if !self.routes_here(&binding, protocol, expected_permission) {
             return Err(InboundRefusal::Misrouted);
         }
         let claims = self
-            .identity
-            .verify(VerificationInput {
-                protected,
-                proof,
-                context: VerificationContext::InboundRequest {
-                    deployment: &binding.deployment,
-                },
-            })
-            .await
-            .map_err(InboundRefusal::Unverified)?;
-        if claims.binding != binding || !matches!(claims.proof, ProofEvidence::Request(_)) {
-            return Err(InboundRefusal::Claims);
-        }
+            .verify_inbound_proofs(&binding, protected, proof)
+            .await?;
         let fresh = self
             .replay
             .lock()
@@ -613,14 +690,59 @@ impl<Id: MeshIdentity> Mesh<Id> {
             call: InboundCall {
                 method: binding.scope.operation.name.as_str().into(),
                 arguments,
+                caller: binding.caller.clone(),
+                forwarding: binding.forwarding.clone(),
             },
             binding,
         })
     }
 
+    async fn verify_inbound_proofs(
+        &self,
+        binding: &RequestBinding,
+        protected: &[u8],
+        attachment: &[u8],
+    ) -> Result<Arc<EvidenceClaims>, InboundRefusal<Id::Error>> {
+        let origin_proof = match &binding.forwarding {
+            None => attachment,
+            Some(provenance) => {
+                let _gateway_hop = provenance
+                    .validate_two_hop_target(binding)
+                    .map_err(InboundRefusal::Forwarding)?;
+                let ForwardedProofs { origin, gateway } =
+                    envelope::decode_forwarded_proofs(attachment)
+                        .map_err(InboundRefusal::Envelope)?;
+                self.verify_gateway_attestation(binding, protected, origin, gateway)
+                    .await?;
+                origin
+            }
+        };
+        let claims = self
+            .identity
+            .verify(VerificationInput {
+                protected,
+                proof: origin_proof,
+                context: VerificationContext::InboundRequest {
+                    deployment: &binding.deployment,
+                },
+            })
+            .await
+            .map_err(InboundRefusal::Unverified)?;
+        if claims.binding != *binding || !matches!(claims.proof, ProofEvidence::Request(_)) {
+            return Err(InboundRefusal::Claims);
+        }
+        Ok(claims)
+    }
+
     /// Whether `binding` is a request to this node and runtime for `protocol`,
-    /// scoped to this node's actor of that name, this tenant and `Send`.
-    fn routes_here(&self, binding: &RequestBinding, protocol: &ProtocolName) -> bool {
+    /// scoped to this node's actor of that name, this tenant, and the declared
+    /// operation permission.
+    fn routes_here(
+        &self,
+        binding: &RequestBinding,
+        protocol: &ProtocolName,
+        required_permission: Option<OperationPermission>,
+    ) -> bool {
         let scope = &binding.scope;
         &binding.deployment == self.identity.deployment()
             && &binding.target.node == self.identity.node_aid()
@@ -630,7 +752,58 @@ impl<Id: MeshIdentity> Mesh<Id> {
             && scope.actor.controller == self.controller
             && scope.actor.name.as_str() == protocol.as_str()
             && &scope.protocol == protocol
-            && scope.operation.permission == OperationPermission::Send
+            && required_permission == Some(scope.operation.permission)
+    }
+
+    /// Verify one reply or denial sample against `binding` without decoding the reply payload.
+    pub(super) async fn verify_reply_sample(
+        &self,
+        binding: &RequestBinding,
+        reply: &Reply,
+    ) -> Result<VerifiedReply, RemoteUncertainty<Id::Error>> {
+        let sample = reply
+            .result()
+            .map_err(|_failed| RemoteUncertainty::Transport)?;
+        let proof = sample.attachment().ok_or(RemoteUncertainty::MissingProof)?;
+        if sample.payload().len() > self.limits.input_bytes.get() {
+            return Err(RemoteUncertainty::WireLimits(json::Error::InputBytes));
+        }
+        if proof.len() > self.limits.proof_bytes.get() {
+            return Err(RemoteUncertainty::WireLimits(json::Error::ProofBytes));
+        }
+        let (protected, proof) = (sample.payload().to_bytes(), proof.to_bytes());
+        json::check(&protected, &proof, &self.limits).map_err(RemoteUncertainty::WireLimits)?;
+        let denial = AuthorizationDenial::Forbidden;
+        let purpose = if *protected == *denial.protected_bytes() {
+            ProofPurpose::Denial
+        } else {
+            ProofPurpose::Reply
+        };
+        let claims = self
+            .identity
+            .verify(VerificationInput {
+                protected: &protected,
+                proof: &proof,
+                context: VerificationContext::Expected(ProofBinding {
+                    purpose,
+                    request: binding,
+                }),
+            })
+            .await
+            .map_err(RemoteUncertainty::Unverified)?;
+        if &claims.binding != binding {
+            return Err(RemoteUncertainty::Claims);
+        }
+        let kind = match (&claims.proof, purpose) {
+            (ProofEvidence::Denial, ProofPurpose::Denial) => VerifiedReplyKind::Denial(denial),
+            (ProofEvidence::Reply, ProofPurpose::Reply) => VerifiedReplyKind::Reply,
+            _ => return Err(RemoteUncertainty::Claims),
+        };
+        Ok(VerifiedReply {
+            kind,
+            protected: protected.into_owned(),
+            proof: proof.into_owned().into_boxed_slice(),
+        })
     }
 
     /// The next request sequence this node's caller session sends to `host`.
@@ -689,6 +862,19 @@ impl<R> Clone for Route<R> {
     }
 }
 
+/// Classification of a verified target reply sample.
+pub(super) enum VerifiedReplyKind {
+    Reply,
+    Denial(AuthorizationDenial),
+}
+
+/// Verified reply or denial wire bytes bound to a single request.
+pub(super) struct VerifiedReply {
+    pub(super) kind: VerifiedReplyKind,
+    pub(super) protected: Vec<u8>,
+    pub(super) proof: Box<[u8]>,
+}
+
 /// One exposed actor's route on the mesh.
 pub(crate) struct Exposure {
     queryable: Queryable<()>,
@@ -697,6 +883,18 @@ pub(crate) struct Exposure {
 }
 
 impl Exposure {
+    pub(super) const fn new(
+        queryable: Queryable<()>,
+        stop: oneshot::Sender<()>,
+        serving: JoinHandle<()>,
+    ) -> Self {
+        Self {
+            queryable,
+            stop,
+            serving,
+        }
+    }
+
     /// Stop admitting queries, then answer every query already retained.
     pub(crate) async fn withdraw(self) -> Result<(), MeshCloseError> {
         let withdrawn = self.queryable.undeclare().await;
@@ -749,7 +947,12 @@ async fn answer<Id: MeshIdentity, R: Responder>(
     }
     let (protected, proof) = (payload.to_bytes(), proof.to_bytes());
     // A refused request is dropped unanswered: its caller cannot tell it from a lost one.
-    let Ok(admission) = mesh.admit(&protected, &proof, &route.protocol).await else {
+    let Ok(admission) = mesh
+        .admit(&protected, &proof, &route.protocol, |method| {
+            route.responder.required_permission(method)
+        })
+        .await
+    else {
         return;
     };
     let sealed = match admission {
@@ -783,14 +986,31 @@ async fn answer<Id: MeshIdentity, R: Responder>(
     );
 }
 
+/// Whether a [`RemoteCaller`] reaches its target directly or through a two-hop gateway.
+#[derive(Clone)]
+enum CallRoute {
+    Direct {
+        host_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
+    },
+    Forwarded {
+        gateway: NodeAid,
+        runtimes: Arc<Mutex<Option<DiscoveredForwardRoute>>>,
+    },
+}
+
+struct ResolvedRoute {
+    host_runtime: RuntimeSessionId,
+    forwarding: Option<ForwardingProvenance>,
+    send_key: QueryKey,
+}
+
 /// Typed calls from this node to one actor protocol on one peer node.
 pub struct RemoteCaller<Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     target: NodeAid,
     protocol: &'static str,
     timeout: Duration,
-    // The target's discovered runtime, forgotten after any uncertain call.
-    host_runtime: Arc<Mutex<Option<RuntimeSessionId>>>,
+    route: CallRoute,
 }
 
 impl<Id: MeshIdentity> RemoteCaller<Id> {
@@ -800,13 +1020,32 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             target,
             protocol,
             timeout: DEFAULT_CALL_TIMEOUT,
-            host_runtime: Arc::default(),
+            route: CallRoute::Direct {
+                host_runtime: Arc::default(),
+            },
         }
     }
 
     pub(crate) const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
+    }
+
+    /// Route calls through the authenticated forwarding gateway `gateway` (`C -> G -> T`).
+    ///
+    /// Allocates a fresh runtime cache so switching routes never reuses another route's state.
+    #[must_use]
+    pub fn via(self, gateway: NodeAid) -> Self {
+        Self {
+            mesh: self.mesh,
+            target: self.target,
+            protocol: self.protocol,
+            timeout: self.timeout,
+            route: CallRoute::Forwarded {
+                gateway,
+                runtimes: Arc::default(),
+            },
+        }
     }
 
     /// Call `method` on the target actor with `OperationPermission::Send` and wait for its verified reply.
@@ -846,8 +1085,23 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         if self.mesh.identity.assurance() != self.mesh.assurance {
             return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
         }
-        let host_runtime = self.host_runtime().await?;
-        let binding = self.binding(method, permission, host_runtime)?;
+        let ResolvedRoute {
+            host_runtime,
+            forwarding,
+            send_key,
+        } = self.resolve_route().await?;
+        let binding = match self.binding(method, permission, host_runtime, forwarding) {
+            Ok(binding) => binding,
+            Err(error) => {
+                if matches!(
+                    error,
+                    RemoteCallError::Refused(RemoteRefusal::Forwarding(_))
+                ) {
+                    self.forget_route_runtimes();
+                }
+                return Err(error);
+            }
+        };
         let protected = envelope::encode_request(&binding, &arguments)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Encode(cause)))?;
         if protected.len() > self.mesh.limits.input_bytes.get() {
@@ -869,13 +1123,11 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             .map_err(RemoteCallError::Protection)?;
         json::check(&protected, &proof, &self.mesh.limits)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::WireLimits(cause)))?;
-        let route = actor_key(&binding.deployment, &self.target, self.protocol)
-            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
         let replies = self
             .mesh
             .session
             .native()
-            .get(String::from(route))
+            .get(String::from(send_key))
             .payload(protected)
             .attachment(proof.into_vec())
             .target(QueryTarget::BestMatching)
@@ -896,18 +1148,83 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 }
             }
         }
-        self.forget_host_runtime();
+        self.forget_route_runtimes();
         Err(RemoteCallError::Uncertain(
             first_uncertainty.unwrap_or(RemoteUncertainty::NoReply),
         ))
     }
 
-    async fn host_runtime(&self) -> Result<RuntimeSessionId, RemoteCallError<Id::Error>> {
-        let known = self
-            .host_runtime
+    async fn resolve_route(&self) -> Result<ResolvedRoute, RemoteCallError<Id::Error>> {
+        match &self.route {
+            CallRoute::Direct { host_runtime } => {
+                let host_runtime = self.host_runtime(host_runtime).await?;
+                let send_key =
+                    actor_key(self.mesh.identity.deployment(), &self.target, self.protocol)
+                        .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
+                Ok(ResolvedRoute {
+                    host_runtime,
+                    forwarding: None,
+                    send_key,
+                })
+            }
+            CallRoute::Forwarded { gateway, runtimes } => {
+                self.check_gateway_distinct(gateway)?;
+                let discovered = self.forwarded_runtimes(gateway, runtimes).await?;
+                let send_key = gateway_forward_key(self.mesh.identity.deployment(), gateway)
+                    .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
+                Ok(ResolvedRoute {
+                    host_runtime: discovered.target_runtime,
+                    forwarding: Some(ForwardingProvenance::single_hop(
+                        gateway.clone(),
+                        discovered.gateway_runtime,
+                    )),
+                    send_key,
+                })
+            }
+        }
+    }
+
+    fn check_gateway_distinct(&self, gateway: &NodeAid) -> Result<(), RemoteCallError<Id::Error>> {
+        if gateway == self.mesh.identity.node_aid()
+            || gateway.as_ref() == self.mesh.caller.principal.as_ref()
+        {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Forwarding(
+                ForwardingRefusal::CallerAsGateway,
+            )));
+        }
+        if gateway == &self.target {
+            return Err(RemoteCallError::Refused(RemoteRefusal::Forwarding(
+                ForwardingRefusal::TargetAsGateway,
+            )));
+        }
+        Ok(())
+    }
+
+    async fn forwarded_runtimes(
+        &self,
+        gateway: &NodeAid,
+        runtimes: &Mutex<Option<DiscoveredForwardRoute>>,
+    ) -> Result<DiscoveredForwardRoute, RemoteCallError<Id::Error>> {
+        let cached = runtimes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        if let Some(discovered) = cached {
+            return Ok(discovered);
+        }
+        let discovered = self
+            .mesh
+            .discover_via_gateway(gateway, &self.target, self.timeout)
+            .await?;
+        *runtimes.lock().unwrap_or_else(PoisonError::into_inner) = Some(discovered.clone());
+        Ok(discovered)
+    }
+
+    async fn host_runtime(
+        &self,
+        cache: &Mutex<Option<RuntimeSessionId>>,
+    ) -> Result<RuntimeSessionId, RemoteCallError<Id::Error>> {
+        let known = cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(runtime) = known {
             return Ok(runtime);
         }
@@ -930,6 +1247,9 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         let sample = reply
             .result()
             .map_err(|_failed| refused(RemoteRefusal::Unreachable))?;
+        if sample.payload().len() > self.mesh.limits.input_bytes.get() {
+            return Err(refused(RemoteRefusal::Unreachable));
+        }
         let text = String::from_utf8(sample.payload().to_bytes().into_owned())
             .map_err(|_not_text| refused(RemoteRefusal::Unreachable))?;
         let runtime = RuntimeSessionId::try_from(text.into_boxed_str()).map_err(|cause| {
@@ -938,18 +1258,19 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 cause,
             })
         })?;
-        *self
-            .host_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(runtime.clone());
+        *cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(runtime.clone());
         Ok(runtime)
     }
 
-    fn forget_host_runtime(&self) {
-        *self
-            .host_runtime
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+    fn forget_route_runtimes(&self) {
+        match &self.route {
+            CallRoute::Direct { host_runtime } => {
+                *host_runtime.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+            CallRoute::Forwarded { runtimes, .. } => {
+                *runtimes.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
     }
 
     fn binding(
@@ -957,6 +1278,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         method: &'static str,
         permission: OperationPermission,
         host_runtime: RuntimeSessionId,
+        forwarding: Option<ForwardingProvenance>,
     ) -> Result<RequestBinding, RemoteCallError<Id::Error>> {
         let named = |field, cause| RemoteCallError::Refused(RemoteRefusal::Name { field, cause });
         let operation =
@@ -965,12 +1287,8 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             ActorName::try_from(Box::from(self.protocol)).map_err(|cause| named("actor", cause))?;
         let protocol = ProtocolName::try_from(Box::from(self.protocol))
             .map_err(|cause| named("protocol", cause))?;
-        let sequence = self
-            .mesh
-            .issue(&host_runtime)
-            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Sequence(cause)))?;
         let identity = &self.mesh.identity;
-        Ok(RequestBinding {
+        let mut binding = RequestBinding {
             caller: self.mesh.caller.clone(),
             deployment: identity.deployment().clone(),
             scope: RequestScope {
@@ -990,11 +1308,21 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 runtime: host_runtime,
                 generation: 0,
             },
-            sequence,
-            grant_issuer: self.mesh.caller.principal.clone(),
-            authority_revision: 0,
-            forwarding: None,
-        })
+            sequence: 0,
+            grant_issuer: identity.grant_issuer(&self.target),
+            authority_revision: identity.authority_revision(&self.target),
+            forwarding,
+        };
+        if let Some(ref provenance) = binding.forwarding {
+            provenance
+                .validate_for_request(&binding, ForwardingLimits::two_hop())
+                .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Forwarding(cause)))?;
+        }
+        binding.sequence = self
+            .mesh
+            .issue(&binding.target.runtime)
+            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Sequence(cause)))?;
+        Ok(binding)
     }
 
     async fn settle<Output: DeserializeOwned>(
@@ -1002,54 +1330,15 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
         binding: &RequestBinding,
         reply: &Reply,
     ) -> Result<Output, Settled<Id::Error>> {
-        let uncertain = Settled::Uncertain;
-        let sample = reply
-            .result()
-            .map_err(|_failed| uncertain(RemoteUncertainty::Transport))?;
-        let proof = sample
-            .attachment()
-            .ok_or(uncertain(RemoteUncertainty::MissingProof))?;
-        let limits = &self.mesh.limits;
-        if sample.payload().len() > limits.input_bytes.get() {
-            return Err(uncertain(RemoteUncertainty::WireLimits(
-                json::Error::InputBytes,
-            )));
-        }
-        if proof.len() > limits.proof_bytes.get() {
-            return Err(uncertain(RemoteUncertainty::WireLimits(
-                json::Error::ProofBytes,
-            )));
-        }
-        let (protected, proof) = (sample.payload().to_bytes(), proof.to_bytes());
-        json::check(&protected, &proof, limits)
-            .map_err(|cause| uncertain(RemoteUncertainty::WireLimits(cause)))?;
-        let denial = AuthorizationDenial::Forbidden;
-        let purpose = if *protected == *denial.protected_bytes() {
-            ProofPurpose::Denial
-        } else {
-            ProofPurpose::Reply
-        };
-        let claims = self
+        let verified = self
             .mesh
-            .identity
-            .verify(VerificationInput {
-                protected: &protected,
-                proof: &proof,
-                context: VerificationContext::Expected(ProofBinding {
-                    purpose,
-                    request: binding,
-                }),
-            })
+            .verify_reply_sample(binding, reply)
             .await
-            .map_err(|cause| uncertain(RemoteUncertainty::Unverified(cause)))?;
-        match (&claims.proof, purpose) {
-            _ if &claims.binding != binding => Err(uncertain(RemoteUncertainty::Claims)),
-            (ProofEvidence::Denial, ProofPurpose::Denial) => Err(Settled::Denied(denial)),
-            (ProofEvidence::Reply, ProofPurpose::Reply) => {
-                envelope::decode_reply(&protected, binding)
-                    .map_err(|cause| uncertain(RemoteUncertainty::Envelope(cause)))
-            }
-            _ => Err(uncertain(RemoteUncertainty::Claims)),
+            .map_err(Settled::Uncertain)?;
+        match verified.kind {
+            VerifiedReplyKind::Denial(denial) => Err(Settled::Denied(denial)),
+            VerifiedReplyKind::Reply => envelope::decode_reply(&verified.protected, binding)
+                .map_err(|cause| Settled::Uncertain(RemoteUncertainty::Envelope(cause))),
         }
     }
 }
@@ -1075,19 +1364,22 @@ impl<Id: MeshIdentity> Clone for RemoteCaller<Id> {
             target: self.target.clone(),
             protocol: self.protocol,
             timeout: self.timeout,
-            host_runtime: Arc::clone(&self.host_runtime),
+            route: self.route.clone(),
         }
     }
 }
 
 impl<Id: MeshIdentity> fmt::Debug for RemoteCaller<Id> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteCaller")
+        let mut debug = formatter.debug_struct("RemoteCaller");
+        debug
             .field("target", &self.target)
             .field("protocol", &self.protocol)
-            .field("timeout", &self.timeout)
-            .finish_non_exhaustive()
+            .field("timeout", &self.timeout);
+        if let CallRoute::Forwarded { gateway, .. } = &self.route {
+            debug.field("gateway", gateway);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 

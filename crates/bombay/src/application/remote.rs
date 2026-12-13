@@ -19,8 +19,8 @@ use crate::domain::placement::Holder;
 use crate::entity::HostIdentity;
 use crate::ports::identity::{DeploymentMode, NodeAid, OperationPermission};
 use crate::remote_adapter::{
-    CallOutput, Exposure, InboundCall, Mesh, MeshIdentity, MeshStartupError, RemoteCaller,
-    Responder,
+    CallOutput, Exposure, ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshIdentity,
+    MeshStartupError, RemoteCaller, Responder,
 };
 use crate::terminal::ShutdownReport;
 
@@ -29,6 +29,7 @@ use crate::terminal::ShutdownReport;
 pub struct ConfiguredIdentity<Id> {
     identity: Id,
     mode: DeploymentMode,
+    forwarding: ForwardingMode,
 }
 
 /// The mesh of a started application and the routes its exposed actors declared.
@@ -72,10 +73,31 @@ impl<Actors, Store> App<Actors, Store, ()> {
         App {
             actors: self.actors,
             store: self.store,
-            identity: ConfiguredIdentity { identity, mode },
+            identity: ConfiguredIdentity {
+                identity,
+                mode,
+                forwarding: ForwardingMode::Disabled,
+            },
             allocations: self.allocations,
             mailbox_capacity: self.mailbox_capacity,
         }
+    }
+}
+
+impl<Actors, Store, Id: MeshIdentity> App<Actors, Store, ConfiguredIdentity<Id>> {
+    /// Enable two-hop authenticated gateway forwarding with [`ForwardingConfig::standard`].
+    ///
+    /// Forwarding is disabled by default; enabling it exposes this node's
+    /// gateway discovery and forwarding routes so callers can reach targets via
+    /// [`RemoteRef::via`].
+    pub const fn enable_forwarding(self) -> Self {
+        self.with_forwarding(ForwardingConfig::standard())
+    }
+
+    /// Enable two-hop authenticated gateway forwarding with explicit timeouts.
+    pub const fn with_forwarding(mut self, config: ForwardingConfig) -> Self {
+        self.identity.forwarding = ForwardingMode::Enabled(config);
+        self
     }
 }
 
@@ -83,16 +105,29 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
     type Running = MeshNode<Id>;
 
     async fn open(self) -> Result<MeshNode<Id>, StartupError> {
-        match Mesh::open(self.identity, self.mode).await {
-            Ok(mesh) => Ok(MeshNode {
-                mesh: Arc::new(mesh),
-                exposures: Vec::new(),
-            }),
-            Err(error) => Err(StartupError::Mesh {
-                error,
-                started: ShutdownReport::new(Vec::new()),
-            }),
-        }
+        let mesh = match Mesh::open(self.identity, self.mode).await {
+            Ok(mesh) => Arc::new(mesh),
+            Err(error) => {
+                return Err(StartupError::Mesh {
+                    error,
+                    started: ShutdownReport::new(Vec::new()),
+                });
+            }
+        };
+        let exposures = match self.forwarding {
+            ForwardingMode::Disabled => Vec::new(),
+            ForwardingMode::Enabled(config) => match mesh.expose_gateway(config).await {
+                Ok(exposures) => exposures,
+                Err(error) => {
+                    let _closed = mesh.close().await;
+                    return Err(StartupError::Mesh {
+                        error,
+                        started: ShutdownReport::new(Vec::new()),
+                    });
+                }
+            },
+        };
+        Ok(MeshNode { mesh, exposures })
     }
 
     #[cfg(feature = "durable")]
@@ -262,6 +297,10 @@ struct Dispatcher<A: RegisteredActor> {
 impl<A: RemoteActor> Responder for Dispatcher<A> {
     type Error = DispatchError;
 
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        A::operation_permission(method)
+    }
+
     fn respond(
         &self,
         call: InboundCall,
@@ -330,6 +369,16 @@ impl<A: RemoteActor, Id: MeshIdentity> RemoteRef<A, Id> {
     #[must_use]
     pub fn with_timeout(self, timeout: Duration) -> Self {
         Self::new(self.caller.with_timeout(timeout))
+    }
+
+    /// Route every call on this reference through the authenticated forwarding
+    /// gateway `gateway` (`C -> G -> T`).
+    ///
+    /// Allocates a fresh target runtime cache so switching routes never reuses
+    /// another route's cached runtime.
+    #[must_use]
+    pub fn via(self, gateway: NodeAid) -> Self {
+        Self::new(self.caller.via(gateway))
     }
 }
 
