@@ -1,4 +1,5 @@
 use core::convert::Infallible;
+use core::time::Duration;
 use std::sync::Arc;
 
 use behavior::{
@@ -142,8 +143,13 @@ async fn mint_real_assignment(
         )
         .await
         .expect("submit job to mint genuine Assignment");
-    let assignment = capture_rx.await.expect("worker captured Assignment<u64>");
-    let _retired = root.task.retire().await;
+    let assignment = tokio::time::timeout(Duration::from_secs(5), capture_rx)
+        .await
+        .expect("worker captures Assignment<u64> within timeout")
+        .expect("worker captured Assignment<u64>");
+    let _retired = tokio::time::timeout(Duration::from_secs(5), root.task.retire())
+        .await
+        .expect("capture pool retires within timeout");
     assignment
 }
 

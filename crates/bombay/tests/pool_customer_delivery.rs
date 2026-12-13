@@ -23,10 +23,11 @@ use bombay::prelude::MailAddr;
 use bombay::testing::{CapabilityHost, PendingCapability, capability_host};
 use bombay::{
     ActorFailureAssessment, App, ExternalActor, MailboxCapacity, RetirementAssessment,
-    ShutdownReport,
+    ShutdownReport, TrySendError,
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ShardRole {
@@ -366,52 +367,30 @@ async fn next_forwarded(
     }
 }
 
-fn assert_three_outcomes(
-    outcomes: [ShardOutcome; 3],
-    accepted_sub: u64,
-    expected_len: usize,
-    rejected_sub: u64,
-    rejected_key: &str,
-    rejected_payload: &str,
-) {
-    let mut saw_accepted = false;
-    let mut saw_completed = false;
-    let mut saw_rejected = false;
-    let mut accepted_job = None;
-    for outcome in outcomes {
-        match outcome {
-            KeyedOutcome::Accepted {
-                submission, job, ..
-            } => {
-                assert_eq!(submission, SubmissionId::new(accepted_sub));
-                accepted_job = Some(job);
-                saw_accepted = true;
-            }
-            KeyedOutcome::Completed {
-                job, worker_result, ..
-            } => {
-                assert_eq!(Some(job), accepted_job.clone());
-                assert_eq!(worker_result, expected_len);
-                saw_completed = true;
-            }
-            KeyedOutcome::Rejected {
-                submission,
-                key,
-                payload,
-                reason,
-            } => {
-                assert_eq!(submission, SubmissionId::new(rejected_sub));
-                assert_eq!(key.0, rejected_key);
-                assert_eq!(payload, rejected_payload);
-                assert_eq!(reason, KeyedAdmissionRejection::UnknownSelectedRole);
-                saw_rejected = true;
-            }
-            KeyedOutcome::ReturnedQueued { .. } | KeyedOutcome::ReturnedAssigned { .. } => {
-                panic!("unexpected returned outcome for slow customer")
-            }
-        }
+/// Verify the exact number of `KeyedDiagnostic` messages delivered to `diagnostics`.
+///
+/// In `bombay-behavior-actors 0.34.0`, `CustomerDelivery::ReturnToEmitter = NoReturnToEmitter`
+/// (so rejected customer deliveries surface via `ItemSettlement::Rejected` ->
+/// `ActorFailureAssessment::FailuresFound`), while `KeyedPool` emits one
+/// `KeyedDiagnosticCause::BindingRemoved` diagnostic per retained key binding on shutdown.
+async fn assert_diagnostic_count<P>(diagnostics: &mut ExternalActor<P>, expected: usize)
+where
+    P: bombay::behavior::Protocol<Addr = MailAddr>,
+    P::Msg: Send + core::fmt::Debug,
+{
+    for index in 0..expected {
+        let received = within(diagnostics.receive()).await;
+        assert!(
+            received.is_some(),
+            "expected diagnostic {index} of {expected} on shutdown"
+        );
     }
-    assert!(saw_accepted && saw_completed && saw_rejected);
+    diagnostics.close_admission();
+    let unexpected = diagnostics.receive().await;
+    assert!(
+        unexpected.is_none(),
+        "unexpected extra pool diagnostic beyond {expected}: {unexpected:?}"
+    );
 }
 
 fn assert_row_assessment(
@@ -436,85 +415,223 @@ fn assert_row_assessment(
     );
 }
 
+fn prefill_sentinel_outcome(slot: u64) -> ShardOutcome {
+    KeyedOutcome::Rejected {
+        submission: SubmissionId::new(slot),
+        key: ShardKey("sentinel"),
+        payload: String::from("prefill"),
+        reason: KeyedAdmissionRejection::UnknownSelectedRole,
+    }
+}
+
+fn assert_batch_outcomes(
+    outcomes: Vec<ShardOutcome>,
+    expected_accepted: &[u64],
+    expected_rejected: &[u64],
+    expected_len: usize,
+) {
+    let mut accepted_subs = BTreeSet::new();
+    let mut accepted_jobs = Vec::new();
+    let mut completed_jobs = Vec::new();
+    let mut rejected_subs = BTreeSet::new();
+    for outcome in outcomes {
+        match outcome {
+            KeyedOutcome::Accepted {
+                submission, job, ..
+            } => {
+                assert!(accepted_subs.insert(submission.get()));
+                accepted_jobs.push(job);
+            }
+            KeyedOutcome::Completed {
+                job, worker_result, ..
+            } => {
+                assert_eq!(worker_result, expected_len);
+                completed_jobs.push(job);
+            }
+            KeyedOutcome::Rejected {
+                submission, reason, ..
+            } => {
+                assert_eq!(reason, KeyedAdmissionRejection::UnknownSelectedRole);
+                assert!(rejected_subs.insert(submission.get()));
+            }
+            KeyedOutcome::ReturnedQueued { .. } | KeyedOutcome::ReturnedAssigned { .. } => {
+                panic!("unexpected returned outcome during slow-customer backpressure")
+            }
+        }
+    }
+    let expected_accepted_set: BTreeSet<u64> = expected_accepted.iter().copied().collect();
+    let expected_rejected_set: BTreeSet<u64> = expected_rejected.iter().copied().collect();
+    assert_eq!(accepted_subs, expected_accepted_set);
+    assert_eq!(rejected_subs, expected_rejected_set);
+    assert_eq!(completed_jobs.len(), accepted_jobs.len());
+    for job in &accepted_jobs {
+        assert!(completed_jobs.contains(job));
+    }
+}
+
+fn spawn_backpressure_batch(
+    driver: ExternalActor<ShardOutcomes>,
+    pool: EstablishedRecipient<ShardCommandProtocol>,
+    route: ReplyRoute<ShardOutcomes>,
+    accepted_ids: Vec<u64>,
+    rejected_ids: Vec<u64>,
+    payload: &'static str,
+) -> (
+    tokio::task::JoinHandle<ExternalActor<ShardOutcomes>>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (first_sent_tx, first_sent_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let mut signal = Some(first_sent_tx);
+        for id in accepted_ids {
+            driver
+                .send(
+                    &pool,
+                    KeyedCommand::submit(
+                        SubmissionId::new(id),
+                        ShardKey("acct-slow"),
+                        String::from(payload),
+                        route.clone(),
+                    ),
+                )
+                .await
+                .expect("submit accepted job");
+            if let Some(tx) = signal.take() {
+                let _notified = tx.send(());
+            }
+        }
+        for id in rejected_ids {
+            driver
+                .send(
+                    &pool,
+                    KeyedCommand::submit(
+                        SubmissionId::new(id),
+                        ShardKey("unknown-slow"),
+                        String::from("reject-me"),
+                        route.clone(),
+                    ),
+                )
+                .await
+                .expect("submit rejected job");
+        }
+        driver
+    });
+    (handle, first_sent_rx)
+}
+
 #[tokio::test]
 async fn keyed_pool_backpressures_slow_exact_customer_without_dropping_outcomes() {
-    // Configure capacity 1 before establishing the exact customer so its mailbox holds at most 1 outcome.
-    let builder = App::new().mailbox_capacity(MailboxCapacity::new(1).expect("capacity one"));
-    let mut slow_exact = builder
-        .external::<ShardOutcomes>()
-        .expect("capacity-1 exact customer");
-    let mut app = builder
-        .mailbox_capacity(MailboxCapacity::new(8).expect("pool mailbox capacity"))
+    // MailboxCapacity::new(1) rounds up to the runtime minimum of 2 slots.
+    let min_capacity = MailboxCapacity::new(1).expect("minimum capacity");
+    let slots = min_capacity.get();
+    let mut app = App::new()
+        .mailbox_capacity(min_capacity)
         .start()
         .await
         .expect("application starts");
-    let diagnostics = app
+    let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");
+    let mut slow_exact = app
+        .external::<ShardOutcomes>()
+        .expect("minimum-capacity exact customer");
     let driver = app.external::<ShardOutcomes>().expect("driver mailbox");
 
-    let root = app
+    for slot in 0..slots {
+        driver
+            .send(
+                &slow_exact.recipient(),
+                prefill_sentinel_outcome(slot as u64),
+            )
+            .await
+            .expect("pre-fill exact customer slot");
+    }
+    let overflow_probe = driver.try_send(&slow_exact.recipient(), prefill_sentinel_outcome(99));
+    assert!(
+        matches!(overflow_probe, Err(TrySendError::Full(_))),
+        "exact customer mailbox must be saturated before pool delivery begins"
+    );
+
+    let pool_root = app
         .launch(build_immediate_keyed_pool(diagnostics.recipient()))
         .await
         .expect("keyed pool launches");
-    let pool_recipient = root.established_recipient();
+    let pool_recipient = pool_root.established_recipient();
 
-    let exact_route = ReplyRoute::Established(slow_exact.recipient());
-    submit_keyed(
-        &driver,
-        &pool_recipient,
-        1,
-        "acct-slow",
+    // 2 accepted (4 Established) + 4 rejected (4 RejectedEstablished) = 8 outcomes > pool capacity (2).
+    let (submitter, first_sent_rx) = spawn_backpressure_batch(
+        driver,
+        pool_recipient.clone(),
+        ReplyRoute::Established(slow_exact.recipient()),
+        vec![1, 2],
+        vec![11, 12, 13, 14],
         "hello",
-        exact_route.clone(),
-    )
-    .await;
-    submit_keyed(
-        &driver,
-        &pool_recipient,
-        2,
-        "unknown-slow",
-        "reject-me",
-        exact_route,
-    )
-    .await;
+    );
 
-    let outcomes = [
-        next_exact(&mut slow_exact).await,
-        next_exact(&mut slow_exact).await,
-        next_exact(&mut slow_exact).await,
-    ];
-    assert_three_outcomes(outcomes, 1, 5, 2, "unknown-slow", "reject-me");
+    within(first_sent_rx)
+        .await
+        .expect("submitter started feeding the pool");
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !submitter.is_finished(),
+        "CustomerDelivery must backpressure KeyedPool while slow_exact remains full"
+    );
 
+    for slot in 0..slots {
+        let sentinel = next_exact(&mut slow_exact).await;
+        assert!(matches!(
+            sentinel,
+            KeyedOutcome::Rejected { submission, .. } if submission == SubmissionId::new(slot as u64)
+        ));
+    }
+    let mut outcomes = Vec::with_capacity(8);
+    for _ in 0..8 {
+        outcomes.push(next_exact(&mut slow_exact).await);
+    }
+    assert_batch_outcomes(outcomes, &[1, 2], &[11, 12, 13, 14], 5);
+
+    let driver = within(submitter).await.expect("submitter task joins");
     driver
         .send(&pool_recipient, KeyedCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let exit = within(pool_root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
+    assert_diagnostic_count(&mut diagnostics, 1).await;
     let _report = retired_clean(app).await;
-    drop(diagnostics);
 }
 
 #[tokio::test]
 async fn keyed_pool_backpressures_slow_logical_customer_without_dropping_outcomes() {
+    // MailboxCapacity::new(1) rounds up to the runtime minimum of 2 slots.
+    let min_capacity = MailboxCapacity::new(1).expect("minimum capacity");
+    let slots = min_capacity.get();
     let mut app = App::new()
-        .mailbox_capacity(MailboxCapacity::new(1).expect("capacity one"))
+        .mailbox_capacity(min_capacity)
         .start()
         .await
         .expect("application starts");
-    let diagnostics = app
+    let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");
     let mut sink = app
         .external::<ForwardedOutcomes>()
-        .expect("capacity-1 forwarding sink");
+        .expect("minimum-capacity forwarding sink");
     let filler = app.external::<ShardOutcomes>().expect("filler mailbox");
 
-    // Pre-fill sink so LogicalCustomer's first forward asynchronously backpressures its turn.
-    filler
-        .send(&sink.recipient(), ForwardedOutcome::Sentinel)
-        .await
-        .expect("fill 1-slot sink with sentinel");
+    for _ in 0..slots {
+        filler
+            .send(&sink.recipient(), ForwardedOutcome::Sentinel)
+            .await
+            .expect("fill sink slot with sentinel");
+    }
+    let sink_overflow = filler.try_send(&sink.recipient(), ForwardedOutcome::Sentinel);
+    assert!(
+        matches!(sink_overflow, Err(TrySendError::Full(_))),
+        "sink must be saturated so LogicalCustomer blocks on its first outcome"
+    );
 
     let first_seen = Arc::new(Notify::new());
     let logical_root = app
@@ -528,298 +645,124 @@ async fn keyed_pool_backpressures_slow_logical_customer_without_dropping_outcome
         )
         .await
         .expect("launch slow logical customer");
-    let logical_route = ReplyRoute::Logical(Recipient::global(logical_root.address()));
-
     let pool_root = app
         .launch(build_immediate_keyed_pool(diagnostics.recipient()))
         .await
         .expect("keyed pool launches");
     let pool_recipient = pool_root.established_recipient();
 
-    let submit_pool = pool_recipient.clone();
-    let submit_route = logical_route.clone();
-    let submitter = tokio::spawn(async move {
-        filler
-            .send(
-                &submit_pool,
-                KeyedCommand::submit(
-                    SubmissionId::new(10),
-                    ShardKey("acct-logical-slow"),
-                    String::from("abcdef"),
-                    submit_route.clone(),
-                ),
-            )
-            .await
-            .expect("submit accepted job for slow logical customer");
-        filler
-            .send(
-                &submit_pool,
-                KeyedCommand::submit(
-                    SubmissionId::new(11),
-                    ShardKey("unknown-logical-slow"),
-                    String::from("rejected-logical"),
-                    submit_route,
-                ),
-            )
-            .await
-            .expect("submit rejected job for slow logical customer");
-        filler
-    });
+    // 3 accepted (6 Logical) + 4 rejected (4 RejectedLogical) = 10 outcomes > 1 in-flight + 2 logical + 2 pool.
+    let (submitter, _first_sent_rx) = spawn_backpressure_batch(
+        filler,
+        pool_recipient.clone(),
+        ReplyRoute::Logical(Recipient::global(logical_root.address())),
+        vec![10, 11, 12],
+        vec![20, 21, 22, 23],
+        "abcdef",
+    );
 
     within(first_seen.notified()).await;
-    assert!(matches!(
-        within(sink.receive())
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !submitter.is_finished(),
+        "CustomerDelivery must backpressure KeyedPool while slow logical customer cannot drain"
+    );
+
+    for _ in 0..slots {
+        let sentinel = within(sink.receive())
             .await
             .expect("sentinel in sink")
-            .message,
-        ForwardedOutcome::Sentinel
-    ));
-
-    let (tag1, out1) = next_forwarded(&mut sink).await;
-    let (tag2, out2) = next_forwarded(&mut sink).await;
-    let (tag3, out3) = next_forwarded(&mut sink).await;
-    assert_eq!([tag1, tag2, tag3], ["slow-logical"; 3]);
-    assert_three_outcomes(
-        [out1, out2, out3],
-        10,
-        6,
-        11,
-        "unknown-logical-slow",
-        "rejected-logical",
-    );
+            .message;
+        assert!(matches!(sentinel, ForwardedOutcome::Sentinel));
+    }
+    let mut outcomes = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let (tag, outcome) = next_forwarded(&mut sink).await;
+        assert_eq!(tag, "slow-logical");
+        outcomes.push(outcome);
+    }
+    assert_batch_outcomes(outcomes, &[10, 11, 12], &[20, 21, 22, 23], 6);
 
     let filler = within(submitter).await.expect("submitter task joins");
     filler
         .send(&pool_recipient, KeyedCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(pool_root.termination()).await, Ok(Exit::Normal));
+    let exit = within(pool_root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
+    assert_diagnostic_count(&mut diagnostics, 1).await;
     let _report = retired_clean(app).await;
-    drop(diagnostics);
 }
 
-async fn complete_held_job(requests: &mut tokio::sync::mpsc::Receiver<HoldTicket>, result: usize) {
-    within(requests.recv())
+async fn complete_held_job(requests: &mut mpsc::Receiver<HoldTicket>, result: usize) {
+    let ticket = within(requests.recv())
         .await
-        .expect("worker holds keyed job")
+        .expect("worker holds keyed job");
+    ticket
         .complete(result)
         .unwrap_or_else(|_| panic!("complete held keyed job"));
 }
 
-async fn assert_live_exact_round_trip(
+async fn assert_exact_round_trip_held(
     live_exact: &mut ExternalActor<ShardOutcomes>,
     pool_recipient: &EstablishedRecipient<ShardCommandProtocol>,
-    requests: &mut tokio::sync::mpsc::Receiver<HoldTicket>,
+    requests: &mut mpsc::Receiver<HoldTicket>,
+    submission_id: u64,
+    payload: &str,
 ) {
     submit_keyed(
         live_exact,
         pool_recipient,
-        5,
+        submission_id,
         "acct-live-exact",
-        "ok-exact",
+        payload,
         ReplyRoute::Established(live_exact.recipient()),
     )
     .await;
-    let live_exact_job = match next_exact(live_exact).await {
-        KeyedOutcome::Accepted {
-            submission, job, ..
-        } => {
-            assert_eq!(submission, SubmissionId::new(5));
-            job
-        }
-        _ => panic!("live exact customer must receive Accepted"),
+    let KeyedOutcome::Accepted {
+        submission, job, ..
+    } = next_exact(live_exact).await
+    else {
+        panic!("live exact customer must receive Accepted");
     };
-    complete_held_job(requests, 8).await;
-    match next_exact(live_exact).await {
-        KeyedOutcome::Completed {
-            job, worker_result, ..
-        } => {
-            assert_eq!(job, live_exact_job);
-            assert_eq!(worker_result, 8);
-        }
-        _ => panic!("live exact customer must receive Completed"),
-    }
-}
-
-async fn assert_live_logical_round_trip(
-    driver: &ExternalActor<ShardOutcomes>,
-    sink: &mut ExternalActor<ForwardedOutcomes>,
-    pool_recipient: &EstablishedRecipient<ShardCommandProtocol>,
-    live_logical_route: ReplyRoute<ShardOutcomes>,
-    requests: &mut tokio::sync::mpsc::Receiver<HoldTicket>,
-) {
-    submit_keyed(
-        driver,
-        pool_recipient,
-        6,
-        "acct-live-logical",
-        "ok-logical",
-        live_logical_route,
-    )
-    .await;
-    let (live_tag, live_accepted) = next_forwarded(sink).await;
-    assert_eq!(live_tag, "live-logical");
-    let live_logical_job = match live_accepted {
-        KeyedOutcome::Accepted {
-            submission, job, ..
-        } => {
-            assert_eq!(submission, SubmissionId::new(6));
-            job
-        }
-        _ => panic!("live logical customer must receive Accepted"),
+    assert_eq!(submission, SubmissionId::new(submission_id));
+    complete_held_job(requests, payload.len()).await;
+    let KeyedOutcome::Completed {
+        job: done_job,
+        worker_result,
+        ..
+    } = next_exact(live_exact).await
+    else {
+        panic!("live exact customer must receive Completed");
     };
-    complete_held_job(requests, 10).await;
-    let (live_tag2, live_completed) = next_forwarded(sink).await;
-    assert_eq!(live_tag2, "live-logical");
-    match live_completed {
-        KeyedOutcome::Completed {
-            job, worker_result, ..
-        } => {
-            assert_eq!(job, live_logical_job);
-            assert_eq!(worker_result, 10);
-        }
-        _ => panic!("live logical customer must receive Completed"),
-    }
+    assert_eq!(done_job, job);
+    assert_eq!(worker_result, payload.len());
 }
 
-async fn exercise_closed_exact_deliveries(
-    app: &bombay::RunningApp,
-    driver: &ExternalActor<ShardOutcomes>,
-    pool_recipient: &EstablishedRecipient<ShardCommandProtocol>,
-    requests: &mut tokio::sync::mpsc::Receiver<HoldTicket>,
+async fn assert_exact_round_trip(
+    exact: &mut ExternalActor<ShardOutcomes>,
+    expected_submission: u64,
+    expected_result: usize,
 ) {
-    let closed_exact = app
-        .external::<ShardOutcomes>()
-        .expect("exact customer to close");
-    let closed_exact_route = ReplyRoute::Established(closed_exact.recipient());
-    closed_exact.close_admission();
-    drop(closed_exact);
-
-    submit_keyed(
-        driver,
-        pool_recipient,
-        1,
-        "acct-closed-exact",
-        "closed-exact-job",
-        closed_exact_route.clone(),
-    )
-    .await;
-    complete_held_job(requests, 16).await;
-    submit_keyed(
-        driver,
-        pool_recipient,
-        2,
-        "unknown-closed-exact",
-        "closed-exact-rejected",
-        closed_exact_route,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn keyed_pool_survives_closed_logical_and_exact_customers_and_serves_live_customers() {
-    let CapabilityHost {
-        sender,
-        mut requests,
-    } = capability_host::<HoldKeyedJob, Never>(
-        MailboxCapacity::new(8).expect("positive capability host capacity"),
-    );
-
-    let mut app = App::new().start().await.expect("application starts");
-    let diagnostics = app
-        .external::<HoldShardDiagnostics>()
-        .expect("diagnostics mailbox");
-    let mut sink = app
-        .external::<ForwardedOutcomes>()
-        .expect("forwarding sink");
-
-    let pool_root = app
-        .launch(
-            build_hold_keyed_pool(diagnostics.recipient()).with_interpreter(move || sender.clone()),
-        )
-        .await
-        .expect("keyed pool launches");
-    let pool_recipient = pool_root.established_recipient();
-
-    // 1. Closed exact customer: CustomerDelivery::Established and RejectedEstablished.
-    let mut live_exact = app
-        .external::<ShardOutcomes>()
-        .expect("live exact customer");
-    exercise_closed_exact_deliveries(&app, &live_exact, &pool_recipient, &mut requests).await;
-
-    // 2. Logical customer closes mid-flight after Accepted: Logical + RejectedLogical.
-    let closing_logical_root = app
-        .launch(
-            LogicalCustomer::stopping_after("closing-logical", sink.recipient(), 1)
-                .stop_on_shutdown(),
-        )
-        .await
-        .expect("launch closing logical customer");
-    let closing_logical_route =
-        ReplyRoute::Logical(Recipient::global(closing_logical_root.address()));
-    submit_keyed(
-        &live_exact,
-        &pool_recipient,
-        3,
-        "acct-closing-logical",
-        "closing-logical-job",
-        closing_logical_route.clone(),
-    )
-    .await;
-    let (tag, accepted_outcome) = next_forwarded(&mut sink).await;
-    assert_eq!(tag, "closing-logical");
-    assert!(matches!(
-        accepted_outcome,
-        KeyedOutcome::Accepted { submission, .. } if submission == SubmissionId::new(3)
-    ));
-    assert_eq!(
-        within(closing_logical_root.termination()).await,
-        Ok(Exit::Normal)
-    );
-    complete_held_job(&mut requests, 19).await;
-    submit_keyed(
-        &live_exact,
-        &pool_recipient,
-        4,
-        "unknown-closed-logical",
-        "closed-logical-rejected",
-        closing_logical_route,
-    )
-    .await;
-
-    // 3. Pool remains alive and serves live exact and live logical customers.
-    let live_logical_root = app
-        .launch(LogicalCustomer::staying_alive("live-logical", sink.recipient()).stop_on_shutdown())
-        .await
-        .expect("launch live logical customer");
-    assert_live_exact_round_trip(&mut live_exact, &pool_recipient, &mut requests).await;
-    assert_live_logical_round_trip(
-        &live_exact,
-        &mut sink,
-        &pool_recipient,
-        ReplyRoute::Logical(Recipient::global(live_logical_root.address())),
-        &mut requests,
-    )
-    .await;
-
-    live_exact
-        .send(&pool_recipient, KeyedCommand::shutdown())
-        .await
-        .expect("shutdown pool");
-    assert_eq!(within(pool_root.termination()).await, Ok(Exit::Normal));
-
-    let report = retired(app).await;
-    assert_row_assessment(
-        &report,
-        pool_root.address(),
-        ActorFailureAssessment::FailuresFound,
-    );
-    assert_row_assessment(
-        &report,
-        live_logical_root.address(),
-        ActorFailureAssessment::NoFailuresFound,
-    );
-    drop(diagnostics);
+    let KeyedOutcome::Accepted {
+        submission, job, ..
+    } = next_exact(exact).await
+    else {
+        panic!("expected Accepted on exact customer");
+    };
+    assert_eq!(submission, SubmissionId::new(expected_submission));
+    let KeyedOutcome::Completed {
+        job: done_job,
+        worker_result,
+        ..
+    } = next_exact(exact).await
+    else {
+        panic!("expected Completed on exact customer");
+    };
+    assert_eq!(done_job, job);
+    assert_eq!(worker_result, expected_result);
 }
 
 async fn assert_forwarded_round_trip(
@@ -851,72 +794,209 @@ async fn assert_forwarded_round_trip(
     assert_eq!(worker_result, expected_result);
 }
 
-async fn assert_exact_round_trip(
-    exact: &mut ExternalActor<ShardOutcomes>,
-    expected_submission: u64,
-    expected_result: usize,
-) {
-    let KeyedOutcome::Accepted {
-        submission, job, ..
-    } = next_exact(exact).await
-    else {
-        panic!("expected Accepted on exact customer");
-    };
-    assert_eq!(submission, SubmissionId::new(expected_submission));
-    let KeyedOutcome::Completed {
-        job: done_job,
-        worker_result,
-        ..
-    } = next_exact(exact).await
-    else {
-        panic!("expected Completed on exact customer");
-    };
-    assert_eq!(done_job, job);
-    assert_eq!(worker_result, expected_result);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClosedVariant {
+    Established,
+    RejectedEstablished,
+    LogicalMidFlight,
+    RejectedLogical,
 }
 
-async fn submit_stale_routes(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExactClosedSubmission {
+    AcceptedJob,
+    RejectedKey,
+}
+
+async fn trigger_closed_exact(
+    app: &bombay::RunningApp,
     driver: &ExternalActor<ShardOutcomes>,
-    pool_recipient: &EstablishedRecipient<ShardCommandProtocol>,
-    stale_logical_route: ReplyRoute<ShardOutcomes>,
-    stale_exact_route: ReplyRoute<ShardOutcomes>,
+    pool: &EstablishedRecipient<ShardCommandProtocol>,
+    requests: &mut mpsc::Receiver<HoldTicket>,
+    mode: ExactClosedSubmission,
 ) {
-    submit_keyed(
-        driver,
-        pool_recipient,
-        2,
-        "acct-stale-logical",
-        "stale-logical-work",
-        stale_logical_route.clone(),
+    let closed = app.external::<ShardOutcomes>().expect("closed exact");
+    let route = ReplyRoute::Established(closed.recipient());
+    closed.close_admission();
+    drop(closed);
+    match mode {
+        ExactClosedSubmission::AcceptedJob => {
+            submit_keyed(driver, pool, 1, "acct-closed", "job", route).await;
+            complete_held_job(requests, 3).await;
+        }
+        ExactClosedSubmission::RejectedKey => {
+            submit_keyed(driver, pool, 2, "unknown-closed", "rejected", route).await;
+        }
+    }
+}
+
+async fn trigger_closed_logical_midflight(
+    app: &mut bombay::RunningApp,
+    driver: &ExternalActor<ShardOutcomes>,
+    sink: &mut ExternalActor<ForwardedOutcomes>,
+    pool: &EstablishedRecipient<ShardCommandProtocol>,
+    requests: &mut mpsc::Receiver<HoldTicket>,
+) {
+    let closing_root = app
+        .launch(
+            LogicalCustomer::stopping_after("closing-logical", sink.recipient(), 1)
+                .stop_on_shutdown(),
+        )
+        .await
+        .expect("launch closing logical customer");
+    let route = ReplyRoute::Logical(Recipient::global(closing_root.address()));
+    submit_keyed(driver, pool, 3, "acct-midflight", "job", route).await;
+    let (tag, accepted) = next_forwarded(sink).await;
+    assert_eq!(tag, "closing-logical");
+    assert!(matches!(
+        accepted,
+        KeyedOutcome::Accepted { submission, .. } if submission == SubmissionId::new(3)
+    ));
+    let closing_exit = within(closing_root.termination()).await;
+    assert_eq!(closing_exit, Ok(Exit::Normal));
+    complete_held_job(requests, 3).await;
+}
+
+async fn trigger_closed_logical_rejected(
+    app: &mut bombay::RunningApp,
+    driver: &ExternalActor<ShardOutcomes>,
+    sink: &mut ExternalActor<ForwardedOutcomes>,
+    pool: &EstablishedRecipient<ShardCommandProtocol>,
+    requests: &mut mpsc::Receiver<HoldTicket>,
+) {
+    let stopped_root = app
+        .launch(
+            LogicalCustomer::stopping_after("stopped-logical", sink.recipient(), 2)
+                .stop_on_shutdown(),
+        )
+        .await
+        .expect("launch stopped logical customer");
+    let route = ReplyRoute::Logical(Recipient::global(stopped_root.address()));
+    submit_keyed(driver, pool, 40, "acct-prime", "ok", route.clone()).await;
+    complete_held_job(requests, 2).await;
+    assert_forwarded_round_trip(sink, "stopped-logical", 40, 2).await;
+    let stopped_exit = within(stopped_root.termination()).await;
+    assert_eq!(stopped_exit, Ok(Exit::Normal));
+    submit_keyed(driver, pool, 4, "unknown-stopped", "rejected", route).await;
+}
+
+/// Exercise one isolated `CustomerDelivery` rejection variant on its own `KeyedPool` so the
+/// 1-bit `ActorFailureAssessment::FailuresFound` latch proves *that exact variant* rejected
+/// (no sibling variant can mask it), while proving the pool stays alive for live customers.
+///
+/// Note: `CustomerDelivery::ReturnToEmitter = NoReturnToEmitter` in `bombay-behavior-actors 0.34.0`,
+/// so rejected customer deliveries surface through `ItemSettlement::Rejected` ->
+/// `ActorFailureAssessment::FailuresFound` rather than `KeyedDiagnostic` (verified empty).
+async fn verify_isolated_closed_variant(variant: ClosedVariant) {
+    let CapabilityHost {
+        sender,
+        mut requests,
+    } = capability_host::<HoldKeyedJob, Never>(
+        MailboxCapacity::new(8).expect("positive capability host capacity"),
+    );
+    let mut app = App::new().start().await.expect("application starts");
+    let mut diagnostics = app
+        .external::<HoldShardDiagnostics>()
+        .expect("diagnostics mailbox");
+    let mut sink = app
+        .external::<ForwardedOutcomes>()
+        .expect("forwarding sink");
+    let mut live_exact = app
+        .external::<ShardOutcomes>()
+        .expect("live exact customer");
+
+    let pool_root = app
+        .launch(
+            build_hold_keyed_pool(diagnostics.recipient()).with_interpreter(move || sender.clone()),
+        )
+        .await
+        .expect("keyed pool launches");
+    let pool_recipient = pool_root.established_recipient();
+
+    match variant {
+        ClosedVariant::Established => {
+            trigger_closed_exact(
+                &app,
+                &live_exact,
+                &pool_recipient,
+                &mut requests,
+                ExactClosedSubmission::AcceptedJob,
+            )
+            .await;
+        }
+        ClosedVariant::RejectedEstablished => {
+            trigger_closed_exact(
+                &app,
+                &live_exact,
+                &pool_recipient,
+                &mut requests,
+                ExactClosedSubmission::RejectedKey,
+            )
+            .await;
+        }
+        ClosedVariant::LogicalMidFlight => {
+            trigger_closed_logical_midflight(
+                &mut app,
+                &live_exact,
+                &mut sink,
+                &pool_recipient,
+                &mut requests,
+            )
+            .await;
+        }
+        ClosedVariant::RejectedLogical => {
+            trigger_closed_logical_rejected(
+                &mut app,
+                &live_exact,
+                &mut sink,
+                &pool_recipient,
+                &mut requests,
+            )
+            .await;
+        }
+    }
+
+    assert_exact_round_trip_held(
+        &mut live_exact,
+        &pool_recipient,
+        &mut requests,
+        50,
+        "ok-live",
     )
     .await;
-    submit_keyed(
-        driver,
-        pool_recipient,
-        3,
-        "unknown-stale-logical",
-        "stale-logical-reject",
-        stale_logical_route,
-    )
-    .await;
-    submit_keyed(
-        driver,
-        pool_recipient,
-        4,
-        "acct-stale-exact",
-        "stale-exact-work",
-        stale_exact_route.clone(),
-    )
-    .await;
-    submit_keyed(
-        driver,
-        pool_recipient,
-        5,
-        "unknown-stale-exact",
-        "stale-exact-reject",
-        stale_exact_route,
-    )
-    .await;
+
+    live_exact
+        .send(&pool_recipient, KeyedCommand::shutdown())
+        .await
+        .expect("shutdown pool");
+    let expected_bindings = match variant {
+        ClosedVariant::Established
+        | ClosedVariant::LogicalMidFlight
+        | ClosedVariant::RejectedLogical => 2,
+        ClosedVariant::RejectedEstablished => 1,
+    };
+    let pool_exit = within(pool_root.termination()).await;
+    assert_eq!(pool_exit, Ok(Exit::Normal));
+    assert_diagnostic_count(&mut diagnostics, expected_bindings).await;
+
+    let report = retired(app).await;
+    assert_row_assessment(
+        &report,
+        pool_root.address(),
+        ActorFailureAssessment::FailuresFound,
+    );
+}
+
+#[tokio::test]
+async fn keyed_pool_survives_all_four_closed_customer_delivery_variants_independently() {
+    for variant in [
+        ClosedVariant::Established,
+        ClosedVariant::RejectedEstablished,
+        ClosedVariant::LogicalMidFlight,
+        ClosedVariant::RejectedLogical,
+    ] {
+        verify_isolated_closed_variant(variant).await;
+    }
 }
 
 async fn launch_and_retire_original_logical_customer(
@@ -944,46 +1024,30 @@ async fn launch_and_retire_original_logical_customer(
     )
     .await;
     assert_forwarded_round_trip(sink, "original-logical", 1, 9).await;
-    assert_eq!(
-        within(original_logical_root.termination()).await,
-        Ok(Exit::Normal)
-    );
+    let orig_exit = within(original_logical_root.termination()).await;
+    assert_eq!(orig_exit, Ok(Exit::Normal));
     stale_logical_addr
 }
 
 #[tokio::test]
-async fn keyed_pool_never_misroutes_stopped_logical_or_exact_customer_to_replacement() {
+async fn keyed_pool_never_misroutes_stopped_logical_customer_to_replacement() {
     let mut app = App::new().start().await.expect("application starts");
-    let diagnostics = app
+    let mut diagnostics = app
         .external::<ShardDiagnostics>()
         .expect("diagnostics mailbox");
     let mut sink = app
         .external::<ForwardedOutcomes>()
         .expect("forwarding sink");
+    let driver = app.external::<ShardOutcomes>().expect("driver mailbox");
     let pool_root = app
         .launch(build_immediate_keyed_pool(diagnostics.recipient()))
         .await
         .expect("keyed pool launches");
     let pool_recipient = pool_root.established_recipient();
 
-    let original_exact = app
-        .external::<ShardOutcomes>()
-        .expect("original exact customer");
-    let stale_exact_route = ReplyRoute::Established(original_exact.recipient());
-    original_exact.close_admission();
-    drop(original_exact);
-
-    let mut replacement_exact = app
-        .external::<ShardOutcomes>()
-        .expect("replacement exact customer");
-
-    let stale_logical_addr = launch_and_retire_original_logical_customer(
-        &mut app,
-        &replacement_exact,
-        &mut sink,
-        &pool_recipient,
-    )
-    .await;
+    let stale_logical_addr =
+        launch_and_retire_original_logical_customer(&mut app, &driver, &mut sink, &pool_recipient)
+            .await;
     let stale_logical_route = ReplyRoute::Logical(Recipient::global(stale_logical_addr));
 
     let replacement_logical_root = app
@@ -1001,15 +1065,26 @@ async fn keyed_pool_never_misroutes_stopped_logical_or_exact_customer_to_replace
     let replacement_logical_route =
         ReplyRoute::Logical(Recipient::global(replacement_logical_root.address()));
 
-    submit_stale_routes(
-        &replacement_exact,
+    submit_keyed(
+        &driver,
         &pool_recipient,
-        stale_logical_route,
-        stale_exact_route,
+        2,
+        "acct-stale-logical",
+        "stale-work",
+        stale_logical_route.clone(),
     )
     .await;
     submit_keyed(
-        &replacement_exact,
+        &driver,
+        &pool_recipient,
+        3,
+        "unknown-stale-logical",
+        "stale-reject",
+        stale_logical_route,
+    )
+    .await;
+    submit_keyed(
+        &driver,
         &pool_recipient,
         6,
         "acct-live-b",
@@ -1017,30 +1092,15 @@ async fn keyed_pool_never_misroutes_stopped_logical_or_exact_customer_to_replace
         replacement_logical_route,
     )
     .await;
-    submit_keyed(
-        &replacement_exact,
-        &pool_recipient,
-        7,
-        "acct-live-y",
-        "for-y-exact",
-        ReplyRoute::Established(replacement_exact.recipient()),
-    )
-    .await;
-
     assert_forwarded_round_trip(&mut sink, "replacement-logical", 6, 5).await;
-    assert_exact_round_trip(&mut replacement_exact, 7, 11).await;
 
-    replacement_exact
+    driver
         .send(&pool_recipient, KeyedCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(pool_root.termination()).await, Ok(Exit::Normal));
-
-    replacement_exact.close_admission();
-    assert!(
-        replacement_exact.receive().await.is_none(),
-        "stale exact outcomes must never reach replacement exact customer"
-    );
+    let pool_exit = within(pool_root.termination()).await;
+    assert_eq!(pool_exit, Ok(Exit::Normal));
+    assert_diagnostic_count(&mut diagnostics, 3).await;
 
     let report = retired(app).await;
     assert_row_assessment(
@@ -1055,9 +1115,84 @@ async fn keyed_pool_never_misroutes_stopped_logical_or_exact_customer_to_replace
     );
 
     sink.close_admission();
+    let extra_forwarded = sink.receive().await;
     assert!(
-        sink.receive().await.is_none(),
+        extra_forwarded.is_none(),
         "stale logical outcomes must never reach replacement logical customer"
     );
-    drop(diagnostics);
+}
+
+#[tokio::test]
+async fn keyed_pool_never_misroutes_closed_exact_customer_to_replacement() {
+    let mut app = App::new().start().await.expect("application starts");
+    let mut diagnostics = app
+        .external::<ShardDiagnostics>()
+        .expect("diagnostics mailbox");
+    let pool_root = app
+        .launch(build_immediate_keyed_pool(diagnostics.recipient()))
+        .await
+        .expect("keyed pool launches");
+    let pool_recipient = pool_root.established_recipient();
+
+    let original_exact = app
+        .external::<ShardOutcomes>()
+        .expect("original exact customer");
+    let stale_exact_route = ReplyRoute::Established(original_exact.recipient());
+    original_exact.close_admission();
+    drop(original_exact);
+
+    let mut replacement_exact = app
+        .external::<ShardOutcomes>()
+        .expect("replacement exact customer");
+
+    submit_keyed(
+        &replacement_exact,
+        &pool_recipient,
+        4,
+        "acct-stale-exact",
+        "stale-work",
+        stale_exact_route.clone(),
+    )
+    .await;
+    submit_keyed(
+        &replacement_exact,
+        &pool_recipient,
+        5,
+        "unknown-stale-exact",
+        "stale-reject",
+        stale_exact_route,
+    )
+    .await;
+    submit_keyed(
+        &replacement_exact,
+        &pool_recipient,
+        7,
+        "acct-live-y",
+        "for-y-exact",
+        ReplyRoute::Established(replacement_exact.recipient()),
+    )
+    .await;
+    assert_exact_round_trip(&mut replacement_exact, 7, 11).await;
+
+    replacement_exact
+        .send(&pool_recipient, KeyedCommand::shutdown())
+        .await
+        .expect("shutdown pool");
+    let pool_exit = within(pool_root.termination()).await;
+    assert_eq!(pool_exit, Ok(Exit::Normal));
+    assert_diagnostic_count(&mut diagnostics, 2).await;
+
+    replacement_exact.close_admission();
+    let extra_exact = replacement_exact.receive().await;
+    assert!(
+        extra_exact.is_none(),
+        "stale exact outcomes must never reach replacement exact customer"
+    );
+
+    let report = retired(app).await;
+    assert_row_assessment(
+        &report,
+        pool_root.address(),
+        ActorFailureAssessment::FailuresFound,
+    );
 }

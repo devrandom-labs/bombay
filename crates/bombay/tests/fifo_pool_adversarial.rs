@@ -251,6 +251,24 @@ async fn next_ticket(requests: &mut mpsc::Receiver<HoldTicket>) -> HoldTicket {
         .expect("the worker submits its async hold gate")
 }
 
+async fn next_assigned_ticket(
+    requests: &mut mpsc::Receiver<HoldTicket>,
+    expected_role: PoolRole,
+    expected_label: &'static str,
+    expected_value: u16,
+) -> HoldTicket {
+    let ticket = next_ticket(requests).await;
+    assert_eq!(
+        *ticket.operation(),
+        HoldRequestKind::AssignedJob {
+            role: expected_role,
+            label: expected_label,
+            value: expected_value,
+        }
+    );
+    ticket
+}
+
 async fn submit_accepted(
     customer: &mut ExternalActor<TaggedOutcomes>,
     pool: &EstablishedRecipient<TaggedPoolCommand>,
@@ -354,14 +372,25 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
     );
     let admitted = Arc::new(AtomicUsize::new(0));
     let worker_admitted = Arc::clone(&admitted);
+    let (activation_tx, mut activation_rx) = mpsc::channel(4);
     let pool = queue::new(
         move |role: &PoolRole| {
-            WorkerSubmission::immediate(HoldWorker::new(*role, Arc::clone(&worker_admitted)))
+            let generation = match role {
+                PoolRole::Primary => 1,
+                PoolRole::Secondary => 2,
+            };
+            WorkerSubmission::with_startup(
+                HoldWorker::new(*role, Arc::clone(&worker_admitted)),
+                ActivationSignal {
+                    generation,
+                    activations: activation_tx.clone(),
+                },
+            )
         },
         OrderedRoles::new(PoolRole::Primary, [PoolRole::Secondary])
             .expect("two distinct worker roles"),
         queue::Config {
-            startup: StartupLimit::new(2).expect("two concurrent activations"),
+            startup: StartupLimit::new(1).expect("serial startup preserves Primary then Secondary"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
             interruption: Interruption::Fail,
@@ -377,32 +406,20 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
         .expect("pool launches");
+    let first_started = within(activation_rx.recv()).await;
+    assert_eq!(first_started, Some(1));
+    let second_started = within(activation_rx.recv()).await;
+    assert_eq!(second_started, Some(2));
     let pool_recipient = root.established_recipient();
     let mut customer = app
         .external::<TaggedOutcomes>()
         .expect("customer mailbox established");
 
     let job1 = submit_accepted(&mut customer, &pool_recipient, 1, "slow-first", 10).await;
-    let ticket1 = next_ticket(&mut requests).await;
-    assert_eq!(
-        *ticket1.operation(),
-        HoldRequestKind::AssignedJob {
-            role: PoolRole::Primary,
-            label: "slow-first",
-            value: 10,
-        }
-    );
+    let ticket1 = next_assigned_ticket(&mut requests, PoolRole::Primary, "slow-first", 10).await;
 
     let job2 = submit_accepted(&mut customer, &pool_recipient, 2, "fast-second", 20).await;
-    let ticket2 = next_ticket(&mut requests).await;
-    assert_eq!(
-        *ticket2.operation(),
-        HoldRequestKind::AssignedJob {
-            role: PoolRole::Secondary,
-            label: "fast-second",
-            value: 20,
-        }
-    );
+    let ticket2 = next_assigned_ticket(&mut requests, PoolRole::Secondary, "fast-second", 20).await;
 
     // Queue jobs 3 and 4 while both workers are busy to prove strict FIFO backlog assignment.
     let job3 = submit_accepted(&mut customer, &pool_recipient, 3, "queued-third", 30).await;
@@ -415,30 +432,15 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
     expect_completed(&mut customer, &job2, PoolRole::Secondary, 20).await;
 
     // Secondary receives FIFO head job 3, not job 4.
-    let ticket3 = next_ticket(&mut requests).await;
-    assert_eq!(
-        *ticket3.operation(),
-        HoldRequestKind::AssignedJob {
-            role: PoolRole::Secondary,
-            label: "queued-third",
-            value: 30,
-        }
-    );
+    let ticket3 =
+        next_assigned_ticket(&mut requests, PoolRole::Secondary, "queued-third", 30).await;
 
     ticket1
         .complete(WorkerVerdict::Complete(10))
         .unwrap_or_else(|_| panic!("release job 1"));
     expect_completed(&mut customer, &job1, PoolRole::Primary, 10).await;
 
-    let ticket4 = next_ticket(&mut requests).await;
-    assert_eq!(
-        *ticket4.operation(),
-        HoldRequestKind::AssignedJob {
-            role: PoolRole::Primary,
-            label: "queued-fourth",
-            value: 40,
-        }
-    );
+    let ticket4 = next_assigned_ticket(&mut requests, PoolRole::Primary, "queued-fourth", 40).await;
 
     ticket3
         .complete(WorkerVerdict::Complete(30))
@@ -455,7 +457,8 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
         .send(&pool_recipient, FifoCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let exit = within(root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
     let report = retired_clean(app).await;
     assert_single_pool_retired(&report, root.address());
 }
@@ -572,7 +575,8 @@ async fn mint_foreign_job_id(
         .send(&foreign_recipient, FifoCommand::shutdown())
         .await
         .expect("shutdown foreign pool");
-    assert_eq!(within(foreign_root.termination()).await, Ok(Exit::Normal));
+    let foreign_exit = within(foreign_root.termination()).await;
+    assert_eq!(foreign_exit, Ok(Exit::Normal));
     foreign_job
 }
 
@@ -658,7 +662,8 @@ async fn fifo_pool_queued_cancellation_releases_backlog_and_reports_exact_verdic
         prep_release_tx,
     )
     .await;
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let pool_exit = within(root.termination()).await;
+    assert_eq!(pool_exit, Ok(Exit::Normal));
     assert_eq!(
         admitted.load(Ordering::Relaxed),
         3,
@@ -675,24 +680,26 @@ async fn assert_cancel_verdicts(
     queued_job: &JobId,
     foreign_job: JobId,
 ) {
+    let active_reply =
+        send_cancel(customer, cancel_replies, pool_recipient, active_job.clone()).await;
     assert_eq!(
-        send_cancel(customer, cancel_replies, pool_recipient, active_job.clone()).await,
+        active_reply,
         FifoCancelReply::AlreadyAssigned {
             job: active_job.clone(),
         }
     );
+    let foreign_reply = send_cancel(
+        customer,
+        cancel_replies,
+        pool_recipient,
+        foreign_job.clone(),
+    )
+    .await;
+    assert_eq!(foreign_reply, FifoCancelReply::Unknown { job: foreign_job });
+    let removed_reply =
+        send_cancel(customer, cancel_replies, pool_recipient, queued_job.clone()).await;
     assert_eq!(
-        send_cancel(
-            customer,
-            cancel_replies,
-            pool_recipient,
-            foreign_job.clone()
-        )
-        .await,
-        FifoCancelReply::Unknown { job: foreign_job }
-    );
-    assert_eq!(
-        send_cancel(customer, cancel_replies, pool_recipient, queued_job.clone()).await,
+        removed_reply,
         FifoCancelReply::Removed {
             job: queued_job.clone(),
         }
@@ -710,8 +717,10 @@ async fn assert_cancel_verdicts(
         }
     );
     assert_eq!(cancelled_reason, QueuedReturnReason::Cancelled);
+    let stale_reply =
+        send_cancel(customer, cancel_replies, pool_recipient, queued_job.clone()).await;
     assert_eq!(
-        send_cancel(customer, cancel_replies, pool_recipient, queued_job.clone()).await,
+        stale_reply,
         FifoCancelReply::Stale {
             job: queued_job.clone(),
         }
@@ -737,13 +746,16 @@ async fn assert_cancel_during_shutdown(
         .unwrap_or_else(|_| panic!("job 5 returned assigned on shutdown"));
     assert_eq!(shutdown_job, job5);
     assert_eq!(shutdown_reason, AssignedReturnReason::PoolShutdown);
+    let shutting_down_reply =
+        send_cancel(customer, cancel_replies, pool_recipient, job5.clone()).await;
     assert_eq!(
-        send_cancel(customer, cancel_replies, pool_recipient, job5.clone()).await,
+        shutting_down_reply,
         FifoCancelReply::ShuttingDown { job: job5 }
     );
+    // Stop Primary cleanly without emitting a late Completion against DiagnosticDisposition::terminate().
     ticket5
-        .complete(WorkerVerdict::Complete(5))
-        .unwrap_or_else(|_| panic!("release draining worker"));
+        .complete(WorkerVerdict::StopWithoutCompleting)
+        .unwrap_or_else(|_| panic!("stop draining worker without late completion"));
     prep_release_tx
         .send(())
         .unwrap_or_else(|()| panic!("release held secondary preparation"));
@@ -848,7 +860,8 @@ async fn fifo_pool_idle_worker_death_before_admission_routes_to_replacement_work
         .external::<TaggedOutcomes>()
         .expect("customer mailbox established");
 
-    assert_eq!(within(activation_rx.recv()).await, Some(1));
+    let gen1_started = within(activation_rx.recv()).await;
+    assert_eq!(gen1_started, Some(1));
     let idle_ticket = next_ticket(&mut requests).await;
     assert_eq!(*idle_ticket.operation(), HoldRequestKind::IdleExit);
 
@@ -856,7 +869,8 @@ async fn fifo_pool_idle_worker_death_before_admission_routes_to_replacement_work
     idle_ticket
         .complete(WorkerVerdict::StopIdle)
         .unwrap_or_else(|_| panic!("stop idle worker gen 1"));
-    assert_eq!(within(activation_rx.recv()).await, Some(2));
+    let gen2_started = within(activation_rx.recv()).await;
+    assert_eq!(gen2_started, Some(2));
 
     let job = submit_accepted(&mut customer, &pool_recipient, 1, "after-idle-exit", 55).await;
     let ticket = next_ticket(&mut requests).await;
@@ -883,7 +897,8 @@ async fn fifo_pool_idle_worker_death_before_admission_routes_to_replacement_work
         .send(&pool_recipient, FifoCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let exit = within(root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
     let report = retired_clean(app).await;
     assert_single_pool_retired(&report, root.address());
 }
@@ -915,7 +930,8 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
         .external::<TaggedOutcomes>()
         .expect("customer mailbox established");
 
-    assert_eq!(within(activation_rx.recv()).await, Some(1));
+    let gen1_started = within(activation_rx.recv()).await;
+    assert_eq!(gen1_started, Some(1));
 
     let job1 = submit_accepted(&mut customer, &pool_recipient, 1, "admitted-stop", 66).await;
     // Receiving ticket 1 proves AssignWorker admission succeeded and worker gen 1 entered execution.
@@ -940,18 +956,22 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
     );
     assert_eq!(reason, AssignedReturnReason::WorkerStopped);
 
-    // Wait for replacement worker gen 2 and verify job 1 was NOT silently retried.
-    assert_eq!(within(activation_rx.recv()).await, Some(2));
-    assert_eq!(
-        total_admitted.load(Ordering::Relaxed),
-        1,
-        "Interruption::Fail must not replay an already-admitted job"
-    );
-
-    // Follow-up job runs cleanly on replacement gen 2.
+    // Wait for replacement worker gen 2 and submit follow-up job; verifying the first ticket gen 2
+    // receives is "follow-up" (and total_admitted == 2) proves job 1 was never silently retried.
+    let gen2_started = within(activation_rx.recv()).await;
+    assert_eq!(gen2_started, Some(2));
     let job2 = submit_accepted(&mut customer, &pool_recipient, 2, "follow-up", 77).await;
-    next_ticket(&mut requests)
-        .await
+    let ticket2 = next_ticket(&mut requests).await;
+    assert_eq!(
+        *ticket2.operation(),
+        HoldRequestKind::AssignedJob {
+            role: PoolRole::Primary,
+            label: "follow-up",
+            value: 77,
+        },
+        "Interruption::Fail must not replay job 1 ahead of follow-up work"
+    );
+    ticket2
         .complete(WorkerVerdict::Complete(77))
         .unwrap_or_else(|_| panic!("complete follow-up job"));
     expect_completed(&mut customer, &job2, PoolRole::Primary, 77).await;
@@ -961,7 +981,8 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
         .send(&pool_recipient, FifoCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let exit = within(root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
     let report = retired_clean(app).await;
     assert_single_pool_retired(&report, root.address());
 }
@@ -1022,36 +1043,30 @@ type StaleDiagnostic = FifoDiagnostic<
 >;
 type StaleDiagnostics = MessageProtocol<MailAddr, StaleDiagnostic>;
 
-#[tokio::test]
-async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
-    let stashed = Arc::new(Mutex::new(None));
-    let gen1_stash = Arc::clone(&stashed);
-    let gen2_stash = Arc::clone(&stashed);
+type StalePool = FifoPool<
+    PoolRole,
+    StaleFenceWorker,
+    ImmediateStartup,
+    StaleFactory,
+    EstablishedRecipient<StaleDiagnostics>,
+    u8,
+    u16,
+    ExactReplies,
+>;
 
-    let mut app = App::new().start().await.expect("application starts");
-    let mut diagnostics = app
-        .external::<StaleDiagnostics>()
-        .expect("diagnostics mailbox established");
-    let mut customer = app
-        .external::<StaleOutcomes>()
-        .expect("customer mailbox established");
-
+fn build_stale_fence_pool(
+    stashed: &Arc<Mutex<Option<Assignment<u8>>>>,
+    diagnostics: EstablishedRecipient<StaleDiagnostics>,
+) -> StalePool {
+    let gen1_stash = Arc::clone(stashed);
+    let gen2_stash = Arc::clone(stashed);
     let replacement_source: StaleFactory = WorkerFactory::new(Box::new(move |_: &PoolRole| {
         WorkerSubmission::immediate(StaleFenceWorker {
             mode: StaleGenMode::ReplayStaleThenGenuine,
             stashed: Arc::clone(&gen2_stash),
         })
     }));
-    let pool: FifoPool<
-        PoolRole,
-        StaleFenceWorker,
-        ImmediateStartup,
-        StaleFactory,
-        EstablishedRecipient<StaleDiagnostics>,
-        u8,
-        u16,
-        ExactReplies,
-    > = queue::new(
+    queue::new(
         move |_: &PoolRole| {
             WorkerSubmission::immediate(StaleFenceWorker {
                 mode: StaleGenMode::StashAndStop,
@@ -1072,11 +1087,26 @@ async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
             backlog: BacklogCapacity::new(4),
             interruption: Interruption::Retry,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
-            diagnostics: DiagnosticDisposition::deliver_to(diagnostics.recipient()),
+            diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         },
     )
     .build()
-    .unwrap_or_else(|_| panic!("stale-fence pool builds"));
+    .unwrap_or_else(|_| panic!("stale-fence pool builds"))
+}
+
+#[tokio::test]
+async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
+    let stashed = Arc::new(Mutex::new(None));
+
+    let mut app = App::new().start().await.expect("application starts");
+    let mut diagnostics = app
+        .external::<StaleDiagnostics>()
+        .expect("diagnostics mailbox established");
+    let mut customer = app
+        .external::<StaleOutcomes>()
+        .expect("customer mailbox established");
+
+    let pool = build_stale_fence_pool(&stashed, diagnostics.recipient());
 
     let root = app.launch(pool).await.expect("stale-fence pool launches");
     let pool_recipient = root.established_recipient();
@@ -1118,12 +1148,21 @@ async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
         .send(&pool_recipient, FifoCommand::shutdown())
         .await
         .expect("shutdown pool");
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let exit = within(root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
 
     customer.close_admission();
+    let extra_customer = customer.receive().await;
     assert!(
-        customer.receive().await.is_none(),
+        extra_customer.is_none(),
         "stale gen-1 completion must never reach customer"
+    );
+
+    diagnostics.close_admission();
+    let extra_diagnostic = diagnostics.receive().await;
+    assert!(
+        extra_diagnostic.is_none(),
+        "strictly one stale gen-1 completion diagnostic should be emitted"
     );
 
     let report = retired_clean(app).await;
@@ -1232,11 +1271,13 @@ async fn fifo_pool_shutdown_returns_queued_and_inflight_jobs_and_rejects_new_sub
     prep_release_tx
         .send(())
         .unwrap_or_else(|()| panic!("release held secondary preparation"));
-    assert_eq!(within(root.termination()).await, Ok(Exit::Normal));
+    let exit = within(root.termination()).await;
+    assert_eq!(exit, Ok(Exit::Normal));
 
     customer.close_admission();
+    let extra_customer = customer.receive().await;
     assert!(
-        customer.receive().await.is_none(),
+        extra_customer.is_none(),
         "shutdown must never emit a late customer Completed outcome"
     );
 
