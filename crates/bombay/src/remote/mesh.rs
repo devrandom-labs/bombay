@@ -200,21 +200,79 @@ pub enum MeshStartupError {
     },
     /// The session refused a route declaration.
     #[error("the mesh session refused a route declaration")]
-    Declaration(#[source] zenoh::Error),
+    Declaration(#[source] Box<dyn Error + Send + Sync>),
 }
 
 /// Why a mesh node did not withdraw and close cleanly.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum MeshCloseError {
     /// The session refused to withdraw an exposed route.
-    #[error("an exposed route could not be withdrawn")]
-    Withdraw(#[source] zenoh::Error),
+    Withdraw(Box<dyn Error + Send + Sync>),
     /// An exposed route's serving task did not join.
-    #[error("an exposed route's serving task did not join")]
-    Serving(#[source] JoinError),
+    Serving(JoinError),
     /// The session did not close.
-    #[error("the mesh session did not close")]
-    Close(#[source] zenoh::Error),
+    Close(Box<dyn Error + Send + Sync>),
+    /// Two or more withdrawal, serving, or session-close failures occurred during teardown.
+    Multiple {
+        /// First failure observed in teardown order.
+        first: Box<Self>,
+        /// Remaining coexisting failures observed in teardown order (always non-empty when returned by Bombay).
+        rest: Vec<Self>,
+    },
+}
+
+impl fmt::Display for MeshCloseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Withdraw(_) => formatter.write_str("an exposed route could not be withdrawn"),
+            Self::Serving(_) => formatter.write_str("an exposed route's serving task did not join"),
+            Self::Close(_) => formatter.write_str("the mesh session did not close"),
+            Self::Multiple { first, rest } => write!(
+                formatter,
+                "multiple mesh teardown failures occurred ({} failures; first: {first})",
+                rest.len().saturating_add(1),
+            ),
+        }
+    }
+}
+
+impl Error for MeshCloseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Withdraw(cause) | Self::Close(cause) => Some(cause.as_ref()),
+            Self::Serving(cause) => Some(cause),
+            Self::Multiple { first, .. } => Some(first.as_ref()),
+        }
+    }
+}
+
+impl MeshCloseError {
+    /// Combine coexisting teardown errors in order, flattening nested `Multiple` variants
+    /// so `first` and every element of `rest` are leaf failures and `rest` is non-empty.
+    pub(crate) fn combine(acc: &mut Option<Self>, next: Self) {
+        let Some(existing) = acc.take() else {
+            *acc = Some(next);
+            return;
+        };
+        let (first, mut rest) = match existing {
+            Self::Multiple { first, rest } => (first, rest),
+            leaf => (Box::new(leaf), Vec::new()),
+        };
+        Self::push_flat(next, &mut rest);
+        *acc = Some(Self::Multiple { first, rest });
+    }
+
+    fn push_flat(error: Self, out: &mut Vec<Self>) {
+        match error {
+            Self::Multiple { first, rest } => {
+                Self::push_flat(*first, out);
+                for item in rest {
+                    Self::push_flat(item, out);
+                }
+            }
+            leaf => out.push(leaf),
+        }
+    }
 }
 
 /// Why a remote call produced no value.
@@ -249,7 +307,7 @@ pub enum RemoteRefusal {
     Unreachable,
     /// The session refused to send a query.
     #[error("the mesh session refused the query")]
-    Transport(#[source] zenoh::Error),
+    Transport(#[source] Box<dyn Error + Send + Sync>),
     /// This node's caller session used its last request sequence.
     #[error("the caller session exhausted its request sequences: {0:?}")]
     Sequence(SequenceExhausted),
@@ -407,7 +465,7 @@ struct Sealed {
 /// One running mesh node.
 pub(crate) struct Mesh<Id: MeshIdentity> {
     identity: Id,
-    session: TransportSession,
+    pub(crate) session: TransportSession,
     runtime: RuntimeSessionId,
     assurance: IdentityAssurance,
     caller: CallerSession,
@@ -419,18 +477,18 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     replay: Mutex<ReplayWindow>,
     limits: json::Limits,
     // Answers peers that discover this node's runtime; withdrawn at close.
-    discovery: Mutex<Option<Exposure>>,
+    pub(crate) discovery: Mutex<Option<Exposure>>,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
-pub(super) struct Retaining {
-    pub(super) queryable: Queryable<()>,
+pub(crate) struct Retaining {
+    pub(crate) queryable: Queryable<()>,
     pub(super) queue: mpsc::Receiver<Charged<Query>>,
 }
 
 /// Declare `route`, retaining at most [`IN_FLIGHT`] queries without
 /// blocking the transport's receive path.
-pub(super) async fn retaining(
+pub(crate) async fn retaining(
     session: &TransportSession,
     route: QueryKey,
 ) -> Result<Retaining, MeshStartupError> {
@@ -507,7 +565,7 @@ pub(super) fn node_key(deployment: &DeploymentId, node: &NodeAid) -> Result<Quer
     ))
 }
 
-pub(super) fn actor_key(
+pub(crate) fn actor_key(
     deployment: &DeploymentId,
     node: &NodeAid,
     protocol: &str,
@@ -602,12 +660,16 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let withdrawn = match discovery {
-            Some(discovery) => discovery.withdraw().await,
-            None => Ok(()),
-        };
-        let closed = self.session.close().await.map_err(MeshCloseError::Close);
-        withdrawn.and(closed)
+        let mut failure = None;
+        if let Some(discovery) = discovery
+            && let Err(error) = discovery.withdraw().await
+        {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        if let Err(error) = self.session.close().await {
+            MeshCloseError::combine(&mut failure, MeshCloseError::Close(error));
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Route verified calls for `protocol` on this node to `responder`.
@@ -883,7 +945,7 @@ pub(crate) struct Exposure {
 }
 
 impl Exposure {
-    pub(super) const fn new(
+    pub(crate) const fn new(
         queryable: Queryable<()>,
         stop: oneshot::Sender<()>,
         serving: JoinHandle<()>,
@@ -901,8 +963,14 @@ impl Exposure {
         // The serving task may already have ended; it then needs no signal.
         let _already_ended: Result<(), ()> = self.stop.send(());
         let served = self.serving.await;
-        withdrawn.map_err(MeshCloseError::Withdraw)?;
-        served.map_err(MeshCloseError::Serving)
+        let mut failure = None;
+        if let Err(error) = withdrawn {
+            MeshCloseError::combine(&mut failure, MeshCloseError::Withdraw(error));
+        }
+        if let Err(error) = served {
+            MeshCloseError::combine(&mut failure, MeshCloseError::Serving(error));
+        }
+        failure.map_or(Ok(()), Err)
     }
 }
 

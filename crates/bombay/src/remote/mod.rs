@@ -22,6 +22,8 @@ pub use mesh::{
     RemoteUncertainty,
 };
 pub(crate) use mesh::{Exposure, Mesh, Responder};
+#[cfg(all(test, not(bombay_layer_check)))]
+pub(crate) use mesh::{Retaining, actor_key, retaining};
 pub use network::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
 pub(crate) use session::TransportSession;
 pub use startup::NodeStartupRefusal;
