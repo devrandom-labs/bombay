@@ -7,7 +7,7 @@
 //! - `/forward` verifies the original caller's request proof, filters duplicate
 //!   bursts through a bounded [`GatewayReplayGuard`], checks gateway forwarding
 //!   policy, countersigns the unmodified request bytes and origin proof with
-//!   [`ProofPurpose::Forward`], relays to the target, and returns the first
+//!   [`ProofPurpose::Forward`](crate::ports::identity::ProofPurpose::Forward), relays to the target, and returns the first
 //!   verified target reply or denial verbatim.
 
 use core::num::NonZeroUsize;

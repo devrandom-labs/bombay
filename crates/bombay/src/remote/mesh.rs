@@ -78,7 +78,7 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// denials, or gateway attestations.
 ///
 /// The protected buffer passed to `protect`/`verify` for
-/// [`ProofPurpose::Forward`] is bounded by
+/// [`ProofPurpose::Forward`](crate::ports::identity::ProofPurpose::Forward) is bounded by
 /// `26 + wire_limits().input_bytes + wire_limits().proof_bytes`; providers
 /// must not reject `Forward` inputs solely because they exceed `input_bytes`.
 ///
