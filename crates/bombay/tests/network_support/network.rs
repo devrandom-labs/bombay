@@ -57,6 +57,25 @@ pub(crate) fn reserve_listener() -> TcpListener {
     TcpListener::bind(("localhost", 0)).expect("the fixture reserves a local port")
 }
 
+/// Reserve `N` local ephemeral ports simultaneously and drop them together so
+/// distinct listeners in one topology never collide on an immediately reused port.
+pub(crate) fn reserve_localhost_addresses<const N: usize>() -> [String; N] {
+    let listeners: Vec<TcpListener> = (0..N).map(|_| reserve_listener()).collect();
+    let addresses: Vec<String> = listeners
+        .iter()
+        .map(|listener| {
+            format!(
+                "localhost:{}",
+                listener.local_addr().expect("listener is bound").port()
+            )
+        })
+        .collect();
+    drop(listeners);
+    addresses
+        .try_into()
+        .expect("exact reserved address count matches N")
+}
+
 pub(crate) fn listener_address(addresses: Vec<String>) -> String {
     let [address]: [String; 1] = addresses
         .try_into()
