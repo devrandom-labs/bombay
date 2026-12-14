@@ -621,6 +621,16 @@
               '';
             }
           );
+          bombay-example-remote-topic = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              buildPhaseCargoCommand = ''
+                cargo test --locked -p bombay-example-remote-topic
+                cargo test --locked --release -p bombay-example-remote-topic
+              '';
+            }
+          );
           bombay-protected-counter = craneLib.mkCargoDerivation (
             commonArgs
             // {

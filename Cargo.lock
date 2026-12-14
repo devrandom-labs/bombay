@@ -465,6 +465,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bombay-example-remote-topic"
+version = "0.1.0"
+dependencies = [
+ "bombay-rs",
+ "serde",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "bombay-example-supervision"
 version = "0.1.0"
 dependencies = [
