@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.3](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.2...bombay-rs-v0.13.3) - 2026-12-14
+
+### Added
+
+- *(remote)* wire ZenohOutboxTransport, Mesh::expose_outbox, and two-process mTLS tests ([#868](https://github.com/devrandom-labs/bombay/pull/868)) ([#887](https://github.com/devrandom-labs/bombay/pull/887))
+- *(durable)* export fault-injected negative stores and 15-fault defect-inversion matrix (#510 Step 2) ([#888](https://github.com/devrandom-labs/bombay/pull/888))
+- feat!(domain,ports): add sans-IO topic contracts, wire codec, checkpoint port, and fail-closed RPC permissions (#477 Step 1) ([#883](https://github.com/devrandom-labs/bombay/pull/883))
+- *(durable)* export portable testing::conformance::durable suite for all 12 laws (#510 Step 1) ([#886](https://github.com/devrandom-labs/bombay/pull/886))
+- *(durable)* implement MnesisReminders, REM-02/03/05/06 EntityRef integration, and race suites ([#509](https://github.com/devrandom-labs/bombay/pull/509)) ([#885](https://github.com/devrandom-labs/bombay/pull/885))
+- *(remote)* wire distributed query modes, milestones, fan-out reads, and grant-bound replies ([#476](https://github.com/devrandom-labs/bombay/pull/476)) ([#884](https://github.com/devrandom-labs/bombay/pull/884))
+- *(runtime)* add Layer 2b reminder ports and bounded ReminderDispatcher ([#509](https://github.com/devrandom-labs/bombay/pull/509)) ([#882](https://github.com/devrandom-labs/bombay/pull/882))
+- *(domain)* add sans-IO query modes, collectors, responder-grant checks, and wire codecs (#476 Step 1) ([#881](https://github.com/devrandom-labs/bombay/pull/881))
+- *(durable)* implement MnesisOutbox, OUT-01 atomic outbox commits, and OUT-05 recipient dedup ([#481](https://github.com/devrandom-labs/bombay/pull/481)) ([#880](https://github.com/devrandom-labs/bombay/pull/880))
+- feat!(remote): wire authenticated discovery, RouteCache, redirects, and gateway bundle ([#475](https://github.com/devrandom-labs/bombay/pull/475)) ([#877](https://github.com/devrandom-labs/bombay/pull/877))
+- *(runtime)* add Layer 2b outbox ports and bounded Semaphore OutboxRelay ([#481](https://github.com/devrandom-labs/bombay/pull/481)) ([#876](https://github.com/devrandom-labs/bombay/pull/876))
+
 ## [0.13.2](https://github.com/devrandom-labs/bombay/compare/bombay-rs-v0.13.1...bombay-rs-v0.13.2) - 2026-12-13
 
 ### Added
