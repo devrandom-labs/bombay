@@ -38,6 +38,7 @@ mkdir -p "$work/bin" "$work/no-timeout" "$work/cache"
 # nor the state folder that holds the active-lane lock.
 export XDG_CACHE_HOME=$work/cache RUN_TURN=$work/unused.lock GATE_LOCK=$work/unused-gate.lock
 export HARNESS_STATE=$work/state
+unset HARNESS_GLOBAL_STATE
 unset RUN_TURN_POLL RUN_TURN_TELL RUN_TURN_FETCH RUN_STATE
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.invalid

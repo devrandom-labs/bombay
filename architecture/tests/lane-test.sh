@@ -97,6 +97,7 @@ printf '%s\n' "$child" > "$FIXTURE/children/$$"
 trap 'wait "$child"; echo stopped > "$FIXTURE/$$.ended"; exit' TERM
 printf '%s\t%s\t%s\t%s\t%s\n' "$0" "$1" "$PWD" "$STEP_LEAD" "${GH_TOKEN:-unset}" >> "$FIXTURE/launches"
 printf '%s\n' "${LANE_EXTRA-unset}" "${GATE_LOCK-unset}" "${GATE_KEEP-unset}" > "$FIXTURE/$name.environment"
+printf '%s\n' "${HARNESS_GLOBAL_STATE-unset}" > "$FIXTURE/$name.global-state"
 printf '%s\n' "${GIT_NO_REPLACE_OBJECTS-unset}" "${GIT_ALLOW_PROTOCOL-unset}" \
   "${GIT_PROTOCOL_FROM_USER-unset}" "${GIT_TERMINAL_PROMPT-unset}" > "$FIXTURE/$name.git-environment"
 rc=0
@@ -344,12 +345,13 @@ assert_stopped() {
 }
 GIT_NO_REPLACE_OBJECTS=0 GIT_PROTOCOL_FROM_USER=0 GIT_TERMINAL_PROMPT=0 \
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=lane.probe GIT_CONFIG_VALUE_0=outside \
-  invoke 0 launch_lane start server </dev/null
+  HARNESS_GLOBAL_STATE="$fixture/shared state" invoke 0 launch_lane start server </dev/null
 expect "$sweep"$'\n'"$(launch_message server)" "$actual"
 pid=$(cat "$worktrees/server/.cache/run.pid")
 await ready_to_stop "$pid"
 await test -s "$fixture/server.environment"
 expect "$(printf 'unset\nunset\n%s' "$GATE_KEEP")" "$(cat "$fixture/server.environment")"
+expect "$fixture/shared state" "$(cat "$fixture/server.global-state")"
 expect $'1\nfile\n0\n0' "$(cat "$fixture/server.git-environment")"
 expect "$(printf '%s\tserver\t%s\tfixture lead\tfixture-token' "$worktrees/server/architecture/run.sh" "$worktrees/server")" "$(cat "$fixture/launches")"
 expect "$(printf 'direnv\tallow .\nnohup\tdirenv exec . caffeinate -i %s %s server\ndirenv\texec . caffeinate -i %s %s server\ncaffeinate\t-i %s %s server' \

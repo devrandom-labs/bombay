@@ -22,6 +22,35 @@ incidents; this file holds the choices.
 | Records of the owner | `STATE.md` (decisions with their numbers), the lessons file, this file | Every session can read what was decided and why. | Records in the conversation only. |
 | Machine configuration | `~/nix-config` (nix-darwin and Home Manager), applied by Joel | Each tool has a pinned version and is the same on the Mac and on the Linux host. | Tools installed by hand. |
 
+## A sibling repository on this host
+
+Several Rust repositories on one host can each run the harness (#862). They
+share what the host has once: the active-lane slots (`HARNESS_MAX_ACTIVE_LANES`)
+and the rolling 24-hour Claude, Fable and Antigravity budgets. `owner/where.sh`
+puts them in `$harness_global_state`, `~/.local/state/harness/global` (or
+`HARNESS_GLOBAL_STATE`): `run.sh` locks `active-lane.<slot>.control` there, and
+`budget.sh` keeps `budget.tsv`, `budget-*.cooldown` and `budget.lock` there.
+Each reservation records the repository (`HARNESS_REPO`) that made it, and
+`budget.sh status` prints a `<provider> by repo:` line when more than one
+repository reserved in the window. Everything else stays in the repository's
+own `$harness_state` (`~/.local/state/harness/<checkout>-<hash>`): lane locks,
+parked cards, owner records, work clones and logs. A caller that sets
+`HARNESS_STATE` alone, as the tests do, keeps the shared state in that folder.
+
+To bind the harness in a sibling repository, copy `architecture/` and
+`.agents/`, then edit only:
+
+1. `architecture/project.env`: repository, board owner and number, assignee,
+   main branch, cache name, lanes, lead, limits and owner scopes.
+2. `.agents/project.md`: steps, models, lanes and the routes by the work.
+3. `architecture/step.sh`: the step gate (lane paths, routed `Skills:`,
+   signature and fitness ratchets).
+4. `architecture/dx-audit.sh`: the example ceremony ceilings and preset
+   ratchets of the project's crates.
+5. Until #893 lands, the lane to workstream map in `architecture/backlog.jq`
+   (`def streams`), and the lane list and the `HARNESS_REPO` and
+   `HARNESS_CACHE_NAME` fallbacks of `architecture/run.sh`.
+
 ## In trial since 2026-11-20
 
 | Part | What we use | Why | Looked at and not taken |

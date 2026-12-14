@@ -39,6 +39,7 @@ export PATH="$work/bin:$PATH"
 export XDG_CACHE_HOME="$work/cache" RUN_TURN="$work/turn.lock" GATE_LOCK="$work/gate.lock"
 # Without it the supervisor asks git for the host state, which is not the fixture's.
 export HARNESS_STATE="$work/state"
+unset HARNESS_GLOBAL_STATE
 mkdir -p "$XDG_CACHE_HOME"
 # Any missed landing seam fails by case name; never reach the installed clients.
 RUN_TEST_GIT=$(command -v git)
