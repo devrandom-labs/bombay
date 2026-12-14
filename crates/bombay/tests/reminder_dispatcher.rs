@@ -8,7 +8,7 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use behavior::{Actions, BehaviorActed, InterpreterRequests};
@@ -106,6 +106,10 @@ enum ReloadOverride {
     SupersededToWaiting,
     AwaitIssuance,
     IssuanceExhausted,
+    WrongKey {
+        wrong_key: OwnedReminderKey,
+        generation: ReminderGeneration,
+    },
 }
 
 #[derive(Default)]
@@ -162,10 +166,11 @@ impl SimReminderStore {
         entry.horizon = horizon;
     }
 
-    fn set_authority(&self, stream: &OwnedStreamScope, authority: Option<HostingEpoch>) {
+    fn set_authority(&self, stream: &OwnedStreamScope, authority: Option<HostingEpoch>) -> usize {
         let mut state = self.state.lock();
         let entry = state.scopes.entry(stream.clone()).or_default();
         entry.authority_epoch = authority;
+        state.load_actionable_calls
     }
 
     fn set_horizon(&self, stream: &OwnedStreamScope, horizon: Option<OwnedReminderHorizon>) {
@@ -219,6 +224,86 @@ impl SimReminderStore {
 
     fn load_calls_rx(&self) -> watch::Receiver<usize> {
         self.load_calls_tx.subscribe()
+    }
+}
+
+fn apply_reload_override(
+    override_mode: ReloadOverride,
+    target: &OwnedReminderKey,
+    authority_epoch: Option<HostingEpoch>,
+    horizon: Option<OwnedReminderHorizon>,
+    record: Option<ReminderRecord>,
+) -> ReminderSnapshot {
+    let reset_waiting = |existing: ReminderRecord,
+                         generation: ReminderGeneration,
+                         sched: ReminderSchedule| {
+        let head = OwnedReminderHead::scheduled(existing.head().key().clone(), generation, sched)
+            .expect("valid reset head");
+        ReminderRecord::new(head, existing.payload())
+    };
+    match override_mode {
+        ReloadOverride::None => ReminderSnapshot::new(authority_epoch, horizon, record),
+        ReloadOverride::Fenced(observed) => ReminderSnapshot::new(observed, horizon, record),
+        ReloadOverride::Absent => ReminderSnapshot::new(authority_epoch, horizon, None),
+        ReloadOverride::Rescheduled(new_gen) => {
+            let bumped = record.map(|r| {
+                let sched = r.head().schedule();
+                reset_waiting(r, new_gen, sched)
+            });
+            ReminderSnapshot::new(authority_epoch, horizon, bumped)
+        }
+        ReloadOverride::WaitUntil(future_due) => {
+            let waiting = record.map(|r| {
+                let generation = r.head().generation();
+                reset_waiting(r, generation, ReminderSchedule::Once { due: future_due })
+            });
+            ReminderSnapshot::new(authority_epoch, horizon, waiting)
+        }
+        ReloadOverride::MissingHorizon => ReminderSnapshot::new(authority_epoch, None, record),
+        ReloadOverride::SupersededToWaiting => {
+            let waiting = record.map(|r| {
+                let (generation, sched) = (r.head().generation(), r.head().schedule());
+                reset_waiting(r, generation, sched)
+            });
+            ReminderSnapshot::new(authority_epoch, horizon, waiting)
+        }
+        ReloadOverride::AwaitIssuance => {
+            let waiting = record.map(|r| {
+                let (generation, sched) = (r.head().generation(), r.head().schedule());
+                reset_waiting(r, generation, sched)
+            });
+            let exhausted =
+                OwnedReminderHorizon::new(target.scope().clone(), cmd_gen(2), Some(cmd_gen(2)))
+                    .expect("valid expired-at-issued horizon");
+            ReminderSnapshot::new(authority_epoch, Some(exhausted), waiting)
+        }
+        ReloadOverride::IssuanceExhausted => {
+            let waiting = record.map(|r| {
+                let (generation, sched) = (r.head().generation(), r.head().schedule());
+                reset_waiting(r, generation, sched)
+            });
+            let max_gen = cmd_gen(u64::MAX);
+            let exhausted =
+                OwnedReminderHorizon::new(target.scope().clone(), max_gen, Some(max_gen))
+                    .expect("valid u64::MAX exhausted horizon");
+            ReminderSnapshot::new(authority_epoch, Some(exhausted), waiting)
+        }
+        ReloadOverride::WrongKey {
+            wrong_key,
+            generation,
+        } => {
+            let miskeyed = record.map(|existing| {
+                let head = OwnedReminderHead::restore(
+                    wrong_key,
+                    generation,
+                    existing.head().schedule(),
+                    existing.head().progress().clone(),
+                )
+                .expect("valid miskeyed head");
+                ReminderRecord::new(head, existing.payload())
+            });
+            ReminderSnapshot::new(authority_epoch, horizon, miskeyed)
+        }
     }
 }
 
@@ -311,83 +396,13 @@ impl ReminderPort for SimReminderStore {
         let Some(entry) = state.scopes.get(target.scope()) else {
             return ready(Ok(ReminderSnapshot::new(None, None, None)));
         };
-        let authority_epoch = entry.authority_epoch;
-        let horizon = entry.horizon.clone();
-        let record = entry.rows.get(target).cloned();
-
-        let snapshot = match override_mode {
-            ReloadOverride::None => ReminderSnapshot::new(authority_epoch, horizon, record),
-            ReloadOverride::Fenced(observed) => ReminderSnapshot::new(observed, horizon, record),
-            ReloadOverride::Absent => ReminderSnapshot::new(authority_epoch, horizon, None),
-            ReloadOverride::Rescheduled(new_gen) => {
-                let bumped = record.map(|existing| {
-                    let head = OwnedReminderHead::scheduled(
-                        existing.head().key().clone(),
-                        new_gen,
-                        existing.head().schedule(),
-                    )
-                    .expect("valid bumped head");
-                    ReminderRecord::new(head, existing.payload())
-                });
-                ReminderSnapshot::new(authority_epoch, horizon, bumped)
-            }
-            ReloadOverride::WaitUntil(future_due) => {
-                let waiting = record.map(|existing| {
-                    let head = OwnedReminderHead::scheduled(
-                        existing.head().key().clone(),
-                        existing.head().generation(),
-                        ReminderSchedule::Once { due: future_due },
-                    )
-                    .expect("valid future waiting head");
-                    ReminderRecord::new(head, existing.payload())
-                });
-                ReminderSnapshot::new(authority_epoch, horizon, waiting)
-            }
-            ReloadOverride::MissingHorizon => ReminderSnapshot::new(authority_epoch, None, record),
-            ReloadOverride::SupersededToWaiting => {
-                let waiting = record.map(|existing| {
-                    let head = OwnedReminderHead::scheduled(
-                        existing.head().key().clone(),
-                        existing.head().generation(),
-                        existing.head().schedule(),
-                    )
-                    .expect("valid superseded waiting head");
-                    ReminderRecord::new(head, existing.payload())
-                });
-                ReminderSnapshot::new(authority_epoch, horizon, waiting)
-            }
-            ReloadOverride::AwaitIssuance => {
-                let waiting = record.map(|existing| {
-                    let head = OwnedReminderHead::scheduled(
-                        existing.head().key().clone(),
-                        existing.head().generation(),
-                        existing.head().schedule(),
-                    )
-                    .expect("valid waiting head");
-                    ReminderRecord::new(head, existing.payload())
-                });
-                let exhausted_window =
-                    OwnedReminderHorizon::new(target.scope().clone(), cmd_gen(2), Some(cmd_gen(2)))
-                        .expect("valid expired-at-issued horizon");
-                ReminderSnapshot::new(authority_epoch, Some(exhausted_window), waiting)
-            }
-            ReloadOverride::IssuanceExhausted => {
-                let waiting = record.map(|existing| {
-                    let head = OwnedReminderHead::scheduled(
-                        existing.head().key().clone(),
-                        existing.head().generation(),
-                        existing.head().schedule(),
-                    )
-                    .expect("valid waiting head");
-                    ReminderRecord::new(head, existing.payload())
-                });
-                let max_gen = cmd_gen(u64::MAX);
-                let exhausted_window =
-                    OwnedReminderHorizon::new(target.scope().clone(), max_gen, Some(max_gen))
-                        .expect("valid u64::MAX exhausted horizon");
-                ReminderSnapshot::new(authority_epoch, Some(exhausted_window), waiting)
-            }
-        };
+        let snapshot = apply_reload_override(
+            override_mode,
+            target,
+            entry.authority_epoch,
+            entry.horizon.clone(),
+            entry.rows.get(target).cloned(),
+        );
         ready(Ok(snapshot))
     }
 
@@ -514,6 +529,16 @@ enum DeliveryScript {
     WaitGateThenConsume {
         gate_rx: watch::Receiver<bool>,
     },
+    YieldOnceThenConsume,
+    Panic(&'static str),
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct SimReminderDeliveryState {
@@ -590,6 +615,7 @@ impl ReminderDeliveryPort for SimReminderDelivery {
         dispatch: &ReminderDispatch,
     ) -> Result<ReminderDeliveryOutcome, Self::Error> {
         let active = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let _in_flight_guard = InFlightGuard(Arc::clone(&self.in_flight));
         self.peak_in_flight.fetch_max(active, Ordering::AcqRel);
         self.entered_tx.send_modify(|count| {
             *count = count.saturating_add(1);
@@ -610,7 +636,7 @@ impl ReminderDeliveryPort for SimReminderDelivery {
                 .unwrap_or(DeliveryScript::Outcome(state.default_outcome))
         };
 
-        let result = match script {
+        match script {
             DeliveryScript::Outcome(outcome) => Ok(outcome),
             DeliveryScript::Error(msg) => Err(SimDeliveryError(msg)),
             DeliveryScript::CancelRowThenOutcome { store, outcome } => {
@@ -621,10 +647,12 @@ impl ReminderDeliveryPort for SimReminderDelivery {
                 let _ignored = gate_rx.wait_for(|open| *open).await;
                 Ok(ReminderDeliveryOutcome::Consumed)
             }
-        };
-
-        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        result
+            DeliveryScript::YieldOnceThenConsume => {
+                tokio::task::yield_now().await;
+                Ok(ReminderDeliveryOutcome::Consumed)
+            }
+            DeliveryScript::Panic(msg) => panic!("{msg}"),
+        }
     }
 }
 
@@ -847,22 +875,18 @@ async fn spawn_scope_does_not_busy_spin_on_deferred_or_fixed_clock_and_stops_on_
         "expected bounded polling (~3 cycles in 110ms at 40ms interval), got {calls}"
     );
 
-    // Advance authority to epoch 2 and wake worker -> exits automatically with EpochFenced.
+    // Advance authority to epoch 2 atomically under store lock so every later load_actionable
+    // call is guaranteed to observe Some(epoch(2)) (zero TOCTOU race with handle.close()).
     let mut load_calls = store.load_calls_rx();
-    let calls_before_fence = store.load_actionable_calls();
-    store.set_authority(&stream, Some(epoch(2)));
+    let calls_at_fence = store.set_authority(&stream, Some(epoch(2)));
     handle.wake();
     tokio::time::timeout(
         Duration::from_secs(2),
-        load_calls.wait_for(|count| *count > calls_before_fence),
+        load_calls.wait_for(|count| *count > calls_at_fence),
     )
     .await
     .expect("worker observes wake and polls fenced epoch")
     .expect("load_calls watch open");
-    // Yield briefly so the worker returns from drain_scope and exits on EpochFenced before close().
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
     let report = tokio::time::timeout(Duration::from_secs(2), handle.close())
         .await
         .expect("worker stops promptly on fence")
@@ -879,6 +903,253 @@ async fn spawn_scope_does_not_busy_spin_on_deferred_or_fixed_clock_and_stops_on_
     clock.advance(Duration::from_millis(250));
     assert_eq!(clock.now(), ts(2_250));
     assert!(SystemPersistentClock.now().unix_millis() > 0);
+}
+
+#[tokio::test]
+async fn spawn_scope_wakes_on_periodic_next_due() {
+    // Periodic tick consumption folds successor Waiting next_due into report.next_due,
+    // so spawn_scope wakes in ~25ms instead of sleeping the 60s poll_interval.
+    let stream = scope(b"periodic-wakeup");
+    let rem_key = key(&stream, b"heartbeat");
+    let now = SystemPersistentClock.now();
+    let store = SimReminderStore::new();
+    store.init_scope(
+        &stream,
+        Some(epoch(1)),
+        Some(OwnedReminderHorizon::new(stream.clone(), cmd_gen(1), None).expect("valid horizon")),
+    );
+    let interval = NonZeroU64::new(25).expect("non-zero 25ms interval");
+    store.put_record(ReminderRecord::new(
+        OwnedReminderHead::scheduled(
+            rem_key.clone(),
+            rem_gen(1),
+            ReminderSchedule::Periodic {
+                first: now,
+                interval_ms: interval,
+                catch_up: CatchUpPolicy::SkipMissed,
+            },
+        )
+        .expect("valid periodic head"),
+        b"ping".as_slice(),
+    ));
+
+    let delivery = SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed);
+    let config = ReminderDispatcherConfig::standard()
+        .with_poll_interval(Duration::from_secs(60))
+        .expect("non-zero poll interval");
+    let dispatcher =
+        ReminderDispatcher::new(Arc::new(store.clone()), Arc::new(delivery.clone()), config);
+
+    // Single drain_scope proves report.next_due folds successor Waiting deadline directly.
+    let first_report = dispatcher
+        .drain_scope(&stream, epoch(1), now)
+        .await
+        .expect("first periodic drain succeeds");
+    assert_eq!(first_report.consumed, 1);
+    assert_eq!(
+        first_report.next_due,
+        Some(ts(now.unix_millis().saturating_add(25)))
+    );
+
+    // Spawn worker with 60s poll_interval: next tick (seq 1) must fire within 2s via next_due sleep!
+    let mut entered = delivery.entered_rx();
+    let handle = dispatcher.spawn_scope(stream.clone(), epoch(1), SystemPersistentClock);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        entered.wait_for(|count| *count >= 3),
+    )
+    .await
+    .expect("spawn_scope wakes on periodic next_due (< 60s poll_interval) for subsequent ticks")
+    .expect("entered watch open");
+    let shutdown = handle.close().await.expect("graceful close");
+    assert_eq!(shutdown.reason, ReminderShutdownReason::Closed);
+    assert!(shutdown.consumed >= 2);
+}
+
+#[tokio::test]
+async fn spawn_scope_does_not_busy_spin_on_await_issuance() {
+    // AwaitIssuance (expired_through == Some(issued_through)) must NOT busy-spin.
+    let await_stream = scope(b"await-issuance-spin");
+    let await_store = SimReminderStore::new();
+    await_store.init_scope(
+        &await_stream,
+        Some(epoch(1)),
+        Some(
+            OwnedReminderHorizon::new(await_stream.clone(), cmd_gen(2), Some(cmd_gen(2)))
+                .expect("valid expired-at-issued horizon"),
+        ),
+    );
+    await_store.put_record(ReminderRecord::new(
+        OwnedReminderHead::scheduled(
+            key(&await_stream, b"blocked"),
+            rem_gen(1),
+            ReminderSchedule::Once { due: ts(1_000) },
+        )
+        .expect("valid head"),
+        b"x".as_slice(),
+    ));
+    let await_delivery = SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed);
+    let await_dispatcher = ReminderDispatcher::new(
+        Arc::new(await_store.clone()),
+        Arc::new(await_delivery),
+        ReminderDispatcherConfig::standard()
+            .with_poll_interval(Duration::from_millis(40))
+            .expect("non-zero poll interval"),
+    );
+    let await_handle =
+        await_dispatcher.spawn_scope(await_stream, epoch(1), FixedPersistentClock::new(ts(1_000)));
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    let await_calls = await_store.load_actionable_calls();
+    assert!(
+        (1..=6).contains(&await_calls),
+        "AwaitIssuance must not busy-spin (~3 cycles in 110ms at 40ms interval), got {await_calls}"
+    );
+    let await_shutdown = await_handle.close().await.expect("graceful close");
+    assert_eq!(await_shutdown.reason, ReminderShutdownReason::Closed);
+}
+
+#[tokio::test]
+async fn post_claim_reload_miskeyed_and_revoked_authority_fence() {
+    // 1. Post-claim reload returning a different key (both same-gen and diff-gen) -> WrongReminder.
+    let stream = scope(b"miskeyed-reload");
+    let store = SimReminderStore::new();
+    let delivery = SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed);
+    let dispatcher =
+        ReminderDispatcher::standard(Arc::new(store.clone()), Arc::new(delivery.clone()));
+    store.init_scope(
+        &stream,
+        Some(epoch(1)),
+        Some(OwnedReminderHorizon::new(stream.clone(), cmd_gen(1), None).expect("valid horizon")),
+    );
+    let rem_key = key(&stream, b"expected");
+    let wrong_key = key(&stream, b"unrelated");
+    for wrong_gen in [rem_gen(1), rem_gen(9)] {
+        store.put_record(ReminderRecord::new(
+            OwnedReminderHead::scheduled(
+                rem_key.clone(),
+                rem_gen(1),
+                ReminderSchedule::Once { due: ts(100) },
+            )
+            .expect("valid head"),
+            b"p".as_slice(),
+        ));
+        store.set_reload_override(ReloadOverride::WrongKey {
+            wrong_key: wrong_key.clone(),
+            generation: wrong_gen,
+        });
+        let report = dispatcher
+            .drain_scope(&stream, epoch(1), ts(100))
+            .await
+            .expect("miskeyed reload returns report");
+        assert_eq!(report.superseded, 0);
+        assert_eq!(delivery.delivered().len(), 0);
+        assert!(matches!(
+            report.failures.as_slice(),
+            [ReminderItemFailure::Refused {
+                key: failed_key,
+                refusal: ReminderRefusal::WrongReminder,
+            }] if failed_key == &rem_key
+        ));
+    }
+
+    // 2. Non-pristine initialized scope with future reminder fences when authority becomes None.
+    let revoked_stream = scope(b"revoked-authority");
+    let revoked_store = SimReminderStore::new();
+    revoked_store.init_scope(
+        &revoked_stream,
+        None,
+        Some(
+            OwnedReminderHorizon::new(revoked_stream.clone(), cmd_gen(1), None)
+                .expect("valid horizon"),
+        ),
+    );
+    revoked_store.put_record(ReminderRecord::new(
+        OwnedReminderHead::scheduled(
+            key(&revoked_stream, b"future"),
+            rem_gen(1),
+            ReminderSchedule::Once { due: ts(9_000) },
+        )
+        .expect("future head"),
+        b"later".as_slice(),
+    ));
+    let revoked_dispatcher = ReminderDispatcher::standard(
+        Arc::new(revoked_store),
+        Arc::new(SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed)),
+    );
+    let revoked_report = revoked_dispatcher
+        .drain_scope(&revoked_stream, epoch(1), ts(100))
+        .await
+        .expect("revoked authority fences cleanly");
+    assert_eq!(revoked_report.fenced, 1);
+    assert_eq!(revoked_report.fenced_by, Some(None));
+}
+
+#[tokio::test]
+async fn panicking_delivery_task_conserves_failure_and_releases_guard_and_permit() {
+    let panic_stream = scope(b"panic-resilience");
+    let panic_store = SimReminderStore::new();
+    panic_store.init_scope(
+        &panic_stream,
+        Some(epoch(1)),
+        Some(
+            OwnedReminderHorizon::new(panic_stream.clone(), cmd_gen(1), None)
+                .expect("valid horizon"),
+        ),
+    );
+    let key_a = key(&panic_stream, b"a-panic");
+    let key_b = key(&panic_stream, b"b-sibling");
+    panic_store.put_record(ReminderRecord::new(
+        OwnedReminderHead::scheduled(
+            key_a.clone(),
+            rem_gen(1),
+            ReminderSchedule::Once { due: ts(100) },
+        )
+        .expect("head a"),
+        b"a".as_slice(),
+    ));
+    panic_store.put_record(ReminderRecord::new(
+        OwnedReminderHead::scheduled(
+            key_b.clone(),
+            rem_gen(2),
+            ReminderSchedule::Once { due: ts(100) },
+        )
+        .expect("head b"),
+        b"b".as_slice(),
+    ));
+    let panic_delivery = SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed);
+    panic_delivery.push_script(DeliveryScript::Panic("simulated delivery panic"));
+    panic_delivery.push_script(DeliveryScript::Outcome(ReminderDeliveryOutcome::Consumed));
+    let panic_dispatcher = ReminderDispatcher::new(
+        Arc::new(panic_store.clone()),
+        Arc::new(panic_delivery),
+        ReminderDispatcherConfig::standard()
+            .with_max_in_flight(NonZeroUsize::new(1).expect("single permit proves release"))
+            .expect("valid max_in_flight"),
+    );
+    let first = panic_dispatcher
+        .drain_scope(&panic_stream, epoch(1), ts(100))
+        .await
+        .expect("panic captured in failures");
+    assert_eq!(first.consumed, 1);
+    assert!(matches!(
+        first.failures.as_slice(),
+        [ReminderItemFailure::TaskPanicked { .. }]
+    ));
+    // Re-draining proves both ActiveGuard and the sole Semaphore permit were released on unwind!
+    let recovery = panic_dispatcher
+        .drain_scope(&panic_stream, epoch(1), ts(100))
+        .await
+        .expect("panicked row recovers on next drain");
+    assert_eq!(recovery.consumed, 1);
+    assert!(recovery.failures.is_empty());
+    assert_eq!(
+        panic_store.get_record(&key_a).expect("a").head().progress(),
+        &OwnedReminderProgress::Cursor(ReminderCursor::Complete { last: 0 })
+    );
+    assert_eq!(
+        panic_store.get_record(&key_b).expect("b").head().progress(),
+        &OwnedReminderProgress::Cursor(ReminderCursor::Complete { last: 0 })
+    );
 }
 
 #[tokio::test]
@@ -1675,8 +1946,7 @@ impl EchoActor {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn layer_2b_entity_runtime_passivation_and_app_actor_fairness() {
-    // Part A: Passivate entity in Layer 2b EntityRuntime, then deliver due reminder via ReminderDispatcher.
+async fn layer_2b_entity_runtime_passivation_rehydrates_on_due_reminder() {
     let backend = PassivatingEntityRuntime::default();
     let probe = backend.clone();
     let entity_runtime = Arc::new(EntityRuntime::new(DirectoryConfig::default(), backend));
@@ -1773,30 +2043,54 @@ async fn reminder_burst_yields_cooperatively_to_live_app_actor() {
         ));
     }
     let burst_delivery = SimReminderDelivery::new(ReminderDeliveryOutcome::Consumed);
+    for _ in 0..32 {
+        burst_delivery.push_script(DeliveryScript::YieldOnceThenConsume);
+    }
     let burst_dispatcher = ReminderDispatcher::new(
         Arc::new(burst_store),
-        Arc::new(burst_delivery),
+        Arc::new(burst_delivery.clone()),
         ReminderDispatcherConfig::standard()
             .with_max_in_flight(NonZeroUsize::new(4).expect("non-zero"))
             .expect("valid max_in_flight"),
     );
 
+    let mut entered = burst_delivery.entered_rx();
     let burst_task = {
         let d = burst_dispatcher.clone();
         let s = burst_stream.clone();
         tokio::spawn(async move { d.drain_scope(&s, epoch(1), ts(100)).await })
     };
 
-    let actor_completed_during_burst = AtomicBool::new(false);
-    for n in 0_u32..8 {
+    // Wait until the reminder burst has actively begun on this single-threaded executor.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        entered.wait_for(|count| *count >= 1),
+    )
+    .await
+    .expect("reminder burst starts executing")
+    .expect("entered watch open");
+    assert!(!burst_task.is_finished());
+
+    // Prove EchoActor receives and replies INTERLEAVED mid-burst (before all 32 reminders finish).
+    let first_reply = echo
+        .call(|reply| Ping { value: 0, reply })
+        .await
+        .expect("normal actor call completes mid-burst without starvation");
+    assert_eq!(first_reply, 1);
+    let delivered_at_reply = burst_delivery.delivered().len();
+    assert!(
+        (1..32).contains(&delivered_at_reply),
+        "expected EchoActor to reply mid-burst (1..32 delivered), got {delivered_at_reply}"
+    );
+    assert!(!burst_task.is_finished());
+
+    for n in 1_u32..8 {
         let reply = echo
             .call(|reply| Ping { value: n, reply })
             .await
-            .expect("normal actor call completes without starvation");
+            .expect("subsequent actor calls complete cleanly during burst");
         assert_eq!(reply, n + 1);
     }
-    actor_completed_during_burst.store(true, Ordering::Release);
-    assert!(actor_completed_during_burst.load(Ordering::Acquire));
 
     let burst_report = burst_task
         .await
@@ -1945,6 +2239,13 @@ fn canonical_reminder_command_codec_rejects_every_corruption_class() {
     bad_dep[prefix_len + 8] = 0xff;
     assert_eq!(
         decode_reminder_command_bytes(&bad_dep),
+        Err(ReminderCommandDecodeError::InvalidUtf8)
+    );
+    let family_body_offset = prefix_len + 8 + stream.deployment().len() + 8;
+    let mut bad_fam = encoded.clone();
+    bad_fam[family_body_offset] = 0xff;
+    assert_eq!(
+        decode_reminder_command_bytes(&bad_fam),
         Err(ReminderCommandDecodeError::InvalidUtf8)
     );
 

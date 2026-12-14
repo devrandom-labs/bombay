@@ -32,17 +32,18 @@ use crate::topology::AppSpaces;
 use super::{ReminderDispatcher, ScopeCursor, is_stale_on_fence};
 use crate::domain::durable::{DeduplicationLookup, ReminderLookup};
 use crate::ports::reminder::{
-    ActionableReminders, CatchUpPolicy, CommandGeneration, DecodedReminderCommand, HostingEpoch,
-    IneligibleCommandGeneration, OwnedInvalidReminder, OwnedReminderClaim, OwnedReminderDelivery,
-    OwnedReminderHead, OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress,
-    OwnedReminderToken, OwnedStreamScope, PaginationStatus, PersistentTimestamp, ReminderAuthority,
+    ActionableReminders, CatchUpPolicy, CommandGeneration, DecodedReminderCommand,
+    FixedPersistentClock, HostingEpoch, IneligibleCommandGeneration, OwnedInvalidReminder,
+    OwnedReminderClaim, OwnedReminderClaimWrite, OwnedReminderDelivery, OwnedReminderHead,
+    OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress, OwnedReminderToken,
+    OwnedStreamScope, PaginationStatus, PersistentTimestamp, ReminderAuthority,
     ReminderClaimProposal, ReminderCommandDecodeError, ReminderCommit, ReminderConfigError,
     ReminderConsumptionProposal, ReminderCursor, ReminderCycleReport, ReminderDecision,
     ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch, ReminderDispatcherConfig,
     ReminderDispatcherError, ReminderDispatcherHandle, ReminderDraft, ReminderGeneration,
     ReminderItemFailure, ReminderPending, ReminderPort, ReminderRecord, ReminderRefusal,
     ReminderSchedule, ReminderScheduleMachine, ReminderShutdownReason, ReminderShutdownReport,
-    ReminderSnapshot, canonical_reminder_command_bytes,
+    ReminderSnapshot, SystemPersistentClock, canonical_reminder_command_bytes,
 };
 
 fn test_epoch(value: u64) -> HostingEpoch {
@@ -73,6 +74,7 @@ fn public_reminder_types_are_send_sync_unpin_static() {
     assert_boundary_traits::<OwnedReminderKey>();
     assert_boundary_traits::<OwnedReminderToken>();
     assert_boundary_traits::<OwnedReminderClaim>();
+    assert_boundary_traits::<OwnedReminderClaimWrite>();
     assert_boundary_traits::<OwnedReminderProgress>();
     assert_boundary_traits::<OwnedReminderHead>();
     assert_boundary_traits::<OwnedInvalidReminder>();
@@ -89,6 +91,8 @@ fn public_reminder_types_are_send_sync_unpin_static() {
     assert_boundary_traits::<ReminderSnapshot>();
     assert_boundary_traits::<ReminderCommit>();
     assert_boundary_traits::<ReminderDeliveryOutcome>();
+    assert_boundary_traits::<SystemPersistentClock>();
+    assert_boundary_traits::<FixedPersistentClock>();
     assert_boundary_traits::<ReminderConfigError>();
     assert_boundary_traits::<ReminderDispatcherConfig>();
     assert_boundary_traits::<PaginationStatus>();
@@ -98,6 +102,7 @@ fn public_reminder_types_are_send_sync_unpin_static() {
     assert_boundary_traits::<ReminderShutdownReason>();
     assert_boundary_traits::<ReminderShutdownReport>();
     assert_boundary_traits::<ReminderDispatcherHandle>();
+    assert_boundary_traits::<ReminderDispatcher<MidBatchFenceStore, ConsumingDelivery>>();
 }
 
 #[test]
@@ -354,6 +359,339 @@ fn consumption_proposal_matches_layer_2a_check_precedence() {
     assert_eq!(
         consumption_proposal.check(&scope, Some(test_epoch(1)), Some(&claimed_head)),
         Ok(())
+    );
+}
+
+#[test]
+fn claim_proposal_matches_layer_2a_multi_fault_precedence_and_unissued() {
+    let scope = test_scope(b"parity-multi");
+    let other_scope = test_scope(b"parity-other");
+    let key = test_key(&scope, b"r1");
+    let other_key = test_key(&scope, b"r2");
+    let due = PersistentTimestamp::from_unix_millis(100);
+    let head =
+        OwnedReminderHead::scheduled(key.clone(), test_rem_gen(1), ReminderSchedule::Once { due })
+            .expect("valid head");
+    let horizon = OwnedReminderHorizon::new(scope.clone(), test_gen(2), Some(test_gen(1)))
+        .expect("valid horizon");
+
+    let head_view = head.as_head();
+    let window = horizon.as_window();
+    let machine = ReminderScheduleMachine::new(key.as_key(), test_epoch(2));
+    let ReminderDecision::Write(update) = machine
+        .poll(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            &head_view,
+            due,
+            &window,
+        )
+        .expect("first poll produces write")
+    else {
+        panic!("expected ReminderDecision::Write");
+    };
+    let claim_proposal = ReminderClaimProposal::from_update(update, b"body");
+
+    let ReminderDecision::Write(layer2a_update) = machine
+        .poll(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            &head_view,
+            due,
+            &window,
+        )
+        .expect("second poll produces identical write")
+    else {
+        panic!("expected ReminderDecision::Write");
+    };
+
+    // Multi-fault: WrongCommandScope beats Absent.
+    let wrong_horizon =
+        OwnedReminderHorizon::new(other_scope, test_gen(2), None).expect("wrong horizon");
+    let l2a_scope_vs_absent = layer2a_update.check(
+        ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+        ReminderLookup::Missing(key.as_key()),
+        &wrong_horizon.as_window(),
+    );
+    assert_eq!(l2a_scope_vs_absent, Err(ReminderRefusal::WrongCommandScope));
+    assert_eq!(
+        claim_proposal.check(&scope, Some(test_epoch(2)), None, &wrong_horizon),
+        l2a_scope_vs_absent
+    );
+
+    // Multi-fault: WrongReminder beats WrongCommandScope.
+    let other_head =
+        OwnedReminderHead::scheduled(other_key, test_rem_gen(1), ReminderSchedule::Once { due })
+            .expect("other head");
+    let l2a_rem_vs_scope = layer2a_update.check(
+        ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+        ReminderLookup::Loaded(other_head.as_head()),
+        &wrong_horizon.as_window(),
+    );
+    assert_eq!(l2a_rem_vs_scope, Err(ReminderRefusal::WrongReminder));
+    assert_eq!(
+        claim_proposal.check(
+            &scope,
+            Some(test_epoch(2)),
+            Some(&other_head),
+            &wrong_horizon
+        ),
+        l2a_rem_vs_scope
+    );
+}
+
+#[test]
+fn claim_proposal_matches_layer_2a_future_owner_and_unissued() {
+    let scope = test_scope(b"parity-future");
+    let key = test_key(&scope, b"r1");
+    let due = PersistentTimestamp::from_unix_millis(100);
+    let head =
+        OwnedReminderHead::scheduled(key.clone(), test_rem_gen(1), ReminderSchedule::Once { due })
+            .expect("valid head");
+    let horizon = OwnedReminderHorizon::new(scope.clone(), test_gen(2), Some(test_gen(1)))
+        .expect("valid horizon");
+    let head_view = head.as_head();
+    let window = horizon.as_window();
+    let machine = ReminderScheduleMachine::new(key.as_key(), test_epoch(2));
+    let ReminderDecision::Write(update) = machine
+        .poll(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            &head_view,
+            due,
+            &window,
+        )
+        .expect("poll produces write")
+    else {
+        panic!("expected ReminderDecision::Write");
+    };
+    let claim_proposal = ReminderClaimProposal::from_update(update, b"body");
+    let ReminderDecision::Write(layer2a_update) = machine
+        .poll(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            &head_view,
+            due,
+            &window,
+        )
+        .expect("identical write")
+    else {
+        panic!("expected ReminderDecision::Write");
+    };
+
+    // Multi-fault: ClaimFromFutureOwner beats SupersededWrite (bumped generation + future claim epoch).
+    let future_claimed_bumped = OwnedReminderHead::restore(
+        key.clone(),
+        test_rem_gen(9),
+        ReminderSchedule::Once { due },
+        OwnedReminderProgress::Claimed(OwnedReminderClaim::new(
+            ReminderPending::new(0, 0, test_gen(2), test_epoch(5)),
+            b"future".as_slice(),
+        )),
+    )
+    .expect("valid future-owner head");
+    let l2a_future = layer2a_update.check(
+        ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+        ReminderLookup::Loaded(future_claimed_bumped.as_head()),
+        &window,
+    );
+    assert_eq!(
+        l2a_future,
+        Err(ReminderRefusal::ClaimFromFutureOwner {
+            claim_epoch: test_epoch(5),
+        })
+    );
+    assert_eq!(
+        claim_proposal.check(
+            &scope,
+            Some(test_epoch(2)),
+            Some(&future_claimed_bumped),
+            &horizon
+        ),
+        l2a_future
+    );
+
+    // Unissued command generation refusal on First claim.
+    let unissued_horizon =
+        OwnedReminderHorizon::new(scope.clone(), test_gen(1), None).expect("unissued horizon");
+    let l2a_unissued = layer2a_update.check(
+        ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+        ReminderLookup::Loaded(head_view),
+        &unissued_horizon.as_window(),
+    );
+    assert_eq!(
+        l2a_unissued,
+        Err(ReminderRefusal::ProposedGenerationIneligible {
+            offered: test_gen(2),
+            reason: IneligibleCommandGeneration::Unissued {
+                issued_through: test_gen(1),
+            },
+        })
+    );
+    assert_eq!(
+        claim_proposal.check(&scope, Some(test_epoch(2)), Some(&head), &unissued_horizon),
+        l2a_unissued
+    );
+}
+
+#[test]
+fn adopt_and_consumption_proposals_match_layer_2a_retention_and_precedence() {
+    let scope = test_scope(b"parity-adopt");
+    let key = test_key(&scope, b"r1");
+    let due = PersistentTimestamp::from_unix_millis(100);
+    let horizon = OwnedReminderHorizon::new(scope.clone(), test_gen(2), Some(test_gen(1)))
+        .expect("valid horizon");
+    let window = horizon.as_window();
+    let machine = ReminderScheduleMachine::new(key.as_key(), test_epoch(2));
+
+    let prior_pending = ReminderPending::new(0, 0, test_gen(2), test_epoch(1));
+    let prior_original = canonical_reminder_command_bytes(&key, test_rem_gen(1), 0, due, b"body");
+    let prior_claimed = OwnedReminderHead::restore(
+        key.clone(),
+        test_rem_gen(1),
+        ReminderSchedule::Once { due },
+        OwnedReminderProgress::Claimed(OwnedReminderClaim::new(
+            prior_pending,
+            prior_original.clone(),
+        )),
+    )
+    .expect("valid prior claimed head");
+    let prior_view = prior_claimed.as_head();
+    let ReminderDecision::Write(adopt_update) = machine
+        .poll(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            &prior_view,
+            due,
+            &window,
+        )
+        .expect("adopt poll produces write")
+    else {
+        panic!("expected Adopt write");
+    };
+    let adopt_proposal = ReminderClaimProposal::from_update(adopt_update, b"unused");
+    let tampered_prior = OwnedReminderHead::restore(
+        key.clone(),
+        test_rem_gen(1),
+        ReminderSchedule::Once { due },
+        OwnedReminderProgress::Claimed(OwnedReminderClaim::new(
+            prior_pending,
+            b"tampered".as_slice(),
+        )),
+    )
+    .expect("valid tampered prior head");
+    assert_eq!(
+        adopt_proposal.check(&scope, Some(test_epoch(2)), Some(&tampered_prior), &horizon),
+        Err(ReminderRefusal::ConflictingCommandBytes)
+    );
+    let expired_horizon = OwnedReminderHorizon::new(scope.clone(), test_gen(3), Some(test_gen(2)))
+        .expect("expired horizon");
+    assert_eq!(
+        adopt_proposal.check(
+            &scope,
+            Some(test_epoch(2)),
+            Some(&prior_claimed),
+            &expired_horizon
+        ),
+        Err(ReminderRefusal::ClaimRetentionInconsistent {
+            pending: prior_pending,
+            reason: IneligibleCommandGeneration::Expired {
+                through: test_gen(2),
+            },
+        })
+    );
+    let unissued_horizon =
+        OwnedReminderHorizon::new(scope.clone(), test_gen(1), None).expect("unissued horizon");
+    assert_eq!(
+        adopt_proposal.check(
+            &scope,
+            Some(test_epoch(2)),
+            Some(&prior_claimed),
+            &unissued_horizon
+        ),
+        Err(ReminderRefusal::ClaimRetentionInconsistent {
+            pending: prior_pending,
+            reason: IneligibleCommandGeneration::Unissued {
+                issued_through: test_gen(1),
+            },
+        })
+    );
+}
+
+#[test]
+fn consumption_proposal_matches_layer_2a_wrong_reminder_future_owner_and_superseded() {
+    let scope = test_scope(b"parity-consume");
+    let key = test_key(&scope, b"r1");
+    let other_key = test_key(&scope, b"r2");
+    let due = PersistentTimestamp::from_unix_millis(100);
+    let horizon = OwnedReminderHorizon::new(scope.clone(), test_gen(2), Some(test_gen(1)))
+        .expect("valid horizon");
+    let window = horizon.as_window();
+    let machine = ReminderScheduleMachine::new(key.as_key(), test_epoch(2));
+    let prior_original = canonical_reminder_command_bytes(&key, test_rem_gen(1), 0, due, b"body");
+
+    // Consumption proposal: WrongReminder, ClaimFromFutureOwner ahead of SupersededWrite, and SupersededWrite.
+    let e2_pending = ReminderPending::new(0, 0, test_gen(2), test_epoch(2));
+    let e2_claimed = OwnedReminderHead::restore(
+        key.clone(),
+        test_rem_gen(1),
+        ReminderSchedule::Once { due },
+        OwnedReminderProgress::Claimed(OwnedReminderClaim::new(e2_pending, prior_original)),
+    )
+    .expect("valid epoch 2 claimed head");
+    let e2_view = e2_claimed.as_head();
+    let ReminderDecision::Dispatch { delivery, original } = machine
+        .poll(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            &e2_view,
+            due,
+            &window,
+        )
+        .expect("dispatch decision")
+    else {
+        panic!("expected Dispatch");
+    };
+    let dedup_key = delivery.token().deduplication_key();
+    let fence = window
+        .classify_scoped::<()>(
+            &dedup_key,
+            original,
+            DeduplicationLookup::Missing(dedup_key),
+        )
+        .expect("fresh fence");
+    let consumption = machine
+        .consume(
+            ReminderAuthority::new(scope.as_scope(), Some(test_epoch(2))),
+            ReminderLookup::Loaded(e2_view),
+            &delivery,
+            &fence,
+        )
+        .expect("valid consumption");
+    let consume_proposal = ReminderConsumptionProposal::from_consumption(consumption);
+    let other_head =
+        OwnedReminderHead::scheduled(other_key, test_rem_gen(1), ReminderSchedule::Once { due })
+            .expect("other head");
+    let future_bumped = OwnedReminderHead::restore(
+        key.clone(),
+        test_rem_gen(9),
+        ReminderSchedule::Once { due },
+        OwnedReminderProgress::Claimed(OwnedReminderClaim::new(
+            ReminderPending::new(0, 0, test_gen(2), test_epoch(5)),
+            b"future".as_slice(),
+        )),
+    )
+    .expect("future bumped head");
+    let waiting_head =
+        OwnedReminderHead::scheduled(key, test_rem_gen(1), ReminderSchedule::Once { due })
+            .expect("waiting head");
+    assert_eq!(
+        consume_proposal.check(&scope, Some(test_epoch(2)), Some(&other_head)),
+        Err(ReminderRefusal::WrongReminder)
+    );
+    assert_eq!(
+        consume_proposal.check(&scope, Some(test_epoch(2)), Some(&future_bumped)),
+        Err(ReminderRefusal::ClaimFromFutureOwner {
+            claim_epoch: test_epoch(5),
+        })
+    );
+    assert_eq!(
+        consume_proposal.check(&scope, Some(test_epoch(2)), Some(&waiting_head)),
+        Err(ReminderRefusal::SupersededWrite)
     );
 }
 

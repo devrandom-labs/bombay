@@ -16,12 +16,12 @@ use crate::domain::durable::DeduplicationLookup;
 
 use super::config::ShutdownSignal;
 use super::{
-    HostingEpoch, OwnedReminderDelivery, OwnedReminderHorizon, OwnedReminderKey,
-    OwnedReminderProgress, OwnedStreamScope, PaginationStatus, PersistentClockPort,
-    PersistentTimestamp, ReminderAuthority, ReminderClaimProposal, ReminderClaimWrite,
-    ReminderCommit, ReminderConsumptionProposal, ReminderCursor, ReminderCycleReport,
-    ReminderDecision, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
-    ReminderDispatcherConfig, ReminderDispatcherError, ReminderDispatcherHandle,
+    HostingEpoch, OwnedReminderClaimWrite, OwnedReminderDelivery, OwnedReminderHead,
+    OwnedReminderHorizon, OwnedReminderKey, OwnedReminderProgress, OwnedStreamScope,
+    PaginationStatus, PersistentClockPort, PersistentTimestamp, ReminderAuthority,
+    ReminderClaimProposal, ReminderCommit, ReminderConsumptionProposal, ReminderCursor,
+    ReminderCycleReport, ReminderDecision, ReminderDeliveryOutcome, ReminderDeliveryPort,
+    ReminderDispatch, ReminderDispatcherConfig, ReminderDispatcherError, ReminderDispatcherHandle,
     ReminderItemFailure, ReminderLookup, ReminderPort, ReminderRecord, ReminderRefusal,
     ReminderScheduleMachine, ReminderShutdownReason, ReminderShutdownReport,
 };
@@ -58,6 +58,14 @@ struct DriveContext {
 struct PlannedDispatch {
     dispatch: ReminderDispatch,
     consumption: ReminderConsumptionProposal,
+    next_waiting_due: Option<PersistentTimestamp>,
+}
+
+struct DispatchInputs<'a> {
+    machine: &'a ReminderScheduleMachine<'a>,
+    authority: ReminderAuthority<'a>,
+    window: &'a super::DeduplicationWindow<'a>,
+    now: PersistentTimestamp,
 }
 
 enum PollPlan {
@@ -65,10 +73,7 @@ enum PollPlan {
     Complete,
     AwaitIssuance,
     IssuanceExhausted,
-    Claim {
-        proposal: Box<ReminderClaimProposal>,
-        is_adopt: bool,
-    },
+    Claim(Box<ReminderClaimProposal>),
     Dispatch(Box<PlannedDispatch>),
     Refused(ReminderRefusal),
 }
@@ -95,31 +100,32 @@ fn is_stale_on_fence(
 }
 
 fn plan_poll(
-    scope: &OwnedStreamScope,
-    epoch: HostingEpoch,
-    now: PersistentTimestamp,
+    context: &DriveContext,
+    expected_key: &OwnedReminderKey,
     record: &ReminderRecord,
     horizon: &OwnedReminderHorizon,
 ) -> PollPlan {
-    let key = record.head().key();
     let head_view = record.head().as_head();
-    let authority = ReminderAuthority::new(scope.as_scope(), Some(epoch));
+    let authority = ReminderAuthority::new(context.scope.as_scope(), Some(context.epoch));
     let window = horizon.as_window();
-    let machine = ReminderScheduleMachine::new(key.as_key(), epoch);
+    let machine = ReminderScheduleMachine::new(expected_key.as_key(), context.epoch);
 
-    match machine.poll(authority, &head_view, now, &window) {
+    match machine.poll(authority, &head_view, context.now, &window) {
         Ok(ReminderDecision::WaitUntil(due)) => PollPlan::WaitUntil(due),
         Ok(ReminderDecision::Complete) => PollPlan::Complete,
         Ok(ReminderDecision::AwaitIssuance { .. }) => PollPlan::AwaitIssuance,
         Ok(ReminderDecision::IssuanceExhausted) => PollPlan::IssuanceExhausted,
-        Ok(ReminderDecision::Write(update)) => {
-            let is_adopt = matches!(update.next(), ReminderClaimWrite::Adopt(_));
-            let proposal = Box::new(ReminderClaimProposal::from_update(update, record.payload()));
-            PollPlan::Claim { proposal, is_adopt }
-        }
+        Ok(ReminderDecision::Write(update)) => PollPlan::Claim(Box::new(
+            ReminderClaimProposal::from_update(update, record.payload()),
+        )),
         Ok(ReminderDecision::Dispatch { delivery, original }) => {
-            match build_planned_dispatch(&machine, authority, &window, record, &delivery, original)
-            {
+            let inputs = DispatchInputs {
+                machine: &machine,
+                authority,
+                window: &window,
+                now: context.now,
+            };
+            match build_planned_dispatch(&inputs, record, &delivery, original) {
                 Ok(planned) => PollPlan::Dispatch(Box::new(planned)),
                 Err(refusal) => PollPlan::Refused(refusal),
             }
@@ -129,17 +135,16 @@ fn plan_poll(
 }
 
 fn plan_reloaded_poll(
-    scope: &OwnedStreamScope,
-    epoch: HostingEpoch,
-    now: PersistentTimestamp,
+    context: &DriveContext,
+    expected_key: &OwnedReminderKey,
     reloaded: &ReminderRecord,
     horizon: &OwnedReminderHorizon,
 ) -> ReloadedPlan {
-    match plan_poll(scope, epoch, now, reloaded, horizon) {
+    match plan_poll(context, expected_key, reloaded, horizon) {
         PollPlan::Dispatch(planned) => ReloadedPlan::Dispatch(planned),
         PollPlan::WaitUntil(due) => ReloadedPlan::WaitUntil(due),
         PollPlan::Complete => ReloadedPlan::Complete,
-        PollPlan::Claim { .. } => ReloadedPlan::Superseded,
+        PollPlan::Claim(_) => ReloadedPlan::Superseded,
         PollPlan::AwaitIssuance => ReloadedPlan::AwaitIssuance,
         PollPlan::IssuanceExhausted => ReloadedPlan::IssuanceExhausted,
         PollPlan::Refused(refusal) => ReloadedPlan::Refused(refusal),
@@ -147,29 +152,35 @@ fn plan_reloaded_poll(
 }
 
 fn build_planned_dispatch(
-    machine: &ReminderScheduleMachine<'_>,
-    authority: ReminderAuthority<'_>,
-    window: &super::DeduplicationWindow<'_>,
+    inputs: &DispatchInputs<'_>,
     record: &ReminderRecord,
     delivery: &super::ReminderDelivery<'_>,
     original: &[u8],
 ) -> Result<PlannedDispatch, ReminderRefusal> {
     let head_view = record.head().as_head();
     let dedup_key = delivery.token().deduplication_key();
-    let Ok(fence) = window.classify_scoped::<()>(
+    let Ok(fence) = inputs.window.classify_scoped::<()>(
         &dedup_key,
         original,
         DeduplicationLookup::Missing(dedup_key),
     ) else {
         return Err(ReminderRefusal::StaleDelivery);
     };
-    let consumption = machine.consume(
-        authority,
+    let consumption = inputs.machine.consume(
+        inputs.authority,
         ReminderLookup::Loaded(head_view),
         delivery,
         &fence,
     )?;
     let proposal = ReminderConsumptionProposal::from_consumption(consumption);
+    let next_waiting_due = OwnedReminderHead::restore(
+        record.head().key().clone(),
+        record.head().generation(),
+        record.head().schedule(),
+        OwnedReminderProgress::Cursor(proposal.next()),
+    )
+    .ok()
+    .and_then(|next_head| next_head.next_due_after(inputs.now));
     let original_arc = match record.head().progress() {
         OwnedReminderProgress::Claimed(claim) => claim.original_arc(),
         OwnedReminderProgress::Cursor(_) => Arc::from(original),
@@ -182,6 +193,7 @@ fn build_planned_dispatch(
     Ok(PlannedDispatch {
         dispatch,
         consumption: proposal,
+        next_waiting_due,
     })
 }
 
@@ -195,7 +207,7 @@ fn compute_sleep_duration(
     };
     match due.unix_millis().checked_sub(now.unix_millis()) {
         Some(remaining_ms) if remaining_ms > 0 => {
-            poll_interval.min(Duration::from_millis(remaining_ms.max(1)))
+            poll_interval.min(Duration::from_millis(remaining_ms))
         }
         _ => poll_interval,
     }
@@ -283,7 +295,13 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
             .map_err(ReminderDispatcherError::StoreRead)?;
 
         let authority_epoch = actionable.authority_epoch();
-        if authority_epoch.is_none() && cursor.is_none() && actionable.records().is_empty() {
+        if authority_epoch.is_none()
+            && cursor.is_none()
+            && actionable.records().is_empty()
+            && actionable.horizon().is_none()
+            && actionable.next_due().is_none()
+            && actionable.next_cursor().is_none()
+        {
             return Ok(ReminderCycleReport::default());
         }
         if authority_epoch != Some(epoch) {
@@ -531,7 +549,7 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
             return report;
         };
 
-        match plan_poll(&context.scope, context.epoch, context.now, &record, horizon) {
+        match plan_poll(&context, &key, &record, horizon) {
             PollPlan::WaitUntil(due) => {
                 report.waiting = 1;
                 report.fold_next_due(due);
@@ -548,18 +566,12 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
             PollPlan::Refused(refusal) => {
                 report.record_refusal(key, refusal);
             }
-            PollPlan::Claim { proposal, is_adopt } => {
-                self.commit_claim_and_dispatch(
-                    &context,
-                    record.head().generation(),
-                    *proposal,
-                    is_adopt,
-                    &mut report,
-                )
-                .await;
+            PollPlan::Claim(proposal) => {
+                self.commit_claim_and_dispatch(&context, *proposal, &mut report)
+                    .await;
             }
             PollPlan::Dispatch(planned) => {
-                self.deliver_and_consume(*planned, &mut report).await;
+                self.deliver_and_consume(&planned, &mut report).await;
             }
         }
 
@@ -569,20 +581,19 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
     async fn commit_claim_and_dispatch(
         &self,
         context: &DriveContext,
-        expected_generation: super::ReminderGeneration,
         proposal: ReminderClaimProposal,
-        is_adopt: bool,
         report: &mut ReminderCycleReport<Store::Error, Delivery::Error>,
     ) {
         let key = proposal.key().clone();
         match self.store.commit_claim(&proposal).await {
-            Ok(ReminderCommit::Applied) => {
-                if is_adopt {
-                    report.adopted = report.adopted.saturating_add(1);
-                } else {
+            Ok(ReminderCommit::Applied) => match proposal.next() {
+                OwnedReminderClaimWrite::First { .. } => {
                     report.claimed = report.claimed.saturating_add(1);
                 }
-            }
+                OwnedReminderClaimWrite::Adopt(_) => {
+                    report.adopted = report.adopted.saturating_add(1);
+                }
+            },
             Ok(ReminderCommit::Refused(refusal)) => {
                 report.record_refusal(key, refusal);
                 return;
@@ -624,7 +635,11 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
             report.superseded = report.superseded.saturating_add(1);
             return;
         };
-        if reloaded.head().generation() != expected_generation {
+        if reloaded.head().key() != &key {
+            report.record_refusal(key, ReminderRefusal::WrongReminder);
+            return;
+        }
+        if reloaded.head().generation() != proposal.generation() {
             report.superseded = report.superseded.saturating_add(1);
             return;
         }
@@ -635,15 +650,9 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
             return;
         };
 
-        match plan_reloaded_poll(
-            &context.scope,
-            context.epoch,
-            context.now,
-            reloaded,
-            reloaded_horizon,
-        ) {
+        match plan_reloaded_poll(context, &key, reloaded, reloaded_horizon) {
             ReloadedPlan::Dispatch(planned) => {
-                self.deliver_and_consume(*planned, report).await;
+                self.deliver_and_consume(&planned, report).await;
             }
             ReloadedPlan::WaitUntil(due) => {
                 report.waiting = report.waiting.saturating_add(1);
@@ -669,7 +678,7 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
 
     async fn deliver_and_consume(
         &self,
-        planned: PlannedDispatch,
+        planned: &PlannedDispatch,
         report: &mut ReminderCycleReport<Store::Error, Delivery::Error>,
     ) {
         let key = planned.dispatch.key().clone();
@@ -679,7 +688,7 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
                 | ReminderDeliveryOutcome::Rejected
                 | ReminderDeliveryOutcome::AlreadyConsumed),
             ) => {
-                self.commit_consumption_outcome(key, outcome, &planned.consumption, report)
+                self.commit_consumption_outcome(planned, outcome, report)
                     .await;
             }
             Ok(ReminderDeliveryOutcome::Stale) => {
@@ -708,12 +717,12 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
 
     async fn commit_consumption_outcome(
         &self,
-        key: OwnedReminderKey,
+        planned: &PlannedDispatch,
         outcome: ReminderDeliveryOutcome,
-        proposal: &ReminderConsumptionProposal,
         report: &mut ReminderCycleReport<Store::Error, Delivery::Error>,
     ) {
-        match self.store.commit_consumption(proposal).await {
+        let key = planned.dispatch.key().clone();
+        match self.store.commit_consumption(&planned.consumption).await {
             Ok(ReminderCommit::Applied) => {
                 match outcome {
                     ReminderDeliveryOutcome::Consumed => {
@@ -730,8 +739,11 @@ impl<Store: ReminderPort, Delivery: ReminderDeliveryPort> ReminderDispatcher<Sto
                     | ReminderDeliveryOutcome::EpochFenced { .. }
                     | ReminderDeliveryOutcome::Uncertain => {}
                 }
-                if matches!(proposal.next(), ReminderCursor::Replay { .. }) {
+                if matches!(planned.consumption.next(), ReminderCursor::Replay { .. }) {
                     report.replay_pending = report.replay_pending.saturating_add(1);
+                }
+                if let Some(due) = planned.next_waiting_due {
+                    report.fold_next_due(due);
                 }
             }
             Ok(ReminderCommit::Refused(
