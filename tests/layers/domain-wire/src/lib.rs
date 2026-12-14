@@ -4,17 +4,21 @@
 //!
 //! Single-target [`query::QueryKind::Command`] cannot accept a [`query::FanOutTargetPolicy`]:
 //!
-//! ```compile_fail
-//! use bombay_domain_wire::query::{FanOutTargetPolicy, QueryKind};
+//! ```compile_fail,E0559
+//! use bombay_domain_wire::query::{
+//!     DuplicateResponderPolicy, FanOutTargetPolicy, MilestoneMode, QueryKind,
+//! };
 //!
 //! let _invalid = QueryKind::Command {
+//!     milestones: MilestoneMode::FinalOnly,
+//!     duplicates: DuplicateResponderPolicy::FirstAuthoritative,
 //!     target: FanOutTargetPolicy::AllMatching,
 //! };
 //! ```
 //!
 //! Single-target [`query::QueryWireDirective::Command`] cannot accept [`query::ExpectedEpoch::AtLeast`]:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0308
 //! use std::num::NonZeroU64;
 //! use bombay_domain_wire::query::{
 //!     DuplicateResponderPolicy, ExpectedEpoch, MilestoneMode, OwnershipEpoch, QueryWireDirective,

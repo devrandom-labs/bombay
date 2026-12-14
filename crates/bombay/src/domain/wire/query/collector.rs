@@ -841,10 +841,11 @@ fn ingest_first_verified<Output>(
     }
     match outcome {
         PeerFanOutOutcome::Replied(replies) => {
-            if let Some(first) = replies.into_iter().next() {
+            let mut iter = replies.into_iter();
+            if let Some(first) = iter.next() {
                 denials.remove(&first.responder.key());
                 *first_reply = Some(first);
-                if bounds.remaining_peers > 0 {
+                if bounds.remaining_peers > 0 || iter.next().is_some() {
                     *progress = FanOutProgress::BoundReached;
                 }
                 FanOutDecision::SettleNow
@@ -853,8 +854,13 @@ fn ingest_first_verified<Output>(
             }
         }
         PeerFanOutOutcome::Denied(denial) => {
-            if denials.len() < bounds.max_fan_out {
-                denials.entry(denial.responder.key()).or_insert(denial);
+            let key = denial.responder.key();
+            if !denials.contains_key(&key) {
+                if denials.len() == bounds.max_fan_out {
+                    *progress = FanOutProgress::BoundReached;
+                } else {
+                    denials.insert(key, denial);
+                }
             }
             FanOutDecision::Continue
         }
@@ -868,6 +874,9 @@ fn ingest_bounded<Output>(
     bounds: FanOutBounds,
     outcome: PeerFanOutOutcome<Output>,
 ) -> FanOutDecision {
+    if *progress == FanOutProgress::BoundReached {
+        return FanOutDecision::SettleNow;
+    }
     match outcome {
         PeerFanOutOutcome::Replied(incoming) => {
             for reply in incoming {

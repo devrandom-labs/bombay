@@ -13,6 +13,7 @@ use super::{
     QueryWireKind, ResponderIdentity,
 };
 
+/// Closed sum representing the validated query directive carried on remote call envelopes (`QUERY-01..03`, `QUERY-06`).
 ///
 /// Illegal cross-field combinations (`milestones` or `duplicates` on reads, `AtLeast` on commands)
 /// are unrepresentable in this type.
@@ -337,14 +338,35 @@ impl TryFrom<WireResponderGrant> for ResponderIdentity {
     }
 }
 
-/// Wire envelope for an `Accepted` milestone reply (`QUERY-03`, `QUERY-06`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AcceptedMilestoneTag {
+    Accepted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CommittedMilestoneTag {
+    Committed,
+}
+
+/// Whether a decoded `Committed` reply carried an explicit `"milestone": "committed"` tag (`QUERY-03`).
+#[must_use]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommittedFraming {
+    /// Legacy or `FinalOnly` unfenced reply omitting `"milestone"`.
+    Legacy,
+    /// Explicitly framed `"milestone": "committed"` reply.
+    Explicit,
+}
+
+/// Validated `Serialize`-only wire envelope for an `Accepted` milestone reply (`QUERY-03`, `QUERY-06`).
 ///
-/// Structurally carries no `output` field so `#[serde(deny_unknown_fields)]` rejects `"output": null`.
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// Structurally carries no `output` field and pins `"milestone": "accepted"`.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct AcceptedReplyFrame<Binding> {
     pub bombay: Binding,
-    pub milestone: ReplyMilestoneKind,
+    milestone: AcceptedMilestoneTag,
     pub responder: WireResponderGrant,
 }
 
@@ -354,24 +376,47 @@ impl<Binding> AcceptedReplyFrame<Binding> {
     pub fn new(bombay: Binding, responder: &ResponderIdentity) -> Self {
         Self {
             bombay,
-            milestone: ReplyMilestoneKind::Accepted,
+            milestone: AcceptedMilestoneTag::Accepted,
             responder: WireResponderGrant::from(responder),
         }
     }
 }
 
-/// Wire envelope for a `Committed` (or legacy unframed) terminal reply (`QUERY-03`, `QUERY-06`).
+/// Validated `Serialize`-only wire envelope for a `Committed` (or legacy unframed) terminal reply (`QUERY-03`, `QUERY-06`).
 ///
-/// Requires `output` (preserving `null` for `Option<T>::None` and `()`).
-#[derive(Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// Requires `output` (preserving `null` for `Option<T>::None` and `()`), and can never carry `"milestone": "accepted"`.
+#[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct CommittedReplyFrame<Binding, Output> {
     pub bombay: Binding,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub milestone: Option<ReplyMilestoneKind>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    milestone: Option<CommittedMilestoneTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub responder: Option<WireResponderGrant>,
     pub output: Output,
+}
+
+impl<Binding, Output> CommittedReplyFrame<Binding, Output> {
+    /// Construct an unframed `FinalOnly` unfenced terminal reply omitting `"milestone"` and `"responder"`.
+    #[must_use]
+    pub const fn legacy(bombay: Binding, output: Output) -> Self {
+        Self {
+            bombay,
+            milestone: None,
+            responder: None,
+            output,
+        }
+    }
+
+    /// Construct an explicitly framed `"milestone": "committed"` terminal reply bound to `responder`.
+    #[must_use]
+    pub fn framed(bombay: Binding, responder: &ResponderIdentity, output: Output) -> Self {
+        Self {
+            bombay,
+            milestone: Some(CommittedMilestoneTag::Committed),
+            responder: Some(WireResponderGrant::from(responder)),
+            output,
+        }
+    }
 }
 
 /// Two-step decoded reply wire envelope (`QUERY-03`, `QUERY-06`).
@@ -384,16 +429,48 @@ pub enum DecodedReplyFrame<Binding, Output> {
     },
     Committed {
         bombay: Binding,
-        milestone: Option<ReplyMilestoneKind>,
+        framing: CommittedFraming,
         responder: Option<ResponderIdentity>,
         output: Output,
     },
+}
+
+fn deserialize_required<'de, De, Value>(deserializer: De) -> Result<Value, De::Error>
+where
+    De: serde::Deserializer<'de>,
+    Value: Deserialize<'de>,
+{
+    Value::deserialize(deserializer)
 }
 
 #[derive(Deserialize)]
 struct ReplyMilestonePeek {
     #[serde(default)]
     milestone: Option<ReplyMilestoneKind>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireAcceptedReplyFrame<Binding> {
+    bombay: Binding,
+    #[serde(rename = "milestone")]
+    _milestone: AcceptedMilestoneTag,
+    responder: WireResponderGrant,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "Binding: Deserialize<'de>, Output: Deserialize<'de>")
+)]
+struct WireCommittedReplyFrame<Binding, Output> {
+    bombay: Binding,
+    #[serde(default)]
+    milestone: Option<CommittedMilestoneTag>,
+    #[serde(default)]
+    responder: Option<WireResponderGrant>,
+    #[serde(deserialize_with = "deserialize_required")]
+    output: Output,
 }
 
 /// Encode a validated [`QueryWireDirective`] as pinned JSON bytes.
@@ -455,7 +532,7 @@ where
         serde_json::from_slice(protected).map_err(QueryCodecError::Malformed)?;
     match peek.milestone {
         Some(ReplyMilestoneKind::Accepted) => {
-            let frame: AcceptedReplyFrame<Binding> =
+            let frame: WireAcceptedReplyFrame<Binding> =
                 serde_json::from_slice(protected).map_err(QueryCodecError::Malformed)?;
             let responder = ResponderIdentity::try_from(frame.responder)?;
             Ok(DecodedReplyFrame::Accepted {
@@ -464,15 +541,19 @@ where
             })
         }
         None | Some(ReplyMilestoneKind::Committed) => {
-            let frame: CommittedReplyFrame<Binding, Output> =
+            let frame: WireCommittedReplyFrame<Binding, Output> =
                 serde_json::from_slice(protected).map_err(QueryCodecError::Malformed)?;
+            let framing = match frame.milestone {
+                Some(CommittedMilestoneTag::Committed) => CommittedFraming::Explicit,
+                None => CommittedFraming::Legacy,
+            };
             let responder = frame
                 .responder
                 .map(ResponderIdentity::try_from)
                 .transpose()?;
             Ok(DecodedReplyFrame::Committed {
                 bombay: frame.bombay,
-                milestone: frame.milestone,
+                framing,
                 responder,
                 output: frame.output,
             })

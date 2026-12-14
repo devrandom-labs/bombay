@@ -21,7 +21,7 @@ use crate::domain::auth::{
 pub use crate::domain::durable::HostingEpoch as OwnershipEpoch;
 
 pub use codec::{
-    AcceptedReplyFrame, CommittedReplyFrame, DecodedReplyFrame, QueryCodecError,
+    AcceptedReplyFrame, CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, QueryCodecError,
     QueryWireDirective, ReplyMilestoneKind, WireExpectedEpoch, WireQueryDirective,
     WireResponderGrant, decode_query_directive, decode_reply_frame, decode_responder_grant,
     encode_query_directive, encode_responder_grant,

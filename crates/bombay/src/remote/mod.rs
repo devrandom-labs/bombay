@@ -34,16 +34,17 @@ pub use startup::TransportStartupError;
 pub use crate::domain::wire::query::{
     AcceptedMilestone, AcceptedReplyFrame, CollectedCommand, CollectedFanOut, CollectedQuery,
     CollectedRead, CollectionCompleteness, CollectorDecision, CommandExpectedEpoch,
-    DecodedReplyFrame, DuplicateResponderPolicy, ExpectedEpoch, FanOutCollector, FanOutDecision,
-    FanOutTargetPolicy, MilestoneMode, OperationMutability, OwnedResponderAuthority,
-    OwnershipEpoch, PeerFanOutOutcome, QueryCodecError, QueryCollectionError, QueryFinishError,
-    QueryKind, QueryLimits, QueryRefusal, QueryTargetPolicy, QueryWireDirective, QueryWireKind,
-    ReadConsolidation, ReplyCollector, ReplyConsolidationPolicy, ReplyMilestoneKind,
-    ReplyObservation, ResponderDenial, ResponderGrantAuthority, ResponderGrantRefusal,
-    ResponderIdentity, ResponderKey, ResponderReply, StreamTermination, VerifiedReplyFrame,
-    WireExpectedEpoch, WireQueryDirective, WireResponderGrant, decode_query_directive,
-    decode_reply_frame, decode_responder_grant, encode_query_directive, encode_responder_grant,
-    verify_denial_responder_grant, verify_responder_grant,
+    CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, DuplicateResponderPolicy,
+    ExpectedEpoch, FanOutCollector, FanOutDecision, FanOutTargetPolicy, MilestoneMode,
+    OperationMutability, OwnedResponderAuthority, OwnershipEpoch, PeerFanOutOutcome,
+    QueryCodecError, QueryCollectionError, QueryFinishError, QueryKind, QueryLimits, QueryRefusal,
+    QueryTargetPolicy, QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector,
+    ReplyConsolidationPolicy, ReplyMilestoneKind, ReplyObservation, ResponderDenial,
+    ResponderGrantAuthority, ResponderGrantRefusal, ResponderIdentity, ResponderKey,
+    ResponderReply, StreamTermination, VerifiedReplyFrame, WireExpectedEpoch, WireQueryDirective,
+    WireResponderGrant, decode_query_directive, decode_reply_frame, decode_responder_grant,
+    encode_query_directive, encode_responder_grant, verify_denial_responder_grant,
+    verify_responder_grant,
 };
 pub use crate::domain::wire::{discovery, json, key, query};
 pub use crate::ports::identity::{

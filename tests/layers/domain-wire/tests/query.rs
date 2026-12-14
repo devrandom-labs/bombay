@@ -12,10 +12,10 @@ use bombay_domain_wire::json;
 use bombay_domain_wire::query::{
     AcceptedMilestone, AcceptedReplyFrame, CollectedCommand, CollectedFanOut, CollectedQuery,
     CollectedRead, CollectionCompleteness, CollectorDecision, CommandExpectedEpoch,
-    CommittedReplyFrame, DecodedReplyFrame, DuplicateResponderPolicy, ExpectedEpoch,
-    FanOutCollector, FanOutDecision, FanOutTargetPolicy, MilestoneMode, OperationMutability,
-    OwnedResponderAuthority, OwnershipEpoch, PeerFanOutOutcome, QueryCodecError,
-    QueryCollectionError, QueryFinishError, QueryKind, QueryLimits, QueryRefusal,
+    CommittedFraming, CommittedReplyFrame, DecodedReplyFrame, DuplicateResponderPolicy,
+    ExpectedEpoch, FanOutCollector, FanOutDecision, FanOutTargetPolicy, MilestoneMode,
+    OperationMutability, OwnedResponderAuthority, OwnershipEpoch, PeerFanOutOutcome,
+    QueryCodecError, QueryCollectionError, QueryFinishError, QueryKind, QueryLimits, QueryRefusal,
     QueryTargetPolicy, QueryWireDirective, QueryWireKind, ReadConsolidation, ReplyCollector,
     ReplyConsolidationPolicy, ReplyMilestoneKind, ReplyObservation, ResponderDenial,
     ResponderGrantAuthority, ResponderGrantRefusal, ResponderIdentity, ResponderKey,
@@ -171,6 +171,7 @@ fn public_query_boundary_types_are_send_sync_unpin() {
     assert_boundary_traits::<WireQueryDirective>();
     assert_boundary_traits::<ReplyMilestoneKind>();
     assert_boundary_traits::<WireResponderGrant>();
+    assert_boundary_traits::<CommittedFraming>();
     assert_boundary_traits::<AcceptedReplyFrame<u64>>();
     assert_boundary_traits::<CommittedReplyFrame<u64, u64>>();
     assert_boundary_traits::<DecodedReplyFrame<u64, u64>>();
@@ -571,33 +572,30 @@ fn two_step_reply_frame_accepted_and_committed_vectors() {
         }
     );
 
-    let legacy_null = br#"{"bombay":{"sequence":42},"output":null}"#;
-    json::check(legacy_null, b"proof", &json_limits).expect("passes json::check");
+    let legacy = CommittedReplyFrame::legacy(binding, None::<u64>);
+    let legacy_null = serde_json::to_vec(&legacy).expect("encodes legacy null");
+    assert_eq!(legacy_null, br#"{"bombay":{"sequence":42},"output":null}"#);
+    json::check(&legacy_null, b"proof", &json_limits).expect("passes json::check");
     assert_eq!(
-        decode_reply_frame::<StubBinding, Option<u64>>(legacy_null).expect("decodes Option::None"),
+        decode_reply_frame::<StubBinding, Option<u64>>(&legacy_null).expect("decodes Option::None"),
         DecodedReplyFrame::Committed {
             bombay: binding,
-            milestone: None,
+            framing: CommittedFraming::Legacy,
             responder: None,
             output: None,
         }
     );
     assert_eq!(
-        decode_reply_frame::<StubBinding, ()>(legacy_null).expect("decodes unit ()"),
+        decode_reply_frame::<StubBinding, ()>(&legacy_null).expect("decodes unit ()"),
         DecodedReplyFrame::Committed {
             bombay: binding,
-            milestone: None,
+            framing: CommittedFraming::Legacy,
             responder: None,
             output: (),
         }
     );
 
-    let committed = CommittedReplyFrame {
-        bombay: binding,
-        milestone: Some(ReplyMilestoneKind::Committed),
-        responder: Some(WireResponderGrant::from(&resp)),
-        output: Some(99_u64),
-    };
+    let committed = CommittedReplyFrame::framed(binding, &resp, Some(99_u64));
     let committed_bytes = serde_json::to_vec(&committed).expect("encodes committed");
     json::check(&committed_bytes, b"proof", &json_limits).expect("passes json::check");
     assert_eq!(
@@ -605,7 +603,7 @@ fn two_step_reply_frame_accepted_and_committed_vectors() {
             .expect("decodes committed"),
         DecodedReplyFrame::Committed {
             bombay: binding,
-            milestone: Some(ReplyMilestoneKind::Committed),
+            framing: CommittedFraming::Explicit,
             responder: Some(resp),
             output: Some(99),
         }
@@ -613,7 +611,7 @@ fn two_step_reply_frame_accepted_and_committed_vectors() {
 }
 
 #[test]
-fn two_step_reply_frame_rejects_output_on_accepted_and_zero_epochs() {
+fn two_step_reply_frame_rejects_output_on_accepted_missing_option_output_and_zero_epochs() {
     let accepted_null_output = format!(
         r#"{{"bombay":42,"milestone":"accepted","responder":{{"node":"{NODE_A}","runtime":"rt-host","generation":7,"epoch":3}},"output":null}}"#
     );
@@ -634,6 +632,17 @@ fn two_step_reply_frame_rejects_output_on_accepted_and_zero_epochs() {
     assert!(matches!(
         decode_reply_frame::<u64, u64>(committed_zero_epoch.as_bytes()),
         Err(QueryCodecError::ZeroEpoch)
+    ));
+    // Missing "output" MUST fail even when Output = Option<u64> (never fabricate None!).
+    assert!(matches!(
+        decode_reply_frame::<StubBinding, Option<u64>>(
+            br#"{"bombay":{"sequence":42},"milestone":"committed"}"#
+        ),
+        Err(QueryCodecError::Malformed(_))
+    ));
+    assert!(matches!(
+        decode_reply_frame::<StubBinding, Option<u64>>(br#"{"bombay":{"sequence":42}}"#),
+        Err(QueryCodecError::Malformed(_))
     ));
     assert!(matches!(
         decode_reply_frame::<u64, u64>(br#"{"bombay":42,"milestone":"committed"}"#),
@@ -1732,6 +1741,85 @@ fn fan_out_collector_first_verified_mode_and_denial_isolation() {
 }
 
 #[test]
+fn fan_out_collector_first_verified_overflow_denials_and_trailing_replies_mark_bound_reached() {
+    let r1 = responder(NODE_A, "rt-1", 1, Some(1));
+    let r2 = responder(NODE_B, "rt-2", 1, Some(1));
+    let r3 = responder(NODE_C, "rt-3", 1, Some(1));
+    let limits_2 = QueryLimits {
+        max_fan_out_responders: nzu(2),
+        max_replies_per_query: nzu(2),
+        ..QueryLimits::standard()
+    };
+
+    // Duplicate denial for r1 + distinct denial for r2 fills cap cleanly without BoundReached.
+    let mut fv_exact_den =
+        FanOutCollector::<u64>::new(ReadConsolidation::FirstVerified, nzu(1), limits_2);
+    for peer in [r1.clone(), r1.clone(), r2.clone()] {
+        assert_eq!(
+            fv_exact_den.ingest(
+                PeerFanOutOutcome::Denied(ResponderDenial {
+                    responder: peer,
+                    denial: AuthorizationDenial::Forbidden,
+                }),
+                0
+            ),
+            FanOutDecision::Continue
+        );
+    }
+    let exact_den_out = fv_exact_den.finish(StreamTermination::Closed);
+    assert_eq!(exact_den_out.denials.len(), 2);
+    assert_eq!(exact_den_out.completeness, CollectionCompleteness::Complete);
+
+    // A 3rd distinct denial overflows max_fan_out_responders -> ResponderBoundReached (and still Continue).
+    let mut fv_over_den =
+        FanOutCollector::<u64>::new(ReadConsolidation::FirstVerified, nzu(1), limits_2);
+    for peer in [r1.clone(), r2.clone(), r3] {
+        assert_eq!(
+            fv_over_den.ingest(
+                PeerFanOutOutcome::Denied(ResponderDenial {
+                    responder: peer,
+                    denial: AuthorizationDenial::Forbidden,
+                }),
+                0
+            ),
+            FanOutDecision::Continue
+        );
+    }
+    let over_den_out = fv_over_den.finish(StreamTermination::Closed);
+    assert_eq!(over_den_out.denials.len(), 2);
+    assert_eq!(
+        over_den_out.completeness,
+        CollectionCompleteness::ResponderBoundReached
+    );
+
+    // Trailing reply dropped in Replied(vec![r1, r2]) with remaining_peers = 0 -> ResponderBoundReached.
+    let mut fv_trailing =
+        FanOutCollector::<u64>::new(ReadConsolidation::FirstVerified, nzu(1), limits_2);
+    assert_eq!(
+        fv_trailing.ingest(
+            PeerFanOutOutcome::Replied(vec![
+                ResponderReply {
+                    responder: r1,
+                    output: 1,
+                },
+                ResponderReply {
+                    responder: r2,
+                    output: 2,
+                },
+            ]),
+            0
+        ),
+        FanOutDecision::SettleNow
+    );
+    let trailing_out = fv_trailing.finish(StreamTermination::Closed);
+    assert_eq!(trailing_out.replies.len(), 1);
+    assert_eq!(
+        trailing_out.completeness,
+        CollectionCompleteness::ResponderBoundReached
+    );
+}
+
+#[test]
 fn fan_out_collector_bounded_caps_and_completeness_classification() {
     let r1 = responder(NODE_A, "rt-1", 1, Some(1));
     let r2 = responder(NODE_B, "rt-2", 1, Some(1));
@@ -1787,14 +1875,36 @@ fn fan_out_collector_bounded_caps_and_completeness_classification() {
         ),
         FanOutDecision::SettleNow
     );
+    // Sticky BoundReached: post-SettleNow calls neither mutate settled slots nor revert to Continue.
     assert_eq!(
-        b_limit
-            .finish(StreamTermination::DeadlineExpired)
-            .completeness,
+        b_limit.ingest(
+            PeerFanOutOutcome::Replied(vec![ResponderReply {
+                responder: r1.clone(),
+                output: 999,
+            }]),
+            0
+        ),
+        FanOutDecision::SettleNow
+    );
+    let limit_out = b_limit.finish(StreamTermination::DeadlineExpired);
+    assert_eq!(
+        limit_out.completeness,
         CollectionCompleteness::ResponderBoundReached
     );
+    assert_eq!(limit_out.replies[0].output, 1);
+}
 
-    // PreserveAll per-responder cap + overflow responder bound.
+#[test]
+fn fan_out_collector_preserve_all_enforces_per_responder_and_distinct_bounds() {
+    let r1 = responder(NODE_A, "rt-1", 1, Some(1));
+    let r2 = responder(NODE_B, "rt-2", 1, Some(1));
+    let r3 = responder(NODE_C, "rt-3", 1, Some(1));
+    let limits_2 = QueryLimits {
+        max_fan_out_responders: nzu(2),
+        max_replies_per_query: nzu(2),
+        ..QueryLimits::standard()
+    };
+
     let mut b_over = FanOutCollector::<u64>::new(ReadConsolidation::None, nzu(2), limits_2);
     assert_eq!(
         b_over.ingest(
@@ -2184,8 +2294,11 @@ proptest! {
         } else if settled_terminal {
             match finished {
                 Ok(CollectedQuery::Command(cmd)) => {
+                    prop_assert_eq!(
+                        cmd.accepted.as_ref().map(|acc| acc.responder.clone()),
+                        accepted_seen
+                    );
                     if let Some(acc) = cmd.accepted {
-                        prop_assert_eq!(Some(acc.responder.clone()), accepted_seen);
                         prop_assert_eq!(acc.responder, cmd.responder);
                     }
                 }
@@ -2366,9 +2479,11 @@ proptest! {
                     rem,
                 ),
             };
-            if collector.ingest(outcome, remaining) == FanOutDecision::SettleNow {
+            let decision = collector.ingest(outcome, remaining);
+            if saw_settle {
+                prop_assert_eq!(decision, FanOutDecision::SettleNow);
+            } else if decision == FanOutDecision::SettleNow {
                 saw_settle = true;
-                break;
             }
         }
 
