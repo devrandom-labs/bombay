@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 use bombay::ports::identity::{AuthorizationDenial, DeploymentId, NodeAid};
 use bombay::prelude::*;
 use bombay::remote::{
-    ConfiguredIdentity, ConnectionEndpoints, Exposed, Network, RemoteRefusal, RemoteUncertainty,
+    CompatibilityRefusal, ConfiguredIdentity, ConnectionEndpoints, Exposed, Network, RemoteRefusal,
+    RemoteUncertainty,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{ActorFailureAssessment, RetirementAssessment};
@@ -1527,9 +1528,11 @@ async fn multi_protocol_app_isolates_exposed_protocols_and_unexposed_local_actor
         assert!(
             matches!(
                 peer_hidden,
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+                Err(RemoteCallError::Refused(RemoteRefusal::Incompatible(
+                    CompatibilityRefusal::ProtocolNotAdvertised
+                )))
             ),
-            "unexposed protocol called by peer must not answer: {peer_hidden:?}"
+            "unexposed protocol called by peer must be refused pre-send (DISC-03): {peer_hidden:?}"
         );
 
         let self_hidden = host
@@ -1540,9 +1543,11 @@ async fn multi_protocol_app_isolates_exposed_protocols_and_unexposed_local_actor
         assert!(
             matches!(
                 self_hidden,
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
+                Err(RemoteCallError::Refused(RemoteRefusal::Incompatible(
+                    CompatibilityRefusal::ProtocolNotAdvertised
+                )))
             ),
-            "unexposed protocol called via self-call must not answer: {self_hidden:?}"
+            "unexposed protocol called via self-call must be refused pre-send (DISC-03): {self_hidden:?}"
         );
 
         let local_hidden = host.actor::<HiddenVault, _>();

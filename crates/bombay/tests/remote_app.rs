@@ -5,17 +5,24 @@
 mod network_support;
 mod remote_forwarding;
 
+use bombay::ports::identity::{
+    EvidenceClaims, IdentityAssurance, ProofSubject, ProtectionInput, TenantId,
+    VerificationContext, VerificationFailure, VerificationInput,
+};
 use bombay::prelude::*;
 use bombay::remote::{
-    AuthorizationDenial, ConfiguredIdentity, DeploymentId, IdentityStartupError, MeshStartupError,
-    Network, NodeAid, OperationPermission, RemoteRefusal, RemoteUncertainty,
+    AuthorizationDenial, AuthorizationRefusal, CompatibilityRefusal, ConfiguredIdentity,
+    DeploymentId, IdentityStartupError, MeshStartupError, Network, NodeAid, OperationPermission,
+    RemoteRefusal, RemoteUncertainty,
 };
-use bombay::testing::SimulatedMeshIdentity;
+use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{RunningApp, StartupError};
+use core::num::NonZeroU64;
 use core::time::Duration;
 use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_listener;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::time::{sleep, timeout};
 
 const HOST: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -199,12 +206,81 @@ async fn an_authenticated_denial_is_denied_and_the_method_never_runs() {
     .expect("the denial finishes in bound");
 }
 
+/// Caller identity that verifies authentic discovery advertisements while
+/// signing RPC requests with a forged secret so the host drops them unanswered.
+struct ForgedRequestIdentity {
+    discovery: SimulatedMeshIdentity,
+    forged_requests: SimulatedMeshIdentity,
+}
+
+impl MeshIdentity for ForgedRequestIdentity {
+    type Error = SimulatedProofError;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.discovery.node_aid()
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.discovery.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.discovery.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.discovery.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.discovery.assurance()
+    }
+
+    async fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> Result<Box<[u8]>, SimulatedProofError> {
+        match input.subject {
+            ProofSubject::Request(_) => self.forged_requests.protect(input).await,
+            _ => self.discovery.protect(input).await,
+        }
+    }
+
+    async fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> Result<Arc<EvidenceClaims>, VerificationFailure<SimulatedProofError>> {
+        match input.context {
+            VerificationContext::InboundAdvertisement { .. }
+            | VerificationContext::InboundWithdrawal { .. } => self.discovery.verify(input).await,
+            _ => self.forged_requests.verify(input).await,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_the_host_cannot_verify_is_uncertain_and_never_runs() {
     timeout(BOUND, async {
         let (host_network, caller_network) = networks();
         let host = host(host_network, |identity| identity).await;
-        let forger = caller(caller_network, SECRET ^ 1).await;
+        let forger = App::new()
+            .test_identity(ForgedRequestIdentity {
+                discovery: SimulatedMeshIdentity::new(
+                    aid(CALLER),
+                    deployment(),
+                    caller_network,
+                    SECRET,
+                ),
+                forged_requests: SimulatedMeshIdentity::new(
+                    aid(CALLER),
+                    deployment(),
+                    Network::peer(None, None, deployment_roots()),
+                    SECRET ^ 1,
+                ),
+            })
+            .start()
+            .await
+            .expect("the forging caller starts");
 
         let unverified = forger
             .remote::<Counter>(aid(HOST))
@@ -231,6 +307,128 @@ async fn a_request_the_host_cannot_verify_is_uncertain_and_never_runs() {
     })
     .await
     .expect("the unverified call finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn denied_advertisement_authority_blocks_startup_before_any_route_is_declared() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let refused = App::new()
+            .test_identity(
+                SimulatedMeshIdentity::new(aid(HOST), deployment(), host_network, SECRET)
+                    .deny_advertisement(),
+            )
+            .actor(Counter::default().expose())
+            .start()
+            .await;
+        let Err(StartupError::Mesh { error, started }) = refused else {
+            panic!("denied advertisement authority must fail App::start");
+        };
+        assert!(
+            matches!(
+                error,
+                MeshStartupError::AdvertisementDenied(AuthorizationRefusal::Hosting)
+            ),
+            "expected AdvertisementDenied(Hosting), got {error:?}"
+        );
+        // Actor started locally and was cleanly retired during startup rollback.
+        assert_eq!(started.actors().len(), 1);
+
+        let caller = caller(caller_network, SECRET).await;
+        let probe = caller
+            .remote::<Counter>(aid(HOST))
+            .with_timeout(UNANSWERED)
+            .value()
+            .await;
+        assert!(
+            matches!(
+                probe,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ),
+            "denied host must never advertise or expose routes: {probe:?}"
+        );
+        caller.shutdown().await.expect("caller retires");
+    })
+    .await
+    .expect("denied advertisement startup check finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_version_mismatch_is_refused_pre_send_before_reaching_host() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let caller = caller(caller_network, SECRET).await;
+
+        let expected = NonZeroU64::new(2).expect("nonzero schema version");
+        let incompatible = caller
+            .remote::<Counter>(aid(HOST))
+            .with_schema_version(expected)
+            .with_timeout(UNANSWERED)
+            .increment(Step { by: 5 })
+            .await;
+        assert!(
+            matches!(
+                incompatible,
+                Err(RemoteCallError::Refused(RemoteRefusal::Incompatible(
+                    CompatibilityRefusal::SchemaVersionMismatch {
+                        expected: exp,
+                        advertised,
+                    }
+                ))) if exp == expected && advertised == NonZeroU64::MIN
+            ),
+            "mismatched schema_version must refuse pre-send: {incompatible:?}"
+        );
+        assert_eq!(
+            host.actor::<Counter, _>()
+                .value()
+                .await
+                .expect("local value"),
+            0
+        );
+
+        caller.shutdown().await.expect("caller retires");
+        host.shutdown().await.expect("host retires");
+    })
+    .await
+    .expect("schema mismatch pre-send check finishes in bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_secret_peer_fails_authenticated_discovery_before_sending() {
+    timeout(BOUND, async {
+        let (host_network, caller_network) = networks();
+        let host = host(host_network, |identity| identity).await;
+        let wrong_secret_caller = caller(caller_network, SECRET ^ 1).await;
+
+        let refused = wrong_secret_caller
+            .remote::<Counter>(aid(HOST))
+            .with_timeout(UNANSWERED)
+            .increment(Step { by: 1 })
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ),
+            "wrong-secret discovery must fail pre-send as Refused(Unreachable): {refused:?}"
+        );
+        assert_eq!(
+            host.actor::<Counter, _>()
+                .value()
+                .await
+                .expect("local value"),
+            0
+        );
+
+        wrong_secret_caller
+            .shutdown()
+            .await
+            .expect("the wrong-secret caller retires");
+        host.shutdown().await.expect("the host retires");
+    })
+    .await
+    .expect("the wrong-secret discovery check finishes in bound");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -261,7 +459,7 @@ async fn an_unknown_node_is_refused_before_anything_is_sent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_host_that_left_after_discovery_leaves_the_call_uncertain() {
+async fn a_host_that_shuts_down_withdraws_discovery_to_unreachable() {
     timeout(BOUND, async {
         let (host_network, caller_network) = networks();
         let host = host(host_network, |identity| identity).await;
@@ -270,19 +468,26 @@ async fn a_host_that_left_after_discovery_leaves_the_call_uncertain() {
         assert_eq!(counter.value().await.expect("the host answers"), 0);
 
         host.shutdown().await.expect("the host retires");
-        let lost = counter.increment(Step { by: 1 }).await;
-        assert!(
-            matches!(
-                lost,
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
-            ),
-            "{lost:?}"
-        );
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match counter.increment(Step { by: 1 }).await {
+                    Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => return,
+                    Err(RemoteCallError::Uncertain(
+                        RemoteUncertainty::NoReply | RemoteUncertainty::Transport,
+                    )) => sleep(READY_POLL).await,
+                    other => {
+                        panic!("graceful host shutdown must converge to Unreachable: {other:?}")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("signed withdrawal converges to Refused(Unreachable)");
 
         caller.shutdown().await.expect("the caller retires");
     })
     .await
-    .expect("the lost call finishes in bound");
+    .expect("the shutdown withdrawal check finishes in bound");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

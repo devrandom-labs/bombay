@@ -2,6 +2,8 @@
 
 use core::any::TypeId;
 use core::future::{Future, ready};
+#[cfg(feature = "remote")]
+use core::num::NonZeroU64;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -18,6 +20,8 @@ use crate::launch::{
     LaunchPhase, LaunchRefusal, ReportedTask, RootActor, SettleUnread, SpawnError, keep_unread,
 };
 use crate::observe;
+#[cfg(feature = "remote")]
+use crate::ports::identity::{AdvertisedProtocol, ProtocolName};
 #[cfg(feature = "remote")]
 use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
 use crate::terminal::ShutdownReport;
@@ -127,6 +131,12 @@ pub(crate) trait StartEntry: Send + 'static {
         None
     }
 
+    /// The wire schema version advertised for this exposed protocol.
+    #[cfg(feature = "remote")]
+    fn exposed_schema_version() -> NonZeroU64 {
+        NonZeroU64::MIN
+    }
+
     /// Declare this entry's mesh route, when it is exposed.
     #[cfg(feature = "remote")]
     fn expose<Id: MeshIdentity>(
@@ -178,6 +188,10 @@ pub(crate) trait StartRegistrations: Send + 'static {
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Self::Running, StartupRefusal>> + Send + '_;
 
+    /// Collect every exposed registration's protocol and schema version, oldest first.
+    #[cfg(feature = "remote")]
+    fn advertised_protocols(out: &mut Vec<AdvertisedProtocol>) -> Result<(), MeshStartupError>;
+
     /// Declare every exposed registration's mesh route, oldest first.
     #[cfg(feature = "remote")]
     fn expose<'a, Id: MeshIdentity>(
@@ -213,6 +227,11 @@ impl StartRegistrations for () {
         _custody: &mut Custody,
     ) -> impl Future<Output = Result<(), StartupRefusal>> + Send + '_ {
         ready(Ok(()))
+    }
+
+    #[cfg(feature = "remote")]
+    fn advertised_protocols(_out: &mut Vec<AdvertisedProtocol>) -> Result<(), MeshStartupError> {
+        Ok(())
     }
 
     #[cfg(feature = "remote")]
@@ -291,6 +310,24 @@ where
         let older = older.start(custody).await?;
         let newest = newest.start(custody).await?;
         Ok((newest, older))
+    }
+
+    #[cfg(feature = "remote")]
+    fn advertised_protocols(out: &mut Vec<AdvertisedProtocol>) -> Result<(), MeshStartupError> {
+        Older::advertised_protocols(out)?;
+        if let Some(protocol) = R::exposed_protocol() {
+            let name = ProtocolName::try_from(Box::from(protocol)).map_err(|cause| {
+                MeshStartupError::Name {
+                    field: "protocol",
+                    cause,
+                }
+            })?;
+            out.push(AdvertisedProtocol {
+                protocol: name,
+                schema_version: R::exposed_schema_version(),
+            });
+        }
+        Ok(())
     }
 
     #[cfg(feature = "remote")]

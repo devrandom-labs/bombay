@@ -14,7 +14,7 @@ mod network_support;
 
 use core::convert::Infallible;
 use core::future::Future;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
@@ -30,23 +30,27 @@ use super::super::forwarding::{
     GatewayReplayGuard, ReplayAdmission, gateway_discover_key, gateway_forward_key,
 };
 use super::super::key_cases::refused_keys;
+use super::super::peer_discovery::{
+    SignedDiscovery, decode_gateway_discovery_bundle, encode_gateway_discovery_bundle,
+};
 use super::{
-    Admission, CallOutput, CallRoute, InboundCall, InboundRefusal, Mesh, MeshIdentity,
-    REPLAY_SESSIONS, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
-    Sealed, actor_key, json, node_key,
+    Admission, CallOutput, InboundCall, InboundRefusal, Mesh, MeshIdentity, REPLAY_SESSIONS,
+    RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder, Sealed, actor_key,
+    discovery, json, node_key,
 };
 use crate::application::{App, DispatchError, RemoteActor};
 use crate::domain::auth::ReplayRefusal;
 use crate::ports::identity::{
-    ActorName, AuthorizationDenial, CallerSession, DeploymentId, DeploymentMode, EvidenceClaims,
-    ForwardingProvenance, ForwardingRefusal, IdentityAssurance, NodeAid, OperationPermission,
-    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    ActorName, AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits,
+    AdvertisementRouteInput, AdvertisementVersion, AuthorityTime, AuthorizationDenial,
+    CallerSession, CompatibilityRequirement, DeploymentId, DeploymentMode, DiscoveryEpoch,
+    EvidenceClaims, ForwardingProvenance, ForwardingRefusal, ForwardingSupport, IdentityAssurance,
+    NodeAdvertisement, NodeAdvertisementInput, NodeAid, OperationPermission, PrincipalAid,
+    ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RouteResolution,
     RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
 use crate::remote::{DEFAULT_CALL_TIMEOUT, DEFAULT_MESH_WIRE_LIMITS, Network, request_binding};
-use crate::remote_adapter::envelope::{
-    self, DiscoveredForwardRoute, EnvelopeError, ForwardedProofs,
-};
+use crate::remote_adapter::envelope::{self, EnvelopeError, ForwardedProofs};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 
 const NODE: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -184,6 +188,37 @@ impl MeshIdentity for Double {
     ) -> Result<(), AuthorizationDenial> {
         self.inner.authorize_inbound(claims, request)
     }
+
+    fn discovery_epoch(&self) -> DiscoveryEpoch {
+        self.inner.discovery_epoch()
+    }
+
+    fn authority_time(&self) -> AuthorityTime {
+        self.inner.authority_time()
+    }
+
+    fn advertisement_expires_at(&self) -> AuthorityTime {
+        self.inner.advertisement_expires_at()
+    }
+
+    fn route_cache_config(&self) -> crate::ports::identity::RouteCacheConfig {
+        self.inner.route_cache_config()
+    }
+
+    fn authorize_advertisement(
+        &self,
+        advertisement: &NodeAdvertisement,
+    ) -> Result<(), crate::ports::identity::AuthorizationRefusal> {
+        self.inner.authorize_advertisement(advertisement)
+    }
+
+    fn authorize_redirect(
+        &self,
+        from: &NodeAid,
+        to: &NodeAid,
+    ) -> Result<(), crate::ports::identity::AuthorizationRefusal> {
+        self.inner.authorize_redirect(from, to)
+    }
 }
 
 fn listening() -> Network {
@@ -289,13 +324,16 @@ impl Meshes {
         permission: OperationPermission,
         forwarding: Option<ForwardingProvenance>,
     ) -> RequestBinding {
-        RemoteCaller::new(
-            Arc::clone(&self.caller),
-            target.parse::<NodeAid>().unwrap(),
-            PROTOCOL,
-        )
-        .binding(method, permission, self.host.runtime.clone(), forwarding)
-        .unwrap()
+        let target_aid: NodeAid = target.parse().unwrap();
+        RemoteCaller::new(Arc::clone(&self.caller), target_aid.clone(), PROTOCOL)
+            .binding(
+                method,
+                permission,
+                target_aid,
+                self.host.runtime.clone(),
+                forwarding,
+            )
+            .unwrap()
     }
 
     async fn sealed(&self, binding: &RequestBinding) -> Sealed {
@@ -320,20 +358,125 @@ impl Meshes {
             .await
     }
 
-    /// A reference to the host's `Counter` that already knows its runtime.
+    /// A reference to the host's `Counter` whose mesh `RouteCache` already knows its route.
     fn counter(&self) -> RemoteCaller<Double> {
-        let caller = RemoteCaller::new(Arc::clone(&self.caller), NODE.parse().unwrap(), PROTOCOL);
-        let CallRoute::Direct { ref host_runtime } = caller.route else {
-            panic!("direct route expected");
-        };
-        *host_runtime.lock().unwrap() = Some(self.host.runtime.clone());
-        caller
+        let target_aid: NodeAid = NODE.parse().unwrap();
+        seed_direct_route(
+            &self.caller,
+            &target_aid,
+            &self.host.runtime,
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+        );
+        RemoteCaller::new(Arc::clone(&self.caller), target_aid, PROTOCOL)
     }
 
     async fn close(&self) {
         self.caller.close().await.unwrap();
         self.host.close().await.unwrap();
     }
+}
+
+fn direct_advertisement(
+    node: &NodeAid,
+    runtime_id: &RuntimeSessionId,
+    forwarding: ForwardingSupport,
+    version: AdvertisementVersion,
+) -> NodeAdvertisement {
+    let endpoint = AdvertisementEndpoint::try_from(Box::<str>::from(String::from(
+        node_key(&deployment(), node).unwrap(),
+    )))
+    .unwrap();
+    NodeAdvertisement::new(
+        NodeAdvertisementInput {
+            deployment: deployment(),
+            tenant: TenantId::default(),
+            node: node.clone(),
+            runtime: runtime_id.clone(),
+            version,
+            wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+            route: AdvertisementRouteInput::Direct {
+                endpoints: vec![endpoint],
+                protocols: vec![AdvertisedProtocol {
+                    protocol: protocol(),
+                    schema_version: NonZeroU64::MIN,
+                }],
+                forwarding,
+            },
+            ttl_millis: NonZeroU64::new(30_000).unwrap(),
+            expires_at: AuthorityTime(u64::MAX),
+        },
+        AdvertisementLimits::standard(),
+    )
+    .unwrap()
+}
+
+fn seed_direct_route(
+    caller: &Node,
+    node: &NodeAid,
+    runtime_id: &RuntimeSessionId,
+    forwarding: ForwardingSupport,
+    version: AdvertisementVersion,
+) {
+    let adv = direct_advertisement(node, runtime_id, forwarding, version);
+    let now = caller.route_time();
+    let mut cache = caller.route_cache.lock().unwrap();
+    let update = cache.apply_advertisement(adv, AuthorityTime(u64::MAX), now);
+    assert!(matches!(
+        update.outcome,
+        crate::ports::identity::RouteUpdateOutcome::Accepted
+            | crate::ports::identity::RouteUpdateOutcome::Refreshed
+    ));
+}
+
+async fn sign_advertisement_for(
+    node: &NodeAid,
+    runtime_id: &RuntimeSessionId,
+    forwarding: ForwardingSupport,
+    version: AdvertisementVersion,
+) -> SignedDiscovery {
+    let signer = SimulatedMeshIdentity::new(node.clone(), deployment(), listening(), 7);
+    let adv = direct_advertisement(node, runtime_id, forwarding, version);
+    let protected = discovery::encode_advertisement(&adv).unwrap();
+    let proof = signer
+        .protect(ProtectionInput {
+            protected: &protected,
+            subject: ProofSubject::NodeAdvertisement(&adv),
+        })
+        .await
+        .unwrap();
+    SignedDiscovery {
+        protected: Arc::from(protected),
+        proof: Arc::from(proof),
+    }
+}
+
+async fn publish_protocols_discovery<Id: MeshIdentity>(
+    node: &Mesh<Id>,
+    protocols: &[&str],
+    forwarding: ForwardingSupport,
+) -> SignedDiscovery {
+    let advertised = protocols
+        .iter()
+        .map(|name| AdvertisedProtocol {
+            protocol: ProtocolName::try_from(Box::<str>::from(*name)).unwrap(),
+            schema_version: NonZeroU64::MIN,
+        })
+        .collect();
+    let prepared = node
+        .prepare_advertisement(advertised, forwarding)
+        .await
+        .unwrap();
+    let signed = prepared.signed.clone();
+    node.publish_discovery(prepared).await.unwrap();
+    signed
+}
+
+async fn publish_counter_discovery(node: &Node, forwarding: ForwardingSupport) -> SignedDiscovery {
+    publish_protocols_discovery(node, &[PROTOCOL], forwarding).await
 }
 
 fn protocol() -> ProtocolName {
@@ -655,8 +798,18 @@ async fn a_request_refused_before_sending_never_reaches_the_target() {
                 calls: Arc::clone(&calls),
             };
             let exposure = meshes.host.expose(PROTOCOL, counting).await.unwrap();
-            let caller =
-                RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
+            let _signed =
+                publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
+            let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+            let route_key =
+                String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+            await_route_ready(meshes.caller.session.native(), &node_disc).await;
+            await_route_ready(meshes.caller.session.native(), &route_key).await;
+            let caller = if limits == DEFAULT_MESH_WIRE_LIMITS {
+                RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
+            } else {
+                meshes.counter()
+            };
             let outcome = caller.call::<_, u64>("increment", (3_u64,)).await;
             let before = *calls.lock().unwrap();
             match (conduct, limits == DEFAULT_MESH_WIRE_LIMITS) {
@@ -796,6 +949,12 @@ async fn call_raw_host(
 ) -> Result<u64, RemoteCallError<SimulatedProofError>> {
     let meshes = Meshes::linked(|double| double, caller).await;
     let answered = raw_host(&meshes.host, answering).await;
+    let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
+    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let route_key =
+        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+    await_route_ready(meshes.caller.session.native(), &node_disc).await;
+    await_route_ready(meshes.caller.session.native(), &route_key).await;
     let outcome = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
         .call::<_, u64>("increment", (3_u64,))
         .await;
@@ -909,6 +1068,12 @@ async fn withdrawing_a_route_answers_the_call_it_already_accepted() {
             release: Arc::clone(&release),
         };
         let exposure = meshes.host.expose(PROTOCOL, gated).await.unwrap();
+        let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
+        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+        let route_key =
+            String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
+        await_route_ready(meshes.caller.session.native(), &node_disc).await;
+        await_route_ready(meshes.caller.session.native(), &route_key).await;
         let caller = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
         let call = tokio::spawn(async move { caller.call::<_, u64>("increment", (3_u64,)).await });
         accepted.await.unwrap();
@@ -1056,22 +1221,42 @@ async fn envelope_forwarding_roundtrip_direct_wire_compatibility_and_malformed_f
         Err(EnvelopeError::ProofFrame)
     ));
 
-    // Atomic gateway discovery framing roundtrip + invalid runtime rejection.
-    let gw_rt = runtime("gw-rt");
-    let target_rt = runtime("target-rt");
-    let encoded_disc = envelope::encode_gateway_discovery(&gw_rt, &target_rt).unwrap();
-    let decoded_disc = envelope::decode_gateway_discovery(&encoded_disc).unwrap();
-    assert_eq!(decoded_disc.gateway_runtime, gw_rt);
-    assert_eq!(decoded_disc.target_runtime, target_rt);
-    assert!(matches!(
-        envelope::decode_gateway_discovery(br#"{"gateway_runtime":"","target_runtime":"ok"}"#),
-        Err(EnvelopeError::Name {
-            field: "gateway_runtime",
-            ..
-        })
-    ));
+    assert_gateway_discovery_bundle_framing();
 
     meshes.close().await;
+}
+
+fn assert_gateway_discovery_bundle_framing() {
+    let gw_signed = SignedDiscovery {
+        protected: Arc::from(&b"gw-adv-bytes"[..]),
+        proof: Arc::from(&b"gw-proof-bytes"[..]),
+    };
+    let tgt_signed = SignedDiscovery {
+        protected: Arc::from(&b"tgt-adv-bytes"[..]),
+        proof: Arc::from(&b"tgt-proof-bytes"[..]),
+    };
+    let encoded_bundle = encode_gateway_discovery_bundle(&gw_signed, &tgt_signed).unwrap();
+    let decoded_bundle = decode_gateway_discovery_bundle(&encoded_bundle).unwrap();
+    assert_eq!(decoded_bundle.gateway_protected, b"gw-adv-bytes");
+    assert_eq!(decoded_bundle.gateway_proof, b"gw-proof-bytes");
+    assert_eq!(decoded_bundle.target_protected, b"tgt-adv-bytes");
+    assert_eq!(decoded_bundle.target_proof, b"tgt-proof-bytes");
+    let mut bad_bundle_version = encoded_bundle.clone();
+    bad_bundle_version[0] = 2;
+    assert!(matches!(
+        decode_gateway_discovery_bundle(&bad_bundle_version),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    assert!(matches!(
+        decode_gateway_discovery_bundle(&encoded_bundle[..encoded_bundle.len() - 1]),
+        Err(EnvelopeError::ProofFrame)
+    ));
+    let mut trailing_bundle = encoded_bundle;
+    trailing_bundle.push(0);
+    assert!(matches!(
+        decode_gateway_discovery_bundle(&trailing_bundle),
+        Err(EnvelopeError::ProofFrame)
+    ));
 }
 
 #[test]
@@ -1442,10 +1627,16 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
     .await;
 
     let direct = RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL);
-    let CallRoute::Direct { ref host_runtime } = direct.route else {
-        panic!("direct route expected");
-    };
-    *host_runtime.lock().unwrap() = Some(runtime("stale-direct-rt"));
+    seed_direct_route(
+        &caller_node,
+        &NODE.parse().unwrap(),
+        &runtime("stale-direct-rt"),
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+        },
+    );
 
     // Self-node as gateway fails pre-send before any discovery traffic.
     let self_node_err = direct
@@ -1495,17 +1686,13 @@ async fn remote_caller_via_checks_distinctness_fresh_cache_and_grant_issuer() {
         "{target_gw_err:?}"
     );
 
-    // Switching to .via() allocates a fresh atomic route cache instead of inheriting direct's cache.
+    // Switching to .via() preserves schema_version and targets the chosen gateway.
     let forwarded_caller = direct.via(GATEWAY.parse().unwrap());
-    let CallRoute::Forwarded { ref runtimes, .. } = forwarded_caller.route else {
-        panic!("forwarded route expected");
-    };
-    assert!(runtimes.lock().unwrap().is_none());
-
     let bound = forwarded_caller
         .binding(
             "value",
             OperationPermission::Send,
+            NODE.parse().unwrap(),
             runtime("target-rt"),
             None,
         )
@@ -1698,6 +1885,7 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         let (stop_tx, stop_rx) = oneshot::channel();
         // Declare target queryable BEFORE opening gateway so Hop 2 route is active immediately.
         let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits), stop_rx).await;
+        let _target_signed = publish_counter_discovery(&target, ForwardingSupport::Disabled).await;
         let gateway = open(
             GATEWAY,
             Network::peer(
@@ -1709,8 +1897,9 @@ async fn hop2_rogue_reply_does_not_eclipse_target_and_gateway_drops_replay_burst
         )
         .await;
         let gw_addr = bound_locator(&gateway).await;
+        let gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exposures = gateway
-            .expose_gateway(ForwardingConfig::standard())
+            .expose_gateway(ForwardingConfig::standard(), gw_signed)
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
@@ -1781,6 +1970,7 @@ async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() 
         let hop2_hits = Arc::new(Mutex::new(0_u64));
         let (stop_tx, stop_rx) = oneshot::channel();
         let target_task = spawn_eclipse_target(&target, Arc::clone(&hop2_hits), stop_rx).await;
+        let _target_signed = publish_counter_discovery(&target, ForwardingSupport::Disabled).await;
         let gateway = open(
             GATEWAY,
             Network::peer(
@@ -1792,8 +1982,9 @@ async fn gateway_forward_drops_invalid_hops_direct_envelope_and_forged_origin() 
         )
         .await;
         let gw_addr = bound_locator(&gateway).await;
+        let gw_signed = publish_counter_discovery(&gateway, ForwardingSupport::Enabled).await;
         let gw_exposures = gateway
-            .expose_gateway(ForwardingConfig::standard())
+            .expose_gateway(ForwardingConfig::standard(), gw_signed)
             .await
             .unwrap();
         let caller_node = open(CALLER, connecting_to(gw_addr), |d| d).await;
@@ -1897,9 +2088,27 @@ async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified
         let gw_clone = Arc::clone(&rogue_gateway);
         let gw_task = tokio::spawn(async move {
             let disc = discover_q.recv_async().await.unwrap();
-            let encoded =
-                envelope::encode_gateway_discovery(&gw_clone.runtime, &runtime("target-rt"))
-                    .unwrap();
+            let gw_signed = sign_advertisement_for(
+                &GATEWAY.parse().unwrap(),
+                &gw_clone.runtime,
+                ForwardingSupport::Enabled,
+                AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 0,
+                },
+            )
+            .await;
+            let tgt_signed = sign_advertisement_for(
+                &NODE.parse().unwrap(),
+                &runtime("target-rt"),
+                ForwardingSupport::Disabled,
+                AdvertisementVersion {
+                    epoch: DiscoveryEpoch::Volatile,
+                    sequence: 0,
+                },
+            )
+            .await;
+            let encoded = encode_gateway_discovery_bundle(&gw_signed, &tgt_signed).unwrap();
             disc.reply(disc.key_expr().clone(), encoded).await.unwrap();
 
             // Receive caller's forwarded request and answer with a forged Ok(999) signed with
@@ -1942,7 +2151,11 @@ async fn compromised_gateway_swapping_denial_for_fake_ok_is_uncertain_unverified
 
 enum DiscoveryReply {
     Error(&'static str),
-    Payload(Vec<u8>),
+    Payload {
+        payload: Vec<u8>,
+        proof: Option<Vec<u8>>,
+    },
+    Signed(SignedDiscovery),
 }
 
 async fn probe_discovery_replies(
@@ -1968,68 +2181,138 @@ async fn probe_discovery_replies(
                 DiscoveryReply::Error(message) => {
                     query.reply_err(message).await.unwrap();
                 }
-                DiscoveryReply::Payload(bytes) => {
-                    query.reply(query.key_expr().clone(), bytes).await.unwrap();
+                DiscoveryReply::Payload { payload, proof } => {
+                    let builder = query.reply(query.key_expr().clone(), payload);
+                    if let Some(attachment) = proof {
+                        builder.attachment(attachment).await.unwrap();
+                    } else {
+                        builder.await.unwrap();
+                    }
+                }
+                DiscoveryReply::Signed(signed) => {
+                    query
+                        .reply(query.key_expr().clone(), signed.protected.as_ref())
+                        .attachment(signed.proof.as_ref())
+                        .await
+                        .unwrap();
                 }
             }
         }
     });
 
-    let caller = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid, PROTOCOL);
-    let CallRoute::Direct { ref host_runtime } = caller.route else {
-        panic!("direct route expected");
-    };
-    let outcome = caller.host_runtime(host_runtime).await;
+    let caller = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid, PROTOCOL)
+        .with_timeout(Duration::from_millis(750));
+    let outcome = caller
+        .resolve_route()
+        .await
+        .map(|resolved| resolved.host_runtime);
     responder.await.unwrap();
     meshes.close().await;
     outcome
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forget_route_runtimes_evicts_only_matching_cached_runtime() {
+async fn invalidate_route_marks_only_matching_cached_runtime_stale() {
     let meshes = Meshes::open(|identity| identity).await;
-    let direct = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
-    let (rt_v1, rt_v2) = (runtime("rt-v1"), runtime("rt-v2"));
-    let CallRoute::Direct { ref host_runtime } = direct.route else {
-        panic!("direct route expected");
-    };
-    *host_runtime.lock().unwrap() = Some(rt_v2.clone());
-
-    direct.forget_route_runtimes(&rt_v1, None);
-    assert_eq!(*host_runtime.lock().unwrap(), Some(rt_v2.clone()));
-
-    direct.forget_route_runtimes(&rt_v2, None);
-    assert_eq!(*host_runtime.lock().unwrap(), None);
-
+    let target_aid: NodeAid = NODE.parse().unwrap();
     let gateway_aid: NodeAid = GATEWAY.parse().unwrap();
-    let forwarded = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
-        .via(gateway_aid.clone());
+    let (rt_v1, rt_v2) = (runtime("rt-v1"), runtime("rt-v2"));
     let (gw_v1, gw_v2) = (runtime("gw-v1"), runtime("gw-v2"));
-    let cached_route = DiscoveredForwardRoute {
-        gateway_runtime: gw_v2.clone(),
-        target_runtime: rt_v2.clone(),
+    let proto = protocol();
+    let req = CompatibilityRequirement {
+        deployment: meshes.caller.identity.deployment(),
+        tenant: meshes.caller.identity.tenant(),
+        wire_version: discovery::DEFAULT_RPC_WIRE_VERSION,
+        protocol: &proto,
+        schema_version: NonZeroU64::MIN,
     };
-    let CallRoute::Forwarded { ref runtimes, .. } = forwarded.route else {
-        panic!("forwarded route expected");
-    };
-    *runtimes.lock().unwrap() = Some(cached_route.clone());
 
+    seed_direct_route(
+        &meshes.caller,
+        &target_aid,
+        &rt_v2,
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+        },
+    );
+    meshes.caller.invalidate_route(&target_aid, &rt_v1, None);
+    {
+        let cache = meshes.caller.route_cache.lock().unwrap();
+        assert!(matches!(
+            cache.resolve(&target_aid, &req, meshes.caller.route_time()),
+            RouteResolution::Ready { advertisement, .. } if advertisement.runtime() == &rt_v2
+        ));
+    }
+
+    meshes.caller.invalidate_route(&target_aid, &rt_v2, None);
+    {
+        let cache = meshes.caller.route_cache.lock().unwrap();
+        assert!(matches!(
+            cache.resolve(&target_aid, &req, meshes.caller.route_time()),
+            RouteResolution::StaleRoute { node, .. } if node == &target_aid
+        ));
+    }
+
+    // Re-activate target and seed gateway; forwarded invalidation marks both matching slots stale.
+    seed_direct_route(
+        &meshes.caller,
+        &target_aid,
+        &rt_v2,
+        ForwardingSupport::Disabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+        },
+    );
+    seed_direct_route(
+        &meshes.caller,
+        &gateway_aid,
+        &gw_v2,
+        ForwardingSupport::Enabled,
+        AdvertisementVersion {
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 0,
+        },
+    );
     let prov_gw_v1 = ForwardingProvenance::single_hop(gateway_aid.clone(), gw_v1);
-    let prov_gw_v2 = ForwardingProvenance::single_hop(gateway_aid, gw_v2);
-    forwarded.forget_route_runtimes(&rt_v1, Some(&prov_gw_v2));
-    assert_eq!(*runtimes.lock().unwrap(), Some(cached_route.clone()));
-    forwarded.forget_route_runtimes(&rt_v2, Some(&prov_gw_v1));
-    assert_eq!(*runtimes.lock().unwrap(), Some(cached_route.clone()));
-    forwarded.forget_route_runtimes(&rt_v2, None);
-    assert_eq!(*runtimes.lock().unwrap(), Some(cached_route));
-
-    forwarded.forget_route_runtimes(&rt_v2, Some(&prov_gw_v2));
-    assert_eq!(*runtimes.lock().unwrap(), None);
+    let prov_gw_v2 = ForwardingProvenance::single_hop(gateway_aid.clone(), gw_v2);
+    meshes
+        .caller
+        .invalidate_route(&target_aid, &rt_v1, Some(&prov_gw_v1));
+    {
+        let cache = meshes.caller.route_cache.lock().unwrap();
+        let now = meshes.caller.route_time();
+        assert!(matches!(
+            cache.resolve_direct(&target_aid, &req, now),
+            RouteResolution::Ready { .. }
+        ));
+        assert!(matches!(
+            cache.resolve_gateway(&gateway_aid, discovery::DEFAULT_RPC_WIRE_VERSION, now),
+            RouteResolution::Ready { .. }
+        ));
+    }
+    meshes
+        .caller
+        .invalidate_route(&target_aid, &rt_v2, Some(&prov_gw_v2));
+    {
+        let cache = meshes.caller.route_cache.lock().unwrap();
+        let now = meshes.caller.route_time();
+        assert!(matches!(
+            cache.resolve_direct(&target_aid, &req, now),
+            RouteResolution::StaleRoute { .. }
+        ));
+        assert!(matches!(
+            cache.resolve_gateway(&gateway_aid, discovery::DEFAULT_RPC_WIRE_VERSION, now),
+            RouteResolution::StaleRoute { .. }
+        ));
+    }
     meshes.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_host_runtime_discovery_preserves_first_winner_cache() {
+async fn concurrent_host_runtime_discovery_preserves_fresher_fenced_epoch() {
     timeout(BOUND, async {
         let meshes = Meshes::linked(|double| double, |double| double).await;
         let other_aid: NodeAid = OTHER.parse().unwrap();
@@ -2043,6 +2326,16 @@ async fn concurrent_host_runtime_discovery_preserves_first_winner_cache() {
             .unwrap();
         await_route_ready(meshes.caller.session.native(), &route).await;
 
+        let slow_signed = sign_advertisement_for(
+            &other_aid,
+            &runtime("rt-slow"),
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(1).unwrap()),
+                sequence: 0,
+            },
+        )
+        .await;
         let (entered_tx, entered_rx) = oneshot::channel();
         let release = Arc::new(Notify::new());
         let responder_release = Arc::clone(&release);
@@ -2051,31 +2344,31 @@ async fn concurrent_host_runtime_discovery_preserves_first_winner_cache() {
             entered_tx.send(()).unwrap();
             responder_release.notified().await;
             query
-                .reply(query.key_expr().clone(), b"rt-slow".to_vec())
+                .reply(query.key_expr().clone(), slow_signed.protected.as_ref())
+                .attachment(slow_signed.proof.as_ref())
                 .await
                 .unwrap();
         });
 
-        let caller = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid, PROTOCOL);
-        let sibling = caller.clone();
-        let slow_discovery = tokio::spawn(async move {
-            let CallRoute::Direct { ref host_runtime } = caller.route else {
-                panic!("direct route expected");
-            };
-            caller.host_runtime(host_runtime).await
-        });
+        let caller = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid.clone(), PROTOCOL);
+        let slow_discovery = tokio::spawn(async move { caller.resolve_route().await });
 
         entered_rx.await.unwrap();
         let winner = runtime("rt-winner");
-        let CallRoute::Direct { ref host_runtime } = sibling.route else {
-            panic!("direct route expected");
-        };
-        *host_runtime.lock().unwrap() = Some(winner.clone());
+        seed_direct_route(
+            &meshes.caller,
+            &other_aid,
+            &winner,
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(2).unwrap()),
+                sequence: 0,
+            },
+        );
         release.notify_one();
 
         let selected = slow_discovery.await.unwrap().unwrap();
-        assert_eq!(selected, winner);
-        assert_eq!(*host_runtime.lock().unwrap(), Some(winner));
+        assert_eq!(selected.host_runtime, winner);
 
         responder.await.unwrap();
         meshes.close().await;
@@ -2085,11 +2378,12 @@ async fn concurrent_host_runtime_discovery_preserves_first_winner_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_forwarded_runtime_discovery_preserves_first_winner_cache() {
+async fn concurrent_forwarded_runtime_discovery_preserves_fresher_fenced_epoch() {
     timeout(BOUND, async {
         let gateway = open(GATEWAY, listening(), |double| double).await;
         let gw_addr = bound_locator(&gateway).await;
         let gateway_aid: NodeAid = GATEWAY.parse().unwrap();
+        let target_aid: NodeAid = NODE.parse().unwrap();
         let discover_key = String::from(gateway_discover_key(&deployment(), &gateway_aid).unwrap());
         let queryable = gateway
             .session
@@ -2100,6 +2394,28 @@ async fn concurrent_forwarded_runtime_discovery_preserves_first_winner_cache() {
         let caller_node = open(CALLER, connecting_to(gw_addr), |double| double).await;
         await_route_ready(caller_node.session.native(), &discover_key).await;
 
+        let gw_slow = sign_advertisement_for(
+            &gateway_aid,
+            &runtime("gw-slow"),
+            ForwardingSupport::Enabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(1).unwrap()),
+                sequence: 0,
+            },
+        )
+        .await;
+        let tgt_slow = sign_advertisement_for(
+            &target_aid,
+            &runtime("rt-slow"),
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(1).unwrap()),
+                sequence: 0,
+            },
+        )
+        .await;
+        let encoded_slow = encode_gateway_discovery_bundle(&gw_slow, &tgt_slow).unwrap();
+
         let (entered_tx, entered_rx) = oneshot::channel();
         let release = Arc::new(Notify::new());
         let responder_release = Arc::clone(&release);
@@ -2107,44 +2423,56 @@ async fn concurrent_forwarded_runtime_discovery_preserves_first_winner_cache() {
             let query = queryable.recv_async().await.unwrap();
             entered_tx.send(()).unwrap();
             responder_release.notified().await;
-            let encoded =
-                envelope::encode_gateway_discovery(&runtime("gw-slow"), &runtime("rt-slow"))
-                    .unwrap();
             query
-                .reply(query.key_expr().clone(), encoded)
+                .reply(query.key_expr().clone(), encoded_slow)
                 .await
                 .unwrap();
         });
 
-        let forwarded =
-            RemoteCaller::new(Arc::clone(&caller_node), NODE.parse().unwrap(), PROTOCOL)
-                .via(gateway_aid.clone());
-        let sibling = forwarded.clone();
-        let slow_discovery = tokio::spawn(async move {
-            let CallRoute::Forwarded {
-                ref gateway,
-                ref runtimes,
-            } = forwarded.route
-            else {
-                panic!("forwarded route expected");
-            };
-            forwarded.forwarded_runtimes(gateway, runtimes).await
-        });
+        let forwarded = RemoteCaller::new(Arc::clone(&caller_node), target_aid.clone(), PROTOCOL)
+            .via(gateway_aid.clone());
+        let slow_discovery = tokio::spawn(async move { forwarded.resolve_route().await });
 
         entered_rx.await.unwrap();
-        let winner = DiscoveredForwardRoute {
-            gateway_runtime: runtime("gw-winner"),
-            target_runtime: runtime("rt-winner"),
-        };
-        let CallRoute::Forwarded { ref runtimes, .. } = sibling.route else {
-            panic!("forwarded route expected");
-        };
-        *runtimes.lock().unwrap() = Some(winner.clone());
+        let gw_winner = runtime("gw-winner");
+        let rt_winner = runtime("rt-winner");
+        seed_direct_route(
+            &caller_node,
+            &gateway_aid,
+            &gw_winner,
+            ForwardingSupport::Enabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(2).unwrap()),
+                sequence: 0,
+            },
+        );
+        seed_direct_route(
+            &caller_node,
+            &target_aid,
+            &rt_winner,
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Fenced(NonZeroU64::new(2).unwrap()),
+                sequence: 0,
+            },
+        );
         release.notify_one();
 
-        let selected = slow_discovery.await.unwrap().unwrap();
-        assert_eq!(selected, winner);
-        assert_eq!(*runtimes.lock().unwrap(), Some(winner));
+        let slow_outcome = slow_discovery.await.unwrap();
+        assert!(
+            matches!(
+                slow_outcome,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ),
+            "stale Fenced(1) gateway bundle must not bypass RouteCache: {slow_outcome:?}"
+        );
+        let cached = RemoteCaller::new(Arc::clone(&caller_node), target_aid, PROTOCOL)
+            .via(gateway_aid)
+            .resolve_route()
+            .await
+            .unwrap();
+        assert_eq!(cached.host_runtime, rt_winner);
+        assert_eq!(cached.forwarding.unwrap().last_hop().runtime, gw_winner);
 
         responder.await.unwrap();
         caller_node.close().await.unwrap();
@@ -2165,6 +2493,7 @@ async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
         .binding(
             "increment",
             OperationPermission::Send,
+            NODE.parse().unwrap(),
             host_a.runtime.clone(),
             None,
         )
@@ -2207,45 +2536,70 @@ async fn two_live_meshes_sharing_one_node_aid_isolate_requests_by_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_runtime_discovery_survives_bad_replies_and_enforces_precedence_and_wire_limits() {
+async fn host_runtime_discovery_survives_bad_replies_and_enforces_wire_limits() {
     timeout(BOUND, async {
-        // 1. Multi-reply eclipse defense: error + non-UTF-8 + empty name + valid runtime -> succeeds.
+        let other_aid: NodeAid = OTHER.parse().unwrap();
+        let honest = sign_advertisement_for(
+            &other_aid,
+            &runtime("rt-honest"),
+            ForwardingSupport::Disabled,
+            AdvertisementVersion {
+                epoch: DiscoveryEpoch::Volatile,
+                sequence: 0,
+            },
+        )
+        .await;
+
+        // 1. Multi-reply eclipse defense: error + non-UTF-8 + empty + unsigned + valid signed -> succeeds.
         let recovered = probe_discovery_replies(
             DEFAULT_MESH_WIRE_LIMITS,
             vec![
                 DiscoveryReply::Error("transient-error"),
-                DiscoveryReply::Payload(vec![0xff, 0xfe]),
-                DiscoveryReply::Payload(Vec::new()),
-                DiscoveryReply::Payload(b"rt-honest".to_vec()),
+                DiscoveryReply::Payload {
+                    payload: vec![0xff, 0xfe],
+                    proof: Some(b"bad-proof".to_vec()),
+                },
+                DiscoveryReply::Payload {
+                    payload: Vec::new(),
+                    proof: Some(b"empty".to_vec()),
+                },
+                DiscoveryReply::Payload {
+                    payload: honest.protected.to_vec(),
+                    proof: None,
+                },
+                DiscoveryReply::Signed(honest.clone()),
             ],
         )
         .await;
         assert_eq!(recovered.unwrap(), runtime("rt-honest"));
 
-        // 1b. Standalone non-UTF-8 payload maps to Unreachable (not Name).
-        let invalid_utf8 = probe_discovery_replies(
-            DEFAULT_MESH_WIRE_LIMITS,
-            vec![DiscoveryReply::Payload(vec![0xff, 0xfe])],
-        )
-        .await;
-        assert!(
-            matches!(
-                invalid_utf8,
-                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
-            ),
-            "non-UTF-8 discovery payload must map to Unreachable: {invalid_utf8:?}"
-        );
-
-        // 2. Deterministic Name-over-Unreachable precedence regardless of arrival order.
+        // 2. Under DISC-07 (Joel Decision #1), all unauthenticated/malformed discovery replies
+        //    fail verification and map uniformly to Refused(Unreachable) regardless of arrival order.
         for script in [
+            vec![DiscoveryReply::Payload {
+                payload: vec![0xff, 0xfe],
+                proof: Some(b"bad".to_vec()),
+            }],
             vec![
                 DiscoveryReply::Error("transient-error"),
-                DiscoveryReply::Payload(vec![0xff, 0xfe]),
-                DiscoveryReply::Payload(Vec::new()),
+                DiscoveryReply::Payload {
+                    payload: vec![0xff, 0xfe],
+                    proof: Some(b"bad".to_vec()),
+                },
+                DiscoveryReply::Payload {
+                    payload: Vec::new(),
+                    proof: Some(b"empty".to_vec()),
+                },
             ],
             vec![
-                DiscoveryReply::Payload(Vec::new()),
-                DiscoveryReply::Payload(vec![0xff, 0xfe]),
+                DiscoveryReply::Payload {
+                    payload: Vec::new(),
+                    proof: Some(b"empty".to_vec()),
+                },
+                DiscoveryReply::Payload {
+                    payload: vec![0xff, 0xfe],
+                    proof: Some(b"bad".to_vec()),
+                },
                 DiscoveryReply::Error("transient-error"),
             ],
         ] {
@@ -2253,39 +2607,51 @@ async fn host_runtime_discovery_survives_bad_replies_and_enforces_precedence_and
             assert!(
                 matches!(
                     refused,
-                    Err(RemoteCallError::Refused(RemoteRefusal::Name {
-                        field: "host_runtime",
-                        ..
-                    }))
+                    Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
                 ),
-                "invalid runtime name must take precedence over unreachable: {refused:?}"
+                "unauthenticated/malformed discovery replies must map to Refused(Unreachable): {refused:?}"
             );
         }
 
-        // 3. WIRE-08 sharp defect inversion: 65-byte valid-alphabet runtime exceeds 64-byte limit
-        //    (<= MAX_IDENTITY_BYTES = 256) and is refused as Unreachable; exact 64 bytes succeeds.
-        let oversized = probe_discovery_replies(
-            limited(64, 64),
-            vec![DiscoveryReply::Payload(vec![b'a'; 65])],
-        )
-        .await;
-        assert!(
-            matches!(
-                oversized,
-                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
-            ),
-            "65-byte discovery reply must fail 64-byte input limit: {oversized:?}"
-        );
-
-        let exact = probe_discovery_replies(
-            limited(64, 64),
-            vec![DiscoveryReply::Payload(vec![b'a'; 64])],
-        )
-        .await;
-        assert_eq!(exact.unwrap(), runtime(&"a".repeat(64)));
+        assert_discovery_wire_limit_boundaries(honest).await;
     })
     .await
     .unwrap();
+}
+
+async fn assert_discovery_wire_limit_boundaries(honest: SignedDiscovery) {
+    let exact_payload_bytes = honest.protected.len();
+    let exact_proof_bytes = honest.proof.len();
+    let payload_over = probe_discovery_replies(
+        limited(exact_payload_bytes - 1, exact_proof_bytes),
+        vec![DiscoveryReply::Signed(honest.clone())],
+    )
+    .await;
+    assert!(
+        matches!(
+            payload_over,
+            Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+        ),
+        "signed advertisement 1 byte over input_bytes must fail Refused(Unreachable): {payload_over:?}"
+    );
+    let proof_over = probe_discovery_replies(
+        limited(exact_payload_bytes, exact_proof_bytes - 1),
+        vec![DiscoveryReply::Signed(honest.clone())],
+    )
+    .await;
+    assert!(
+        matches!(
+            proof_over,
+            Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+        ),
+        "signed advertisement 1 byte over proof_bytes must fail Refused(Unreachable): {proof_over:?}"
+    );
+    let exact = probe_discovery_replies(
+        limited(exact_payload_bytes, exact_proof_bytes),
+        vec![DiscoveryReply::Signed(honest)],
+    )
+    .await;
+    assert_eq!(exact.unwrap(), runtime("rt-honest"));
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -2328,7 +2694,13 @@ async fn seal_shared_proto_call<Args: Serialize>(
     args: &Args,
 ) -> Sealed {
     let binding = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), "SharedProto")
-        .binding(method, OperationPermission::Send, host_runtime, None)
+        .binding(
+            method,
+            OperationPermission::Send,
+            NODE.parse().unwrap(),
+            host_runtime,
+            None,
+        )
         .unwrap();
     let protected = envelope::encode_request(&binding, args).unwrap();
     caller
@@ -2447,4 +2819,6 @@ async fn remote_actor_dispatch_reports_exact_unknown_method_and_arguments_errors
     .unwrap();
 }
 
+#[path = "discovery.rs"]
+mod discovery_tests;
 mod net1;

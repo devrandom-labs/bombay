@@ -390,38 +390,9 @@ pub(crate) fn decode_forwarded_proofs(
     Ok(ForwardedProofs { origin, gateway })
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WireGatewayDiscovery {
-    gateway_runtime: Box<str>,
-    target_runtime: Box<str>,
-}
-
 /// Atomic discovery reply returning both gateway and target runtimes in one round trip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DiscoveredForwardRoute {
     pub(crate) gateway_runtime: RuntimeSessionId,
     pub(crate) target_runtime: RuntimeSessionId,
-}
-
-/// Encode a gateway's atomic discovery response for a target node's runtime.
-pub(crate) fn encode_gateway_discovery(
-    gateway_runtime: &RuntimeSessionId,
-    target_runtime: &RuntimeSessionId,
-) -> Result<Vec<u8>, serde_json::Error> {
-    serde_json::to_vec(&WireGatewayDiscovery {
-        gateway_runtime: gateway_runtime.as_str().into(),
-        target_runtime: target_runtime.as_str().into(),
-    })
-}
-
-/// Decode a gateway's atomic discovery response into validated runtime session identifiers.
-pub(crate) fn decode_gateway_discovery(
-    bytes: &[u8],
-) -> Result<DiscoveredForwardRoute, EnvelopeError> {
-    let wire: WireGatewayDiscovery = serde_json::from_slice(bytes)?;
-    Ok(DiscoveredForwardRoute {
-        gateway_runtime: name::<RuntimeSessionId>("gateway_runtime", wire.gateway_runtime)?,
-        target_runtime: name::<RuntimeSessionId>("target_runtime", wire.target_runtime)?,
-    })
 }

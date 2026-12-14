@@ -20,17 +20,20 @@ use tokio::task::JoinSet;
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 
-use super::envelope::{self, DiscoveredForwardRoute};
+use super::discovery;
+use super::envelope;
 use super::ingress::Charged;
 use super::json;
 use super::key::{self, QueryKey};
 use super::mesh::{
     DEFAULT_CALL_TIMEOUT, Exposure, InboundRefusal, Mesh, MeshIdentity, MeshStartupError,
-    RemoteCallError, RemoteRefusal, Retaining, actor_key, node_key, retaining,
+    Retaining, actor_key, node_key, retaining,
 };
+use super::peer_discovery::{SignedDiscovery, VerifiedDiscovery, encode_gateway_discovery_bundle};
 use crate::ports::identity::{
-    CallerSession, DeploymentId, ForwardingHop, NodeAid, ProofEvidence, ProofSubject,
-    ProtectionInput, RequestBinding, RuntimeSessionId, VerificationContext, VerificationInput,
+    AdvertisementRoute, CallerSession, DeploymentId, ForwardingHop, NodeAid, ProofEvidence,
+    ProofSubject, ProtectionInput, RequestBinding, RuntimeSessionId, VerificationContext,
+    VerificationInput,
 };
 
 const GATEWAY_KEY_PREFIX: &str = "bombay/v1-gw";
@@ -212,6 +215,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     pub(crate) async fn expose_gateway(
         self: &Arc<Self>,
         config: ForwardingConfig,
+        signed_gateway_discovery: SignedDiscovery,
     ) -> Result<Vec<Exposure>, MeshStartupError> {
         let discover_route = gateway_discover_key(
             self.identity_ref().deployment(),
@@ -232,6 +236,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let discover_serving = tokio::spawn(serve_gateway_discover(
             Arc::clone(self),
             config,
+            signed_gateway_discovery,
             discover_queue,
             discover_stopped,
         ));
@@ -259,44 +264,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let forward_exposure = Exposure::new(forward_queryable, forward_stop, forward_serving);
 
         Ok(vec![discover_exposure, forward_exposure])
-    }
-
-    /// Discover both the gateway's and target's live runtimes atomically through `gateway`.
-    pub(super) async fn discover_via_gateway(
-        &self,
-        gateway: &NodeAid,
-        target: &NodeAid,
-        timeout: Duration,
-    ) -> Result<DiscoveredForwardRoute, RemoteCallError<Id::Error>> {
-        let route = gateway_discover_key(self.identity_ref().deployment(), gateway)
-            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
-        let replies = self
-            .session_ref()
-            .native()
-            .get(String::from(route))
-            .payload(target.to_qb64().into_bytes())
-            .target(QueryTarget::BestMatching)
-            .consolidation(ConsolidationMode::None)
-            .congestion_control(CongestionControl::Drop)
-            .timeout(timeout)
-            .await
-            .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Transport(cause)))?;
-        while let Ok(reply) = replies.recv_async().await {
-            let Ok(sample) = reply.result() else {
-                continue;
-            };
-            if sample.payload().len() > self.limits_ref().input_bytes.get() {
-                continue;
-            }
-            let bytes = sample.payload().to_bytes();
-            if let Ok(discovered) = envelope::decode_gateway_discovery(&bytes)
-                && discovered.gateway_runtime != discovered.target_runtime
-                && &discovered.gateway_runtime != self.runtime_ref()
-            {
-                return Ok(discovered);
-            }
-        }
-        Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
     }
 
     /// Verify the gateway's `ProofPurpose::Forward` attestation over `(origin_protected, origin_proof)`.
@@ -329,6 +296,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
 async fn serve_gateway_discover<Id: MeshIdentity>(
     mesh: Arc<Mesh<Id>>,
     config: ForwardingConfig,
+    signed_gateway_discovery: SignedDiscovery,
     mut queue: mpsc::Receiver<Charged<Query>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -338,14 +306,24 @@ async fn serve_gateway_discover<Id: MeshIdentity>(
             _withdrawn = &mut stopped => break,
             received = queue.recv() => {
                 let Some(retained) = received else { break };
-                answering.spawn(answer_gateway_discover(Arc::clone(&mesh), config, retained));
+                answering.spawn(answer_gateway_discover(
+                    Arc::clone(&mesh),
+                    config,
+                    signed_gateway_discovery.clone(),
+                    retained,
+                ));
             }
             Some(_answered) = answering.join_next(), if !answering.is_empty() => {}
         }
     }
     queue.close();
     while let Ok(retained) = queue.try_recv() {
-        answering.spawn(answer_gateway_discover(Arc::clone(&mesh), config, retained));
+        answering.spawn(answer_gateway_discover(
+            Arc::clone(&mesh),
+            config,
+            signed_gateway_discovery.clone(),
+            retained,
+        ));
     }
     while answering.join_next().await.is_some() {}
 }
@@ -353,9 +331,13 @@ async fn serve_gateway_discover<Id: MeshIdentity>(
 async fn answer_gateway_discover<Id: MeshIdentity>(
     mesh: Arc<Mesh<Id>>,
     config: ForwardingConfig,
+    signed_gateway_discovery: SignedDiscovery,
     retained: Charged<Query>,
 ) {
     let query = &retained.original;
+    if !mesh.assurance_matches() {
+        return;
+    }
     let Some(target) = parse_discovery_target(query, mesh.identity_ref().node_aid()) else {
         return;
     };
@@ -374,11 +356,42 @@ async fn answer_gateway_discover<Id: MeshIdentity>(
     else {
         return;
     };
+    let limits = *mesh.limits_ref();
     while let Ok(reply) = replies.recv_async().await {
-        let Some(target_runtime) = parse_target_runtime(&reply, mesh.runtime_ref()) else {
+        let Ok(sample) = reply.result() else {
             continue;
         };
-        let Ok(encoded) = envelope::encode_gateway_discovery(mesh.runtime_ref(), &target_runtime)
+        let Some(proof) = sample.attachment() else {
+            continue;
+        };
+        if sample.payload().len() > limits.input_bytes.get()
+            || proof.len() > limits.proof_bytes.get()
+        {
+            continue;
+        }
+        let payload = sample.payload().to_bytes();
+        let proof_bytes = proof.to_bytes();
+        let Some(VerifiedDiscovery {
+            message: discovery::DiscoveryMessage::Advertisement(target_adv),
+            ..
+        }) = mesh
+            .verify_discovery_message(&target, &payload, &proof_bytes)
+            .await
+        else {
+            continue;
+        };
+        if !matches!(target_adv.route(), AdvertisementRoute::Direct(_)) {
+            continue;
+        }
+        if target_adv.runtime() == mesh.runtime_ref() {
+            continue;
+        }
+        let target_signed = SignedDiscovery {
+            protected: Arc::from(payload.into_owned()),
+            proof: Arc::from(proof_bytes.into_owned()),
+        };
+        let Ok(encoded) =
+            encode_gateway_discovery_bundle(&signed_gateway_discovery, &target_signed)
         else {
             return;
         };
@@ -399,23 +412,6 @@ fn parse_discovery_target(query: &Query, self_node: &NodeAid) -> Option<NodeAid>
         return None;
     }
     Some(target)
-}
-
-fn parse_target_runtime(
-    reply: &zenoh::query::Reply,
-    gateway_runtime: &RuntimeSessionId,
-) -> Option<RuntimeSessionId> {
-    let sample = reply.result().ok()?;
-    if sample.payload().len() > DISCOVERY_PAYLOAD_LIMIT {
-        return None;
-    }
-    let bytes = sample.payload().to_bytes();
-    let text = core::str::from_utf8(&bytes).ok()?;
-    let target_runtime = RuntimeSessionId::try_from(Box::<str>::from(text)).ok()?;
-    if &target_runtime == gateway_runtime {
-        return None;
-    }
-    Some(target_runtime)
 }
 
 async fn serve_gateway_forward<Id: MeshIdentity>(

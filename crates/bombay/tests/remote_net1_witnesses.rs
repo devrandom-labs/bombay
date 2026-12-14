@@ -253,18 +253,20 @@ async fn r03_public_host_isolation_and_volatile_restart() {
         let fresh_b = caller.remote::<Counter>(aid(HOST_B));
         await_counter_ready(&fresh_b, 0).await;
 
-        let stale_outcome = stale_b.increment(99).await;
-        assert!(
-            matches!(
-                stale_outcome,
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
-            ),
-            "stale RemoteRef must be fenced on restarted host: {stale_outcome:?}"
+        // Under #475 shared Mesh RouteCache (Joel Decision 3a), once host_b withdraws and
+        // fresh_b learns host_b_gen2, held stale_b routes cleanly to gen-2 with zero reconnect
+        // ceremony (starting from gen-2's fresh 0 state, never gen-1's 3).
+        assert_eq!(
+            stale_b
+                .increment(99)
+                .await
+                .expect("held RemoteRef routes to gen-2"),
+            99
         );
-        assert_eq!(fresh_b.value().await.expect("gen-2 counter remains 0"), 0);
+        assert_eq!(fresh_b.value().await.expect("gen-2 counter sees 99"), 99);
         assert_eq!(
             fresh_b.increment(1).await.expect("fresh gen-2 increment"),
-            1
+            100
         );
 
         caller.shutdown().await.expect("caller retires");
@@ -791,11 +793,13 @@ impl GatedFailingInitActor {
     }
 }
 
-/// Public-`MeshIdentity` rogue spoofer wrapper: accepts any well-formed inbound
-/// request by decoding its claimed `RequestBinding`, and seals replies with a
-/// forged secret (`SECRET ^ 1`) so an honest caller deterministically receives
-/// a forged reply and observes `Uncertain(Unverified(_))`.
+/// Public-`MeshIdentity` rogue spoofer wrapper: signs discovery advertisements
+/// honestly so the caller resolves it, accepts any well-formed inbound request
+/// by decoding its claimed `RequestBinding`, and seals replies with a forged
+/// secret (`SECRET ^ 1`) so an honest caller deterministically observes
+/// `Uncertain(Unverified(_))`.
 struct ForgingSpooferIdentity {
+    honest_discovery: SimulatedMeshIdentity,
     forged_signer: SimulatedMeshIdentity,
 }
 
@@ -857,11 +861,16 @@ impl MeshIdentity for ForgingSpooferIdentity {
         self.forged_signer.assurance()
     }
 
-    fn protect<'a>(
+    async fn protect<'a>(
         &'a self,
         input: ProtectionInput<'a>,
-    ) -> impl Future<Output = Result<Box<[u8]>, SimulatedProofError>> + Send + 'a {
-        self.forged_signer.protect(input)
+    ) -> Result<Box<[u8]>, SimulatedProofError> {
+        match input.subject {
+            ProofSubject::NodeAdvertisement(_) | ProofSubject::AdvertisementWithdrawal(_) => {
+                self.honest_discovery.protect(input).await
+            }
+            _ => self.forged_signer.protect(input).await,
+        }
     }
 
     fn verify<'a>(
@@ -974,19 +983,18 @@ async fn r16_assert_gated_init_rollback(
     let gated_ref = caller
         .remote::<Counter>(aid(HOST_A))
         .with_timeout(SHORT_TIMEOUT);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match gated_ref.value().await {
-                Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply)) => return,
-                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable)) => {
-                    sleep(READY_POLL).await;
-                }
-                other => panic!("unexpected result while init is held: {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("caller observed discovery without premature exposure");
+    // DISC-02: discovery must NOT be advertised until local actors.start() commits.
+    for _ in 0..3 {
+        let outcome = gated_ref.value().await;
+        assert!(
+            matches!(
+                outcome,
+                Err(RemoteCallError::Refused(RemoteRefusal::Unreachable))
+            ),
+            "held init() must not advertise discovery prematurely (DISC-02): {outcome:?}"
+        );
+        sleep(READY_POLL).await;
+    }
 
     release_tx.send(()).expect("release failing init");
     let start_result = start_task.await.expect("start task joins");
@@ -1046,6 +1054,12 @@ async fn r16_assert_duplicate_protocol_and_spoofer(
 
     let spoofer = App::new()
         .test_identity(ForgingSpooferIdentity {
+            honest_discovery: SimulatedMeshIdentity::new(
+                aid(HOST_B),
+                deployment(),
+                Network::peer(None, None, deployment_roots()),
+                SECRET,
+            ),
             forged_signer: SimulatedMeshIdentity::new(
                 aid(HOST_B),
                 deployment(),
@@ -1429,7 +1443,7 @@ async fn c04_verify_gen2_isolation(
     router_addr: &str,
     caller: &RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>,
     stale_gen1_cached: &bombay::remote::RemoteRef<C04HostedGated, SimulatedMeshIdentity>,
-    round_id: u64,
+    _round_id: u64,
 ) {
     let gen2_builder = App::new().test_identity(SimulatedMeshIdentity::new(
         aid(HOST_A),
@@ -1463,13 +1477,14 @@ async fn c04_verify_gen2_isolation(
     let fresh_gen2 = caller.remote::<C04HostedGated>(aid(HOST_A));
     await_c04_ready(&fresh_gen2).await;
 
-    let stale_gen1_call = stale_gen1_cached.hold(round_id, 99, 50).await;
-    assert!(
-        matches!(
-            stale_gen1_call,
-            Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))
-        ),
-        "stale gen-1 RemoteRef must fail Uncertain(NoReply): {stale_gen1_call:?}"
+    // Under #475 shared Mesh RouteCache (Joel Decision 3a), once fresh_gen2 learns gen-2's
+    // advertisement, the previously held RemoteRef dynamically routes to gen-2 without ceremony.
+    assert_eq!(
+        stale_gen1_cached
+            .value()
+            .await
+            .expect("held RemoteRef dynamically routes to gen-2 via shared RouteCache"),
+        0
     );
     assert_eq!(
         fresh_gen2.value().await.expect("gen-2 counter remains 0"),

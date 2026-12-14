@@ -19,9 +19,11 @@ use network_support::certificates::{Holder, deployment_roots, endpoints};
 
 use super::{ConfiguredIdentity, MeshNode};
 use crate::application::identity::AppIdentity;
-use crate::ports::identity::{DeploymentId, DeploymentMode, NodeAid};
+use crate::ports::identity::{DeploymentId, DeploymentMode, ForwardingSupport, NodeAid};
 use crate::remote::{MeshCloseError, Network};
-use crate::remote_adapter::{Exposure, Mesh, Retaining, actor_key, retaining};
+use crate::remote_adapter::{
+    DiscoveryPublication, Exposure, ForwardingMode, Mesh, Retaining, actor_key, retaining,
+};
 use crate::testing::SimulatedMeshIdentity;
 
 const NODE: &str = "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao";
@@ -92,16 +94,12 @@ async fn r18_configured_identity_close_conserves_all_coexisting_exposure_and_dis
                 .await,
         ];
 
-        // Replace healthy discovery exposure with a third panicking exposure so
-        // Mesh::close also returns Err(MeshCloseError::Serving) alongside both exposures.
-        let prior_discovery = mesh
-            .discovery
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(discovery) = prior_discovery {
-            discovery.withdraw().await.unwrap();
-        }
+        // Install a panicking discovery exposure inside DiscoveryPublication::Published so
+        // ConfiguredIdentity::close preserves the discovery failure alongside both actor exposures.
+        let prepared = mesh
+            .prepare_advertisement(Vec::new(), ForwardingSupport::Disabled)
+            .await
+            .unwrap();
         let failing_discovery = make_panicking_exposure(
             &mesh,
             &deployment,
@@ -113,11 +111,15 @@ async fn r18_configured_identity_close_conserves_all_coexisting_exposure_and_dis
         *mesh
             .discovery
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(failing_discovery);
+            .unwrap_or_else(PoisonError::into_inner) = DiscoveryPublication::Published {
+            advertisement: Box::new(prepared.advertisement),
+            exposure: failing_discovery,
+        };
 
         let running = MeshNode {
             mesh,
             exposures: failing_exposures,
+            forwarding: ForwardingMode::Disabled,
         };
         let combined = <ConfiguredIdentity<SimulatedMeshIdentity> as AppIdentity>::close(running)
             .await
