@@ -23,7 +23,7 @@ use std::time::Instant;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use zenoh::query::{Query, Queryable, Reply};
 
@@ -32,6 +32,7 @@ use super::discovery;
 use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
 use super::ingress::{Charged, try_retain_charged};
 use super::key::{self, QueryKey};
+use super::outbox::OutboxExposures;
 use super::peer_discovery::{
     DEFAULT_DISCOVERY_TTL_MILLIS, DiscoveryPublication, PeerSubscriptions,
 };
@@ -635,9 +636,9 @@ pub(crate) enum Admission {
     },
 }
 
-struct Sealed {
-    protected: Vec<u8>,
-    proof: Box<[u8]>,
+pub(super) struct Sealed {
+    pub(super) protected: Vec<u8>,
+    pub(super) proof: Box<[u8]>,
 }
 
 /// Whether a declared Zenoh queryable advertises itself as complete for `QueryTarget::AllComplete` (`QUERY-02`).
@@ -668,6 +669,10 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     peer_subscriptions: Mutex<PeerSubscriptions>,
     // Answers peers that pull this node's signed advertisement; published post-activation and withdrawn at close.
     pub(crate) discovery: Mutex<DiscoveryPublication>,
+    // Serializes discovery publication, dynamic outbox exposure/withdrawal, and shutdown withdrawal.
+    discovery_update: AsyncMutex<()>,
+    // Active and retiring dynamic inbound outbox exposures owned by this live mesh.
+    outbox_exposures: Mutex<OutboxExposures>,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
@@ -723,11 +728,15 @@ pub(crate) fn actor_key(
     node: &NodeAid,
     protocol: &str,
 ) -> Result<QueryKey, key::Error> {
-    QueryKey::try_from(format!(
+    let key = QueryKey::try_from(format!(
         "{KEY_PREFIX}/{}/{}/{protocol}",
         deployment.as_str(),
         node.to_qb64()
-    ))
+    ))?;
+    if protocol.contains('/') {
+        return Err(key::Error::ReservedCharacter);
+    }
+    Ok(key)
 }
 
 /// Runtime-scoped complete actor route for [`QueryTarget::AllComplete`] fan-out reads (`QUERY-02`).
@@ -743,12 +752,16 @@ pub(crate) fn actor_complete_key(
     protocol: &str,
     runtime: &RuntimeSessionId,
 ) -> Result<QueryKey, key::Error> {
-    QueryKey::try_from(format!(
+    let key = QueryKey::try_from(format!(
         "{KEY_PREFIX}/{}/{}/{protocol}/{}",
         deployment.as_str(),
         node.to_qb64(),
         runtime.as_str()
-    ))
+    ))?;
+    if protocol.contains('/') {
+        return Err(key::Error::ReservedCharacter);
+    }
+    Ok(key)
 }
 
 /// Declare `route` (`.complete(false)`) and `complete_route` (`.complete(true)`) sharing one
@@ -838,6 +851,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             route_cache: Mutex::new(route_cache),
             peer_subscriptions: Mutex::new(PeerSubscriptions::open()),
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
+            discovery_update: AsyncMutex::new(()),
+            outbox_exposures: Mutex::new(OutboxExposures::open()),
             identity,
             mode,
             session,
@@ -848,7 +863,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         })
     }
 
-    #[cfg(feature = "durable")]
     pub(crate) const fn identity(&self) -> &Id {
         &self.identity
     }
@@ -902,15 +916,38 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.discovery
     }
 
+    pub(super) const fn discovery_update_ref(&self) -> &AsyncMutex<()> {
+        &self.discovery_update
+    }
+
+    pub(super) const fn outbox_exposures_ref(&self) -> &Mutex<OutboxExposures> {
+        &self.outbox_exposures
+    }
+
+    pub(super) const fn controller_ref(&self) -> &PrincipalAid {
+        &self.controller
+    }
+
+    pub(super) const fn replay_ref(&self) -> &Mutex<ReplayWindow> {
+        &self.replay
+    }
+
     pub(super) fn assurance_matches(&self) -> bool {
         self.identity.assurance() == self.assurance
     }
 
-    /// Withdraw discovery (idempotently), close all peer subscriptions, and close the session.
+    /// Withdraw discovery (idempotently), drain all exposed outbox routes, close all peer
+    /// subscriptions, and close the session.
     pub(crate) async fn close(&self) -> Result<(), MeshCloseError> {
         let mut failure = None;
-        if let Err(error) = self.withdraw_discovery().await {
-            MeshCloseError::combine(&mut failure, error);
+        {
+            let guard = self.discovery_update_ref().lock().await;
+            if let Err(error) = self.withdraw_discovery_locked(&guard).await {
+                MeshCloseError::combine(&mut failure, error);
+            }
+            if let Err(error) = self.close_outbox_exposures_locked(&guard).await {
+                MeshCloseError::combine(&mut failure, error);
+            }
         }
         if let Err(error) = self.close_peer_subscriptions().await {
             MeshCloseError::combine(&mut failure, error);
@@ -1058,7 +1095,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         })
     }
 
-    async fn verify_inbound_proofs(
+    pub(super) async fn verify_inbound_proofs(
         &self,
         binding: &RequestBinding,
         protected: &[u8],
@@ -1182,7 +1219,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         issued
     }
 
-    async fn seal(
+    pub(super) async fn seal(
         &self,
         protected: Vec<u8>,
         subject: ProofSubject<'_>,

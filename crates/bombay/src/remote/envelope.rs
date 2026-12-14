@@ -126,6 +126,13 @@ struct CallRequest<Arguments> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TypedCallRequest<Arguments> {
+    bombay: WireBinding,
+    arguments: Arguments,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CallRequestHead {
     bombay: WireBinding,
     #[serde(default)]
@@ -139,6 +146,12 @@ pub(crate) struct DecodedRequest {
     pub(crate) binding: RequestBinding,
     pub(crate) directive: QueryWireDirective,
     pub(crate) arguments: Value,
+}
+
+/// One decoded call with strongly typed arguments and zero intermediate `serde_json::Value`.
+pub(crate) struct DecodedTypedRequest<Arguments> {
+    pub(crate) binding: RequestBinding,
+    pub(crate) arguments: Arguments,
 }
 
 /// Header-only decoded call metadata without allocating a `serde_json::Value` for `arguments`.
@@ -313,13 +326,6 @@ pub(crate) fn encode_request_with_directive(
 }
 
 /// Encode one call's binding and arguments with the default command directive.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "retained for default command encoding in whitebox and parity suites"
-    )
-)]
 pub(crate) fn encode_request(
     binding: &RequestBinding,
     arguments: &impl Serialize,
@@ -338,10 +344,31 @@ pub(crate) fn decode_request(protected: &[u8]) -> Result<DecodedRequest, Envelop
     })
 }
 
+/// Decode one call's binding and strongly typed `arguments` directly from the JSON byte stream
+/// without allocating an intermediate `serde_json::Value`.
+pub(crate) fn decode_request_as<Arguments: DeserializeOwned>(
+    protected: &[u8],
+) -> Result<DecodedTypedRequest<Arguments>, EnvelopeError> {
+    let request: TypedCallRequest<Arguments> = serde_json::from_slice(protected)?;
+    let binding = RequestBinding::try_from(request.bombay)?;
+    Ok(DecodedTypedRequest {
+        binding,
+        arguments: request.arguments,
+    })
+}
+
 /// Decode one call's binding and query directive without allocating a `serde_json::Value`
-/// for `arguments`, while still enforcing `deny_unknown_fields` and required `arguments`.
+/// for `arguments`, while still validating UTF-8 across the full buffer and enforcing
+/// `deny_unknown_fields` and required `arguments`.
 pub(crate) fn decode_request_head(protected: &[u8]) -> Result<RequestHead, EnvelopeError> {
-    let request: CallRequestHead = serde_json::from_slice(protected)?;
+    let Ok(text) = core::str::from_utf8(protected) else {
+        let decoded = decode_request(protected)?;
+        return Ok(RequestHead {
+            binding: decoded.binding,
+            directive: decoded.directive,
+        });
+    };
+    let request: CallRequestHead = serde_json::from_str(text)?;
     let binding = RequestBinding::try_from(request.bombay)?;
     let directive = decode_directive(request.query)?;
     Ok(RequestHead { binding, directive })
@@ -384,17 +411,10 @@ pub(crate) fn encode_committed_reply(
     serde_json::to_vec(&frame)
 }
 
-/// Encode one method's output as an unframed legacy reply.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "retained for unframed reply encoding in whitebox and parity suites"
-    )
-)]
-pub(crate) fn encode_reply(
+/// Encode one method or outbox reply output as an unframed legacy reply.
+pub(crate) fn encode_reply<Output: Serialize + ?Sized>(
     binding: &RequestBinding,
-    output: &Value,
+    output: &Output,
 ) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&CommittedReplyFrame::legacy(
         WireBinding::from(binding),
@@ -453,13 +473,6 @@ pub(crate) fn peek_reply_head(
 }
 
 /// Decode a verified terminal reply to exactly `expected`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "retained for terminal reply decoding in parity suites"
-    )
-)]
 pub(crate) fn decode_reply<Output: DeserializeOwned>(
     protected: &[u8],
     expected: &RequestBinding,

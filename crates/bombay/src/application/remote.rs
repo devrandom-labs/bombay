@@ -22,8 +22,9 @@ use crate::ports::identity::{DeploymentMode, ForwardingSupport, NodeAid, Operati
 use crate::remote_adapter::{
     CallOutput, DuplicateResponderPolicy, ExpectedEpoch, Exposure, FanOutCaller, FanOutReadOptions,
     ForwardingConfig, ForwardingMode, InboundCall, Mesh, MeshCloseError, MeshIdentity,
-    MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, ReadConsolidation,
-    RemoteCaller, RemoteRefusal, Responder,
+    MeshStartupError, MilestoneMode, OperationMutability, OperationPolicy, OutboxExposure,
+    OutboxPeerResolver, OutboxResponder, ReadConsolidation, RemoteCaller, RemoteRefusal, Responder,
+    ZenohOutboxTransport, actor_key,
 };
 use crate::terminal::ShutdownReport;
 
@@ -151,16 +152,25 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
         {
             return Ok(());
         }
+        // Validate every actor protocol (including single-segment `/` disjointness from
+        // `outbox/<family>`) before Phase A discovery signing (`DISC-02`).
+        for entry in &advertised_protocols {
+            let _validated_key = actor_key(
+                running.mesh.identity().deployment(),
+                running.mesh.identity().node_aid(),
+                entry.protocol.as_str(),
+            )
+            .map_err(MeshStartupError::Key)?;
+        }
         // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
         let prepared = running
             .mesh
             .prepare_advertisement(advertised_protocols, forwarding_support)
             .await?;
-        let signed_gateway = prepared.signed.clone();
         // Phase B: declare all actor routes and any configured gateway routes.
         Actors::expose(actors, &running.mesh, &mut running.exposures).await?;
         if let ForwardingMode::Enabled(config) = running.forwarding {
-            let gateway_exposures = running.mesh.expose_gateway(config, signed_gateway).await?;
+            let gateway_exposures = running.mesh.expose_gateway(config).await?;
             running.exposures.extend(gateway_exposures);
         }
         // Phase C: publish pull + push discovery only after every route is ready.
@@ -657,6 +667,38 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
             actor_operation_policy::<A>,
         )?;
         Ok(RemoteFanOutRef::new(caller))
+    }
+
+    /// Build a Layer 3 [`ZenohOutboxTransport`] backed by this application's live mTLS mesh.
+    #[must_use]
+    pub fn outbox_transport<Resolver: OutboxPeerResolver>(
+        &self,
+        resolver: Resolver,
+    ) -> ZenohOutboxTransport<<Identity as Meshed>::Id, Resolver>
+    where
+        Identity: Meshed,
+    {
+        ZenohOutboxTransport::new(Arc::clone(Identity::mesh(&self.mesh)), resolver)
+    }
+
+    /// Expose an inbound outbox delivery route (`bombay/v1/<deployment>/<node>/outbox/<family>`)
+    /// on this application's live mTLS mesh and advertise it in this node's signed discovery
+    /// advertisement (`DISC-02`, `DISC-03`).
+    ///
+    /// # Errors
+    /// Returns [`MeshStartupError`] if `family` is invalid, already exposed, discovery has been
+    /// withdrawn, or route declaration / discovery publication fails.
+    pub async fn expose_outbox<R: OutboxResponder>(
+        &self,
+        family: &str,
+        responder: R,
+    ) -> Result<OutboxExposure<<Identity as Meshed>::Id>, MeshStartupError>
+    where
+        Identity: Meshed,
+    {
+        Identity::mesh(&self.mesh)
+            .expose_outbox(family, responder)
+            .await
     }
 }
 

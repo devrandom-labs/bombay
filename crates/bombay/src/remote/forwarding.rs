@@ -225,7 +225,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
     pub(crate) async fn expose_gateway(
         self: &Arc<Self>,
         config: ForwardingConfig,
-        signed_gateway_discovery: SignedDiscovery,
     ) -> Result<Vec<Exposure>, MeshStartupError> {
         let discover_route = gateway_discover_key(
             self.identity_ref().deployment(),
@@ -251,7 +250,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let discover_serving = tokio::spawn(serve_gateway_discover(
             Arc::clone(self),
             config,
-            signed_gateway_discovery,
             discover_queue,
             discover_stopped,
         ));
@@ -317,7 +315,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
 async fn serve_gateway_discover<Id: MeshIdentity>(
     mesh: Arc<Mesh<Id>>,
     config: ForwardingConfig,
-    signed_gateway_discovery: SignedDiscovery,
     mut queue: mpsc::Receiver<Charged<Query>>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -330,7 +327,6 @@ async fn serve_gateway_discover<Id: MeshIdentity>(
                 answering.spawn(answer_gateway_discover(
                     Arc::clone(&mesh),
                     config,
-                    signed_gateway_discovery.clone(),
                     retained,
                 ));
             }
@@ -339,12 +335,7 @@ async fn serve_gateway_discover<Id: MeshIdentity>(
     }
     queue.close();
     while let Ok(retained) = queue.try_recv() {
-        answering.spawn(answer_gateway_discover(
-            Arc::clone(&mesh),
-            config,
-            signed_gateway_discovery.clone(),
-            retained,
-        ));
+        answering.spawn(answer_gateway_discover(Arc::clone(&mesh), config, retained));
     }
     while answering.join_next().await.is_some() {}
 }
@@ -352,11 +343,10 @@ async fn serve_gateway_discover<Id: MeshIdentity>(
 async fn answer_gateway_discover<Id: MeshIdentity>(
     mesh: Arc<Mesh<Id>>,
     config: ForwardingConfig,
-    signed_gateway_discovery: SignedDiscovery,
     retained: Charged<Query>,
 ) {
     let query = &retained.original;
-    if !mesh.assurance_matches() {
+    if !mesh.assurance_matches() || mesh.current_signed_discovery().is_none() {
         return;
     }
     let Some(target) = parse_discovery_target(query, mesh.identity_ref().node_aid()) else {
@@ -417,6 +407,9 @@ async fn answer_gateway_discover<Id: MeshIdentity>(
         if target_adv.runtime() == mesh.runtime_ref() {
             continue;
         }
+        let Some(signed_gateway_discovery) = mesh.current_signed_discovery() else {
+            return;
+        };
         let target_signed = SignedDiscovery {
             protected: Arc::from(payload.into_owned()),
             proof: Arc::from(proof_bytes.into_owned()),
