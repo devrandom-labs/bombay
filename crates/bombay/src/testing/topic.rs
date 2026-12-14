@@ -114,8 +114,9 @@ impl SimulatedTopicAuthority {
         &self,
         topic: TopicName,
         publisher: NodeAid,
-        _denial: AuthorizationDenial,
+        denial: AuthorizationDenial,
     ) {
+        let AuthorizationDenial::Forbidden = denial;
         let mut state = self.state.lock();
         state
             .denied_remote

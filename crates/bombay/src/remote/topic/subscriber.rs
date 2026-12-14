@@ -14,13 +14,15 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, Semaphore, oneshot};
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 use zenoh::pubsub::Subscriber;
-use zenoh::sample::Sample;
+use zenoh::sample::{Sample, SampleKind};
 
 use super::super::ingress::{Charged, IngressError, try_charge};
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::{TopicRegistrationError, build_topic_authority_request, join_topic_entry};
+use super::{
+    TopicRegistrationError, bounded_deadline, build_topic_authority_request, join_topic_entry,
+};
 use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
@@ -174,7 +176,7 @@ struct TopicIngressShared {
 impl TopicIngressShared {
     fn new(capacity: NonZeroUsize, policy: SubscriberOverflowPolicy) -> Self {
         // `capacity` permits for queued samples plus `1` for `&mut self` `recv()` in-flight verification.
-        let total_permits = capacity.get().saturating_add(1);
+        let total_permits = capacity.get().saturating_add(1).min(Semaphore::MAX_PERMITS);
         Self {
             ingress: Mutex::new(BoundedTopicIngress::new(capacity, policy)),
             capacity,
@@ -379,8 +381,13 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         if let Some(ended) = self.shared.current_terminal() {
             return Err(ended);
         }
-        if self.mesh.is_topics_closed() || !self.mesh.assurance_matches() {
+        if self.mesh.is_topics_closed() {
             return Err(self.shared.latch_terminal(TopicIngressState::Closed));
+        }
+        if !self.mesh.assurance_matches() {
+            return Err(self
+                .shared
+                .latch_terminal(TopicIngressState::Revoked(AuthorizationRefusal::Assurance)));
         }
         let request = build_topic_authority_request(
             &self.mesh,
@@ -537,23 +544,36 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
                 drop(charged);
                 continue;
             };
+            // Re-check live authority, retirement, assurance, and terminal
+            // ingress state after async verification before mutating provenance
+            // or delivering (TOCTOU fence).
+            if let Err(ended) = self.recheck_authority_now() {
+                drop(charged);
+                return TopicRecv::Ended(ended);
+            }
             let publisher_key = decoded.binding.publisher.key();
             if self.contract == TopicContract::ReplayableHistory
                 && !self.tracker.contains_publisher(&publisher_key)
             {
                 let cp_key = self.checkpoint_key_for(publisher_key.clone());
-                match load_checkpoint(cp_key).await {
+                let loaded = load_checkpoint(cp_key.clone()).await;
+                if let Err(ended) = self.recheck_authority_now() {
+                    drop(charged);
+                    return TopicRecv::Ended(ended);
+                }
+                match loaded {
                     Ok(Some(checkpoint)) => {
-                        if self
-                            .tracker
-                            .seed_checkpoint(
-                                publisher_key.clone(),
-                                checkpoint.epoch,
-                                checkpoint.publisher_runtime,
-                                checkpoint.last_sequence,
-                                TopicCheckpointRevisionState::Known(checkpoint.revision),
-                            )
-                            .is_err()
+                        if checkpoint.key != cp_key
+                            || self
+                                .tracker
+                                .seed_checkpoint(
+                                    publisher_key.clone(),
+                                    checkpoint.epoch,
+                                    checkpoint.publisher_runtime,
+                                    checkpoint.last_sequence,
+                                    TopicCheckpointRevisionState::Known(checkpoint.revision),
+                                )
+                                .is_err()
                         {
                             drop(charged);
                             return TopicRecv::CheckpointLoadFailed {
@@ -572,6 +592,12 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
                     }
                 }
             }
+            // Deserialize payload BEFORE mutating provenance so undecodable
+            // frames never advance sequence watermarks and mask real gaps.
+            let Ok(payload) = Payload::deserialize(&decoded.payload) else {
+                drop(charged);
+                continue;
+            };
             let Ok(provenance) = self.tracker.observe(
                 &decoded.binding.publisher,
                 decoded.binding.epoch,
@@ -587,10 +613,6 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
                     provenance,
                 };
             }
-            let Ok(payload) = Payload::deserialize(&decoded.payload) else {
-                drop(charged);
-                continue;
-            };
             let overflow = {
                 let mut ingress = self.shared.ingress.lock();
                 ingress.take_overflow_notice()
@@ -769,7 +791,7 @@ fn evaluate_watchdog_tick<Id: MeshIdentity>(
         return Some(TopicIngressState::Closed);
     };
     if !mesh.assurance_matches() {
-        return Some(TopicIngressState::Closed);
+        return Some(TopicIngressState::Revoked(AuthorizationRefusal::Assurance));
     }
     let request = build_topic_authority_request(
         &mesh,
@@ -802,7 +824,7 @@ async fn run_subscriber_watchdog<Id: MeshIdentity>(
     let owner_retired = context.owner_termination.clone().into_future();
     tokio::pin!(owner_retired);
     let mut ticker = context.recheck_interval.map(|duration| {
-        let mut interval = tokio::time::interval_at(Instant::now() + duration, duration);
+        let mut interval = tokio::time::interval_at(bounded_deadline(duration), duration);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         interval
     });
@@ -862,30 +884,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
         request: TopicSubscriberOpenRequest,
         checkpoints: Arc<C>,
     ) -> Result<TopicSubscriber<Payload, Id, C>, TopicSubscribeError<Id::Error, C::Error>> {
-        if request.owner_termination.try_get().is_some() {
-            return Err(TopicSubscribeError::OwnerRetired);
-        }
-        if self.is_topics_closed() {
-            return Err(TopicSubscribeError::MeshClosed);
-        }
-        if !self.assurance_matches() {
-            return Err(TopicSubscribeError::Assurance);
-        }
-        let identity = self.identity_ref();
         let _route_key =
-            wire_topic::topic_key(identity.deployment(), identity.tenant(), &request.topic)
-                .map_err(TopicSubscribeError::InvalidKey)?;
-        let auth_request = build_topic_authority_request(
-            self,
-            &request.topic,
-            TopicContract::ReplayableHistory,
-            TopicOperation::Subscribe,
-            &request.actor,
-        );
-        identity
-            .authorize_topic(&auth_request)
-            .map_err(TopicSubscribeError::Revoked)?;
-
+            self.validate_subscriber_open(&request, TopicContract::ReplayableHistory)?;
+        let identity = self.identity_ref();
         let scope = TopicCheckpointScope {
             deployment: identity.deployment(),
             tenant: identity.tenant(),
@@ -920,7 +921,14 @@ impl<Id: MeshIdentity> Mesh<Id> {
         CheckpointError: Error + Send + Sync + 'static,
     {
         let route_key = self.validate_subscriber_open(&request, contract)?;
-        let tracker = seed_initial_tracker(&request.config, initial_checkpoints)?;
+        let identity = self.identity_ref();
+        let scope = TopicCheckpointScope {
+            deployment: identity.deployment(),
+            tenant: identity.tenant(),
+            subscriber: &request.actor,
+            topic: &request.topic,
+        };
+        let tracker = seed_initial_tracker(&request.config, scope, initial_checkpoints)?;
         let shared = Arc::new(TopicIngressShared::new(
             request.config.capacity(),
             request.config.overflow_policy(),
@@ -1016,27 +1024,47 @@ impl<Id: MeshIdentity> Mesh<Id> {
             .native()
             .declare_subscriber(String::from(route_key))
             .callback(move |sample| {
-                // Reject mismatched/wildcard key expressions before inspecting payload or charging permits.
-                if sample.key_expr().as_str() != expected_route_key.as_ref() {
-                    return;
-                }
-                let Some(attachment) = sample.attachment() else {
-                    return;
-                };
-                if sample.payload().len() > limits.input_bytes.get()
-                    || attachment.len() > limits.proof_bytes.get()
-                {
-                    return;
-                }
-                shared.admit_sample(sample);
+                admit_filtered_sample(&shared, sample, expected_route_key.as_ref(), &limits);
             })
             .await
             .map_err(TopicSubscribeError::Declaration)
     }
 }
 
+fn sample_header_admissible(
+    sample: &Sample,
+    expected_route_key: &str,
+    limits: &json::Limits,
+) -> bool {
+    if sample.kind() != SampleKind::Put {
+        return false;
+    }
+    // Reject mismatched/wildcard key expressions before inspecting payload or charging permits.
+    if sample.key_expr().as_str() != expected_route_key {
+        return false;
+    }
+    let Some(attachment) = sample.attachment() else {
+        return false;
+    };
+    sample.payload().len() <= limits.input_bytes.get()
+        && attachment.len() <= limits.proof_bytes.get()
+}
+
+fn admit_filtered_sample(
+    shared: &TopicIngressShared,
+    sample: Sample,
+    expected_route_key: &str,
+    limits: &json::Limits,
+) {
+    if !sample_header_admissible(&sample, expected_route_key, limits) {
+        return;
+    }
+    shared.admit_sample(sample);
+}
+
 fn seed_initial_tracker<ProviderError, CheckpointError>(
     config: &TopicSubscriberConfig,
+    scope: TopicCheckpointScope<'_>,
     initial_checkpoints: Vec<TopicCheckpoint>,
 ) -> Result<TopicProvenanceTracker, TopicSubscribeError<ProviderError, CheckpointError>>
 where
@@ -1045,6 +1073,11 @@ where
 {
     let mut tracker = TopicProvenanceTracker::new(config.provenance());
     for checkpoint in initial_checkpoints {
+        if !scope.matches(&checkpoint.key) {
+            return Err(TopicSubscribeError::CheckpointLoad(
+                TopicCheckpointError::Regression,
+            ));
+        }
         tracker
             .seed_checkpoint(
                 checkpoint.key.publisher,
@@ -1058,4 +1091,71 @@ where
             })?;
     }
     Ok(tracker)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroUsize;
+
+    use zenoh::key_expr::KeyExpr;
+    use zenoh::sample::SampleBuilder;
+
+    use super::*;
+
+    #[test]
+    fn filtered_ingress_rejects_wildcard_key_and_delete_without_charging_permits() {
+        let expected_key = "bombay/v1-topic/dep-a/tenant-a/orders/created";
+        let limits = json::Limits::default();
+        let shared = TopicIngressShared::new(
+            NonZeroUsize::new(1).expect("non-zero capacity"),
+            SubscriberOverflowPolicy::FailSubscription,
+        );
+
+        let wildcard_sample = SampleBuilder::put(
+            KeyExpr::try_from("bombay/v1-topic/**").expect("valid wildcard keyexpr"),
+            b"{}".as_slice(),
+        )
+        .attachment(b"proof".as_slice())
+        .into();
+        admit_filtered_sample(&shared, wildcard_sample, expected_key, &limits);
+        let state_after_wildcard = shared.current_terminal();
+        assert_eq!(state_after_wildcard, None);
+        assert_eq!(shared.permits.available_permits(), 2);
+
+        let delete_sample =
+            SampleBuilder::delete(KeyExpr::try_from(expected_key).expect("valid concrete keyexpr"))
+                .attachment(b"proof".as_slice())
+                .into();
+        admit_filtered_sample(&shared, delete_sample, expected_key, &limits);
+        let state_after_delete = shared.current_terminal();
+        assert_eq!(state_after_delete, None);
+        assert_eq!(shared.permits.available_permits(), 2);
+
+        let valid_sample = SampleBuilder::put(
+            KeyExpr::try_from(expected_key).expect("valid concrete keyexpr"),
+            b"{}".as_slice(),
+        )
+        .attachment(b"proof".as_slice())
+        .into();
+        admit_filtered_sample(&shared, valid_sample, expected_key, &limits);
+        assert_eq!(shared.permits.available_permits(), 1);
+        assert_eq!(shared.current_terminal(), None);
+
+        // Even with the 1-slot capacity saturated, another wildcard/delete frame
+        // must NOT trip FailSubscription.
+        let second_wildcard = SampleBuilder::put(
+            KeyExpr::try_from("bombay/v1-topic/**").expect("valid wildcard keyexpr"),
+            b"{}".as_slice(),
+        )
+        .attachment(b"proof".as_slice())
+        .into();
+        admit_filtered_sample(&shared, second_wildcard, expected_key, &limits);
+        let second_delete =
+            SampleBuilder::delete(KeyExpr::try_from(expected_key).expect("valid concrete keyexpr"))
+                .attachment(b"proof".as_slice())
+                .into();
+        admit_filtered_sample(&shared, second_delete, expected_key, &limits);
+        assert_eq!(shared.current_terminal(), None);
+        assert_eq!(shared.permits.available_permits(), 1);
+    }
 }

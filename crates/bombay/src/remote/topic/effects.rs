@@ -6,8 +6,9 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
-use core::future::IntoFuture as _;
+use core::future::{Future, IntoFuture as _};
 use core::num::NonZeroU64;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,10 +39,25 @@ use crate::ports::topic::{
 };
 use crate::termination::Termination;
 
+const MAX_CACHED_PUBLISHERS: usize = 64;
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct TopicPublisherCacheKey {
     topic: TopicName,
-    config: TopicPublisherConfig,
+    contract: TopicContract,
+    schema_version: NonZeroU64,
+    authority_recheck_interval: Option<Duration>,
+}
+
+impl TopicPublisherCacheKey {
+    fn from_operation(topic: &TopicName, config: &TopicPublisherConfig) -> Self {
+        Self {
+            topic: topic.clone(),
+            contract: config.contract(),
+            schema_version: config.schema_version(),
+            authority_recheck_interval: config.authority_recheck_interval(),
+        }
+    }
 }
 
 struct ActiveTopicSubscription {
@@ -168,31 +184,48 @@ impl<Id: MeshIdentity, P: Protocol<Addr = MailAddr> + 'static, Checkpoints>
     async fn get_or_open_publisher(
         &self,
         key: &TopicPublisherCacheKey,
+        config: &TopicPublisherConfig,
     ) -> Result<Arc<TopicPublisher<Value, Id>>, TopicPublishError<Id::Error>> {
+        let mut stale_evicted = None;
         {
-            let cache = self.publishers.lock().await;
+            let mut cache = self.publishers.lock().await;
             if let Some(existing) = cache.get(key) {
-                return Ok(Arc::clone(existing));
+                if existing.is_active() {
+                    return Ok(Arc::clone(existing));
+                }
+                stale_evicted = cache.remove(key);
             }
         }
+        drop(stale_evicted);
         let opened = self
             .mesh
             .open_topic_publisher::<Value>(
                 key.topic.clone(),
-                key.config.clone(),
+                config.clone(),
                 self.actor.clone(),
                 self.owner_termination.clone(),
             )
             .await?;
-        let mut cache = self.publishers.lock().await;
-        if let Some(existing) = cache.get(key) {
-            let existing = Arc::clone(existing);
-            drop(cache);
-            drop(opened.close().await);
-            return Ok(existing);
-        }
-        let handle = Arc::new(opened);
-        cache.insert(key.clone(), Arc::clone(&handle));
+        let mut evicted_on_cap = None;
+        let handle = {
+            let mut cache = self.publishers.lock().await;
+            if let Some(existing) = cache.get(key)
+                && existing.is_active()
+            {
+                let existing = Arc::clone(existing);
+                drop(cache);
+                drop(opened.close().await);
+                return Ok(existing);
+            }
+            cache.retain(|_, candidate| candidate.is_active());
+            if cache.len() >= MAX_CACHED_PUBLISHERS {
+                evicted_on_cap = cache.pop_first();
+            }
+            let handle = Arc::new(opened);
+            cache.insert(key.clone(), Arc::clone(&handle));
+            handle
+        };
+        drop(evicted_on_cap);
         Ok(handle)
     }
 
@@ -338,11 +371,20 @@ where
                 reason: TopicPublishRefusal::MeshClosed,
             };
         }
-        if json::check_value(&operation.payload_json, runner.inner.mesh.limits_ref()).is_err() {
-            return Outcome::Rejected {
-                operation,
-                reason: TopicPublishRefusal::InvalidPayload,
+        if let Err(error) =
+            json::check_value(&operation.payload_json, runner.inner.mesh.limits_ref())
+        {
+            let reason = match error {
+                json::Error::InputBytes
+                | json::Error::ProofBytes
+                | json::Error::TokenBytes
+                | json::Error::Nesting => TopicPublishRefusal::WireLimits,
+                json::Error::Syntax(_)
+                | json::Error::NoEvent
+                | json::Error::OuterObject
+                | json::Error::MetadataObject => TopicPublishRefusal::InvalidPayload,
             };
+            return Outcome::Rejected { operation, reason };
         }
         let Ok(value) = serde_json::from_slice::<Value>(&operation.payload_json) else {
             return Outcome::Rejected {
@@ -350,11 +392,12 @@ where
                 reason: TopicPublishRefusal::InvalidPayload,
             };
         };
-        let key = TopicPublisherCacheKey {
-            topic: operation.topic.clone(),
-            config: operation.config.clone(),
-        };
-        let publisher = match runner.inner.get_or_open_publisher(&key).await {
+        let key = TopicPublisherCacheKey::from_operation(&operation.topic, &operation.config);
+        let publisher = match runner
+            .inner
+            .get_or_open_publisher(&key, &operation.config)
+            .await
+        {
             Ok(publisher) => publisher,
             Err(error) => return map_publish_error(error, operation),
         };
@@ -376,13 +419,39 @@ where
     }
 }
 
+trait TopicSubscriberStream {
+    type CheckpointError: Error + Send + Sync + 'static;
+
+    fn recv_event(
+        &mut self,
+    ) -> impl Future<Output = TopicRecv<Value, Self::CheckpointError>> + Send;
+
+    fn close_stream(self) -> impl Future<Output = Result<(), MeshCloseError>> + Send;
+}
+
+impl<Id: MeshIdentity> TopicSubscriberStream for TopicSubscriber<Value, Id, NoCheckpoint> {
+    type CheckpointError = Infallible;
+
+    fn recv_event(&mut self) -> impl Future<Output = TopicRecv<Value>> + Send {
+        self.recv()
+    }
+
+    fn close_stream(self) -> impl Future<Output = Result<(), MeshCloseError>> + Send {
+        self.close()
+    }
+}
+
 enum ForwardedSubscriber<Id: MeshIdentity, C> {
     Ephemeral(TopicSubscriber<Value, Id, NoCheckpoint>),
     Replayable(TopicSubscriber<Value, Id, C>),
 }
 
-impl<Id: MeshIdentity, C: TopicCheckpointPort> ForwardedSubscriber<Id, C> {
-    async fn recv(&mut self) -> TopicRecv<Value, C::Error> {
+impl<Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriberStream
+    for ForwardedSubscriber<Id, C>
+{
+    type CheckpointError = C::Error;
+
+    async fn recv_event(&mut self) -> TopicRecv<Value, C::Error> {
         match self {
             Self::Ephemeral(sub) => match sub.recv().await {
                 TopicRecv::Delivery(delivery) => TopicRecv::Delivery(delivery),
@@ -405,7 +474,7 @@ impl<Id: MeshIdentity, C: TopicCheckpointPort> ForwardedSubscriber<Id, C> {
         }
     }
 
-    async fn close(self) -> Result<(), MeshCloseError> {
+    async fn close_stream(self) -> Result<(), MeshCloseError> {
         match self {
             Self::Ephemeral(sub) => sub.close().await,
             Self::Replayable(sub) => sub.close().await,
@@ -413,16 +482,17 @@ impl<Id: MeshIdentity, C: TopicCheckpointPort> ForwardedSubscriber<Id, C> {
     }
 }
 
-async fn forward_ephemeral_subscription<Id, P>(
-    inner: Arc<TopicCapabilityInner<Id, P, NoCheckpoint>>,
+async fn forward_subscription<Id, P, Checkpoints, Stream>(
+    inner: Arc<TopicCapabilityInner<Id, P, Checkpoints>>,
     subscription_id: TopicSubscriptionId,
-    mut subscriber: TopicSubscriber<Value, Id, NoCheckpoint>,
+    mut subscriber: Stream,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), MeshCloseError>
 where
     Id: MeshIdentity,
     P: Protocol<Addr = MailAddr> + 'static,
-    P::Msg: From<TopicEffectEvent> + Send + 'static,
+    Stream: TopicSubscriberStream + Send + 'static,
+    P::Msg: From<TopicEffectEvent<Stream::CheckpointError>> + Send + 'static,
 {
     let owner_retired = inner.owner_termination.clone().into_future();
     tokio::pin!(owner_retired);
@@ -430,7 +500,7 @@ where
         let received = tokio::select! {
             _stopped = &mut stop => break,
             _retired = &mut owner_retired => break,
-            event = subscriber.recv() => event,
+            event = subscriber.recv_event() => event,
         };
         let is_ended = matches!(received, TopicRecv::Ended(_));
         let Some(effect_event) = map_recv_to_event(subscription_id, received) else {
@@ -453,51 +523,7 @@ where
         let mut subscriptions = inner.subscriptions.lock();
         subscriptions.remove(&subscription_id)
     };
-    subscriber.close().await
-}
-
-async fn forward_replayable_subscription<Id, P, C>(
-    inner: Arc<TopicCapabilityInner<Id, P, C>>,
-    subscription_id: TopicSubscriptionId,
-    mut subscriber: ForwardedSubscriber<Id, C>,
-    mut stop: oneshot::Receiver<()>,
-) -> Result<(), MeshCloseError>
-where
-    Id: MeshIdentity,
-    P: Protocol<Addr = MailAddr> + 'static,
-    P::Msg: From<TopicEffectEvent<C::Error>> + Send + 'static,
-    C: TopicCheckpointPort,
-{
-    let owner_retired = inner.owner_termination.clone().into_future();
-    tokio::pin!(owner_retired);
-    loop {
-        let received = tokio::select! {
-            _stopped = &mut stop => break,
-            _retired = &mut owner_retired => break,
-            event = subscriber.recv() => event,
-        };
-        let is_ended = matches!(received, TopicRecv::Ended(_));
-        let Some(effect_event) = map_recv_to_event(subscription_id, received) else {
-            continue;
-        };
-        let send = inner
-            .recipient
-            .send_from(inner.origin, P::Msg::from(effect_event));
-        tokio::pin!(send);
-        let delivered = tokio::select! {
-            _stopped = &mut stop => false,
-            _retired = &mut owner_retired => false,
-            result = &mut send => result.is_ok(),
-        };
-        if !delivered || is_ended {
-            break;
-        }
-    }
-    let _removed = {
-        let mut subscriptions = inner.subscriptions.lock();
-        subscriptions.remove(&subscription_id)
-    };
-    subscriber.close().await
+    subscriber.close_stream().await
 }
 
 fn widen_infallible_checkpoint_error<Cause: Error + Send + Sync + 'static>(
@@ -601,7 +627,7 @@ where
         let (stop, stopped) = oneshot::channel();
         {
             let mut subscriptions = runner.inner.subscriptions.lock();
-            let forwarder = tokio::spawn(forward_ephemeral_subscription(
+            let forwarder = tokio::spawn(forward_subscription(
                 Arc::clone(&runner.inner),
                 subscription_id,
                 subscriber,
@@ -669,7 +695,7 @@ where
             }
         };
         let Some(subscription_id) = runner.inner.allocate_subscription_id() else {
-            drop(subscriber.close().await);
+            drop(subscriber.close_stream().await);
             return Outcome::Rejected {
                 operation,
                 reason: TopicSubscribeRefusal::TransportUnavailable,
@@ -679,7 +705,7 @@ where
         let contract = operation.contract;
         {
             let mut subscriptions = runner.inner.subscriptions.lock();
-            let forwarder = tokio::spawn(forward_replayable_subscription(
+            let forwarder = tokio::spawn(forward_subscription(
                 Arc::clone(&runner.inner),
                 subscription_id,
                 subscriber,

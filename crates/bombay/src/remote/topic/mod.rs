@@ -9,11 +9,13 @@ mod effects;
 mod publisher;
 mod subscriber;
 
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::PoisonError;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::mesh::{Mesh, MeshCloseError, MeshIdentity};
 use crate::address::MailAddr;
@@ -235,6 +237,16 @@ pub(super) fn build_topic_authority_request<Id: MeshIdentity>(
         grant_issuer: identity.topic_grant_issuer(topic),
         authority_revision: identity.topic_authority_revision(topic),
     }
+}
+
+const MAX_DEADLINE_HORIZON: Duration = Duration::from_hours(87_600);
+
+/// Compute a non-panicking [`Instant`] deadline even when `timeout` approaches
+/// `Duration::MAX`.
+pub(super) fn bounded_deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + MAX_DEADLINE_HORIZON)
 }
 
 /// Join one removed monitor/watchdog task cleanly, conserving teardown errors.

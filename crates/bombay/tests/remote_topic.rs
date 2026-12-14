@@ -8,7 +8,6 @@ use core::fmt;
 use core::future::Future;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -36,14 +35,15 @@ use bombay::ports::topic::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    NetworkLayout, TopicCheckpointCommitError, TopicPublishError, TopicPublisher, TopicRecv,
-    TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, topic_wire,
+    NetworkLayout, TopicCheckpointCommitError, TopicMatchError, TopicPublishError, TopicPublisher,
+    TopicRecv, TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, topic_wire,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use bombay::{MailboxCapacity, RunningApp};
 use network_support::certificates::{Holder, endpoints};
 use network_support::network::{EndpointRole, configuration, network, reserve_localhost_addresses};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 const PUBLISHER_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -62,6 +62,21 @@ struct TopicOwner {
 impl TopicOwner {
     const fn ping(&self) -> u64 {
         self.tag
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RetiringOwner {
+    tag: u64,
+}
+
+#[bombay::actor]
+impl RetiringOwner {
+    fn retire_by_fault(&self) -> u64 {
+        panic!(
+            "intentional actor retirement for live topic teardown witness (tag={})",
+            self.tag
+        );
     }
 }
 
@@ -106,13 +121,28 @@ async fn publish_order<Id: MeshIdentity>(
     .expect("order publish succeeds")
 }
 
-async fn expect_matched<Id: MeshIdentity>(publisher: &TopicPublisher<OrderEvent, Id>) {
-    assert_eq!(
-        within(publisher.wait_for_subscribers(Duration::from_secs(5)))
-            .await
-            .expect("wait_for_subscribers"),
-        TopicSubscriberMatch::Matched
-    );
+async fn expect_matched<Payload, Id: MeshIdentity>(publisher: &TopicPublisher<Payload, Id>) {
+    let matched = within(publisher.wait_for_subscribers(Duration::from_secs(5)))
+        .await
+        .expect("wait_for_subscribers");
+    assert_eq!(matched, TopicSubscriberMatch::Matched);
+}
+
+async fn wait_for_unmatched<Payload, Id: MeshIdentity>(publisher: &TopicPublisher<Payload, Id>) {
+    let outcome = within(async {
+        loop {
+            match publisher
+                .wait_for_subscribers(Duration::from_millis(40))
+                .await
+            {
+                Ok(TopicSubscriberMatch::TimedOut) => return,
+                Ok(TopicSubscriberMatch::Matched) => sleep(Duration::from_millis(20)).await,
+                Err(error) => panic!("unexpected wait_for_subscribers error: {error:?}"),
+            }
+        }
+    })
+    .await;
+    let () = outcome;
 }
 
 type TestApp =
@@ -202,12 +232,10 @@ async fn ephemeral_and_replayable_contract_separation_and_live_delivery() {
     .expect("ephemeral publisher opens");
 
     // No subscriber yet -> wait_for_subscribers times out cleanly without deadlocking.
-    assert_eq!(
-        within(publisher.wait_for_subscribers(Duration::from_millis(80)))
-            .await
-            .expect("wait completes"),
-        TopicSubscriberMatch::TimedOut
-    );
+    let initial_wait = within(publisher.wait_for_subscribers(Duration::from_millis(80)))
+        .await
+        .expect("wait completes");
+    assert_eq!(initial_wait, TopicSubscriberMatch::TimedOut);
 
     let mut subscriber = within(
         pair.subscriber_app
@@ -355,8 +383,9 @@ async fn permission_gating_pre_open_refusal_and_remote_denial() {
         AuthorizationDenial::Forbidden,
     );
     drop(publish_order(&publisher, 10, "denied").await);
+    let denied_wait = timeout(SHORT_WAIT, subscriber.recv()).await;
     assert!(
-        timeout(SHORT_WAIT, subscriber.recv()).await.is_err(),
+        denied_wait.is_err(),
         "denied remote publisher must not be delivered"
     );
     sub_auth.allow_remote_publisher(&gated_topic, &node(PUBLISHER_AID));
@@ -401,6 +430,8 @@ async fn live_revocation_tears_down_slow_consumer_and_idle_publisher() {
             .topic_subscriber::<TopicOwner, OrderEvent, _>(
                 gated_topic.clone(),
                 TopicSubscriberConfig::standard()
+                    .with_capacity(NonZeroUsize::new(2).expect("non-zero"))
+                    .with_overflow_policy(SubscriberOverflowPolicy::DropNewest)
                     .with_actor_name(actor_name("pay-sub"))
                     .with_authority_recheck_interval(Some(Duration::from_millis(25)))
                     .expect("non-zero interval"),
@@ -416,32 +447,48 @@ async fn live_revocation_tears_down_slow_consumer_and_idle_publisher() {
         .await
         .expect("subscriber authority initially valid");
 
-    // Buffer a valid message without calling recv(), then revoke subscriber authority.
-    drop(publish_order(&publisher, 11, "buffered-before-revoke").await);
-    sleep(Duration::from_millis(60)).await;
+    // Slow-consumer backpressure revocation: saturate and overflow the 2-slot
+    // buffer without calling recv(), revoke Subscribe, wait for background Zenoh
+    // undeclaration (TimedOut on peer publisher), then re-grant Subscribe and
+    // assert recv() STILL reports Revoked (proves watchdog ran in background).
+    for id in 10..14_u64 {
+        drop(publish_order(&publisher, id, "buffered-before-revoke").await);
+    }
     sub_auth.revoke_local(
         gated_topic.clone(),
         TopicOperation::Subscribe,
         AuthorizationRefusal::Hosting,
     );
+    wait_for_unmatched(&publisher).await;
+    sub_auth.grant_local(&gated_topic, TopicOperation::Subscribe);
+    let sub_end = within(subscriber.recv()).await;
     assert!(matches!(
-        within(subscriber.recv()).await,
+        sub_end,
         TopicRecv::Ended(TopicSubscriptionEnd::Revoked(AuthorizationRefusal::Hosting))
     ));
 
-    // Idle publisher revocation: background monitor tears down even without calling publish().
+    // Idle publisher revocation: background monitor tears down without publish().
+    // wait_for_subscribers inspects only lifecycle state (never calls authorize_topic),
+    // and re-granting Publish before calling publish() proves the monitor latched Revoked.
     pub_auth.revoke_local(
-        gated_topic,
+        gated_topic.clone(),
         TopicOperation::Publish,
         AuthorizationRefusal::Hosting,
     );
-    sleep(Duration::from_millis(80)).await;
+    let match_err = within(publisher.wait_for_subscribers(Duration::from_secs(2)))
+        .await
+        .expect_err("background monitor must wake wait_for_subscribers with Revoked");
+    assert!(matches!(
+        match_err,
+        TopicMatchError::Revoked(AuthorizationRefusal::Hosting)
+    ));
+    pub_auth.grant_local(&gated_topic, TopicOperation::Publish);
     let post_revoke = within(publisher.publish(&OrderEvent {
-        id: 12,
-        label: String::from("after-idle-revoke"),
+        id: 15,
+        label: String::from("after-idle-revoke-regrant"),
     }))
     .await
-    .expect_err("revoked publisher must reject publish");
+    .expect_err("latched revoked publisher must remain revoked even after re-grant");
     assert!(matches!(
         post_revoke,
         TopicPublishError::Revoked(AuthorizationRefusal::Hosting)
@@ -454,53 +501,101 @@ async fn live_revocation_tears_down_slow_consumer_and_idle_publisher() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actor_retirement_automatically_tears_down_publisher_and_subscriber() {
-    let pair = start_mesh_pair(None, None, DiscoveryEpoch::Volatile).await;
-    let t = topic("lifecycle/retire");
+    let [listen_addr] = reserve_localhost_addresses::<1>();
+    let tls_addr = format!("tls/{listen_addr}");
+    let sub_id = SimulatedMeshIdentity::new(
+        node(SUBSCRIBER_AID),
+        deployment(),
+        configuration(&tls_addr, &EndpointRole::Receiver),
+        SECRET,
+    );
+    let subscriber_app = within(
+        App::new()
+            .test_identity(sub_id)
+            .actor(TopicOwner::default())
+            .actor(RetiringOwner::default())
+            .start(),
+    )
+    .await
+    .expect("subscriber app starts");
 
+    let pub_id = SimulatedMeshIdentity::new(
+        node(PUBLISHER_AID),
+        deployment(),
+        configuration(&tls_addr, &EndpointRole::Caller),
+        SECRET,
+    );
+    let publisher_app = within(
+        App::new()
+            .test_identity(pub_id)
+            .actor(TopicOwner::default())
+            .actor(RetiringOwner::default())
+            .start(),
+    )
+    .await
+    .expect("publisher app starts");
+
+    let t = topic("lifecycle/retire");
     let publisher = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("retire-pub")),
-            ),
+        publisher_app.topic_publisher::<RetiringOwner, OrderEvent, _>(
+            t.clone(),
+            TopicPublisherConfig::ephemeral().with_actor_name(actor_name("retire-pub")),
+        ),
     )
     .await
     .expect("publisher opens");
     let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                t,
-                TopicSubscriberConfig::standard().with_actor_name(actor_name("retire-sub")),
-            ),
+        subscriber_app.topic_subscriber::<RetiringOwner, OrderEvent, _>(
+            t,
+            TopicSubscriberConfig::standard().with_actor_name(actor_name("retire-sub")),
+        ),
     )
     .await
     .expect("subscriber opens");
     expect_matched(&publisher).await;
 
-    within(pair.subscriber_app.shutdown())
+    // Retire RetiringOwner on the LIVE subscriber_app while Mesh and TopicOwner stay open.
+    let sub_retire_call =
+        within(subscriber_app.actor::<RetiringOwner, _>().retire_by_fault()).await;
+    assert!(sub_retire_call.is_err());
+    let sub_ping = within(subscriber_app.actor::<TopicOwner, _>().ping())
         .await
-        .expect("subscriber app shuts down cleanly");
+        .expect("sibling actor stays live");
+    assert_eq!(sub_ping, 0);
+    let sub_end = within(subscriber.recv()).await;
     assert!(matches!(
-        within(subscriber.recv()).await,
-        TopicRecv::Ended(TopicSubscriptionEnd::OwnerRetired | TopicSubscriptionEnd::Closed)
+        sub_end,
+        TopicRecv::Ended(TopicSubscriptionEnd::OwnerRetired)
     ));
+    wait_for_unmatched(&publisher).await;
 
-    within(pair.publisher_app.shutdown())
+    // Retire RetiringOwner on the LIVE publisher_app while Mesh and TopicOwner stay open.
+    let pub_retire_call = within(publisher_app.actor::<RetiringOwner, _>().retire_by_fault()).await;
+    assert!(pub_retire_call.is_err());
+    let pub_ping = within(publisher_app.actor::<TopicOwner, _>().ping())
         .await
-        .expect("publisher app shuts down cleanly");
+        .expect("sibling actor stays live");
+    assert_eq!(pub_ping, 0);
     let pub_err = within(publisher.publish(&OrderEvent {
         id: 1,
-        label: String::from("after-shutdown"),
+        label: String::from("after-actor-retirement"),
     }))
     .await
     .expect_err("retired publisher must reject");
-    assert!(matches!(
-        pub_err,
-        TopicPublishError::OwnerRetired | TopicPublishError::MeshClosed
-    ));
+    assert!(matches!(pub_err, TopicPublishError::OwnerRetired));
 
     within(publisher.close()).await.expect("idempotent close");
     within(subscriber.close()).await.expect("idempotent close");
+    let pub_shutdown = within(publisher_app.shutdown()).await;
+    assert!(
+        pub_shutdown.is_err(),
+        "intentional actor fault must be reported in shutdown report"
+    );
+    let sub_shutdown = within(subscriber_app.shutdown()).await;
+    assert!(
+        sub_shutdown.is_err(),
+        "intentional actor fault must be reported in shutdown report"
+    );
 }
 
 fn unwrap_delivery<E: std::error::Error + Send + Sync + 'static>(
@@ -520,8 +615,9 @@ async fn assert_overflow_outcome<Id: MeshIdentity>(
         SubscriberOverflowPolicy::DropNewest => (0_u64, 1_u64),
         SubscriberOverflowPolicy::DropOldest => (3_u64, 4_u64),
         SubscriberOverflowPolicy::FailSubscription => {
+            let ended = within(subscriber.recv()).await;
             assert!(matches!(
-                within(subscriber.recv()).await,
+                ended,
                 TopicRecv::Ended(TopicSubscriptionEnd::Overflowed { dropped }) if dropped >= 1
             ));
             return;
@@ -566,7 +662,7 @@ async fn overflow_policies_drop_newest_drop_oldest_and_fail_subscription() {
         let mut subscriber = within(
             pair.subscriber_app
                 .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                    t,
+                    t.clone(),
                     TopicSubscriberConfig::standard()
                         .with_capacity(cap)
                         .with_overflow_policy(policy)
@@ -575,13 +671,28 @@ async fn overflow_policies_drop_newest_drop_oldest_and_fail_subscription() {
         )
         .await
         .expect("subscriber");
+        // Sentinel subscriber on the same subscriber session proves all 5 frames
+        // crossed Zenoh transport before draining `subscriber` (no fixed sleep).
+        let mut sentinel = within(
+            pair.subscriber_app
+                .topic_subscriber::<TopicOwner, OrderEvent, _>(
+                    t,
+                    TopicSubscriberConfig::standard().with_actor_name(actor_name("burst-sentinel")),
+                ),
+        )
+        .await
+        .expect("sentinel");
         expect_matched(&publisher).await;
 
         for id in 0..5_u64 {
             drop(publish_order(&publisher, id, "burst").await);
         }
-        sleep(Duration::from_millis(120)).await;
+        for expected_id in 0..5_u64 {
+            let observed = unwrap_delivery(within(sentinel.recv()).await);
+            assert_eq!(observed.payload().id, expected_id);
+        }
         assert_overflow_outcome(policy, &mut subscriber).await;
+        within(sentinel.close()).await.expect("close sentinel");
         within(publisher.close()).await.expect("close publisher");
         within(subscriber.close()).await.expect("close subscriber");
     }
@@ -817,7 +928,8 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     .await
     .expect("pub_a");
     expect_matched(&pub_a).await;
-    assert_eq!(publish_order(&pub_a, 0, "s0").await.sequence, 0);
+    let first_receipt = publish_order(&pub_a, 0, "s0").await;
+    assert_eq!(first_receipt.sequence, 0);
     within(pub_a.close()).await.expect("close pub_a");
 
     // Reopen publisher for the same (actor, topic): sequence MUST continue at 1.
@@ -831,7 +943,8 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     .await
     .expect("pub_b");
     expect_matched(&pub_b).await;
-    assert_eq!(publish_order(&pub_b, 1, "s1").await.sequence, 1);
+    let second_receipt = publish_order(&pub_b, 1, "s1").await;
+    assert_eq!(second_receipt.sequence, 1);
 
     let d0 = match within(subscriber.recv()).await {
         TopicRecv::Delivery(d) => d,
@@ -861,8 +974,9 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
 
     pub_auth.set_discovery_epoch(epoch_1);
     drop(publish_order(&pub_b, 3, "stale-epoch").await);
+    let stale_outcome = within(subscriber.recv()).await;
     assert!(matches!(
-        within(subscriber.recv()).await,
+        stale_outcome,
         TopicRecv::RejectedProvenance {
             provenance: TopicSequenceProvenance::StaleEpoch { observed, current },
             ..
@@ -871,6 +985,123 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
 
     within(pub_b.close()).await.expect("close pub_b");
     within(subscriber.close()).await.expect("close sub");
+    pair.shutdown().await;
+}
+
+async fn start_second_runtime_publisher_app(address: &str) -> TestApp {
+    let peer_addr = address.strip_prefix("tls/").expect("tls prefix").to_owned();
+    let second_runtime_id = SimulatedMeshIdentity::new(
+        node(PUBLISHER_AID),
+        deployment(),
+        network(NetworkLayout::Peer {
+            connect: Some(endpoints(&Holder::Caller, vec![peer_addr])),
+            listen: None,
+        }),
+        SECRET,
+    );
+    within(
+        App::new()
+            .test_identity(second_runtime_id)
+            .actor(TopicOwner::default())
+            .start(),
+    )
+    .await
+    .expect("second runtime app starts")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_stale_session_and_undecodable_payload_preserves_gap() {
+    let pair = start_mesh_pair(None, None, DiscoveryEpoch::Volatile).await;
+    let t = topic("fencing/volatile-and-gap");
+    let second_pub_app = start_second_runtime_publisher_app(&pair.address).await;
+
+    let mut subscriber = within(
+        pair.subscriber_app
+            .topic_subscriber::<TopicOwner, OrderEvent, _>(
+                t.clone(),
+                TopicSubscriberConfig::standard().with_actor_name(actor_name("gap-sub")),
+            ),
+    )
+    .await
+    .expect("subscriber");
+    let pub_runtime_1 = within(
+        pair.publisher_app
+            .topic_publisher::<TopicOwner, serde_json::Value, _>(
+                t.clone(),
+                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("gap-pub")),
+            ),
+    )
+    .await
+    .expect("pub_runtime_1");
+    let pub_runtime_2 = within(second_pub_app.topic_publisher::<TopicOwner, OrderEvent, _>(
+        t,
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("gap-pub")),
+    ))
+    .await
+    .expect("pub_runtime_2");
+    expect_matched(&pub_runtime_1).await;
+    expect_matched(&pub_runtime_2).await;
+
+    // 1. Valid OrderEvent at seq 0, undecodable JSON at seq 1, valid OrderEvent at seq 2:
+    //    seq 1 MUST NOT advance provenance, so seq 2 reports Gap { expected: 1, observed: 2, missed: 1 }.
+    let r0 = within(pub_runtime_1.publish(&serde_json::json!({"id": 10, "label": "ok-0"})))
+        .await
+        .expect("seq 0");
+    let r1 = within(pub_runtime_1.publish(&serde_json::json!({"wrong_schema": true})))
+        .await
+        .expect("seq 1");
+    let r2 = within(pub_runtime_1.publish(&serde_json::json!({"id": 12, "label": "ok-2"})))
+        .await
+        .expect("seq 2");
+    assert_eq!((r0.sequence, r1.sequence, r2.sequence), (0, 1, 2));
+
+    let d0 = unwrap_delivery(within(subscriber.recv()).await);
+    assert_eq!(d0.payload().id, 10);
+    assert_eq!(
+        *d0.provenance(),
+        TopicSequenceProvenance::Initial { sequence: 0 }
+    );
+    let d2 = unwrap_delivery(within(subscriber.recv()).await);
+    assert_eq!(d2.payload().id, 12);
+    assert_eq!(
+        *d2.provenance(),
+        TopicSequenceProvenance::Gap {
+            expected: 1,
+            observed: 2,
+            missed: 1,
+        }
+    );
+
+    // 2. Second runtime sharing PUBLISHER_AID triggers SessionReset; subsequent frame from
+    //    retired runtime 1 MUST be rejected as StaleSession (never Delivery).
+    drop(publish_order(&pub_runtime_2, 20, "new-session").await);
+    let reset_delivery = unwrap_delivery(within(subscriber.recv()).await);
+    assert_eq!(reset_delivery.payload().id, 20);
+    assert!(matches!(
+        reset_delivery.provenance(),
+        TopicSequenceProvenance::SessionReset { sequence: 0, .. }
+    ));
+
+    let stale_receipt =
+        within(pub_runtime_1.publish(&serde_json::json!({"id": 21, "label": "old-session"})))
+            .await
+            .expect("old runtime emits seq 3");
+    assert_eq!(stale_receipt.sequence, 3);
+    let stale_outcome = within(subscriber.recv()).await;
+    assert!(matches!(
+        stale_outcome,
+        TopicRecv::RejectedProvenance {
+            provenance: TopicSequenceProvenance::StaleSession { .. },
+            ..
+        }
+    ));
+
+    within(pub_runtime_1.close()).await.expect("close r1");
+    within(pub_runtime_2.close()).await.expect("close r2");
+    within(subscriber.close()).await.expect("close sub");
+    within(second_pub_app.shutdown())
+        .await
+        .expect("shutdown second pub");
     pair.shutdown().await;
 }
 
@@ -888,6 +1119,10 @@ impl std::error::Error for FaultStoreError {}
 struct FaultInjectingCheckpoints {
     inner: InMemoryTopicCheckpoints,
     fail_next_load: AtomicBool,
+    corrupt_next_load_key: AtomicBool,
+    pause_next_load: AtomicBool,
+    load_entered: Notify,
+    release_load: Notify,
     uncertain_after_commit: AtomicBool,
 }
 
@@ -896,6 +1131,10 @@ impl FaultInjectingCheckpoints {
         Self {
             inner: InMemoryTopicCheckpoints::standard(),
             fail_next_load: AtomicBool::new(false),
+            corrupt_next_load_key: AtomicBool::new(false),
+            pause_next_load: AtomicBool::new(false),
+            load_entered: Notify::new(),
+            release_load: Notify::new(),
             uncertain_after_commit: AtomicBool::new(false),
         }
     }
@@ -936,10 +1175,26 @@ impl TopicCheckpointPort for FaultInjectingCheckpoints {
         &'a self,
         key: &'a TopicCheckpointKey,
     ) -> Result<Option<TopicCheckpoint>, TopicCheckpointError<Self::Error>> {
+        if self.pause_next_load.swap(false, Ordering::Relaxed) {
+            self.load_entered.notify_one();
+            self.release_load.notified().await;
+        }
         if self.fail_next_load.swap(false, Ordering::Relaxed) {
             return Err(TopicCheckpointError::Unavailable(FaultStoreError(
                 "injected checkpoint load failure",
             )));
+        }
+        if self.corrupt_next_load_key.swap(false, Ordering::Relaxed) {
+            let mut foreign_key = key.clone();
+            foreign_key.topic = topic("foreign/scope");
+            return Ok(Some(TopicCheckpoint {
+                key: foreign_key,
+                epoch: DiscoveryEpoch::Volatile,
+                publisher_runtime: RuntimeSessionId::try_from(Box::<str>::from("rt-foreign"))
+                    .expect("runtime"),
+                last_sequence: 0,
+                revision: NonZeroU64::MIN,
+            }));
         }
         self.inner
             .load(key)
@@ -977,7 +1232,7 @@ async fn verify_conflict_refresh(
         reconciled.key.clone(),
         fenced_1,
         reconciled.publisher_runtime.clone(),
-        3,
+        4,
     )
     .expect("valid");
     let ext_cp = within(store.inner.commit(
@@ -988,11 +1243,11 @@ async fn verify_conflict_refresh(
     .expect("external bump");
     assert_eq!(ext_cp.revision.get(), 3);
 
-    drop(publish_order(publisher, 3, "seq-3").await);
-    let _d3 = within(sub.recv()).await;
     drop(publish_order(publisher, 4, "seq-4").await);
-    let d4 = unwrap_delivery(within(sub.recv()).await);
-    let conflict = within(sub.commit_checkpoint(&d4))
+    let _d4 = within(sub.recv()).await;
+    drop(publish_order(publisher, 5, "seq-5").await);
+    let d5 = unwrap_delivery(within(sub.recv()).await);
+    let conflict = within(sub.commit_checkpoint(&d5))
         .await
         .expect_err("stale cached revision returns Conflict");
     assert!(matches!(
@@ -1002,10 +1257,10 @@ async fn verify_conflict_refresh(
             ..
         }) if rev.get() == 3
     ));
-    let cp4 = within(sub.commit_checkpoint(&d4))
+    let cp5 = within(sub.commit_checkpoint(&d5))
         .await
         .expect("retry after conflict refresh succeeds");
-    assert_eq!((cp4.revision.get(), cp4.last_sequence), (4, 4));
+    assert_eq!((cp5.revision.get(), cp5.last_sequence), (4, 5));
 }
 
 async fn verify_conflict_and_restart_resume(
@@ -1030,10 +1285,10 @@ async fn verify_conflict_and_restart_resume(
     .await
     .expect("restarted sub");
     expect_matched(publisher).await;
-    drop(publish_order(publisher, 5, "after-restart").await);
-    let d5 = unwrap_delivery(within(restarted_sub.recv()).await);
-    assert_eq!(d5.binding().sequence, 5);
-    assert_eq!(*d5.provenance(), TopicSequenceProvenance::InOrder);
+    drop(publish_order(publisher, 6, "after-restart").await);
+    let d6 = unwrap_delivery(within(restarted_sub.recv()).await);
+    assert_eq!(d6.binding().sequence, 6);
+    assert_eq!(*d6.provenance(), TopicSequenceProvenance::InOrder);
     within(restarted_sub.close())
         .await
         .expect("close restarted");
@@ -1077,49 +1332,62 @@ async fn replayable_checkpoint_resume_uncertain_recovery_conflict_and_fail_close
     .expect("wrong sub");
     expect_matched(&publisher).await;
 
-    // 1. Fail-closed lazy load on cache miss.
+    // 1. Fail-closed lazy load on cache miss + scope-mismatched checkpoint guard.
     store.fail_next_load.store(true, Ordering::Relaxed);
     drop(publish_order(&publisher, 0, "load-fail").await);
+    let load_failed = within(sub.recv()).await;
     assert!(matches!(
-        within(sub.recv()).await,
+        load_failed,
         TopicRecv::CheckpointLoadFailed {
             error: TopicCheckpointError::Unavailable(_),
             ..
         }
     ));
+    store.corrupt_next_load_key.store(true, Ordering::Relaxed);
+    drop(publish_order(&publisher, 0, "foreign-scope-cp").await);
+    let foreign_failed = within(sub.recv()).await;
+    assert!(matches!(
+        foreign_failed,
+        TopicRecv::CheckpointLoadFailed {
+            error: TopicCheckpointError::Regression,
+            ..
+        }
+    ));
 
     // 2. Normal delivery + WrongSubscriber guard + CAS commit.
-    drop(publish_order(&publisher, 1, "commit-1").await);
-    let d1 = match within(sub.recv()).await {
-        TopicRecv::Delivery(d) => d,
-        other => panic!("expected d1, got {other:?}"),
-    };
-    assert!(matches!(
-        within(wrong_sub.commit_checkpoint(&d1)).await,
-        Err(TopicCheckpointCommitError::WrongSubscriber)
-    ));
-    let cp1 = within(sub.commit_checkpoint(&d1)).await.expect("cp1");
-    assert_eq!((cp1.revision.get(), cp1.last_sequence), (1, 1));
-
-    // 3. Inject Uncertain after durable write; retry reloads and returns Ok idempotently.
-    drop(publish_order(&publisher, 2, "uncertain-2").await);
+    drop(publish_order(&publisher, 2, "commit-2").await);
     let d2 = match within(sub.recv()).await {
         TopicRecv::Delivery(d) => d,
         other => panic!("expected d2, got {other:?}"),
     };
-    store.uncertain_after_commit.store(true, Ordering::Relaxed);
+    let wrong_commit = within(wrong_sub.commit_checkpoint(&d2)).await;
     assert!(matches!(
-        within(sub.commit_checkpoint(&d2)).await,
+        wrong_commit,
+        Err(TopicCheckpointCommitError::WrongSubscriber)
+    ));
+    let cp1 = within(sub.commit_checkpoint(&d2)).await.expect("cp1");
+    assert_eq!((cp1.revision.get(), cp1.last_sequence), (1, 2));
+
+    // 3. Inject Uncertain after durable write; retry reloads and returns Ok idempotently.
+    drop(publish_order(&publisher, 3, "uncertain-3").await);
+    let d3 = match within(sub.recv()).await {
+        TopicRecv::Delivery(d) => d,
+        other => panic!("expected d3, got {other:?}"),
+    };
+    store.uncertain_after_commit.store(true, Ordering::Relaxed);
+    let uncertain_commit = within(sub.commit_checkpoint(&d3)).await;
+    assert!(matches!(
+        uncertain_commit,
         Err(TopicCheckpointCommitError::Store(
             TopicCheckpointError::Uncertain(_)
         ))
     ));
-    let reconciled = within(sub.commit_checkpoint(&d2))
+    let reconciled = within(sub.commit_checkpoint(&d3))
         .await
         .expect("post-Uncertain reload reconciles idempotently");
     assert_eq!(
         (reconciled.revision.get(), reconciled.last_sequence),
-        (2, 2)
+        (2, 3)
     );
 
     // 4 & 5. Conflict cache refresh + restart resume.
@@ -1127,6 +1395,61 @@ async fn replayable_checkpoint_resume_uncertain_recovery_conflict_and_fail_close
         .await;
     within(wrong_sub.close()).await.expect("close wrong_sub");
     within(publisher.close()).await.expect("close publisher");
+    pair.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriber_revocation_during_async_checkpoint_load_never_delivers() {
+    let sub_auth = SimulatedTopicAuthority::new();
+    let fenced_1 = DiscoveryEpoch::Fenced(NonZeroU64::MIN);
+    let pair = start_mesh_pair(None, Some(sub_auth.clone()), fenced_1).await;
+    let t = topic("durable/toctou-revoke");
+    let store = Arc::new(FaultInjectingCheckpoints::new());
+
+    let publisher = within(
+        pair.publisher_app
+            .topic_publisher::<TopicOwner, OrderEvent, _>(
+                t.clone(),
+                TopicPublisherConfig::replayable().with_actor_name(actor_name("toctou-pub")),
+            ),
+    )
+    .await
+    .expect("pub");
+    let mut subscriber = within(
+        pair.subscriber_app
+            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+                t.clone(),
+                TopicSubscriberConfig::standard()
+                    .with_actor_name(actor_name("toctou-sub"))
+                    .with_authority_recheck_interval(None)
+                    .expect("none ok"),
+                Arc::clone(&store),
+            ),
+    )
+    .await
+    .expect("sub");
+    expect_matched(&publisher).await;
+
+    store.pause_next_load.store(true, Ordering::Relaxed);
+    drop(publish_order(&publisher, 1, "in-flight-during-revoke").await);
+
+    let recv_task = tokio::spawn(async move {
+        let outcome = subscriber.recv().await;
+        (outcome, subscriber)
+    });
+    within(store.load_entered.notified()).await;
+    // Revoke Subscribe WHILE recv() is suspended inside checkpoints.load().await.
+    sub_auth.revoke_local(t, TopicOperation::Subscribe, AuthorizationRefusal::Hosting);
+    store.release_load.notify_one();
+
+    let (outcome, subscriber) = within(recv_task).await.expect("recv task joins");
+    assert!(matches!(
+        outcome,
+        TopicRecv::Ended(TopicSubscriptionEnd::Revoked(AuthorizationRefusal::Hosting))
+    ));
+
+    within(subscriber.close()).await.expect("close sub");
+    within(publisher.close()).await.expect("close pub");
     pair.shutdown().await;
 }
 
@@ -1163,6 +1486,7 @@ enum TopicActorReport {
     UnsubscribeCompleted(TopicUnsubscribeReceipt),
     Delivered {
         subscription_id: TopicSubscriptionId,
+        provenance: TopicSequenceProvenance,
         payload_json: Arc<[u8]>,
     },
     Ended {
@@ -1270,7 +1594,9 @@ impl PureTopicActor {
                     PublishTopicEffect {
                         topic,
                         config: TopicPublisherConfig::ephemeral()
-                            .with_actor_name(actor_name("pure-pub")),
+                            .with_actor_name(actor_name("pure-pub"))
+                            .with_authority_recheck_interval(Some(Duration::from_millis(25)))
+                            .expect("non-zero interval"),
                         payload_json: payload,
                     },
                 ),
@@ -1283,7 +1609,9 @@ impl PureTopicActor {
                     topic,
                     contract,
                     config: TopicSubscriberConfig::standard()
-                        .with_actor_name(actor_name("pure-sub")),
+                        .with_actor_name(actor_name("pure-sub"))
+                        .with_authority_recheck_interval(Some(Duration::from_millis(25)))
+                        .expect("non-zero interval"),
                 }))
             }
             TopicActorCommand::Unsubscribe(subscription_id) => {
@@ -1300,6 +1628,7 @@ impl PureTopicActor {
                         self.reports.clone(),
                         TopicActorReport::Delivered {
                             subscription_id: delivery.subscription_id,
+                            provenance: delivery.provenance,
                             payload_json: delivery.payload_json,
                         },
                     ))
@@ -1405,9 +1734,181 @@ async fn launch_replayable_topic_actor(
     }
 }
 
+async fn start_bounded_mailbox_pair(
+    pub_authority: Option<SimulatedTopicAuthority>,
+    sub_authority: Option<SimulatedTopicAuthority>,
+    sub_mailbox_capacity: MailboxCapacity,
+) -> MeshPair {
+    let [listen_addr] = reserve_localhost_addresses::<1>();
+    let tls_addr = format!("tls/{listen_addr}");
+    let mut sub_id = SimulatedMeshIdentity::new(
+        node(SUBSCRIBER_AID),
+        deployment(),
+        configuration(&tls_addr, &EndpointRole::Receiver),
+        SECRET,
+    );
+    if let Some(auth) = sub_authority {
+        sub_id = sub_id.with_topic_authority(auth);
+    }
+    let subscriber_app = within(
+        App::new()
+            .mailbox_capacity(sub_mailbox_capacity)
+            .test_identity(sub_id)
+            .actor(TopicOwner::default())
+            .start(),
+    )
+    .await
+    .expect("subscriber app starts");
+
+    let mut pub_id = SimulatedMeshIdentity::new(
+        node(PUBLISHER_AID),
+        deployment(),
+        configuration(&tls_addr, &EndpointRole::Caller),
+        SECRET,
+    );
+    if let Some(auth) = pub_authority {
+        pub_id = pub_id.with_topic_authority(auth);
+    }
+    let publisher_app = within(
+        App::new()
+            .test_identity(pub_id)
+            .actor(TopicOwner::default())
+            .start(),
+    )
+    .await
+    .expect("publisher app starts");
+
+    MeshPair {
+        address: tls_addr,
+        publisher_app,
+        subscriber_app,
+    }
+}
+
+async fn verify_capability_regrant_and_payload_refusals(
+    pub_auth: &SimulatedTopicAuthority,
+    pub_actor: &mut LaunchedTopicActor,
+    t: TopicName,
+) {
+    // Stale revoked cached publisher must be evicted and re-opened transparently on re-grant.
+    pub_auth.revoke_local(
+        t.clone(),
+        TopicOperation::Publish,
+        AuthorizationRefusal::Hosting,
+    );
+    sleep(Duration::from_millis(120)).await;
+    pub_auth.grant_local(&t, TopicOperation::Publish);
+    send_cmd(
+        &pub_actor.cmd,
+        &pub_actor.recipient,
+        TopicActorCommand::Publish {
+            topic: t.clone(),
+            payload: Arc::from(&br#"{"id":8,"label":"after-regrant"}"#[..]),
+        },
+    )
+    .await;
+    let regrant_report = next_report(&mut pub_actor.reports).await;
+    assert!(matches!(
+        regrant_report,
+        TopicActorReport::PublishCompleted(_)
+    ));
+
+    // Syntax error -> InvalidPayload; oversized JSON -> WireLimits (Law 2).
+    send_cmd(
+        &pub_actor.cmd,
+        &pub_actor.recipient,
+        TopicActorCommand::Publish {
+            topic: t.clone(),
+            payload: Arc::from(&b"{not-json"[..]),
+        },
+    )
+    .await;
+    let invalid_report = next_report(&mut pub_actor.reports).await;
+    assert!(matches!(
+        invalid_report,
+        TopicActorReport::PublishRejected(TopicPublishRefusal::InvalidPayload)
+    ));
+
+    let oversized = format!(r#"{{"blob":"{}"}}"#, "x".repeat(70_000)).into_bytes();
+    send_cmd(
+        &pub_actor.cmd,
+        &pub_actor.recipient,
+        TopicActorCommand::Publish {
+            topic: t,
+            payload: Arc::from(oversized),
+        },
+    )
+    .await;
+    let limits_report = next_report(&mut pub_actor.reports).await;
+    assert!(matches!(
+        limits_report,
+        TopicActorReport::PublishRejected(TopicPublishRefusal::WireLimits)
+    ));
+}
+
+async fn saturate_sink_and_unsubscribe(
+    sub: &mut LaunchedTopicActor,
+    pub_actor: &mut LaunchedTopicActor,
+    t: &TopicName,
+    sub_id: TopicSubscriptionId,
+) {
+    // Saturate the 2-slot `sink` mailbox and PROVE it is blocked on backpressure
+    // before issuing `UnsubscribeTopicEffect`, verifying forwarder does not deadlock.
+    for fill in 0..8_u64 {
+        send_cmd(
+            &pub_actor.cmd,
+            &pub_actor.recipient,
+            TopicActorCommand::Publish {
+                topic: t.clone(),
+                payload: Arc::from(format!(r#"{{"id":{fill},"label":"fill"}}"#).into_bytes()),
+            },
+        )
+        .await;
+        let _receipt = next_report(&mut pub_actor.reports).await;
+    }
+    let sink_recipient = sub.sink.recipient();
+    let probe_blocked = within(async {
+        loop {
+            let attempt = timeout(
+                Duration::from_millis(40),
+                sub.cmd
+                    .send(&sink_recipient, TopicActorCommand::Unsubscribe(sub_id)),
+            )
+            .await;
+            if attempt.is_err() {
+                return true;
+            }
+        }
+    })
+    .await;
+    assert!(
+        probe_blocked,
+        "sink mailbox must reach full-backpressure boundary"
+    );
+
+    send_cmd(
+        &sub.cmd,
+        &sub.recipient,
+        TopicActorCommand::Unsubscribe(sub_id),
+    )
+    .await;
+    let unsub_report = next_report(&mut sub.reports).await;
+    assert!(matches!(
+        unsub_report,
+        TopicActorReport::UnsubscribeCompleted(TopicUnsubscribeReceipt { subscription_id })
+            if subscription_id == sub_id
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe() {
-    let mut pair = start_mesh_pair(None, None, DiscoveryEpoch::Volatile).await;
+    let pub_auth = SimulatedTopicAuthority::new();
+    let mut pair = start_bounded_mailbox_pair(
+        Some(pub_auth.clone()),
+        None,
+        MailboxCapacity::new(2).expect("non-zero mailbox capacity"),
+    )
+    .await;
     let t = topic("effects/orders");
     let mut sub = launch_ephemeral_topic_actor(&mut pair.subscriber_app, "effect-sub").await;
     let mut pub_actor = launch_ephemeral_topic_actor(&mut pair.publisher_app, "effect-pub").await;
@@ -1421,8 +1922,9 @@ async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe
         },
     )
     .await;
+    let rejected_replay = next_report(&mut sub.reports).await;
     assert!(matches!(
-        next_report(&mut sub.reports).await,
+        rejected_replay,
         TopicActorReport::SubscribeRejected(TopicSubscribeRefusal::CheckpointsRequired)
     ));
 
@@ -1450,8 +1952,9 @@ async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe
         },
     )
     .await;
+    let pub_report = next_report(&mut pub_actor.reports).await;
     assert!(matches!(
-        next_report(&mut pub_actor.reports).await,
+        pub_report,
         TopicActorReport::PublishCompleted(TopicPublishReceipt { sequence: 0, .. })
     ));
     let TopicActorCommand::TopicEvent(event) =
@@ -1463,65 +1966,64 @@ async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe
         panic!("expected Delivered");
     };
     assert_eq!(delivery.subscription_id, sub_id);
-    assert_eq!(
-        serde_json::from_slice::<OrderEvent>(&delivery.payload_json)
-            .expect("json")
-            .id,
-        7
-    );
+    let decoded_order = serde_json::from_slice::<OrderEvent>(&delivery.payload_json).expect("json");
+    assert_eq!(decoded_order.id, 7);
 
-    // Fill recipient mailbox completely and confirm UnsubscribeTopicEffect still completes promptly.
-    for fill in 0..MailboxCapacity::default().get().saturating_add(4) {
-        send_cmd(
-            &pub_actor.cmd,
-            &pub_actor.recipient,
-            TopicActorCommand::Publish {
-                topic: t.clone(),
-                payload: Arc::from(format!(r#"{{"id":{fill},"label":"fill"}}"#).into_bytes()),
-            },
-        )
-        .await;
-        let _receipt = next_report(&mut pub_actor.reports).await;
-    }
-    sleep(Duration::from_millis(100)).await;
-    send_cmd(
-        &sub.cmd,
-        &sub.recipient,
-        TopicActorCommand::Unsubscribe(sub_id),
-    )
-    .await;
-    assert!(matches!(
-        next_report(&mut sub.reports).await,
-        TopicActorReport::UnsubscribeCompleted(TopicUnsubscribeReceipt { subscription_id })
-            if subscription_id == sub_id
-    ));
-
-    send_cmd(
-        &pub_actor.cmd,
-        &pub_actor.recipient,
-        TopicActorCommand::Publish {
-            topic: t,
-            payload: Arc::from(&b"{not-json"[..]),
-        },
-    )
-    .await;
-    assert!(matches!(
-        next_report(&mut pub_actor.reports).await,
-        TopicActorReport::PublishRejected(TopicPublishRefusal::InvalidPayload)
-    ));
-    let _seen_ids = BTreeSet::from([sub_id]);
+    saturate_sink_and_unsubscribe(&mut sub, &mut pub_actor, &t, sub_id).await;
+    verify_capability_regrant_and_payload_refusals(&pub_auth, &mut pub_actor, t).await;
     pair.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pure_behavior_replayable_capability_service_end_to_end() {
-    let mut pair = start_mesh_pair(None, None, DiscoveryEpoch::Volatile).await;
+    let sub_auth = SimulatedTopicAuthority::new();
+    let fenced_1 = DiscoveryEpoch::Fenced(NonZeroU64::MIN);
+    let mut pair = start_mesh_pair(None, Some(sub_auth.clone()), fenced_1).await;
     let replay_topic = topic("effects/replayable");
     let checkpoints = Arc::new(InMemoryTopicCheckpoints::standard());
-    let mut replay =
-        launch_replayable_topic_actor(&mut pair.subscriber_app, "replay-effect-sub", checkpoints)
-            .await;
 
+    // Open publisher first and capture its live RuntimeSessionId via a warmup probe
+    // on a scratch topic? Even cleaner: seed the checkpoint using a first delivery
+    // from `replay_pub`, close a bootstrap subscriber, then open `PureTopicActor`'s
+    // replayable subscription seeded from that exact checkpoint!
+    let replay_pub = within(
+        pair.publisher_app
+            .topic_publisher::<TopicOwner, OrderEvent, _>(
+                replay_topic.clone(),
+                TopicPublisherConfig::replayable().with_actor_name(actor_name("replay-effect-pub")),
+            ),
+    )
+    .await
+    .expect("replay pub");
+
+    // Pre-seed `checkpoints` with sequence 0 for `replay-effect-pub` (runtime discovered via
+    // an initial delivery on a direct replayable subscriber), then restart via TopicCapabilityService.
+    let mut seed_sub = within(
+        pair.subscriber_app
+            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+                replay_topic.clone(),
+                TopicSubscriberConfig::standard().with_actor_name(actor_name("replay-effect-sub")),
+                Arc::clone(&checkpoints),
+            ),
+    )
+    .await
+    .expect("seed sub");
+    expect_matched(&replay_pub).await;
+    drop(publish_order(&replay_pub, 98, "seed-seq-0").await);
+    let seeded_delivery = unwrap_delivery(within(seed_sub.recv()).await);
+    let committed_seed = within(seed_sub.commit_checkpoint(&seeded_delivery))
+        .await
+        .expect("seed checkpoint commits");
+    assert_eq!(committed_seed.last_sequence, 0);
+    within(seed_sub.close()).await.expect("close seed sub");
+
+    // Now launch PureTopicActor using the pre-seeded `checkpoints` store!
+    let mut replay = launch_replayable_topic_actor(
+        &mut pair.subscriber_app,
+        "replay-effect-sub",
+        Arc::clone(&checkpoints),
+    )
+    .await;
     send_cmd(
         &replay.cmd,
         &replay.recipient,
@@ -1538,65 +2040,44 @@ async fn pure_behavior_replayable_capability_service_end_to_end() {
         }
         other => panic!("expected replayable SubscribeCompleted, got {other:?}"),
     };
-
-    let replay_pub = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                replay_topic,
-                TopicPublisherConfig::replayable().with_actor_name(actor_name("replay-effect-pub")),
-            ),
-    )
-    .await
-    .expect("replay pub");
     expect_matched(&replay_pub).await;
-    drop(publish_order(&replay_pub, 99, "replay-effect").await);
+    drop(publish_order(&replay_pub, 99, "replay-seq-1").await);
 
     let event = within(replay.sink.receive()).await.expect("replay event");
     send_cmd(&replay.cmd, &replay.recipient, event.message).await;
     match next_report(&mut replay.reports).await {
         TopicActorReport::Delivered {
             subscription_id,
+            provenance,
             payload_json,
         } => {
             assert_eq!(subscription_id, sub_id);
-            assert_eq!(
-                serde_json::from_slice::<OrderEvent>(&payload_json)
-                    .expect("json")
-                    .id,
-                99
-            );
+            // Proves TopicCapabilityService seeded from `checkpoints` (seq 0 -> seq 1 is InOrder, not Initial!).
+            assert_eq!(provenance, TopicSequenceProvenance::InOrder);
+            let order = serde_json::from_slice::<OrderEvent>(&payload_json).expect("json");
+            assert_eq!(order.id, 99);
         }
         other => panic!("expected Delivered report, got {other:?}"),
     }
 
-    send_cmd(
-        &replay.cmd,
-        &replay.recipient,
-        TopicActorCommand::TopicEvent(Box::new(TopicEffectEvent::Ended {
-            subscription_id: sub_id,
-            reason: TopicSubscriptionEnd::Closed,
-        })),
-    )
-    .await;
+    // Revoke live Subscribe authority and observe the REAL TopicEffectEvent::Ended
+    // forwarded by TopicCapabilityService (no synthetic event injection).
+    sub_auth.revoke_local(
+        replay_topic,
+        TopicOperation::Subscribe,
+        AuthorizationRefusal::Hosting,
+    );
+    let ended_event = within(replay.sink.receive()).await.expect("ended event");
+    send_cmd(&replay.cmd, &replay.recipient, ended_event.message).await;
+    let ended_report = next_report(&mut replay.reports).await;
     assert!(matches!(
-        next_report(&mut replay.reports).await,
+        ended_report,
         TopicActorReport::Ended {
             subscription_id,
-            reason: TopicSubscriptionEnd::Closed
+            reason: TopicSubscriptionEnd::Revoked(AuthorizationRefusal::Hosting),
         } if subscription_id == sub_id
     ));
 
-    send_cmd(
-        &replay.cmd,
-        &replay.recipient,
-        TopicActorCommand::Unsubscribe(sub_id),
-    )
-    .await;
-    assert!(matches!(
-        next_report(&mut replay.reports).await,
-        TopicActorReport::UnsubscribeCompleted(TopicUnsubscribeReceipt { subscription_id })
-            if subscription_id == sub_id
-    ));
     within(replay_pub.close()).await.expect("close replay_pub");
     pair.shutdown().await;
 }

@@ -11,12 +11,14 @@ use std::sync::{Arc, Weak};
 use parking_lot::Mutex;
 use serde::Serialize;
 use tokio::sync::{RwLock, oneshot, watch};
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 use zenoh::pubsub::Publisher;
 use zenoh::qos::CongestionControl;
 
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::{TopicRegistrationError, build_topic_authority_request, join_topic_entry};
+use super::{
+    TopicRegistrationError, bounded_deadline, build_topic_authority_request, join_topic_entry,
+};
 use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
@@ -32,12 +34,24 @@ use crate::termination::Termination;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TopicPublisherLifecycle {
     Active,
-    Closing,
+    Closed,
+    AssuranceLost,
+    OwnerRetired,
+    Revoked(AuthorizationRefusal),
 }
 
 enum TopicPublisherState {
     Active(Publisher<'static>),
     Closed,
+}
+
+enum MatchingAcquisition {
+    Matched,
+    Waiting(
+        zenoh::matching::MatchingListener<
+            zenoh::handlers::FifoChannelHandler<zenoh::matching::MatchingStatus>,
+        >,
+    ),
 }
 
 /// Result of waiting for at least one matching subscriber on a topic.
@@ -118,27 +132,40 @@ struct TopicPublisherInner {
     owner_termination: Observation<Termination<MailAddr>>,
     lifecycle_tx: watch::Sender<TopicPublisherLifecycle>,
     state: RwLock<TopicPublisherState>,
-    revocation: Mutex<Option<AuthorizationRefusal>>,
+    teardown_error: Mutex<Option<MeshCloseError>>,
 }
 
 impl TopicPublisherInner {
-    fn record_revocation(&self, refusal: AuthorizationRefusal) {
-        let mut slot = self.revocation.lock();
-        if slot.is_none() {
-            *slot = Some(refusal);
-        }
+    fn lifecycle(&self) -> TopicPublisherLifecycle {
+        *self.lifecycle_tx.borrow()
     }
 
-    fn current_revocation(&self) -> Option<AuthorizationRefusal> {
-        let slot = self.revocation.lock();
-        *slot
+    fn latch_lifecycle(&self, reason: TopicPublisherLifecycle) -> TopicPublisherLifecycle {
+        self.lifecycle_tx.send_if_modified(|current| {
+            if *current == TopicPublisherLifecycle::Active {
+                *current = reason;
+                true
+            } else {
+                false
+            }
+        });
+        *self.lifecycle_tx.borrow()
     }
 
-    /// Deterministically mark closing, drain any in-flight `put()`, and
-    /// `undeclare().await` the owned Zenoh `Publisher<'static>`.
-    async fn teardown(&self) -> Result<(), MeshCloseError> {
-        self.lifecycle_tx
-            .send_replace(TopicPublisherLifecycle::Closing);
+    fn record_teardown_error(&self, error: MeshCloseError) {
+        let mut slot = self.teardown_error.lock();
+        MeshCloseError::combine(&mut slot, error);
+    }
+
+    fn take_teardown_error(&self) -> Option<MeshCloseError> {
+        let mut slot = self.teardown_error.lock();
+        slot.take()
+    }
+
+    /// Deterministically latch the first terminal lifecycle reason, drain any
+    /// in-flight `put()`, and `undeclare().await` the owned Zenoh `Publisher<'static>`.
+    async fn teardown_with(&self, reason: TopicPublisherLifecycle) -> Result<(), MeshCloseError> {
+        let _latched = self.latch_lifecycle(reason);
         let publisher = {
             let mut guard = self.state.write().await;
             let previous = core::mem::replace(&mut *guard, TopicPublisherState::Closed);
@@ -147,13 +174,20 @@ impl TopicPublisherInner {
                 TopicPublisherState::Closed => None,
             }
         };
-        if let Some(publisher) = publisher {
-            publisher
-                .undeclare()
-                .await
-                .map_err(MeshCloseError::Withdraw)?;
+        if let Some(publisher) = publisher
+            && let Err(cause) = publisher.undeclare().await
+        {
+            self.record_teardown_error(MeshCloseError::Withdraw(cause));
         }
-        Ok(())
+        self.take_teardown_error().map_or(Ok(()), Err)
+    }
+
+    /// Synchronous teardown helper called from `publish()` / `recheck_authority()`,
+    /// preserving any `undeclare()` error inside `teardown_error` for `close()`.
+    async fn teardown_preserving_error(&self, reason: TopicPublisherLifecycle) {
+        if let Err(error) = self.teardown_with(reason).await {
+            self.record_teardown_error(error);
+        }
     }
 }
 
@@ -201,6 +235,15 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         &self.inner.actor
     }
 
+    /// Whether this publisher handle is still active and has not latched a
+    /// terminal lifecycle state.
+    pub(super) fn is_active(&self) -> bool {
+        self.inner.lifecycle() == TopicPublisherLifecycle::Active
+            && self.inner.owner_termination.try_get().is_none()
+            && !self.mesh.is_topics_closed()
+            && self.mesh.assurance_matches()
+    }
+
     /// Re-verify live local publish authority immediately; revocation tears down
     /// the underlying Zenoh publisher before returning.
     ///
@@ -225,11 +268,11 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     ) -> Result<TopicSubscriberMatch, TopicMatchError> {
         self.check_match_preconditions()?;
         let mut lifecycle_rx = self.inner.lifecycle_tx.subscribe();
-        let (listener, already_matching) = self.acquire_matching_listener().await?;
-        if already_matching {
-            drop(listener.undeclare().await);
-            return Ok(TopicSubscriberMatch::Matched);
-        }
+        let acquired = self.acquire_matching_listener().await?;
+        let listener = match acquired {
+            MatchingAcquisition::Matched => return Ok(TopicSubscriberMatch::Matched),
+            MatchingAcquisition::Waiting(listener) => listener,
+        };
         let outcome = self
             .await_matching_event(&listener, &mut lifecycle_rx, timeout)
             .await;
@@ -237,17 +280,7 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         outcome
     }
 
-    async fn acquire_matching_listener(
-        &self,
-    ) -> Result<
-        (
-            zenoh::matching::MatchingListener<
-                zenoh::handlers::FifoChannelHandler<zenoh::matching::MatchingStatus>,
-            >,
-            bool,
-        ),
-        TopicMatchError,
-    > {
+    async fn acquire_matching_listener(&self) -> Result<MatchingAcquisition, TopicMatchError> {
         let guard = self.inner.state.read().await;
         let TopicPublisherState::Active(publisher) = &*guard else {
             return Err(self.closed_match_error());
@@ -263,7 +296,11 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
                 return Err(TopicMatchError::Transport(cause));
             }
         };
-        Ok((listener, status.matching()))
+        if status.matching() {
+            drop(listener.undeclare().await);
+            return Ok(MatchingAcquisition::Matched);
+        }
+        Ok(MatchingAcquisition::Waiting(listener))
     }
 
     async fn await_matching_event(
@@ -274,23 +311,27 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         lifecycle_rx: &mut watch::Receiver<TopicPublisherLifecycle>,
         timeout: Duration,
     ) -> Result<TopicSubscriberMatch, TopicMatchError> {
-        let deadline = tokio::time::sleep_until(Instant::now() + timeout);
+        let deadline = tokio::time::sleep_until(bounded_deadline(timeout));
         tokio::pin!(deadline);
         let owner_retired = self.inner.owner_termination.clone().into_future();
         tokio::pin!(owner_retired);
         loop {
             self.check_match_preconditions()?;
             tokio::select! {
-                () = &mut deadline => return Ok(TopicSubscriberMatch::TimedOut),
+                biased;
                 _terminated = &mut owner_retired => return Err(TopicMatchError::OwnerRetired),
                 changed = lifecycle_rx.changed() => {
                     drop(changed);
                     return Err(self.closed_match_error());
                 }
+                () = &mut deadline => return Ok(TopicSubscriberMatch::TimedOut),
                 event = listener.recv_async() => match event {
                     Ok(status) if status.matching() => return Ok(TopicSubscriberMatch::Matched),
                     Ok(_) => {}
-                    Err(cause) => return Err(TopicMatchError::Transport(cause)),
+                    Err(cause) => {
+                        self.check_match_preconditions()?;
+                        return Err(TopicMatchError::Transport(cause));
+                    }
                 }
             }
         }
@@ -304,55 +345,117 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     /// # Errors
     /// Returns [`MeshCloseError`] if undeclaration or monitor join failed.
     pub async fn close(mut self) -> Result<(), MeshCloseError> {
+        let mut failure = None;
         if let Some(id) = self.registration_id.take()
             && let Some(entry) = self.mesh.take_topic_task(id)
         {
-            return join_topic_entry(entry).await;
+            if let Err(error) = join_topic_entry(entry).await {
+                MeshCloseError::combine(&mut failure, error);
+            }
+        } else if let Err(error) = self
+            .inner
+            .teardown_with(TopicPublisherLifecycle::Closed)
+            .await
+        {
+            MeshCloseError::combine(&mut failure, error);
         }
-        self.inner.teardown().await
+        if let Some(error) = self.inner.take_teardown_error() {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     fn check_match_preconditions(&self) -> Result<(), TopicMatchError> {
         if self.inner.owner_termination.try_get().is_some() {
             return Err(TopicMatchError::OwnerRetired);
         }
-        if let Some(refusal) = self.inner.current_revocation() {
-            return Err(TopicMatchError::Revoked(refusal));
+        match self.inner.lifecycle() {
+            TopicPublisherLifecycle::Active => {
+                if self.mesh.is_topics_closed() {
+                    Err(TopicMatchError::Closed)
+                } else {
+                    Ok(())
+                }
+            }
+            TopicPublisherLifecycle::OwnerRetired => Err(TopicMatchError::OwnerRetired),
+            TopicPublisherLifecycle::Revoked(refusal) => Err(TopicMatchError::Revoked(refusal)),
+            TopicPublisherLifecycle::AssuranceLost => {
+                Err(TopicMatchError::Revoked(AuthorizationRefusal::Assurance))
+            }
+            TopicPublisherLifecycle::Closed => Err(TopicMatchError::Closed),
         }
-        if *self.inner.lifecycle_tx.borrow() == TopicPublisherLifecycle::Closing
-            || self.mesh.is_topics_closed()
-        {
-            return Err(TopicMatchError::Closed);
-        }
-        Ok(())
     }
 
     fn closed_match_error(&self) -> TopicMatchError {
         if self.inner.owner_termination.try_get().is_some() {
-            TopicMatchError::OwnerRetired
-        } else if let Some(refusal) = self.inner.current_revocation() {
-            TopicMatchError::Revoked(refusal)
-        } else {
-            TopicMatchError::Closed
+            return TopicMatchError::OwnerRetired;
+        }
+        match self.inner.lifecycle() {
+            TopicPublisherLifecycle::OwnerRetired => TopicMatchError::OwnerRetired,
+            TopicPublisherLifecycle::Revoked(refusal) => TopicMatchError::Revoked(refusal),
+            TopicPublisherLifecycle::AssuranceLost => {
+                TopicMatchError::Revoked(AuthorizationRefusal::Assurance)
+            }
+            TopicPublisherLifecycle::Active | TopicPublisherLifecycle::Closed => {
+                TopicMatchError::Closed
+            }
+        }
+    }
+
+    fn lifecycle_publish_error(&self) -> TopicPublishError<Id::Error> {
+        match self.inner.lifecycle() {
+            TopicPublisherLifecycle::OwnerRetired => TopicPublishError::OwnerRetired,
+            TopicPublisherLifecycle::Revoked(refusal) => TopicPublishError::Revoked(refusal),
+            TopicPublisherLifecycle::AssuranceLost => TopicPublishError::Assurance,
+            TopicPublisherLifecycle::Active | TopicPublisherLifecycle::Closed => {
+                if self.inner.owner_termination.try_get().is_some() {
+                    TopicPublishError::OwnerRetired
+                } else {
+                    TopicPublishError::MeshClosed
+                }
+            }
         }
     }
 
     async fn check_live_authority(&self) -> Result<(), TopicPublishError<Id::Error>> {
+        match self.inner.lifecycle() {
+            TopicPublisherLifecycle::Active => {}
+            TopicPublisherLifecycle::OwnerRetired => {
+                self.inner
+                    .teardown_preserving_error(TopicPublisherLifecycle::OwnerRetired)
+                    .await;
+                return Err(TopicPublishError::OwnerRetired);
+            }
+            TopicPublisherLifecycle::Revoked(refusal) => {
+                self.inner
+                    .teardown_preserving_error(TopicPublisherLifecycle::Revoked(refusal))
+                    .await;
+                return Err(TopicPublishError::Revoked(refusal));
+            }
+            TopicPublisherLifecycle::AssuranceLost => {
+                self.inner
+                    .teardown_preserving_error(TopicPublisherLifecycle::AssuranceLost)
+                    .await;
+                return Err(TopicPublishError::Assurance);
+            }
+            TopicPublisherLifecycle::Closed => return Err(TopicPublishError::MeshClosed),
+        }
         if self.inner.owner_termination.try_get().is_some() {
-            drop(self.inner.teardown().await);
+            self.inner
+                .teardown_preserving_error(TopicPublisherLifecycle::OwnerRetired)
+                .await;
             return Err(TopicPublishError::OwnerRetired);
         }
-        if let Some(refusal) = self.inner.current_revocation() {
-            drop(self.inner.teardown().await);
-            return Err(TopicPublishError::Revoked(refusal));
-        }
-        if *self.inner.lifecycle_tx.borrow() == TopicPublisherLifecycle::Closing
-            || self.mesh.is_topics_closed()
-        {
+        if self.mesh.is_topics_closed() {
+            self.inner
+                .teardown_preserving_error(TopicPublisherLifecycle::Closed)
+                .await;
             return Err(TopicPublishError::MeshClosed);
         }
         if !self.mesh.assurance_matches() {
-            drop(self.inner.teardown().await);
+            self.inner
+                .teardown_preserving_error(TopicPublisherLifecycle::AssuranceLost)
+                .await;
             return Err(TopicPublishError::Assurance);
         }
         let request = build_topic_authority_request(
@@ -363,8 +466,9 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             &self.inner.actor,
         );
         if let Err(refusal) = self.mesh.identity_ref().authorize_topic(&request) {
-            self.inner.record_revocation(refusal);
-            drop(self.inner.teardown().await);
+            self.inner
+                .teardown_preserving_error(TopicPublisherLifecycle::Revoked(refusal))
+                .await;
             return Err(TopicPublishError::Revoked(refusal));
         }
         Ok(())
@@ -431,13 +535,7 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         let guard = self.inner.state.read().await;
         let TopicPublisherState::Active(publisher) = &*guard else {
             drop(guard);
-            if let Some(refusal) = self.inner.current_revocation() {
-                return Err(TopicPublishError::Revoked(refusal));
-            }
-            if self.inner.owner_termination.try_get().is_some() {
-                return Err(TopicPublishError::OwnerRetired);
-            }
-            return Err(TopicPublishError::MeshClosed);
+            return Err(self.lifecycle_publish_error());
         };
         publisher
             .put(protected)
@@ -462,6 +560,15 @@ impl<Payload, Id: MeshIdentity> Drop for TopicPublisher<Payload, Id> {
     }
 }
 
+async fn next_publisher_recheck(ticker: &mut Option<tokio::time::Interval>) {
+    match ticker {
+        Some(interval) => {
+            let _tick = interval.tick().await;
+        }
+        None => core::future::pending::<()>().await,
+    }
+}
+
 async fn run_publisher_monitor<Id: MeshIdentity>(
     mesh: Weak<Mesh<Id>>,
     inner: Arc<TopicPublisherInner>,
@@ -470,50 +577,51 @@ async fn run_publisher_monitor<Id: MeshIdentity>(
 ) -> Result<(), MeshCloseError> {
     let owner_retired = inner.owner_termination.clone().into_future();
     tokio::pin!(owner_retired);
+    let mut lifecycle_rx = inner.lifecycle_tx.subscribe();
     let mut ticker = recheck_interval.map(|duration| {
-        let mut interval = tokio::time::interval_at(Instant::now() + duration, duration);
+        let mut interval = tokio::time::interval_at(bounded_deadline(duration), duration);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         interval
     });
-    loop {
+    let reason = loop {
         if inner.owner_termination.try_get().is_some() {
-            break;
+            break TopicPublisherLifecycle::OwnerRetired;
         }
-        match &mut ticker {
-            Some(interval) => {
-                tokio::select! {
-                    _stopped = &mut stop => break,
-                    _retired = &mut owner_retired => break,
-                    _tick = interval.tick() => {
-                        let Some(mesh) = mesh.upgrade() else {
-                            break;
-                        };
-                        if !mesh.assurance_matches() {
-                            break;
-                        }
-                        let request = build_topic_authority_request(
-                            &mesh,
-                            &inner.topic,
-                            inner.contract,
-                            TopicOperation::Publish,
-                            &inner.actor,
-                        );
-                        if let Err(refusal) = mesh.identity_ref().authorize_topic(&request) {
-                            inner.record_revocation(refusal);
-                            break;
-                        }
-                    }
+        let current_lifecycle = *lifecycle_rx.borrow();
+        if current_lifecycle != TopicPublisherLifecycle::Active {
+            break current_lifecycle;
+        }
+        tokio::select! {
+            _stopped = &mut stop => break TopicPublisherLifecycle::Closed,
+            _retired = &mut owner_retired => break TopicPublisherLifecycle::OwnerRetired,
+            changed = lifecycle_rx.changed() => {
+                drop(changed);
+                let updated = *lifecycle_rx.borrow();
+                if updated != TopicPublisherLifecycle::Active {
+                    break updated;
                 }
             }
-            None => {
-                tokio::select! {
-                    _stopped = &mut stop => break,
-                    _retired = &mut owner_retired => break,
+            () = next_publisher_recheck(&mut ticker) => {
+                let Some(mesh) = mesh.upgrade() else {
+                    break TopicPublisherLifecycle::Closed;
+                };
+                if !mesh.assurance_matches() {
+                    break TopicPublisherLifecycle::AssuranceLost;
+                }
+                let request = build_topic_authority_request(
+                    &mesh,
+                    &inner.topic,
+                    inner.contract,
+                    TopicOperation::Publish,
+                    &inner.actor,
+                );
+                if let Err(refusal) = mesh.identity_ref().authorize_topic(&request) {
+                    break TopicPublisherLifecycle::Revoked(refusal);
                 }
             }
         }
-    }
-    inner.teardown().await
+    };
+    inner.teardown_with(reason).await
 }
 
 impl<Id: MeshIdentity> Mesh<Id> {
@@ -565,7 +673,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             owner_termination: owner_termination.clone(),
             lifecycle_tx,
             state: RwLock::new(TopicPublisherState::Active(publisher)),
-            revocation: Mutex::new(None),
+            teardown_error: Mutex::new(None),
         });
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(run_publisher_monitor(

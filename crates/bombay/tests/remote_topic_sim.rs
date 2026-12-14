@@ -515,8 +515,9 @@ fn assert_sim_overflow_outcome(
 ) {
     match policy {
         SubscriberOverflowPolicy::DropNewest => {
+            let first = consume_one(sim);
             assert_eq!(
-                consume_one(sim),
+                first,
                 vec![SimTopicObservation::Delivered {
                     seq: 0,
                     payload: 0,
@@ -529,8 +530,9 @@ fn assert_sim_overflow_outcome(
             );
         }
         SubscriberOverflowPolicy::DropOldest => {
+            let first = consume_one(sim);
             assert_eq!(
-                consume_one(sim),
+                first,
                 vec![SimTopicObservation::Delivered {
                     seq: 3,
                     payload: 3,
@@ -541,8 +543,9 @@ fn assert_sim_overflow_outcome(
                     }),
                 }]
             );
+            let second = consume_one(sim);
             assert_eq!(
-                consume_one(sim),
+                second,
                 vec![SimTopicObservation::Delivered {
                     seq: 4,
                     payload: 4,
@@ -553,8 +556,9 @@ fn assert_sim_overflow_outcome(
         }
         SubscriberOverflowPolicy::FailSubscription => {
             assert!(tripped, "FailSubscription must latch Overflowed on burst");
+            let ended = consume_one(sim);
             assert_eq!(
-                consume_one(sim),
+                ended,
                 vec![SimTopicObservation::Ended(TopicIngressState::Overflowed {
                     dropped: 1,
                 })]
@@ -647,7 +651,7 @@ fn sim_duplication_reordering_epoch_advance_and_split_brain_fencing() {
         ..sub_config.clone()
     };
     let mut sim = ClusterSimulator::<SimTopicHost>::new(
-        vec![pub_config.clone(), sub_config, pub_config],
+        vec![pub_config.clone(), sub_config.clone(), pub_config.clone()],
         PACKET_LIMIT,
     )
     .expect("sim boots");
@@ -698,8 +702,9 @@ fn sim_duplication_reordering_epoch_advance_and_split_brain_fencing() {
 
     let stale_pkt = publish_packet(&mut sim, PUBLISHER_HOST, &sub_ep, epoch_1, 99);
     deliver_packet(&mut sim, stale_pkt);
+    let stale_obs = consume_one(&mut sim);
     assert_eq!(
-        consume_one(&mut sim),
+        stale_obs,
         vec![SimTopicObservation::RejectedProvenance {
             seq: 99,
             provenance: TopicSequenceProvenance::StaleEpoch {
@@ -711,12 +716,84 @@ fn sim_duplication_reordering_epoch_advance_and_split_brain_fencing() {
 
     let conflict_pkt = publish_packet(&mut sim, SPLIT_BRAIN_HOST, &sub_ep, epoch_2, 3);
     deliver_packet(&mut sim, conflict_pkt);
+    let conflict_obs = consume_one(&mut sim);
     assert!(matches!(
-        consume_one(&mut sim).as_slice(),
+        conflict_obs.as_slice(),
         [SimTopicObservation::RejectedProvenance {
             seq: 3,
             provenance: TopicSequenceProvenance::EpochConflict { epoch, .. },
         }] if *epoch == epoch_2
+    ));
+
+    assert_volatile_session_reset_and_stale_session(pub_config, sub_config);
+}
+
+fn assert_volatile_session_reset_and_stale_session(
+    pub_config: SimTopicConfig,
+    sub_config: SimTopicConfig,
+) {
+    // Separate volatile-epoch simulation proves SessionReset followed by StaleSession rejection.
+    let mut volatile_sim = ClusterSimulator::<SimTopicHost>::new(
+        vec![pub_config.clone(), sub_config, pub_config],
+        PACKET_LIMIT,
+    )
+    .expect("volatile sim boots");
+    let _v_pub_ep = start_host(&mut volatile_sim, PUBLISHER_HOST);
+    let v_sub_ep = start_host(&mut volatile_sim, SUBSCRIBER_HOST);
+    let _v_new_ep = start_host(&mut volatile_sim, SPLIT_BRAIN_HOST);
+
+    let first_runtime_pkt = publish_packet(
+        &mut volatile_sim,
+        PUBLISHER_HOST,
+        &v_sub_ep,
+        DiscoveryEpoch::Volatile,
+        1,
+    );
+    let delayed_old_runtime_pkt = publish_packet(
+        &mut volatile_sim,
+        PUBLISHER_HOST,
+        &v_sub_ep,
+        DiscoveryEpoch::Volatile,
+        2,
+    );
+    let restarted_runtime_pkt = publish_packet(
+        &mut volatile_sim,
+        SPLIT_BRAIN_HOST,
+        &v_sub_ep,
+        DiscoveryEpoch::Volatile,
+        1,
+    );
+
+    deliver_packet(&mut volatile_sim, first_runtime_pkt);
+    let initial_obs = consume_one(&mut volatile_sim);
+    assert!(matches!(
+        initial_obs.as_slice(),
+        [SimTopicObservation::Delivered {
+            seq: 1,
+            provenance: TopicSequenceProvenance::Initial { sequence: 1 },
+            ..
+        }]
+    ));
+
+    deliver_packet(&mut volatile_sim, restarted_runtime_pkt);
+    let reset_obs = consume_one(&mut volatile_sim);
+    assert!(matches!(
+        reset_obs.as_slice(),
+        [SimTopicObservation::Delivered {
+            seq: 1,
+            provenance: TopicSequenceProvenance::SessionReset { sequence: 1, .. },
+            ..
+        }]
+    ));
+
+    deliver_packet(&mut volatile_sim, delayed_old_runtime_pkt);
+    let stale_session_obs = consume_one(&mut volatile_sim);
+    assert!(matches!(
+        stale_session_obs.as_slice(),
+        [SimTopicObservation::RejectedProvenance {
+            seq: 2,
+            provenance: TopicSequenceProvenance::StaleSession { .. },
+        }]
     ));
 }
 
