@@ -8,10 +8,14 @@ mod capabilities;
 pub mod conformance;
 #[cfg(all(feature = "remote", not(bombay_layer_check)))]
 mod mesh;
+#[cfg(all(feature = "remote", not(bombay_layer_check)))]
+mod topic;
 
 pub use capabilities::{CapabilityHost, CapabilitySender, PendingCapability, capability_host};
 #[cfg(all(feature = "remote", not(bombay_layer_check)))]
 pub use mesh::{SimulatedMeshIdentity, SimulatedProofError, SimulatedResponderGrant};
+#[cfg(all(feature = "remote", not(bombay_layer_check)))]
+pub use topic::SimulatedTopicAuthority;
 
 #[cfg(any(not(bombay_layer_check), bombay_runtime_layer_check))]
 pub use crate::sim::{

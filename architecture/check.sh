@@ -12,6 +12,7 @@ ignore_host_git_config() {
 # Runs the named shell self-tests in order, without the host's Git configuration.
 run_suites() (
   ignore_host_git_config
+  unset HARNESS_GLOBAL_STATE
   export GIT_CONFIG_COUNT=3
   export GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
   export GIT_CONFIG_KEY_1=init.defaultBranch GIT_CONFIG_VALUE_1=main

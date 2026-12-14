@@ -10,6 +10,7 @@ export HOME=$work/home XDG_STATE_HOME=$work/xdg XDG_CACHE_HOME=$work/cache
 mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$work/bin"
 state=$work/state
 export HARNESS_STATE=$state HARNESS_REPO=devrandom-labs/bombay
+unset HARNESS_GLOBAL_STATE
 
 budget=$root/architecture/budget.sh
 supervisor=$root/architecture/run.sh
@@ -555,4 +556,87 @@ expect 1 "$(grep -Fc 'waiting for the active-lane slot' "$work/order2.out")"
 expect $'held\nheld' "$(cat "$WORK_PROBE")"
 grep -Fq 'session on #102 ' "$work/order2.out"
 
-echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization, reselection after the slot wait and bounded batches pass'
+# 9. Two repositories on one host, each with its own HARNESS_STATE, share one
+#    budget and one set of active-lane slots through HARNESS_GLOBAL_STATE (#862).
+global=$work/global state_a=$work/state-a state_b=$work/state-b
+HARNESS_STATE=$state_a HARNESS_GLOBAL_STATE=$global HARNESS_REPO=example/first HARNESS_CLAUDE_DAILY_LIMIT=2 \
+  BUDGET_NOW=4000000 expect_code 0 "$BASH" "$budget" reserve claude lane:runtime:1 opus
+HARNESS_STATE=$state_b HARNESS_GLOBAL_STATE=$global HARNESS_REPO=example/second HARNESS_CLAUDE_DAILY_LIMIT=2 \
+  BUDGET_NOW=4000001 expect_code 0 "$BASH" "$budget" reserve claude lane:store:2 opus
+HARNESS_STATE=$state_a HARNESS_GLOBAL_STATE=$global HARNESS_REPO=example/first HARNESS_CLAUDE_DAILY_LIMIT=2 \
+  BUDGET_NOW=4000002 expect_code 75 "$BASH" "$budget" reserve claude lane:runtime:3 opus
+expect 'budget: claude reached rolling 24h limit (2/2)' "$REPLY"
+expect $'4000000\tclaude\tlane:runtime:1\topus\texample/first\n4000001\tclaude\tlane:store:2\topus\texample/second' \
+  "$(cat "$global/budget.tsv")"
+[ ! -e "$state_a" ]
+[ ! -e "$state_b" ]
+expect $'claude: 2/2 in 24h (limit reached)\nclaude by repo: example/first 1, example/second 1\nagy: 0/10 in 24h (ok)\nclaude-fable: 0/15 in 24h (ok)' \
+  "$(HARNESS_STATE=$state_a HARNESS_GLOBAL_STATE=$global HARNESS_CLAUDE_DAILY_LIMIT=2 BUDGET_NOW=4000003 "$BASH" "$budget" status)"
+# A cooldown that one repository records stops the other.
+HARNESS_STATE=$state_b HARNESS_GLOBAL_STATE=$global BUDGET_NOW=4000004 \
+  expect_code 0 "$BASH" "$budget" cooldown agy 600 'fixture quota'
+HARNESS_STATE=$state_a HARNESS_GLOBAL_STATE=$global BUDGET_NOW=4000005 \
+  expect_code 75 "$BASH" "$budget" reserve agy r2-review gemini-4-neon-high
+[[ $REPLY == 'budget: agy cooling down until '*': fixture quota' ]]
+# A live checkout: without HARNESS_GLOBAL_STATE, and with HARNESS_STATE unset or
+# the checkout's default folder (as a supervisor started before #862 exports
+# it), the budget and the slots are the host's, under XDG_STATE_HOME.
+live=$work/live
+mkdir -p "$live"
+cp -R "$root/architecture" "$live/architecture"
+chmod -R u+w "$live/architecture"
+git -C "$live" init -q -b main
+git -C "$live" add -A
+git -C "$live" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm live
+live_state=$(unset HARNESS_STATE HARNESS_GLOBAL_STATE; architecture=$live/architecture HARNESS_LANES=runtime
+  . "$live/architecture/owner/where.sh" && printf '%s' "$harness_state")
+host=$XDG_STATE_HOME/harness/global
+(
+  unset HARNESS_STATE HARNESS_GLOBAL_STATE
+  HARNESS_REPO=example/live HARNESS_AGY_DAILY_LIMIT=10 BUDGET_NOW=4000006 \
+    expect_code 0 "$BASH" "$live/architecture/budget.sh" reserve agy live gemini-4-carbon-high
+  HARNESS_STATE=$live_state HARNESS_REPO=example/live HARNESS_AGY_DAILY_LIMIT=10 BUDGET_NOW=4000007 \
+    expect_code 0 "$BASH" "$live/architecture/budget.sh" reserve agy old-lane gemini-4-carbon-high
+)
+expect $'4000006\tagy\tlive\tgemini-4-carbon-high\texample/live\n4000007\tagy\told-lane\tgemini-4-carbon-high\texample/live' \
+  "$(cat "$host/budget.tsv")"
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  unset HARNESS_GLOBAL_STATE
+  HARNESS_STATE=$live_state HARNESS_CLAUDE_DAILY_LIMIT=10 HARNESS_MAX_ACTIVE_LANES=1 \
+    BUDGET_NOW=4000008 STEP_LEAD='claude -p --model sonnet' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 \
+    RUN_REVIEW=0 RUN_NOTIFY=true "$BASH" "$live/architecture/run.sh" runtime --once > "$work/live.out" 2>&1
+)
+expect 1 "$(wc -l < "$WORK_CALLS" | awk '{print $1}')"
+expect $'4000008\tclaude\tlane:runtime:#101\tsonnet\tdevrandom-labs/bombay' "$(tail -n 1 "$host/budget.tsv")"
+[ -e "$host/active-lane.1.control" ]
+[ ! -e "$live_state/budget.tsv" ]
+[ ! -e "$live_state/active-lane.1.control" ]
+
+# The second repository waits for the slot that a lane of the first holds.
+rm -f "$WORK_FIRST_IN"
+: > "$WORK_CALLS"
+(
+  cd "$repo_dir"
+  LANE_TAG=first HARNESS_STATE=$state_a HARNESS_GLOBAL_STATE=$global HARNESS_MAX_ACTIVE_LANES=1 \
+    STEP_LEAD='serial-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/shared1.out" 2>&1
+) &
+p1=$!
+for ((i = 0; i < 500; i++)); do [ -e "$WORK_FIRST_IN" ] && break; sleep 0.02; done
+[ -e "$WORK_FIRST_IN" ]
+(
+  cd "$repo_b"
+  LANE_TAG=second HARNESS_STATE=$state_b HARNESS_GLOBAL_STATE=$global HARNESS_MAX_ACTIVE_LANES=1 \
+    STEP_LEAD='serial-lead' RUN_ITEMS="$work/items.json" RUN_SYNC=0 STEP_FREE=0 RUN_NOTIFY=true \
+    "$BASH" "$supervisor" runtime --once > "$work/shared2.out" 2>&1
+)
+wait "$p1"
+expect $'enter\tfirst\nexit\tfirst\nenter\tsecond\nexit\tsecond' "$(cat "$WORK_CALLS")"
+grep -Fq 'waiting for the active-lane slot' "$work/shared2.out"
+[ -e "$global/active-lane.1.control" ]
+[ ! -e "$state_a/active-lane.1.control" ]
+[ ! -e "$state_b/active-lane.1.control" ]
+
+echo 'budget-test: rolling 24h caps, quota/auth cooldowns, claude/agy leads, serialization, reselection after the slot wait, bounded batches and the budget and slots two repositories share pass'

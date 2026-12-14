@@ -9,25 +9,35 @@
 # draining subscription pools. Claude Fable reservations (`reserve claude <role>
 # fable`) also count against their own sub-cap, HARNESS_FABLE_DAILY_LIMIT, and
 # the Fable cooldown that a model-scoped Fable limit records; other Claude models
-# never wait on either.
+# never wait on either. The ledger is shared by every checkout on this host;
+# each reservation records the repository (HARNESS_REPO) that made it.
 set -euo pipefail
 unset CDPATH
 architecture=$(cd -- "$(dirname -- "$0")" && pwd -P)
-if [ -n "${HARNESS_STATE:-}" ]; then
-  # shellcheck source=architecture/project.env
-  . "$architecture/project.env"
-  harness_state=$HARNESS_STATE
-  create_state() ( umask 077; mkdir -p -- "$harness_state"; )
-  process_alive() {
-    local status
-    [[ $1 =~ ^[1-9][0-9]*$ ]] &&
-      status=$(ps -p "$1" -o stat= 2>/dev/null) &&
-      [[ $status =~ ^[[:space:]]*[^Z[:space:]] ]]
-  }
-else
-  # shellcheck source=architecture/start-common.sh
-  . "$architecture/start-common.sh"
+# shellcheck source=architecture/project.env
+. "$architecture/project.env"
+process_alive() {
+  local status
+  [[ $1 =~ ^[1-9][0-9]*$ ]] &&
+    status=$(ps -p "$1" -o stat= 2>/dev/null) &&
+    [[ $status =~ ^[[:space:]]*[^Z[:space:]] ]]
+}
+# The ledger, the cooldowns and their lock are in the host's shared state
+# (owner/where.sh), so every checkout on this host draws on one budget (#862).
+# Outside a Git checkout, as in the Nix build of the tests, HARNESS_STATE names it.
+# shellcheck source=architecture/owner/where.sh
+if ! . "$architecture/owner/where.sh" 2>/dev/null; then
+  if [ -z "${HARNESS_STATE:-}" ]; then
+    echo 'budget: outside a Git checkout, set HARNESS_STATE' >&2
+    exit 2
+  fi
+  harness_global_state=${HARNESS_GLOBAL_STATE:-$HARNESS_STATE}
 fi
+create_budget_state() ( umask 077; mkdir -p -- "$harness_global_state"; )
+# The repository of the checkout that reserves, recorded with each reservation.
+budget_repo=${HARNESS_REPO:--}
+budget_repo=${budget_repo//[[:space:]]/}
+budget_repo=${budget_repo:--}
 
 now_epoch() {
   if [ -n "${BUDGET_NOW:-}" ]; then
@@ -113,6 +123,26 @@ count_recent_model() {
   ' "$file"
 }
 
+# Prints the reservations of `provider` after `cutoff` for each repository, in
+# the order of their first reservation, when more than one repository has
+# reserved; a reservation recorded without its repository counts under `-`.
+count_recent_by_repo() {
+  local file=$1 provider=$2 cutoff=$3
+  [ -r "$file" ] || return 0
+  awk -F '\t' -v p="$provider" -v cutoff="$cutoff" '
+    $1 ~ /^[0-9]+$/ && ($1 + 0) > cutoff && $2 == p {
+      repo = ($5 == "" ? "-" : $5)
+      if (!(repo in n)) order[++repos] = repo
+      n[repo]++
+    }
+    END {
+      if (repos < 2) exit
+      for (i = 1; i <= repos; i++) printf "%s%s %d", (i > 1 ? ", " : ""), order[i], n[order[i]]
+      printf "\n"
+    }
+  ' "$file"
+}
+
 prune_ledger() {
   local state_dir=$1 cutoff=$2 ledger tmp
   ledger=$state_dir/budget.tsv
@@ -140,7 +170,7 @@ write_cooldown_unlocked() {
 }
 
 status_report() {
-  local state_dir=$1 now cutoff provider limit used cool until reason
+  local state_dir=$1 now cutoff provider limit used cool until reason by_repo
   now=$(now_epoch)
   cutoff=$((now - 86400))
   for provider in claude agy; do
@@ -157,6 +187,8 @@ status_report() {
     else
       printf '%s: %s/%s in 24h (ok)\n' "$provider" "$used" "$limit"
     fi
+    by_repo=$(count_recent_by_repo "$state_dir/budget.tsv" "$provider" "$cutoff")
+    if [ -n "$by_repo" ]; then printf '%s by repo: %s\n' "$provider" "$by_repo"; fi
   done
   limit=$(fable_limit) || return $?
   used=$(count_recent_model "$state_dir/budget.tsv" claude "$cutoff" "$fable_pattern")
@@ -175,7 +207,7 @@ status_report() {
 
 budget_lock_dir=''
 acquire_budget_lock() {
-  local dir=$harness_state/budget.lock attempt=0 holder=''
+  local dir=$harness_global_state/budget.lock attempt=0 holder=''
   while ! mkdir -- "$dir" 2>/dev/null; do
     if [ -r "$dir/pid" ] && IFS= read -r holder < "$dir/pid" && [ -n "$holder" ]; then
       if ! process_alive "$holder"; then
@@ -217,39 +249,39 @@ reserve_slot() {
     fable=1
     sublimit=$(fable_limit) || return $?
   fi
-  create_state
+  create_budget_state
   acquire_budget_lock
   now=$(now_epoch)
   cutoff=$((now - 86400))
-  prune_ledger "$harness_state" "$cutoff"
-  if cool=$(active_cooldown "$harness_state" "$provider" "$now"); then
+  prune_ledger "$harness_global_state" "$cutoff"
+  if cool=$(active_cooldown "$harness_global_state" "$provider" "$now"); then
     IFS=$'\t' read -r until reason <<< "$cool"
     printf 'budget: %s cooling down until %s: %s\n' \
       "$provider" "$(format_epoch "$until")" "$reason" >&2
     return 75
   fi
-  rm -f -- "$harness_state/budget-$provider.cooldown"
+  rm -f -- "$harness_global_state/budget-$provider.cooldown"
   if [ "$limit" -eq 0 ]; then
     printf 'budget: %s is disabled (daily limit 0)\n' "$provider" >&2
     return 75
   fi
-  used=$(count_recent "$harness_state/budget.tsv" "$provider" "$cutoff")
+  used=$(count_recent "$harness_global_state/budget.tsv" "$provider" "$cutoff")
   if [ "$used" -ge "$limit" ]; then
     printf 'budget: %s reached rolling 24h limit (%s/%s)\n' "$provider" "$used" "$limit" >&2
     return 75
   fi
   if [ "$fable" = 1 ]; then
-    if cool=$(active_cooldown "$harness_state" claude-fable "$now"); then
+    if cool=$(active_cooldown "$harness_global_state" claude-fable "$now"); then
       IFS=$'\t' read -r until reason <<< "$cool"
       printf 'budget: claude (fable) cooling down until %s: %s\n' "$(format_epoch "$until")" "$reason" >&2
       return 75
     fi
-    rm -f -- "$harness_state/budget-claude-fable.cooldown"
+    rm -f -- "$harness_global_state/budget-claude-fable.cooldown"
     if [ "$sublimit" -eq 0 ]; then
       echo 'budget: claude (fable) is disabled (daily limit 0)' >&2
       return 75
     fi
-    used=$(count_recent_model "$harness_state/budget.tsv" claude "$cutoff" "$fable_pattern")
+    used=$(count_recent_model "$harness_global_state/budget.tsv" claude "$cutoff" "$fable_pattern")
     if [ "$used" -ge "$sublimit" ]; then
       printf 'budget: claude (fable) reached rolling 24h limit (%s/%s)\n' "$used" "$sublimit" >&2
       return 75
@@ -257,7 +289,7 @@ reserve_slot() {
   fi
   role=${role//$'\t'/ }
   model=${model//$'\t'/ }
-  printf '%s\t%s\t%s\t%s\n' "$now" "$provider" "$role" "$model" >> "$harness_state/budget.tsv"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$now" "$provider" "$role" "$model" "$budget_repo" >> "$harness_global_state/budget.tsv"
 }
 
 set_cooldown() {
@@ -274,10 +306,10 @@ set_cooldown() {
     echo 'budget: cooldown reason must be non-empty' >&2
     return 2
   fi
-  create_state
+  create_budget_state
   acquire_budget_lock
   now=$(now_epoch)
-  write_cooldown_unlocked "$harness_state" "$provider" "$((now + seconds))" "$reason"
+  write_cooldown_unlocked "$harness_global_state" "$provider" "$((now + seconds))" "$reason"
 }
 
 # `clear claude` also clears the Fable cooldown; `clear claude-fable` clears it alone.
@@ -288,9 +320,9 @@ clear_cooldown() {
     claude-fable) files=(budget-claude-fable.cooldown) ;;
     *) valid_provider "$provider" || return $?; files=("budget-$provider.cooldown") ;;
   esac
-  [ -d "$harness_state" ] || return 0
+  [ -d "$harness_global_state" ] || return 0
   acquire_budget_lock
-  rm -f -- "${files[@]/#/$harness_state/}"
+  rm -f -- "${files[@]/#/$harness_global_state/}"
 }
 
 detect_quota() {
@@ -337,8 +369,8 @@ detect_model_limit() {
       echo "budget: HARNESS_FABLE_COOLDOWN_SECONDS must be a positive integer (got $seconds); using 86400" >&2
       seconds=86400
     fi
-    if ! { create_state && acquire_budget_lock && now=$(now_epoch) &&
-           write_cooldown_unlocked "$harness_state" claude-fable "$((now + seconds))" 'Fable model limit reached'; }; then
+    if ! { create_budget_state && acquire_budget_lock && now=$(now_epoch) &&
+           write_cooldown_unlocked "$harness_global_state" claude-fable "$((now + seconds))" 'Fable model limit reached'; }; then
       echo 'budget: could not record the claude (fable) cooldown' >&2
     fi
     release_budget_lock
@@ -355,7 +387,7 @@ umask 077
 case "${1:-}" in
   status)
     [ "$#" -le 2 ] || usage
-    status_report "${2:-$harness_state}"
+    status_report "${2:-$harness_global_state}"
     ;;
   reserve)
     [ "$#" -ge 3 ] && [ "$#" -le 4 ] || usage
