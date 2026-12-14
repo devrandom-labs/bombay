@@ -30,12 +30,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
 use zenoh::query::{Query, Queryable, Reply};
 
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::discovery;
 use super::envelope::{self, DecodedRequest, EnvelopeError, ForwardedProofs};
+pub(crate) use super::exposure::Exposure;
+use super::exposure::{Route, serve};
 use super::ingress::{Charged, try_retain_charged};
 use super::key::{self, QueryKey};
 use super::outbox::OutboxExposures;
@@ -44,12 +45,12 @@ use super::peer_discovery::{
 };
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
+use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
 use super::{Network, TransportSession, json};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence, SequenceExhausted};
 use crate::domain::wire::query::{
-    CommittedFraming, ExpectedEpoch, MilestoneMode, OperationMutability, OwnedResponderAuthority,
-    OwnershipEpoch, QueryLimits, QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
-    ResponderIdentity,
+    ExpectedEpoch, OperationMutability, OwnedResponderAuthority, OwnershipEpoch, QueryLimits,
+    QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
 };
 use crate::ports::identity::{
     AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession, DeploymentId,
@@ -59,6 +60,7 @@ use crate::ports::identity::{
     RouteCacheConfig, RuntimeSessionId, TenantId, VerificationContext, VerificationFailure,
     VerificationInput, check_assurance,
 };
+use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
 const KEY_PREFIX: &str = "bombay/v1";
 /// Caller runtime sessions one node tracks for replay over its lifetime.
@@ -105,10 +107,18 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// must not reject `Forward` inputs solely because they exceed `input_bytes`.
 ///
 /// `verify` must also enforce freshness, epoch, and expiry directly for
-/// `Forward`, `Reply`, `Denial`, `NodeAdvertisement`, and
-/// `AdvertisementWithdrawal` proofs (returning
+/// `Forward`, `Reply`, `Denial`, `NodeAdvertisement`,
+/// `AdvertisementWithdrawal`, and `TopicPublication` proofs (returning
 /// [`VerificationFailure::Stale`]), because [`authorize_inbound`](Self::authorize_inbound)
 /// receives only the original caller's `Request` claims.
+///
+/// For [`ProofPurpose::TopicPublication`](crate::ports::identity::ProofPurpose::TopicPublication),
+/// `verify` MUST authenticate `binding.publisher.node` over the exact protected
+/// bytes AND verify that `binding.publisher.principal`,
+/// `binding.publisher.actor.controller`, `binding.grant_issuer`,
+/// `binding.authority_revision`, and `binding.expires_at` are backed by
+/// authentic non-expired authority, returning matching
+/// [`ProofEvidence::TopicPublication`].
 ///
 /// The provider never selects its own deployment mode: `App::identity` runs
 /// it in [`DeploymentMode::Production`], which refuses simulated proofs, and
@@ -304,6 +314,49 @@ pub trait MeshIdentity: Send + Sync + 'static {
     fn responder_authority(&self, _request: &RequestBinding) -> Option<OwnedResponderAuthority> {
         None
     }
+
+    /// Single local topic authorization hook (`request.operation` selects
+    /// [`TopicOperation::Publish`](crate::ports::topic::TopicOperation::Publish) vs
+    /// [`TopicOperation::Subscribe`](crate::ports::topic::TopicOperation::Subscribe), `TOPIC-02`).
+    ///
+    /// # Errors
+    /// Returns the authorization refusal blocking or revoking the topic handle.
+    fn authorize_topic(
+        &self,
+        _request: &TopicAuthorityRequest,
+    ) -> Result<(), AuthorizationRefusal> {
+        Ok(())
+    }
+
+    /// Inbound remote-publisher authorization evaluated after cryptographic
+    /// verification of one [`TopicPublicationBinding`] (`TOPIC-02`).
+    ///
+    /// # Errors
+    /// Returns the denial causing the subscriber to drop the publication without
+    /// advancing provenance or delivering it.
+    fn authorize_inbound_publication(
+        &self,
+        _claims: &EvidenceClaims,
+        _binding: &TopicPublicationBinding,
+    ) -> Result<(), AuthorizationDenial> {
+        Ok(())
+    }
+
+    /// Issuer of this node's delegation for topic `topic`. Defaults to [`Self::principal`].
+    fn topic_grant_issuer(&self, _topic: &TopicName) -> PrincipalAid {
+        self.principal()
+    }
+
+    /// Current authority revision of [`Self::topic_grant_issuer`] for `topic`. Defaults to `0`.
+    fn topic_authority_revision(&self, _topic: &TopicName) -> u64 {
+        0
+    }
+
+    /// Expiry bound embedded in this node's topic publications. Defaults to
+    /// [`Self::advertisement_expires_at`].
+    fn topic_publication_expires_at(&self, _topic: &TopicName) -> AuthorityTime {
+        self.advertisement_expires_at()
+    }
 }
 
 /// One verified, admitted call for an exposed actor.
@@ -356,6 +409,10 @@ impl CallOutput {
     /// Returns the encoding failure.
     pub fn encode(output: &impl Serialize) -> Result<Self, serde_json::Error> {
         serde_json::to_value(output).map(|value| Self { value })
+    }
+
+    pub(super) const fn value_ref(&self) -> &Value {
+        &self.value
     }
 }
 
@@ -444,6 +501,10 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     started_at: Instant,
     route_cache: Mutex<RouteCache>,
     peer_subscriptions: Mutex<PeerSubscriptions>,
+    // Strictly monotonic publication sequences per `(topic, actor)` across handle close+reopen.
+    topic_sequences: Mutex<BTreeMap<TopicSequenceKey, RequestSequence>>,
+    // Active and retiring topic publisher/subscriber monitor/watchdog tasks.
+    topics: Mutex<TopicLifecycleRegistry>,
     // Answers peers that pull this node's signed advertisement; published post-activation and withdrawn at close.
     pub(crate) discovery: Mutex<DiscoveryPublication>,
     // Serializes discovery publication, dynamic outbox exposure/withdrawal, and shutdown withdrawal.
@@ -627,6 +688,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
             started_at: Instant::now(),
             route_cache: Mutex::new(route_cache),
             peer_subscriptions: Mutex::new(PeerSubscriptions::open()),
+            topic_sequences: Mutex::default(),
+            topics: Mutex::new(TopicLifecycleRegistry::open()),
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
             discovery_update: AsyncMutex::new(()),
             outbox_exposures: Mutex::new(OutboxExposures::open()),
@@ -689,6 +752,20 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.peer_subscriptions
     }
 
+    pub(super) const fn topic_sequences_ref(
+        &self,
+    ) -> &Mutex<BTreeMap<TopicSequenceKey, RequestSequence>> {
+        &self.topic_sequences
+    }
+
+    pub(super) const fn topics_ref(&self) -> &Mutex<TopicLifecycleRegistry> {
+        &self.topics
+    }
+
+    pub(crate) const fn controller_ref(&self) -> &PrincipalAid {
+        &self.controller
+    }
+
     pub(super) const fn discovery_ref(&self) -> &Mutex<DiscoveryPublication> {
         &self.discovery
     }
@@ -701,10 +778,6 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self.outbox_exposures
     }
 
-    pub(super) const fn controller_ref(&self) -> &PrincipalAid {
-        &self.controller
-    }
-
     pub(super) const fn replay_ref(&self) -> &Mutex<ReplayWindow> {
         &self.replay
     }
@@ -714,7 +787,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
     }
 
     /// Withdraw discovery (idempotently), drain all exposed outbox routes, close all peer
-    /// subscriptions, and close the session.
+    /// subscriptions and topic handles, and close the session.
     pub(crate) async fn close(&self) -> Result<(), MeshCloseError> {
         let mut failure = None;
         {
@@ -727,6 +800,9 @@ impl<Id: MeshIdentity> Mesh<Id> {
             }
         }
         if let Err(error) = self.close_peer_subscriptions().await {
+            MeshCloseError::combine(&mut failure, error);
+        }
+        if let Err(error) = self.close_topics().await {
             MeshCloseError::combine(&mut failure, error);
         }
         if let Err(error) = self.session.close().await {
@@ -775,12 +851,12 @@ impl<Id: MeshIdentity> Mesh<Id> {
             queue,
             stopped,
         ));
-        Ok(Exposure {
+        Ok(Exposure::with_complete(
             queryable,
-            complete_queryable: Some(complete_queryable),
+            complete_queryable,
             stop,
             serving,
-        })
+        ))
     }
 
     /// Check one inbound request in full before any actor runs (defaults mutability to `Mutating`).
@@ -1022,20 +1098,6 @@ impl<Id: MeshIdentity> fmt::Debug for Mesh<Id> {
     }
 }
 
-struct Route<R> {
-    protocol: ProtocolName,
-    responder: Arc<R>,
-}
-
-impl<R> Clone for Route<R> {
-    fn clone(&self) -> Self {
-        Self {
-            protocol: self.protocol.clone(),
-            responder: Arc::clone(&self.responder),
-        }
-    }
-}
-
 /// Classification of a verified target reply sample.
 pub(super) enum VerifiedReplyKind {
     Reply,
@@ -1048,226 +1110,6 @@ pub(super) struct VerifiedReply {
     pub(super) claims: Arc<EvidenceClaims>,
     pub(super) protected: Vec<u8>,
     pub(super) proof: Box<[u8]>,
-}
-
-/// One exposed actor's route on the mesh.
-pub(crate) struct Exposure {
-    queryable: Queryable<()>,
-    complete_queryable: Option<Queryable<()>>,
-    stop: oneshot::Sender<()>,
-    serving: JoinHandle<()>,
-}
-
-impl Exposure {
-    pub(crate) const fn new(
-        queryable: Queryable<()>,
-        stop: oneshot::Sender<()>,
-        serving: JoinHandle<()>,
-    ) -> Self {
-        Self {
-            queryable,
-            complete_queryable: None,
-            stop,
-            serving,
-        }
-    }
-
-    /// Stop admitting queries, then answer every query already retained.
-    pub(crate) async fn withdraw(self) -> Result<(), MeshCloseError> {
-        let mut failure = None;
-        if let Some(complete_queryable) = self.complete_queryable
-            && let Err(error) = complete_queryable.undeclare().await
-        {
-            MeshCloseError::combine(&mut failure, MeshCloseError::Withdraw(error));
-        }
-        if let Err(error) = self.queryable.undeclare().await {
-            MeshCloseError::combine(&mut failure, MeshCloseError::Withdraw(error));
-        }
-        // The serving task may already have ended; it then needs no signal.
-        let _already_ended: Result<(), ()> = self.stop.send(());
-        if let Err(error) = self.serving.await {
-            MeshCloseError::combine(&mut failure, MeshCloseError::Serving(error));
-        }
-        failure.map_or(Ok(()), Err)
-    }
-}
-
-async fn serve<Id: MeshIdentity, R: Responder>(
-    mesh: Arc<Mesh<Id>>,
-    route: Route<R>,
-    mut queue: mpsc::Receiver<Charged<Query>>,
-    mut stopped: oneshot::Receiver<()>,
-) {
-    let mut answering = JoinSet::new();
-    loop {
-        tokio::select! {
-            _withdrawn = &mut stopped => break,
-            received = queue.recv() => {
-                let Some(retained) = received else { break };
-                answering.spawn(answer(Arc::clone(&mesh), route.clone(), retained));
-            }
-            // An unwound answer leaves only its own caller uncertain.
-            Some(_answered) = answering.join_next(), if !answering.is_empty() => {}
-        }
-    }
-    queue.close();
-    while let Ok(retained) = queue.try_recv() {
-        answering.spawn(answer(Arc::clone(&mesh), route.clone(), retained));
-    }
-    while answering.join_next().await.is_some() {}
-}
-
-async fn send_accepted_milestone<Id: MeshIdentity>(
-    mesh: &Mesh<Id>,
-    query: &Query,
-    binding: &RequestBinding,
-    responder: &ResponderIdentity,
-) -> Option<()> {
-    let accepted = envelope::encode_accepted_reply(binding, responder).ok()?;
-    if accepted.len() > mesh.limits.input_bytes.get() {
-        return None;
-    }
-    let sealed = mesh
-        .seal(accepted, ProofSubject::Reply(binding))
-        .await
-        .ok()?;
-    json::check(&sealed.protected, &sealed.proof, &mesh.limits).ok()?;
-    drop(
-        query
-            .reply(query.key_expr().clone(), sealed.protected)
-            .attachment(sealed.proof.into_vec())
-            .await,
-    );
-    Some(())
-}
-
-async fn seal_committed_reply<Id: MeshIdentity>(
-    mesh: &Mesh<Id>,
-    binding: &RequestBinding,
-    directive: QueryWireDirective,
-    hosting_epoch: Option<OwnershipEpoch>,
-    responder: &ResponderIdentity,
-    output: &CallOutput,
-) -> Option<Sealed> {
-    let post_expected = hosting_epoch.map_or(directive.expected_epoch(), ExpectedEpoch::Exact);
-    if !matches!(
-        mesh.identity.authorize_hosting(binding, post_expected),
-        Ok(current) if current == hosting_epoch
-    ) {
-        return None;
-    }
-    let framing = if matches!(
-        directive,
-        QueryWireDirective::Command {
-            milestones: MilestoneMode::FinalOnly,
-            ..
-        }
-    ) && hosting_epoch.is_none()
-    {
-        CommittedFraming::Legacy
-    } else {
-        CommittedFraming::Explicit
-    };
-    let reply =
-        envelope::encode_committed_reply(binding, responder, framing, &output.value).ok()?;
-    // Outbound `CommittedReply` intentionally skips local `input_bytes`/`json::check` drops so
-    // the caller's ingress `verify_reply_sample` surfaces exact `Uncertain(WireLimits(InputBytes |
-    // ProofBytes))` instead of opaque `NoReply` (preserving pre-#476
-    // `remote_edge_cases::wire_limits_exact_and_plus_one_request_reply_and_proof`).
-    mesh.seal(reply, ProofSubject::Reply(binding)).await.ok()
-}
-
-async fn answer<Id: MeshIdentity, R: Responder>(
-    mesh: Arc<Mesh<Id>>,
-    route: Route<R>,
-    retained: Charged<Query>,
-) {
-    // `retained` disposes the query before releasing its in-flight charge.
-    let query = &retained.original;
-    let (Some(payload), Some(proof)) = (query.payload(), query.attachment()) else {
-        return;
-    };
-    if payload.len() > mesh.limits.input_bytes.get() || proof.len() > mesh.limits.proof_bytes.get()
-    {
-        return;
-    }
-    let (protected, proof) = (payload.to_bytes(), proof.to_bytes());
-    // A refused request is dropped unanswered: its caller cannot tell it from a lost one.
-    let Ok(admission) = mesh
-        .admit_with_mutability(
-            &protected,
-            &proof,
-            &route.protocol,
-            |method| route.responder.required_permission(method),
-            |method| route.responder.mutability(method),
-        )
-        .await
-    else {
-        return;
-    };
-    let sealed = match admission {
-        Admission::Denied { binding, denial } => {
-            let Ok(sealed) = mesh
-                .seal(
-                    denial.protected_bytes().to_vec(),
-                    ProofSubject::Denial(&binding),
-                )
-                .await
-            else {
-                return;
-            };
-            if json::check(&sealed.protected, &sealed.proof, &mesh.limits).is_err() {
-                return;
-            }
-            sealed
-        }
-        Admission::Call {
-            binding,
-            directive,
-            hosting_epoch,
-            call,
-        } => {
-            let responder = ResponderIdentity {
-                host: binding.target.clone(),
-                epoch: hosting_epoch,
-            };
-            if matches!(
-                directive,
-                QueryWireDirective::Command {
-                    milestones: MilestoneMode::AcceptedAndCommitted,
-                    ..
-                }
-            ) && send_accepted_milestone(&mesh, query, &binding, &responder)
-                .await
-                .is_none()
-            {
-                return;
-            }
-            let Ok(output) = route.responder.respond(call).await else {
-                return;
-            };
-            let Some(sealed) = seal_committed_reply(
-                &mesh,
-                &binding,
-                directive,
-                hosting_epoch,
-                &responder,
-                &output,
-            )
-            .await
-            else {
-                return;
-            };
-            sealed
-        }
-    };
-    // A reply the transport drops leaves the caller uncertain, as its loss in flight would.
-    drop(
-        query
-            .reply(query.key_expr().clone(), sealed.protected)
-            .attachment(sealed.proof.into_vec())
-            .await,
-    );
 }
 
 #[cfg(all(test, not(bombay_layer_check)))]

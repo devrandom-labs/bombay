@@ -68,7 +68,8 @@ pub(super) struct Charged<Original> {
     pub(super) permit: OwnedSemaphorePermit,
 }
 
-fn charge<Original: 'static>(
+/// Retain one original with a nonwaiting count charge without a queue channel.
+pub(super) fn try_charge<Original: 'static>(
     capacity: &Arc<Semaphore>,
     original: Original,
 ) -> Result<Charged<Original>, IngressError<Original>> {
@@ -90,6 +91,6 @@ pub(super) fn try_retain_charged<Original: 'static>(
     original: Original,
 ) -> Result<(), IngressError<Original>> {
     ingress
-        .try_send(charge(capacity, original)?)
+        .try_send(try_charge(capacity, original)?)
         .map_err(|cause| IngressError::Queue { cause })
 }

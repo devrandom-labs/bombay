@@ -395,12 +395,13 @@ where
                 .map_err(|ExternalActorError::Allocation(rejection)| {
                     StartupRefusal::Allocation { actor, rejection }
                 })?;
-        let proxy = ready_member::<A, _>(&supervisor, caller, termination)
+        let proxy = ready_member::<A, _>(&supervisor, caller, termination.clone())
             .await
             .ok_or(StartupRefusal::Stopped { actor })?;
         let client = LocalClient::<A>::new(proxy, custody.host().allocations.clone());
         Ok(Started {
             client: client.into(),
+            termination,
         })
     }
 }
