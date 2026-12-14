@@ -144,7 +144,7 @@ pub(super) enum PublicationRefusal {
     MissingRoute(CallerSession),
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Outcome {
     Uncertain,
     Completed,
@@ -720,7 +720,9 @@ fn proof(binding: &RequestBinding, purpose: ProofPurpose) -> ProofSubject<'_> {
         ProofPurpose::Forward => ProofSubject::Forward(binding),
         ProofPurpose::Reply => ProofSubject::Reply(binding),
         ProofPurpose::Denial => ProofSubject::Denial(binding),
-        ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+        ProofPurpose::NodeAdvertisement
+        | ProofPurpose::AdvertisementWithdrawal
+        | ProofPurpose::TopicPublication => {
             panic!("sim host proof helper expects request-scoped purpose")
         }
     }

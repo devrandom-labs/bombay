@@ -414,7 +414,8 @@ fn signer(purpose: ProofPurpose) -> Option<IdentityRole> {
         ProofPurpose::Request => Some(IdentityRole::Caller),
         ProofPurpose::Forward
         | ProofPurpose::NodeAdvertisement
-        | ProofPurpose::AdvertisementWithdrawal => None,
+        | ProofPurpose::AdvertisementWithdrawal
+        | ProofPurpose::TopicPublication => None,
         ProofPurpose::Reply | ProofPurpose::Denial => Some(IdentityRole::Host),
     }
 }
@@ -469,7 +470,8 @@ impl FakeIdentityProvider {
             },
             ProofSubject::Forward(_)
             | ProofSubject::NodeAdvertisement(_)
-            | ProofSubject::AdvertisementWithdrawal(_) => return Err(FakeIdentityError::Scenario),
+            | ProofSubject::AdvertisementWithdrawal(_)
+            | ProofSubject::TopicPublication(_) => return Err(FakeIdentityError::Scenario),
             ProofSubject::Reply(request) => ProofEvidence::Reply(request.clone()),
             ProofSubject::Denial(request) => ProofEvidence::Denial(request.clone()),
         };
@@ -526,7 +528,8 @@ impl FakeIdentityProvider {
                 }
             }
             VerificationContext::InboundAdvertisement { .. }
-            | VerificationContext::InboundWithdrawal { .. } => {
+            | VerificationContext::InboundWithdrawal { .. }
+            | VerificationContext::InboundTopicPublication { .. } => {
                 return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
         }

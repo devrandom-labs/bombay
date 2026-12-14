@@ -8,8 +8,8 @@ use crate::ports::identity::{
     AuthorizationDenial, AuthorizationPolicy, AuthorizationRefusal, DeploymentId, DeploymentMode,
     EvidenceOriginError, GrantRefusal, IdentifierError, Identity, IdentityAssurance,
     IdentityNameError, IdentityPort, IdentityStartupError, NodeAid, PrincipalAid, ProofEvidence,
-    ProofSubject, ProtectionInput, RequestBinding, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerifiedEvidence,
+    ProofSubject, ProtectionInput, RequestBinding, TopicName, VerificationContext,
+    VerificationEpoch, VerificationFailure, VerificationInput, VerifiedEvidence,
 };
 
 type Endpoint<Fixture> =
@@ -422,6 +422,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
         let valid = inbound(transcript, proof);
         let changed_bytes = changed(&transcript.request);
         let changed_proof = changed(proof);
+        let topic = TopicName::try_from("conformance/topic").expect("valid conformance topic name");
         for input in [
             VerificationInput {
                 protected: &changed_bytes,
@@ -446,6 +447,14 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
                 context: VerificationContext::InboundWithdrawal {
                     deployment: &transcript.binding.deployment,
                     expected_node: None,
+                },
+                ..valid
+            },
+            VerificationInput {
+                context: VerificationContext::InboundTopicPublication {
+                    deployment: &transcript.binding.deployment,
+                    tenant: &transcript.binding.scope.tenant,
+                    topic: &topic,
                 },
                 ..valid
             },
@@ -643,6 +652,7 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             caller.authorize_received_denial(&receipt, &different),
             |refusal| matches!(refusal, AuthorizationRefusal::Binding),
         )?;
+        let topic = TopicName::try_from("conformance/topic").expect("valid conformance topic name");
         for wrong_context in [
             VerificationContext::Expected(ProofSubject::Reply(binding)),
             VerificationContext::Expected(ProofSubject::Forward(binding)),
@@ -653,6 +663,11 @@ impl<Fixture: IdentityFixture> Suite<'_, Fixture> {
             VerificationContext::InboundWithdrawal {
                 deployment: &binding.deployment,
                 expected_node: None,
+            },
+            VerificationContext::InboundTopicPublication {
+                deployment: &binding.deployment,
+                tenant: &binding.scope.tenant,
+                topic: &topic,
             },
         ] {
             case.verification(
@@ -840,6 +855,7 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
     }
 
     let case = Case("ID-04");
+    let topic = TopicName::try_from("conformance/topic").expect("valid conformance topic name");
     for wrong_context in [
         VerificationContext::Expected(ProofSubject::Denial(original)),
         VerificationContext::Expected(ProofSubject::Forward(original)),
@@ -850,6 +866,11 @@ async fn check_bindings<Provider: IdentityPort, Policy: AuthorizationPolicy, Set
         VerificationContext::InboundWithdrawal {
             deployment: &original.deployment,
             expected_node: None,
+        },
+        VerificationContext::InboundTopicPublication {
+            deployment: &original.deployment,
+            tenant: &original.scope.tenant,
+            topic: &topic,
         },
     ] {
         let wrong_purpose = VerificationInput {

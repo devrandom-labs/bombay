@@ -614,7 +614,7 @@ impl Collector {
                 Stage::VerificationRefused(verification(&cause)),
             ),
             host::Observation::Admission { attempt, admission } => {
-                self.admission(turn, boot, attempt, stage(admission))
+                self.admission(turn, boot, attempt, stage(&admission))
             }
             observation => return self.native(turn.id, boot, observation),
         };
@@ -749,8 +749,9 @@ fn role(purpose: ProofPurpose) -> Role {
         ProofPurpose::Denial => Role::Denial,
         ProofPurpose::Forward
         | ProofPurpose::NodeAdvertisement
-        | ProofPurpose::AdvertisementWithdrawal => {
-            panic!("cluster_sim does not emit forwarding or discovery proofs")
+        | ProofPurpose::AdvertisementWithdrawal
+        | ProofPurpose::TopicPublication => {
+            panic!("cluster_sim does not emit forwarding, discovery, or topic proofs")
         }
     }
 }
@@ -791,11 +792,11 @@ fn refusal(cause: AuthorizationRefusal) -> Refusal {
     }
 }
 
-fn stage(admission: Admission) -> Stage {
+fn stage(admission: &Admission) -> Stage {
     match admission {
         Admission::NotStaged => Stage::NotStaged,
         Admission::Target => Stage::Target,
-        Admission::Refused(cause) => Stage::Refused(refusal(cause)),
+        Admission::Refused(cause) => Stage::Refused(refusal(*cause)),
         Admission::Reserved => Stage::Reserved,
         Admission::Mailbox(Ok(())) => Stage::Mailbox(Mailbox::Admitted),
         Admission::Mailbox(Err(TrySendError::Full(_))) => Stage::Mailbox(Mailbox::Full),

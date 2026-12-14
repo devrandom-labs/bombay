@@ -16,7 +16,8 @@ use super::super::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
     AdvertisementVersion, AdvertisementWithdrawal, DelegationChain, DelegationGrant,
     DelegationLimits, DiscoveryEpoch, EvidenceIssuer, ForwardingRefusal, ForwardingSupport,
-    GrantId, GrantParent, NodeAdvertisement, NodeAdvertisementInput,
+    GrantId, GrantParent, NodeAdvertisement, NodeAdvertisementInput, TopicContract, TopicName,
+    TopicPublicationBinding, TopicPublisherId,
 };
 use super::{
     ActorHost, ActorName, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
@@ -614,4 +615,55 @@ fn discovery_withdrawal_claims_and_receipt_preserve_purpose_and_subject() {
         receipt.subject(),
         ProofSubject::AdvertisementWithdrawal(&withdrawal)
     );
+}
+
+#[test]
+fn topic_publication_claims_and_receipt_preserve_purpose_and_subject() {
+    let deployment = DeploymentId::try_from(Box::from("topic-deployment")).unwrap();
+    let node: NodeAid = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        .parse()
+        .unwrap();
+    let binding = TopicPublicationBinding {
+        deployment: deployment.clone(),
+        tenant: TenantId::try_from(Box::from("topic-tenant")).unwrap(),
+        topic: TopicName::try_from("events/orders").unwrap(),
+        contract: TopicContract::ReplayableHistory,
+        schema_version: core::num::NonZeroU64::MIN,
+        publisher: TopicPublisherId {
+            principal: PrincipalAid::from(node.clone()),
+            node: node.clone(),
+            runtime: RuntimeSessionId::try_from(Box::from("pub-rt-1")).unwrap(),
+            actor: ScopedActorId {
+                controller: PrincipalAid::from(node.clone()),
+                name: ActorName::try_from(Box::from("OrderPub")).unwrap(),
+            },
+        },
+        epoch: DiscoveryEpoch::Volatile,
+        sequence: 7,
+        grant_issuer: PrincipalAid::from(node),
+        authority_revision: 1,
+        expires_at: AuthorityTime(500),
+    };
+
+    let issuer = EvidenceIssuer::new(IdentityAssurance::Cryptographic);
+    let claims = Arc::new(EvidenceClaims {
+        epoch: VerificationEpoch(4),
+        expires_at: AuthorityTime(500),
+        proof: ProofEvidence::TopicPublication(binding.clone()),
+    });
+    assert_eq!(claims.purpose(), ProofPurpose::TopicPublication);
+    assert_eq!(claims.deployment(), &deployment);
+    assert_eq!(claims.subject(), ProofSubject::TopicPublication(&binding));
+    assert_eq!(claims.request_binding(), None);
+    assert_eq!(claims.advertisement(), None);
+    assert_eq!(claims.withdrawal(), None);
+    assert_eq!(claims.topic_publication(), Some(&binding));
+
+    let receipt = issuer.issue(claims);
+    assert_eq!(receipt.purpose(), ProofPurpose::TopicPublication);
+    assert_eq!(receipt.request_binding(), None);
+    assert_eq!(receipt.advertisement(), None);
+    assert_eq!(receipt.withdrawal(), None);
+    assert_eq!(receipt.topic_publication(), Some(&binding));
+    assert_eq!(receipt.subject(), ProofSubject::TopicPublication(&binding));
 }

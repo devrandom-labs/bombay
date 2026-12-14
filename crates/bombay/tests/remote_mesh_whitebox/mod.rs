@@ -2843,6 +2843,48 @@ async fn remote_actor_dispatch_reports_exact_unknown_method_and_arguments_errors
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_caller_refuses_topic_permissions_before_route_resolution_or_sequence() {
+    timeout(BOUND, async {
+        let meshes = Meshes::open(|id| id).await;
+        let caller_handle = RemoteCaller::new(
+            Arc::clone(&meshes.caller),
+            meshes.host.identity.node_aid().clone(),
+            PROTOCOL,
+        )
+        .with_timeout(Duration::from_secs(10));
+
+        for permission in [OperationPermission::Publish, OperationPermission::Subscribe] {
+            let refused = timeout(
+                Duration::from_secs(1),
+                caller_handle.call_with_permission::<_, Value>("topic_op", permission, Value::Null),
+            )
+            .await
+            .expect("topic permission refusal must return immediately before route resolution");
+            assert!(
+                matches!(
+                    refused,
+                    Err(RemoteCallError::Refused(RemoteRefusal::Envelope(
+                        EnvelopeError::UnsupportedPermission
+                    )))
+                ),
+                "expected UnsupportedPermission for {permission:?}, got {refused:?}"
+            );
+        }
+
+        // Neither call allocated a request sequence on the caller mesh.
+        assert!(
+            meshes.caller.sequences.lock().unwrap().is_empty(),
+            "refused topic permissions must not allocate request sequences"
+        );
+
+        meshes.caller.close().await.unwrap();
+        meshes.host.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[path = "discovery.rs"]
 mod discovery_tests;
 mod net1;

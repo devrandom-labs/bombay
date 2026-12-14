@@ -147,6 +147,42 @@ pub fn check(protected: &[u8], proof: &[u8], limits: &Limits) -> Result<(), Erro
     }
 }
 
+/// Check one complete arbitrary JSON value against input, token, nesting, and
+/// parser-state limits without requiring an outer object or `bombay` metadata
+/// envelope.
+///
+/// Accepts JSON objects, arrays, strings, numbers, booleans, and `null`. Empty
+/// or trailing input is rejected.
+///
+/// # Errors
+/// Returns the exact size, token, nesting, missing-event, or native syntax
+/// refusal.
+#[allow(
+    dead_code,
+    reason = "TopicCapabilityService wires arbitrary JSON value checks in #477 step 2"
+)]
+pub fn check_value(input: &[u8], limits: &Limits) -> Result<(), Error> {
+    if input.len() > limits.input_bytes.get() {
+        return Err(Error::InputBytes);
+    }
+    // The selected parser checks > max before pushing its next state.
+    let mut parser = LowLevelJsonParser::new().with_max_stack_size(limits.parser_states.get() - 1);
+    let mut remaining = input;
+    let mut depth = 0_usize;
+    loop {
+        let event = next_event(&mut parser, &mut remaining, limits.token_bytes)?;
+        match event {
+            JsonEvent::StartObject | JsonEvent::StartArray => depth += 1,
+            JsonEvent::EndObject | JsonEvent::EndArray => depth -= 1,
+            JsonEvent::Eof => return Ok(()),
+            _ => {}
+        }
+        if depth > limits.nesting.get() {
+            return Err(Error::Nesting);
+        }
+    }
+}
+
 fn next_event<'input>(
     parser: &mut LowLevelJsonParser,
     remaining: &mut &'input [u8],

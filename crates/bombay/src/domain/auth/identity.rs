@@ -12,7 +12,7 @@ use keri_events::{BasicPrefix, Identifier, Said};
 
 use super::{
     AdvertisementWithdrawal, DelegationChain, ForwardingProvenance, ForwardingRefusal,
-    GrantRefusal, NodeAdvertisement, ReplayRefusal,
+    GrantRefusal, NodeAdvertisement, ReplayRefusal, TopicName, TopicPublicationBinding,
 };
 
 const MAX_IDENTITY_BYTES: usize = 256;
@@ -69,7 +69,7 @@ names! {
     /// A provider-canonical identifier for one fresh runtime session.
     RuntimeSessionId, Ord, PartialOrd;
     /// An identity deployment selected by trusted configuration.
-    DeploymentId;
+    DeploymentId, Ord, PartialOrd;
     /// A tenant within the selected deployment.
     TenantId, Ord, PartialOrd;
     /// An actor name within its controller's namespace.
@@ -453,6 +453,8 @@ pub enum ProofPurpose {
     NodeAdvertisement,
     /// Node-signed discovery withdrawal (`DISC-02`, `DISC-07`).
     AdvertisementWithdrawal,
+    /// Node-signed topic publication envelope (`TOPIC-02`, `TOPIC-04`).
+    TopicPublication,
 }
 
 /// The native authority required by a selected operation.
@@ -461,6 +463,10 @@ pub enum OperationPermission {
     Send,
     Stop,
     Administer,
+    /// Authorize publishing verified messages to a distributed topic (`TOPIC-02`).
+    Publish,
+    /// Authorize subscribing to a distributed topic (`TOPIC-02`).
+    Subscribe,
 }
 
 /// The provider's assurance for the checked evidence.
@@ -508,6 +514,7 @@ pub enum ProofSubject<'a> {
     Denial(&'a RequestBinding),
     NodeAdvertisement(&'a NodeAdvertisement),
     AdvertisementWithdrawal(&'a AdvertisementWithdrawal),
+    TopicPublication(&'a TopicPublicationBinding),
 }
 
 impl<'a> ProofSubject<'a> {
@@ -521,6 +528,7 @@ impl<'a> ProofSubject<'a> {
             Self::Denial(_) => ProofPurpose::Denial,
             Self::NodeAdvertisement(_) => ProofPurpose::NodeAdvertisement,
             Self::AdvertisementWithdrawal(_) => ProofPurpose::AdvertisementWithdrawal,
+            Self::TopicPublication(_) => ProofPurpose::TopicPublication,
         }
     }
 
@@ -534,6 +542,7 @@ impl<'a> ProofSubject<'a> {
             | Self::Denial(binding) => &binding.deployment,
             Self::NodeAdvertisement(advertisement) => advertisement.deployment(),
             Self::AdvertisementWithdrawal(withdrawal) => &withdrawal.deployment,
+            Self::TopicPublication(binding) => &binding.deployment,
         }
     }
 
@@ -545,7 +554,9 @@ impl<'a> ProofSubject<'a> {
             | Self::Forward(binding)
             | Self::Reply(binding)
             | Self::Denial(binding) => Some(binding),
-            Self::NodeAdvertisement(_) | Self::AdvertisementWithdrawal(_) => None,
+            Self::NodeAdvertisement(_)
+            | Self::AdvertisementWithdrawal(_)
+            | Self::TopicPublication(_) => None,
         }
     }
 
@@ -558,7 +569,8 @@ impl<'a> ProofSubject<'a> {
             | Self::Forward(_)
             | Self::Reply(_)
             | Self::Denial(_)
-            | Self::AdvertisementWithdrawal(_) => None,
+            | Self::AdvertisementWithdrawal(_)
+            | Self::TopicPublication(_) => None,
         }
     }
 
@@ -571,7 +583,22 @@ impl<'a> ProofSubject<'a> {
             | Self::Forward(_)
             | Self::Reply(_)
             | Self::Denial(_)
-            | Self::NodeAdvertisement(_) => None,
+            | Self::NodeAdvertisement(_)
+            | Self::TopicPublication(_) => None,
+        }
+    }
+
+    /// Borrow the topic publication binding when this subject is a topic publication.
+    #[must_use]
+    pub const fn topic_publication(self) -> Option<&'a TopicPublicationBinding> {
+        match self {
+            Self::TopicPublication(binding) => Some(binding),
+            Self::Request(_)
+            | Self::Forward(_)
+            | Self::Reply(_)
+            | Self::Denial(_)
+            | Self::NodeAdvertisement(_)
+            | Self::AdvertisementWithdrawal(_) => None,
         }
     }
 }
@@ -644,6 +671,7 @@ pub enum ProofEvidence {
     Denial(RequestBinding),
     NodeAdvertisement(NodeAdvertisement),
     AdvertisementWithdrawal(AdvertisementWithdrawal),
+    TopicPublication(TopicPublicationBinding),
 }
 
 /// Claims from a provider after it checks the exact protected bytes and proof.
@@ -665,6 +693,7 @@ impl EvidenceClaims {
             ProofEvidence::Denial(_) => ProofPurpose::Denial,
             ProofEvidence::NodeAdvertisement(_) => ProofPurpose::NodeAdvertisement,
             ProofEvidence::AdvertisementWithdrawal(_) => ProofPurpose::AdvertisementWithdrawal,
+            ProofEvidence::TopicPublication(_) => ProofPurpose::TopicPublication,
         }
     }
 
@@ -688,6 +717,7 @@ impl EvidenceClaims {
             ProofEvidence::AdvertisementWithdrawal(withdrawal) => {
                 ProofSubject::AdvertisementWithdrawal(withdrawal)
             }
+            ProofEvidence::TopicPublication(binding) => ProofSubject::TopicPublication(binding),
         }
     }
 
@@ -708,6 +738,12 @@ impl EvidenceClaims {
     #[must_use]
     pub fn withdrawal(&self) -> Option<&AdvertisementWithdrawal> {
         self.subject().withdrawal()
+    }
+
+    /// Borrow the verified topic publication binding when these claims describe one.
+    #[must_use]
+    pub fn topic_publication(&self) -> Option<&TopicPublicationBinding> {
+        self.subject().topic_publication()
     }
 }
 
@@ -777,6 +813,12 @@ impl VerifiedEvidence {
         self.claims.withdrawal()
     }
 
+    /// Borrow the verified topic publication binding when this receipt describes one.
+    #[must_use]
+    pub fn topic_publication(&self) -> Option<&TopicPublicationBinding> {
+        self.claims.topic_publication()
+    }
+
     /// Borrow the verified purpose and any request delegation.
     #[must_use]
     pub fn proof(&self) -> &ProofEvidence {
@@ -833,7 +875,7 @@ impl fmt::Display for AuthorizationDenial {
 
 /// The local authorization refusal. Debug output redacts the policy cause.
 #[must_use]
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum AuthorizationRefusal<Cause = Infallible> {
     Binding,
     Origin(EvidenceOriginError),
@@ -885,6 +927,11 @@ pub enum VerificationContext<'a> {
     InboundWithdrawal {
         deployment: &'a DeploymentId,
         expected_node: Option<&'a NodeAid>,
+    },
+    InboundTopicPublication {
+        deployment: &'a DeploymentId,
+        tenant: &'a TenantId,
+        topic: &'a TopicName,
     },
     Expected(ProofSubject<'a>),
 }

@@ -37,9 +37,13 @@ pub use crate::domain::auth::{
     OperationName, PrincipalAid, ProofEvidence, ProofPurpose, ProofSubject, ProtocolName,
     ReplayRefusal, RequestBinding, RequestScope, RouteCache, RouteCacheConfig, RouteRejectReason,
     RouteResolution, RouteTime, RouteUpdate, RouteUpdateOutcome, RuntimeSessionId, ScopedActorId,
-    SequenceExhausted, TenantId, VerificationCache, VerificationContext, VerificationEpoch,
-    VerificationFailure, VerificationInput, VerificationKey, VerifiedEvidence, WithdrawalOutcome,
-    WithdrawalUpdate, check_compatibility, check_gateway_compatibility,
+    SequenceExhausted, SubscriberOverflowNotice, SubscriberOverflowPolicy, TenantId,
+    TopicAuthorityRequest, TopicCheckpointRevisionState, TopicContract, TopicIngressPush,
+    TopicIngressState, TopicName, TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker,
+    TopicPublicationBinding, TopicPublisherId, TopicSequenceProvenance, VerificationCache,
+    VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
+    VerificationKey, VerifiedEvidence, WithdrawalOutcome, WithdrawalUpdate, check_compatibility,
+    check_gateway_compatibility,
 };
 use crate::domain::auth::{EvidenceIssuer, GrantAuthority};
 use std::collections::BTreeMap;
@@ -325,6 +329,22 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
                 }
                 Ok(())
             }
+            VerificationContext::InboundTopicPublication {
+                deployment,
+                tenant,
+                topic,
+            } => {
+                if deployment != &self.deployment || claims.deployment() != deployment {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                let ProofEvidence::TopicPublication(binding) = &claims.proof else {
+                    return Err(IssuanceRefusal::Purpose);
+                };
+                if &binding.tenant != tenant || &binding.topic != topic {
+                    return Err(IssuanceRefusal::Binding);
+                }
+                Ok(())
+            }
             VerificationContext::Expected(subject) => {
                 if subject.deployment() != &self.deployment
                     || claims.deployment() != &self.deployment
@@ -541,10 +561,6 @@ fn authorize_delegation<Cause>(
         .map_err(AuthorizationRefusal::Delegation)
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "widen the original refusal directly through Result::map_err"
-)]
 pub(crate) fn widen_refusal<Cause>(
     refusal: AuthorizationRefusal<Infallible>,
 ) -> AuthorizationRefusal<Cause> {
@@ -663,6 +679,9 @@ mod tests {
                         ProofSubject::AdvertisementWithdrawal(withdrawal) => {
                             ProofEvidence::AdvertisementWithdrawal(withdrawal.clone())
                         }
+                        ProofSubject::TopicPublication(binding) => {
+                            ProofEvidence::TopicPublication(binding.clone())
+                        }
                     };
                     EvidenceClaims {
                         epoch: VerificationEpoch(1),
@@ -682,7 +701,8 @@ mod tests {
                     }
                 }
                 VerificationContext::InboundAdvertisement { .. }
-                | VerificationContext::InboundWithdrawal { .. } => {
+                | VerificationContext::InboundWithdrawal { .. }
+                | VerificationContext::InboundTopicPublication { .. } => {
                     return ready(Err(VerificationFailure::Invalid(InvalidEvidence::Purpose)));
                 }
             };
@@ -1188,5 +1208,124 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn sample_topic_binding(
+        deployment: &DeploymentId,
+        tenant: &TenantId,
+        topic: &TopicName,
+    ) -> TopicPublicationBinding {
+        let node: NodeAid = HOST_AID.parse().expect("valid node AID");
+        TopicPublicationBinding {
+            deployment: deployment.clone(),
+            tenant: tenant.clone(),
+            topic: topic.clone(),
+            contract: TopicContract::Ephemeral,
+            schema_version: core::num::NonZeroU64::MIN,
+            publisher: TopicPublisherId {
+                principal: PrincipalAid::from(node.clone()),
+                node: node.clone(),
+                runtime: RuntimeSessionId::try_from(Box::from("host-rt")).expect("valid"),
+                actor: ScopedActorId {
+                    controller: PrincipalAid::from(node.clone()),
+                    name: ActorName::try_from(Box::from("pub")).expect("valid"),
+                },
+            },
+            epoch: DiscoveryEpoch::Volatile,
+            sequence: 1,
+            grant_issuer: PrincipalAid::from(node),
+            authority_revision: 1,
+            expires_at: AuthorityTime(100),
+        }
+    }
+
+    #[test]
+    fn check_claims_enforces_inbound_topic_publication_binding_and_purpose() {
+        let deployment = DeploymentId::try_from(Box::from("test-deployment")).expect("valid");
+        let other_deployment = DeploymentId::try_from(Box::from("other-deployment")).expect("ok");
+        let tenant = TenantId::try_from(Box::from("test-tenant")).expect("valid");
+        let other_tenant = TenantId::try_from(Box::from("other-tenant")).expect("valid");
+        let topic = TopicName::try_from("orders/created").expect("valid");
+        let other_topic = TopicName::try_from("orders/cancelled").expect("valid");
+        let binding = sample_topic_binding(&deployment, &tenant, &topic);
+        let identity = test_identity(deployment.clone());
+        let claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::TopicPublication(binding.clone()),
+        };
+
+        assert_eq!(
+            identity.check_claims(
+                &claims,
+                VerificationContext::InboundTopicPublication {
+                    deployment: &deployment,
+                    tenant: &tenant,
+                    topic: &topic,
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            identity.check_claims(
+                &claims,
+                VerificationContext::Expected(ProofSubject::TopicPublication(&binding)),
+            ),
+            Ok(())
+        );
+        for (bad_dep, bad_tenant, bad_topic) in [
+            (&other_deployment, &tenant, &topic),
+            (&deployment, &other_tenant, &topic),
+            (&deployment, &tenant, &other_topic),
+        ] {
+            assert_eq!(
+                identity.check_claims(
+                    &claims,
+                    VerificationContext::InboundTopicPublication {
+                        deployment: bad_dep,
+                        tenant: bad_tenant,
+                        topic: bad_topic,
+                    },
+                ),
+                Err(IssuanceRefusal::Binding)
+            );
+        }
+        // Claims carrying a foreign deployment against this identity's own deployment context.
+        let foreign_claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::TopicPublication(sample_topic_binding(
+                &other_deployment,
+                &tenant,
+                &topic,
+            )),
+        };
+        assert_eq!(
+            identity.check_claims(
+                &foreign_claims,
+                VerificationContext::InboundTopicPublication {
+                    deployment: &deployment,
+                    tenant: &tenant,
+                    topic: &topic,
+                },
+            ),
+            Err(IssuanceRefusal::Binding)
+        );
+        let req_claims = EvidenceClaims {
+            epoch: VerificationEpoch(1),
+            expires_at: AuthorityTime(100),
+            proof: ProofEvidence::Reply(valid_binding(None)),
+        };
+        assert_eq!(
+            identity.check_claims(
+                &req_claims,
+                VerificationContext::InboundTopicPublication {
+                    deployment: &deployment,
+                    tenant: &tenant,
+                    topic: &topic,
+                },
+            ),
+            Err(IssuanceRefusal::Purpose)
+        );
     }
 }

@@ -152,6 +152,7 @@ fn purpose_kind(purpose: ProofPurpose) -> u8 {
         ProofPurpose::Denial => 0x3c,
         ProofPurpose::NodeAdvertisement => 0x5e,
         ProofPurpose::AdvertisementWithdrawal => 0x6f,
+        ProofPurpose::TopicPublication => 0x70,
     }
 }
 
@@ -160,7 +161,8 @@ fn expected_payload(purpose: ProofPurpose, transcript: &IdentityTranscript) -> O
         ProofPurpose::Request => Some(&transcript.request),
         ProofPurpose::Forward
         | ProofPurpose::NodeAdvertisement
-        | ProofPurpose::AdvertisementWithdrawal => None,
+        | ProofPurpose::AdvertisementWithdrawal
+        | ProofPurpose::TopicPublication => None,
         ProofPurpose::Reply => Some(&transcript.reply),
         ProofPurpose::Denial => Some(EXPECTED_DENIAL),
     }
@@ -289,7 +291,9 @@ impl TranscriptProvider {
             ProofPurpose::Forward => ProofEvidence::Forward(transcript.binding),
             ProofPurpose::Reply => ProofEvidence::Reply(transcript.binding),
             ProofPurpose::Denial => ProofEvidence::Denial(transcript.binding),
-            ProofPurpose::NodeAdvertisement | ProofPurpose::AdvertisementWithdrawal => {
+            ProofPurpose::NodeAdvertisement
+            | ProofPurpose::AdvertisementWithdrawal
+            | ProofPurpose::TopicPublication => {
                 return Err(VerificationFailure::Invalid(InvalidEvidence::Purpose));
             }
         };
@@ -306,7 +310,8 @@ fn signer(purpose: ProofPurpose) -> Option<IdentityRole> {
         ProofPurpose::Request => Some(IdentityRole::Caller),
         ProofPurpose::Forward
         | ProofPurpose::NodeAdvertisement
-        | ProofPurpose::AdvertisementWithdrawal => None,
+        | ProofPurpose::AdvertisementWithdrawal
+        | ProofPurpose::TopicPublication => None,
         ProofPurpose::Reply | ProofPurpose::Denial => Some(IdentityRole::Host),
     }
 }

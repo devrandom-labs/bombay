@@ -449,6 +449,9 @@ pub enum RemoteRefusal {
     /// The arguments could not be encoded.
     #[error("the call arguments could not be encoded")]
     Encode(#[source] serde_json::Error),
+    /// The call envelope was refused before encoding.
+    #[error("the call envelope was refused")]
+    Envelope(#[source] EnvelopeError),
     /// The protected request exceeds the wire limits.
     #[error("the protected request exceeds the wire limits")]
     WireLimits(#[source] json::Error),

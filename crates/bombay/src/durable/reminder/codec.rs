@@ -20,7 +20,7 @@ use crate::ports::reminder::{
     ReminderPending, ReminderSchedule,
 };
 
-const REMINDER_MUTATIONS_EVENT_TYPE: &str = "bombay.durable.reminder-mutations";
+pub(crate) const REMINDER_MUTATIONS_EVENT_TYPE: &str = "bombay.durable.reminder-mutations";
 const REMINDER_SLOT_EVENT_TYPE: &str = "bombay.durable.reminder-slot";
 const REMINDER_DELIVERY_DOMAIN: &[u8] = b"bombay/durable/reminder-delivery/v1\0";
 pub(crate) const REMINDER_DELIVERY_RECORD_TAG: &str = "bombay.durable.reminder-delivery-result";
