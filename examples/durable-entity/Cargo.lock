@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "bombay-rs"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "bombay-address",
  "bombay-behavior",
