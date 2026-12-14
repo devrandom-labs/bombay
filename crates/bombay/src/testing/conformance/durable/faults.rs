@@ -45,8 +45,9 @@ pub enum FaultMode {
     SplitEventsDropReceipt,
     /// Zeroes `CommandKey::fingerprint` on `lookup_command`, `read_policy`, `commit_command`, and `commit_guarded` (`DUR-07`).
     IgnoreFingerprintMismatch,
-    /// Intercepts both `read_policy` (returning `Missing` for seen `0x00` ordinary keys) and `commit_guarded`
-    /// (re-keying `write.key.id` preserving tag `0x00` and `id[31] & 1 == 0`) so retries double-apply (`DUR-05`, `DUR-07`).
+    /// Intercepts `commit_guarded` to re-key previously committed `0x00` ordinary command IDs
+    /// (preserving tag `0x00` and `id[31] & 1 == 0`) so write-path retries double-apply instead
+    /// of replaying (`DUR-05`, `DUR-07`).
     DuplicateWriteOnRetry,
     /// Allocates and retains a brand-new empty `Fixture::Instance` on the 2nd+ `open()` (`DUR-09`).
     VolatileReopen,
@@ -133,18 +134,15 @@ pub enum FaultyStoreError<StoreError> {
     /// Underlying backend store operation failed (cause preserved without erasure).
     #[error("inner store failed: {0}")]
     Inner(#[source] Box<StoreError>),
-    /// Injected uncertain store failure.
-    #[error("injected uncertain store failure")]
-    InjectedUncertainty,
     /// Fault wrapper failed to rebuild a pending event envelope.
     #[error("fault wrapper failed to rebuild event envelope")]
     Envelope(#[source] EnvelopeError),
     /// Fault wrapper failed to transform a persisted envelope.
     #[error("fault wrapper failed to transform persisted envelope")]
     Transform(#[source] ForDecodeError),
-    /// Inner store returned an unrecognized `AppendError` variant.
+    /// Inner store returned an unrecognized `AppendError` variant (preserved without erasure).
     #[error("unexpected append error from inner store: {0}")]
-    OtherAppend(String),
+    OtherAppend(#[source] Box<AppendError<StoreError>>),
 }
 
 /// Concrete `Send + Sync + Unpin + 'static` stream returned by [`FaultyPolicyInbox::read_stream`].
@@ -369,10 +367,7 @@ const fn metadata_tag_to_strip(fault: FaultMode) -> Option<&'static str> {
 
 fn map_append_error<StoreError>(
     err: AppendError<StoreError>,
-) -> AppendError<FaultyStoreError<StoreError>>
-where
-    StoreError: fmt::Display,
-{
+) -> AppendError<FaultyStoreError<StoreError>> {
     match err {
         AppendError::Conflict {
             stream_id,
@@ -384,7 +379,7 @@ where
             actual,
         },
         AppendError::Store(cause) => AppendError::Store(FaultyStoreError::Inner(Box::new(cause))),
-        other => AppendError::Store(FaultyStoreError::OtherAppend(format!("{other}"))),
+        other => AppendError::Store(FaultyStoreError::OtherAppend(Box::new(other))),
     }
 }
 
@@ -402,29 +397,47 @@ fn should_strip_metadata_frame(meta: &[u8], target_tag: &'static str) -> bool {
         .is_some_and(|tag| tag == target_tag.as_bytes())
 }
 
+struct RebuiltBatch {
+    first: PendingEnvelope,
+    rest: Vec<PendingEnvelope>,
+}
+
+impl RebuiltBatch {
+    fn as_batch(&self) -> PendingBatch<'_> {
+        PendingBatch::from_parts(&self.first, &self.rest)
+    }
+}
+
+fn rebuild_envelope_without_tag(
+    envelope: &PendingEnvelope,
+    target_tag: &'static str,
+) -> Result<PendingEnvelope, EnvelopeError> {
+    let strip = envelope
+        .metadata()
+        .is_some_and(|meta| should_strip_metadata_frame(meta, target_tag));
+    let builder = pending_envelope(envelope.version())
+        .event_type_bytes(envelope.event_type_value().into_bytes())?
+        .payload(envelope.payload_bytes())
+        .schema_version(envelope.schema_version_value());
+    if strip {
+        builder.build()
+    } else if let Some(metadata) = envelope.metadata_bytes() {
+        builder.metadata(metadata).build()
+    } else {
+        builder.build()
+    }
+}
+
 fn rebuild_batch_without_tag(
     batch: PendingBatch<'_>,
     target_tag: &'static str,
-) -> Result<Vec<PendingEnvelope>, EnvelopeError> {
-    let mut rebuilt = Vec::with_capacity(batch.len().get());
-    for envelope in batch {
-        let strip = envelope
-            .metadata()
-            .is_some_and(|meta| should_strip_metadata_frame(meta, target_tag));
-        let builder = pending_envelope(envelope.version())
-            .event_type_bytes(envelope.event_type_value().into_bytes())?
-            .payload(envelope.payload_bytes())
-            .schema_version(envelope.schema_version_value());
-        let next = if strip {
-            builder.build()?
-        } else if let Some(metadata) = envelope.metadata_bytes() {
-            builder.metadata(metadata).build()?
-        } else {
-            builder.build()?
-        };
-        rebuilt.push(next);
+) -> Result<RebuiltBatch, EnvelopeError> {
+    let first = rebuild_envelope_without_tag(batch.first(), target_tag)?;
+    let mut rest = Vec::with_capacity(batch.len().get().saturating_sub(1));
+    for envelope in batch.iter().skip(1) {
+        rest.push(rebuild_envelope_without_tag(envelope, target_tag)?);
     }
-    Ok(rebuilt)
+    Ok(RebuiltBatch { first, rest })
 }
 
 impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backend> {
@@ -442,14 +455,9 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
         if let Some(target_tag) = metadata_tag_to_strip(self.fault) {
             let rebuilt = rebuild_batch_without_tag(batch, target_tag)
                 .map_err(|err| AppendError::Store(FaultyStoreError::Envelope(err)))?;
-            let Some(rebuilt_batch) = PendingBatch::new(&rebuilt) else {
-                return Err(AppendError::Store(FaultyStoreError::OtherAppend(
-                    String::from("rebuilt non-empty batch unexpectedly empty"),
-                )));
-            };
             return self
                 .inner
-                .append(id, expected_version, rebuilt_batch)
+                .append(id, expected_version, rebuilt.as_batch())
                 .await
                 .map_err(map_append_error);
         }
@@ -471,9 +479,9 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
             .map_err(|err| FaultyStoreError::Inner(Box::new(err)))?;
         let mut stream = pin!(stream);
         let mut items = Vec::new();
-        while let Some(next) = stream.try_next().await.transpose() {
-            match next {
-                Ok(envelope) => {
+        loop {
+            match stream.try_next().await {
+                Ok(Some(envelope)) => {
                     if self.fault == FaultMode::MaskFutureSchema
                         && envelope.schema_version() > SchemaVersion::INITIAL.get()
                     {
@@ -485,12 +493,20 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
                         )
                         .map(Cow::into_owned)
                         .map_err(FaultyStoreError::Transform);
+                        let is_err = masked.is_err();
                         items.push(masked);
+                        if is_err {
+                            break;
+                        }
                     } else {
                         items.push(Ok(envelope));
                     }
                 }
-                Err(err) => items.push(Err(FaultyStoreError::Inner(Box::new(err)))),
+                Ok(None) => break,
+                Err(err) => {
+                    items.push(Err(FaultyStoreError::Inner(Box::new(err))));
+                    break;
+                }
             }
         }
         match self.fault {
@@ -524,14 +540,18 @@ impl<Backend: RawEventStore + 'static> RawEventStore for FaultyPolicyInbox<Backe
             .map_err(|err| FaultyStoreError::Inner(Box::new(err)))?;
         let mut stream = pin!(stream);
         let mut items = Vec::new();
-        while let Some(next) = stream.try_next().await.transpose() {
-            match next {
-                Ok((position, stream_key, envelope)) => items.push(Ok(FaultyAllItem {
+        loop {
+            match stream.try_next().await {
+                Ok(Some((position, stream_key, envelope))) => items.push(Ok(FaultyAllItem {
                     position,
                     stream: stream_key,
                     envelope,
                 })),
-                Err(err) => items.push(Err(FaultyStoreError::Inner(Box::new(err)))),
+                Ok(None) => break,
+                Err(err) => {
+                    items.push(Err(FaultyStoreError::Inner(Box::new(err))));
+                    break;
+                }
             }
         }
         if self.fault == FaultMode::OmitLatestFromReadAll && matches!(items.last(), Some(Ok(_))) {
@@ -590,7 +610,7 @@ impl<Backend: CommandInbox + 'static> CommandInbox for FaultyPolicyInbox<Backend
             _ => None,
         };
         if let Some(rebuilt) = &rebuilt_storage {
-            write.events = PendingBatch::new(rebuilt);
+            write.events = Some(rebuilt.as_batch());
         }
 
         let retry_backup = if self.fault == FaultMode::AcceptStaleEpoch {
@@ -709,7 +729,8 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
             .map_err(|err| FaultyStoreError::Inner(Box::new(err)))?;
 
         if let Some(requested) = key
-            && matches_dedup_fault(self.fault, &requested.id)
+            && self.fault == FaultMode::SkipRecipientOutboxDedup
+            && is_recipient_outbox_delivery_id(&requested.id)
             && matches!(read.command, Some(CommandLookup::Recorded(_)))
             && self.ledger.contains(stream, requested)
         {
@@ -765,7 +786,7 @@ impl<Backend: PolicyInbox + 'static> PolicyInbox for FaultyPolicyInbox<Backend> 
             _ => None,
         };
         if let Some(rebuilt) = &rebuilt_storage {
-            write.events = PendingBatch::new(rebuilt);
+            write.events = Some(rebuilt.as_batch());
         }
 
         let stale_retry = (self.fault == FaultMode::AcceptStaleEpoch).then(|| StaleRetryDraft {
@@ -822,9 +843,21 @@ struct StaleRetryDraft<'events> {
     record: Option<CommandOutcome>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrimaryLifecycle {
+    Closed,
+    Open,
+}
+
 struct ReopenTracker<Instance> {
     opens: usize,
+    primary_state: PrimaryLifecycle,
     extras: Vec<Instance>,
+}
+
+struct ClosePlan<Instance> {
+    extras: Vec<Instance>,
+    primary_state: PrimaryLifecycle,
 }
 
 /// Fault-injecting [`DurableInstance`] wrapper produced by [`FaultyDurableFixture`].
@@ -868,6 +901,7 @@ impl<Fixture: DurableFixture> DurableInstance for FaultyDurableInstance<Fixture>
             let opened = self.primary.open().await?;
             let mut tracker = self.reopens.lock();
             tracker.opens = tracker.opens.saturating_add(1);
+            tracker.primary_state = PrimaryLifecycle::Open;
             opened
         };
 
@@ -879,19 +913,25 @@ impl<Fixture: DurableFixture> DurableInstance for FaultyDurableInstance<Fixture>
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
-        let extras = {
+        let plan = {
             let mut tracker = self.reopens.lock();
-            core::mem::take(&mut tracker.extras)
+            let primary_state = tracker.primary_state;
+            tracker.primary_state = PrimaryLifecycle::Closed;
+            ClosePlan {
+                extras: core::mem::take(&mut tracker.extras),
+                primary_state,
+            }
         };
         let mut first_err: Option<Self::Error> = None;
-        for extra in extras {
+        for extra in plan.extras {
             if let Err(err) = extra.close().await
                 && first_err.is_none()
             {
                 first_err = Some(err);
             }
         }
-        if let Err(err) = self.primary.close().await
+        if plan.primary_state == PrimaryLifecycle::Open
+            && let Err(err) = self.primary.close().await
             && first_err.is_none()
         {
             first_err = Some(err);
@@ -952,6 +992,7 @@ impl<Fixture: DurableFixture> DurableFixture for FaultyDurableFixture<Fixture> {
             primary,
             reopens: Mutex::new(ReopenTracker {
                 opens: 0,
+                primary_state: PrimaryLifecycle::Closed,
                 extras: Vec::new(),
             }),
             fault: self.fault,

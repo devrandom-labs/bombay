@@ -13,11 +13,18 @@ use std::sync::Arc;
 
 use bombay::testing::conformance::durable::{
     DurableConformanceFailure, DurableFixture, DurableInstance, DurableLaw, FaultMode,
-    FaultyDurableFixture, SharedPolicyInbox, run_durable_conformance, run_durable_law,
+    FaultyDurableFixture, FaultyPolicyInbox, SharedPolicyInbox, run_durable_conformance,
+    run_durable_law,
 };
 use bombay_durable_drivers::fjall::{FjallError, FjallStore};
 use bombay_durable_drivers::memory::InMemoryStore;
 use bombay_durable_drivers::tempdir;
+use mnesis::Version;
+use mnesis_store::inbox::{
+    AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandOutcome, GuardedCommit,
+    GuardedWrite, PolicyInbox,
+};
+use mnesis_store::{Payload, PendingBatch, SchemaVersion, StreamKey, pending_envelope};
 use parking_lot::Mutex;
 
 // =============================================================================
@@ -173,6 +180,145 @@ fn durable_law_codes_are_unique_and_match_canonical_identifiers() {
 // Fault-Injected Negative Conformance Suite (15 FaultModes x 2 Backends)
 // =============================================================================
 
+enum ExpectedRejection {
+    UnexpectedOutcome {
+        expected_substr: &'static str,
+        observed_substr: &'static str,
+    },
+    InvariantViolated {
+        detail_substr: &'static str,
+    },
+}
+
+fn expected_rejection(fault: FaultMode, law: DurableLaw) -> ExpectedRejection {
+    match (fault, law) {
+        (FaultMode::SplitReceiptDropEvents, DurableLaw::Dur05AtomicBatch) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "DUR-05",
+                observed_substr: "ReceiptMismatch",
+            }
+        }
+        (FaultMode::PartialBatchDropTailEvent, DurableLaw::Dur05AtomicBatch) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "DUR-05 expected exact stream versions [1, 2]",
+            }
+        }
+        (FaultMode::SplitEventsDropReceipt, DurableLaw::Dur05AtomicBatch) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "Some(Recorded",
+                observed_substr: "None",
+            }
+        }
+        (
+            FaultMode::DuplicateWriteOnRetry,
+            DurableLaw::Dur05AtomicBatch | DurableLaw::Dur07ConflictAndUncertainty,
+        ) => ExpectedRejection::UnexpectedOutcome {
+            expected_substr: "CommandCommit::Replayed",
+            observed_substr: "GuardedCommit::Committed",
+        },
+        (FaultMode::IgnoreFingerprintMismatch, DurableLaw::Dur07ConflictAndUncertainty) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "FingerprintMismatch",
+                observed_substr: "CommandLookup::Recorded",
+            }
+        }
+        (FaultMode::VolatileReopen, DurableLaw::Dur09CrashReopenRecovery) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "DUR-09",
+            }
+        }
+        (FaultMode::MaskFutureSchema, DurableLaw::Dur10SchemaUpcastAndQuarantine) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "Quarantined",
+                observed_substr: "AccountState",
+            }
+        }
+        (
+            FaultMode::AcceptStaleEpoch,
+            DurableLaw::Dur13StaleEpochFencing | DurableLaw::Place07AssignedEpochFencing,
+        ) => ExpectedRejection::UnexpectedOutcome {
+            expected_substr: "StaleAuthority",
+            observed_substr: "GuardedCommit::Committed",
+        },
+        (FaultMode::DropLatestEventOnRehydrate, DurableLaw::Dur17SnapshotAndWakeSurvival) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "DUR-17 cold state mismatch",
+            }
+        }
+        (FaultMode::LaggingReadAfterCommit, DurableLaw::Dur18PostCommitReadYourWrites) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "DUR-18 warm state",
+                observed_substr: "Regressed",
+            }
+        }
+        (FaultMode::OmitLatestFromReadAll, DurableLaw::Dur18PostCommitReadYourWrites) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "DUR-18 read_all(None) omitted committed event",
+            }
+        }
+        (FaultMode::StripOutboxMetadata, DurableLaw::Out01AtomicOutboxIntents) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "OUT-01 expected 2 outbox intents",
+            }
+        }
+        (FaultMode::DropOutboxCheckpoint, DurableLaw::Out04CrashSafeOutboxCheckpoints) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "Publishing",
+                observed_substr: "Ready",
+            }
+        }
+        (FaultMode::SkipRecipientOutboxDedup, DurableLaw::Out05RecipientOutboxDeduplication) => {
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr: "Handled::Recorded on warm duplicate",
+                observed_substr: "Decided",
+            }
+        }
+        (FaultMode::StripReminderMetadata, DurableLaw::Rem02AtomicReminderMutations) => {
+            ExpectedRejection::InvariantViolated {
+                detail_substr: "REM-02 expected 1 reminder",
+            }
+        }
+        other => panic!("unexpected (FaultMode, DurableLaw) pair: {other:?}"),
+    }
+}
+
+fn assert_targeted_conformance_rejection<
+    SetupError: core::fmt::Debug,
+    StoreError: core::fmt::Debug,
+>(
+    backend_name: &str,
+    fault: FaultMode,
+    law: DurableLaw,
+    failure: &DurableConformanceFailure<SetupError, StoreError>,
+) {
+    match (expected_rejection(fault, law), failure) {
+        (
+            ExpectedRejection::UnexpectedOutcome {
+                expected_substr,
+                observed_substr,
+            },
+            DurableConformanceFailure::UnexpectedOutcome { expected, observed },
+        ) => {
+            assert!(
+                expected.contains(expected_substr) && observed.contains(observed_substr),
+                "{backend_name} {fault:?}/{law}: expected ({expected_substr:?}, {observed_substr:?}), got expected={expected:?} observed={observed:?}"
+            );
+        }
+        (
+            ExpectedRejection::InvariantViolated { detail_substr },
+            DurableConformanceFailure::InvariantViolated { detail },
+        ) => {
+            assert!(
+                detail.contains(detail_substr),
+                "{backend_name} {fault:?}/{law}: expected detail containing {detail_substr:?}, got {detail:?}"
+            );
+        }
+        (_, other) => {
+            panic!("{backend_name} {fault:?}/{law}: failed with unexpected variant {other:?}")
+        }
+    }
+}
+
 fn assert_semantic_conformance_rejection<
     SetupError: core::fmt::Debug,
     StoreError: core::fmt::Debug,
@@ -217,6 +363,108 @@ fn fault_modes_are_distinct_and_cover_all_twelve_durable_laws() {
 }
 
 #[tokio::test]
+async fn duplicate_write_on_retry_rekeys_ordinary_command_and_preserves_fingerprint_check() {
+    let faulty = FaultyPolicyInbox::new(InMemoryStore::new(), FaultMode::DuplicateWriteOnRetry);
+    let stream = StreamKey::from_slice(b"direct-dup-rekey-test");
+    let AuthorityChange::Advanced(epoch) = faulty
+        .transfer_authority(&stream, None)
+        .await
+        .expect("transfer authority")
+    else {
+        panic!("expected initial authority advancement");
+    };
+
+    let mut id = [0u8; 32];
+    id[8] = 1;
+    id[31] = 2; // ordinary command: id[0] == 0x00 and (id[31] & 1) == 0
+    let key = CommandKey {
+        id,
+        fingerprint: [0xAB; 32],
+    };
+    let outcome = CommandOutcome {
+        schema: SchemaVersion::INITIAL,
+        payload: Payload::from_bytes(b"ok".as_slice().into()).expect("payload"),
+    };
+
+    let env1 = pending_envelope(Version::INITIAL)
+        .event_type("Credited")
+        .payload(b"{}".as_slice())
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .expect("env1");
+    let first = faulty
+        .commit_guarded(
+            &stream,
+            None,
+            GuardedWrite {
+                key,
+                epoch,
+                expected: None,
+                events: Some(PendingBatch::of(&env1)),
+                record: Some(outcome.clone()),
+            },
+        )
+        .await
+        .expect("first commit");
+    assert!(matches!(
+        first,
+        GuardedCommit::Checked(CommandCommit::Committed(_))
+    ));
+
+    let v2 = Version::INITIAL.next().expect("v2");
+    let env2 = pending_envelope(v2)
+        .event_type("Credited")
+        .payload(b"{}".as_slice())
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .expect("env2");
+    let retry = faulty
+        .commit_guarded(
+            &stream,
+            None,
+            GuardedWrite {
+                key,
+                epoch,
+                expected: Some(Version::INITIAL),
+                events: Some(PendingBatch::of(&env2)),
+                record: Some(outcome.clone()),
+            },
+        )
+        .await
+        .expect("retry commit");
+    assert!(
+        matches!(retry, GuardedCommit::Checked(CommandCommit::Committed(_))),
+        "DuplicateWriteOnRetry must re-key exact seen ordinary key and double-apply"
+    );
+
+    let wrong_fp_key = CommandKey {
+        id,
+        fingerprint: [0xCD; 32],
+    };
+    let mismatch = faulty
+        .commit_guarded(
+            &stream,
+            None,
+            GuardedWrite {
+                key: wrong_fp_key,
+                epoch,
+                expected: Some(v2),
+                events: None,
+                record: Some(outcome),
+            },
+        )
+        .await
+        .expect("wrong fingerprint commit");
+    assert!(
+        matches!(
+            mismatch,
+            GuardedCommit::Checked(CommandCommit::FingerprintMismatch)
+        ),
+        "DuplicateWriteOnRetry must still preserve FingerprintMismatch on altered payloads"
+    );
+}
+
+#[tokio::test]
 async fn every_fault_mode_fails_its_targeted_laws_on_in_memory_store() {
     let base = Arc::new(InMemoryFixture);
     for fault in FaultMode::ALL {
@@ -230,7 +478,12 @@ async fn every_fault_mode_fails_its_targeted_laws_on_in_memory_store() {
                 err.law, law,
                 "InMemoryStore fault {fault:?} tagged wrong law"
             );
-            assert_semantic_conformance_rejection("InMemoryStore", fault, err.failure.as_ref());
+            assert_targeted_conformance_rejection(
+                "InMemoryStore",
+                fault,
+                law,
+                err.failure.as_ref(),
+            );
         }
         let suite_err = run_durable_conformance(&faulty)
             .await
@@ -250,7 +503,7 @@ async fn every_fault_mode_fails_its_targeted_laws_on_fjall_disk_store() {
                 .await
                 .expect_err("fault-injected FjallStore must fail its targeted law");
             assert_eq!(err.law, law, "FjallStore fault {fault:?} tagged wrong law");
-            assert_semantic_conformance_rejection("FjallStore", fault, err.failure.as_ref());
+            assert_targeted_conformance_rejection("FjallStore", fault, law, err.failure.as_ref());
         }
         let suite_err = run_durable_conformance(&faulty)
             .await
