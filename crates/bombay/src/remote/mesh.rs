@@ -43,6 +43,7 @@ use super::outbox::OutboxExposures;
 use super::peer_discovery::{
     DEFAULT_DISCOVERY_TTL_MILLIS, DiscoveryPublication, PeerSubscriptions,
 };
+use super::placement::{DeclaredDiscovery, DiscoveryPublishPhase};
 #[cfg(all(test, not(bombay_layer_check)))]
 use super::query_execution::RemoteCaller;
 use super::topic::{TopicLifecycleRegistry, TopicSequenceKey};
@@ -53,12 +54,12 @@ use crate::domain::wire::query::{
     QueryRefusal, QueryWireDirective, ResponderGrantRefusal,
 };
 use crate::ports::identity::{
-    AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession, DeploymentId,
-    DeploymentMode, DiscoveryEpoch, EvidenceClaims, ForwardingProvenance, ForwardingRefusal,
-    IdentityAssurance, NodeAdvertisement, NodeAid, OperationPermission, PrincipalAid,
-    ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding, RouteCache,
-    RouteCacheConfig, RuntimeSessionId, TenantId, VerificationContext, VerificationFailure,
-    VerificationInput, check_assurance,
+    AdvertisedProtocol, AuthorityTime, AuthorizationDenial, AuthorizationRefusal, CallerSession,
+    DeploymentId, DeploymentMode, DiscoveryEpoch, EvidenceClaims, ForwardingProvenance,
+    ForwardingRefusal, IdentityAssurance, NodeAdvertisement, NodeAid, OperationPermission,
+    PrincipalAid, ProofEvidence, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
+    RouteCache, RouteCacheConfig, RuntimeSessionId, TenantId, VerificationContext,
+    VerificationFailure, VerificationInput, check_assurance,
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 
@@ -357,6 +358,26 @@ pub trait MeshIdentity: Send + Sync + 'static {
     fn topic_publication_expires_at(&self, _topic: &TopicName) -> AuthorityTime {
         self.advertisement_expires_at()
     }
+
+    /// Bind this node's placement session once the mesh knows its real [`RuntimeSessionId`],
+    /// before discovery is prepared. Default is a no-op for non-placed identities.
+    fn prepare_placed_session<'a>(
+        &'a self,
+        _runtime: &'a RuntimeSessionId,
+        _protocols: &'a [AdvertisedProtocol],
+    ) -> impl Future<Output = Result<(), AuthorizationRefusal>> + Send + 'a {
+        core::future::ready(Ok(()))
+    }
+
+    /// Narrow the declared exposed protocols to those this node may advertise now.
+    /// Default retains every declared protocol.
+    fn advertisable_protocols(
+        &self,
+        _phase: DiscoveryPublishPhase,
+        declared: Vec<AdvertisedProtocol>,
+    ) -> Vec<AdvertisedProtocol> {
+        declared
+    }
 }
 
 /// One verified, admitted call for an exposed actor.
@@ -511,6 +532,8 @@ pub(crate) struct Mesh<Id: MeshIdentity> {
     discovery_update: AsyncMutex<()>,
     // Active and retiring dynamic inbound outbox exposures owned by this live mesh.
     outbox_exposures: Mutex<OutboxExposures>,
+    // Unfiltered exposed protocols and forwarding declared at startup, re-filtered on republish.
+    declared_discovery: Mutex<Option<DeclaredDiscovery>>,
 }
 
 /// A declared route and the bounded queue of the queries it retains.
@@ -693,6 +716,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             discovery: Mutex::new(DiscoveryPublication::Unpublished),
             discovery_update: AsyncMutex::new(()),
             outbox_exposures: Mutex::new(OutboxExposures::open()),
+            declared_discovery: Mutex::new(None),
             identity,
             mode,
             session,
@@ -780,6 +804,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
 
     pub(super) const fn replay_ref(&self) -> &Mutex<ReplayWindow> {
         &self.replay
+    }
+
+    pub(super) const fn declared_discovery_ref(&self) -> &Mutex<Option<DeclaredDiscovery>> {
+        &self.declared_discovery
     }
 
     pub(super) fn assurance_matches(&self) -> bool {

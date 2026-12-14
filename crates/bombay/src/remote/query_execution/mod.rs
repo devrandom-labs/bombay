@@ -26,6 +26,7 @@ use super::mesh::{
     DEFAULT_CALL_TIMEOUT, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
     VerifiedReply, VerifiedReplyKind, actor_key,
 };
+use super::peer_discovery::ResolvedRedirectHop;
 use super::{discovery, json};
 use crate::domain::wire::query::{
     CollectedCommand, CollectedQuery, CollectedRead, CollectorDecision, DuplicateResponderPolicy,
@@ -63,6 +64,7 @@ pub(super) struct ResolvedRoute {
     pub(super) target_epoch: DiscoveryEpoch,
     pub(super) forwarding: Option<ForwardingProvenance>,
     pub(super) send_key: QueryKey,
+    pub(super) redirect_hops: Vec<ResolvedRedirectHop>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,9 +159,9 @@ fn is_stale_cached_discovery(
         DiscoveryEpoch::Fenced(value)
             if auth.authoritative_epoch.is_some_and(|epoch| value < epoch.get())
     );
-    let stale_runtime = auth.hosting.target.placement.node == preliminary.target.node
-        && auth.hosting.target.placement.runtime != preliminary.target.runtime;
-    stale_epoch || stale_runtime
+    let stale_host = auth.hosting.target.placement.node != preliminary.target.node
+        || auth.hosting.target.placement.runtime != preliminary.target.runtime;
+    stale_epoch || stale_host
 }
 
 fn validate_pre_send_authority<Id: MeshIdentity>(
@@ -827,6 +829,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                 &preliminary.target.runtime,
                 preliminary.forwarding.as_ref(),
             );
+            self.mesh.invalidate_redirect_hops(&resolved.redirect_hops);
             resolved = self.resolve_route().await?;
             preliminary = build_preliminary_binding(
                 &self.mesh,
@@ -896,6 +899,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                     target_epoch: resolved.target_epoch,
                     forwarding: None,
                     send_key,
+                    redirect_hops: resolved.redirect_hops,
                 })
             }
             CallRoute::Forwarded { gateway } => {
@@ -921,6 +925,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
                         discovered.gateway_runtime,
                     )),
                     send_key,
+                    redirect_hops: Vec::new(),
                 })
             }
         }
@@ -947,6 +952,7 @@ impl<Id: MeshIdentity> RemoteCaller<Id> {
             target_epoch: DiscoveryEpoch::Volatile,
             forwarding,
             send_key,
+            redirect_hops: Vec::new(),
         };
         let mut binding =
             build_preliminary_binding(&self.mesh, self.protocol, method, permission, &resolved)?;

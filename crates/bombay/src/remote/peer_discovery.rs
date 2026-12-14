@@ -33,9 +33,9 @@ use crate::ports::identity::{
     AdvertisementRouteInput, AdvertisementVersion, AdvertisementWithdrawal, AuthorityTime,
     CompatibilityRefusal, CompatibilityRequirement, DeploymentId, DiscoveryEpoch,
     ForwardingSupport, IdentityStartupError, NodeAdvertisement, NodeAdvertisementInput, NodeAid,
-    ProofEvidence, ProofSubject, ProtectionInput, RouteResolution, RouteTime, RouteUpdateOutcome,
-    RuntimeSessionId, VerificationContext, VerificationInput, check_compatibility,
-    check_gateway_compatibility,
+    ProofEvidence, ProofSubject, ProtectionInput, RouteCache, RouteResolution, RouteTime,
+    RouteUpdateOutcome, RuntimeSessionId, VerificationContext, VerificationInput,
+    check_compatibility, check_gateway_compatibility,
 };
 
 /// Default discovery advertisement hint TTL (30 seconds).
@@ -132,6 +132,37 @@ pub(super) struct ResolvedTarget {
     pub(super) node: NodeAid,
     pub(super) runtime: RuntimeSessionId,
     pub(super) target_epoch: DiscoveryEpoch,
+    /// Cached addressed and intermediate redirect hops, invalidated with a stale target (`PLACE-11`).
+    pub(super) redirect_hops: Vec<ResolvedRedirectHop>,
+}
+
+/// One cached redirect hop's node and the runtime its active advertisement named.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ResolvedRedirectHop {
+    pub(super) node: NodeAid,
+    pub(super) runtime: RuntimeSessionId,
+}
+
+/// The addressed node and every intermediate hop before the redirect target, with active runtimes.
+fn redirect_hops(
+    cache: &RouteCache,
+    addressed: &NodeAid,
+    redirect_path: &[NodeAid],
+) -> Vec<ResolvedRedirectHop> {
+    let Some((_target, intermediate)) = redirect_path.split_last() else {
+        return Vec::new();
+    };
+    core::iter::once(addressed)
+        .chain(intermediate)
+        .filter_map(|node| {
+            cache
+                .active_runtime(node)
+                .map(|runtime| ResolvedRedirectHop {
+                    node: node.clone(),
+                    runtime: runtime.clone(),
+                })
+        })
+        .collect()
 }
 
 /// Verified discovery message and its proof expiry bound.
@@ -647,6 +678,17 @@ impl<Id: MeshIdentity> Mesh<Id> {
         }
     }
 
+    /// Invalidate every cached redirect hop that led to a stale target (`PLACE-11`).
+    pub(super) fn invalidate_redirect_hops(&self, hops: &[ResolvedRedirectHop]) {
+        let mut cache = self
+            .route_cache_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for hop in hops {
+            cache.invalidate(&hop.node, &hop.runtime);
+        }
+    }
+
     /// Resolve a direct or redirected target using [`RouteCache`], enforcing
     /// pre-send compatibility and pre-pull per-hop default-deny redirect policy.
     pub(super) async fn resolve_direct_target(
@@ -679,6 +721,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                             node: advertisement.node().clone(),
                             runtime: advertisement.runtime().clone(),
                             target_epoch: advertisement.version().epoch,
+                            redirect_hops: redirect_hops(&cache, addressed, &redirect_path),
                         },
                         redirect_path,
                     },

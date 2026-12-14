@@ -1,0 +1,465 @@
+//! [`PlacedMeshIdentity`]: a [`MeshIdentity`] whose hosting authority is a live placement grant.
+
+use core::future::Future;
+use core::num::NonZeroU64;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+use super::super::mesh::MeshIdentity;
+use super::super::{Network, json};
+use super::control::{PlacedMeshControl, PlacedState};
+use super::{
+    ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacementViewCache,
+    StartupPlacementMode,
+};
+use crate::domain::wire::query::{
+    ExpectedEpoch, OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal,
+};
+use crate::ports::identity::{
+    ActorHost, AdvertisedProtocol, AdvertisementRoute, AuthorityTime, AuthorizationDenial,
+    AuthorizationRefusal, DeploymentId, DiscoveryEpoch, EvidenceClaims, ForwardingRefusal,
+    HostedActor, HostingGrant, IdentityAssurance, IssuerAuthority, NodeAdvertisement, NodeAid,
+    PrincipalAid, ProtectionInput, RequestBinding, RouteCacheConfig, RuntimeSessionId, TenantId,
+    VerificationFailure, VerificationInput,
+};
+use crate::ports::placement::{
+    ActiveGrantTable, AdvertisementGrantCheck, AuthorityClock, Holder, Ownership,
+    PlacementAdmissionRefusal, PlacementAuthorityPort, PlacementEpochFence, PlacementGrant,
+    PlacementRead, PlacementScope,
+};
+use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
+
+/// Zero-ceremony Layer 3 wrapper binding any [`MeshIdentity`] to a [`PlacementAuthorityPort`]
+/// and a live [`AuthorityClock`] (by default the authority itself).
+///
+/// Every method it does not override delegates verbatim to `Inner`.
+pub struct PlacedMeshIdentity<
+    Inner: MeshIdentity,
+    Authority: PlacementAuthorityPort,
+    Clock: AuthorityClock = Authority,
+> {
+    inner: Inner,
+    clock: Arc<Clock>,
+    startup_mode: StartupPlacementMode,
+    controller_fallback: ControllerAuthorityFallback,
+    state: Arc<PlacedState<Authority>>,
+}
+
+impl<Inner: MeshIdentity, ClockedAuthority: PlacementAuthorityPort + AuthorityClock>
+    PlacedMeshIdentity<Inner, ClockedAuthority, ClockedAuthority>
+{
+    /// Place `inner` under `authority`, which is also its authority clock.
+    #[must_use]
+    pub fn new(inner: Inner, authority: Arc<ClockedAuthority>, config: PlacedMeshConfig) -> Self {
+        let clock = Arc::clone(&authority);
+        Self::with_clock(inner, authority, clock, config)
+    }
+}
+
+impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClock>
+    PlacedMeshIdentity<Inner, Authority, Clock>
+{
+    /// Place `inner` under `authority`, reading authority time from `clock`.
+    #[must_use]
+    pub fn with_clock(
+        inner: Inner,
+        authority: Arc<Authority>,
+        clock: Arc<Clock>,
+        config: PlacedMeshConfig,
+    ) -> Self {
+        let bindings = config
+            .bindings
+            .into_iter()
+            .map(|binding| (binding.protocol.clone(), binding))
+            .collect::<BTreeMap<_, _>>();
+        Self {
+            inner,
+            clock,
+            startup_mode: config.startup_mode,
+            controller_fallback: config.controller_fallback,
+            state: Arc::new(PlacedState {
+                authority,
+                bindings,
+                active: OnceLock::new(),
+                views: PlacementViewCache::new(config.peer_views),
+                active_grants: config.active_grants,
+            }),
+        }
+    }
+
+    /// A runtime handle to this identity's placement state.
+    #[must_use]
+    pub fn control(&self) -> PlacedMeshControl<Authority> {
+        PlacedMeshControl::new(Arc::clone(&self.state))
+    }
+
+    fn controller_view(
+        &self,
+        request: &RequestBinding,
+        grant_expires_at: AuthorityTime,
+    ) -> ControllerView {
+        match self.inner.responder_authority(request) {
+            Some(inner) => ControllerView {
+                controller: inner.controller,
+                revision: inner.hosting.controller_revision,
+                expires_at: AuthorityTime(inner.hosting.expires_at.0.min(grant_expires_at.0)),
+            },
+            None => match (self.controller_fallback, self.inner.assurance()) {
+                (
+                    ControllerAuthorityFallback::ExplicitTestRevision(revision),
+                    IdentityAssurance::SimulatedTestOnly,
+                ) => ControllerView {
+                    controller: IssuerAuthority::Active { revision },
+                    revision,
+                    expires_at: grant_expires_at,
+                },
+                (
+                    ControllerAuthorityFallback::ExplicitTestRevision(_),
+                    IdentityAssurance::Cryptographic,
+                )
+                | (ControllerAuthorityFallback::FailClosedRevoked, _) => ControllerView {
+                    controller: IssuerAuthority::Revoked,
+                    revision: 0,
+                    expires_at: grant_expires_at,
+                },
+            },
+        }
+    }
+
+    fn live_authority(
+        &self,
+        request: &RequestBinding,
+        grant: &PlacementGrant,
+    ) -> OwnedResponderAuthority {
+        let view = self.controller_view(request, grant.expires_at());
+        let claim = grant.claim();
+        OwnedResponderAuthority {
+            hosting: HostingGrant {
+                deployment: claim.scope.deployment.clone(),
+                target: HostedActor {
+                    actor: request.scope.actor.clone(),
+                    placement: ActorHost {
+                        node: claim.holder.node.clone(),
+                        runtime: claim.holder.runtime.clone(),
+                        generation: 0,
+                    },
+                },
+                controller_revision: view.revision,
+                expires_at: view.expires_at,
+            },
+            controller: view.controller,
+            authoritative_epoch: Some(claim.epoch),
+        }
+    }
+
+    fn observed_authority(
+        &self,
+        request: &RequestBinding,
+        scope: &PlacementScope,
+        read: &PlacementRead,
+    ) -> OwnedResponderAuthority {
+        let Some(Ownership::Held(lease)) = read.row().map(|row| &row.ownership) else {
+            return revoked_authority(request, request.deployment.clone(), AuthorityTime(u64::MAX));
+        };
+        let now = self.authority_time();
+        match read.check_admission(scope, lease.holder(), PlacementEpochFence::Any) {
+            Ok(grant) if now < grant.expires_at() => self.live_authority(request, &grant),
+            Ok(_) | Err(PlacementAdmissionRefusal::Expired { .. })
+                if hosts(lease.holder(), &request.target) =>
+            {
+                revoked_authority(request, scope.deployment.clone(), lease.expires_at())
+            }
+            Ok(_) | Err(_) => {
+                revoked_authority(request, request.deployment.clone(), AuthorityTime(u64::MAX))
+            }
+        }
+    }
+
+    fn active_table(&self) -> Option<&ActiveGrantTable> {
+        self.state.active.get()
+    }
+}
+
+/// Controller authority composed with a live grant's expiry.
+struct ControllerView {
+    controller: IssuerAuthority,
+    revision: u64,
+    expires_at: AuthorityTime,
+}
+
+fn hosts(holder: &Holder, host: &ActorHost) -> bool {
+    holder.node == host.node && holder.runtime == host.runtime
+}
+
+/// Revoked controller authority for `request`'s own target: `UnauthorizedHost` while
+/// `expires_at` is ahead, `GrantExpired` once it has passed.
+fn revoked_authority(
+    request: &RequestBinding,
+    deployment: DeploymentId,
+    expires_at: AuthorityTime,
+) -> OwnedResponderAuthority {
+    OwnedResponderAuthority {
+        hosting: HostingGrant {
+            deployment,
+            target: HostedActor {
+                actor: request.scope.actor.clone(),
+                placement: request.target.clone(),
+            },
+            controller_revision: 0,
+            expires_at,
+        },
+        controller: IssuerAuthority::Revoked,
+        authoritative_epoch: None,
+    }
+}
+
+const fn advertisement_refusal(refusal: &PlacementAdmissionRefusal) -> AuthorizationRefusal {
+    match refusal {
+        PlacementAdmissionRefusal::Expired { .. } => AuthorizationRefusal::Expired,
+        PlacementAdmissionRefusal::StaleEpoch { .. } => AuthorizationRefusal::Stale,
+        PlacementAdmissionRefusal::Unavailable
+        | PlacementAdmissionRefusal::WrongScope
+        | PlacementAdmissionRefusal::Vacant { .. }
+        | PlacementAdmissionRefusal::WrongHost { .. }
+        | PlacementAdmissionRefusal::MissingEpoch
+        | PlacementAdmissionRefusal::Frozen(_)
+        | PlacementAdmissionRefusal::WrongGate
+        | PlacementAdmissionRefusal::GateUnavailable => AuthorizationRefusal::Hosting,
+    }
+}
+
+impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClock> MeshIdentity
+    for PlacedMeshIdentity<Inner, Authority, Clock>
+{
+    type Error = Inner::Error;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.inner.node_aid()
+    }
+
+    fn principal(&self) -> PrincipalAid {
+        self.inner.principal()
+    }
+
+    fn grant_issuer(&self, target: &NodeAid) -> PrincipalAid {
+        self.inner.grant_issuer(target)
+    }
+
+    fn authority_revision(&self, target: &NodeAid) -> u64 {
+        self.inner.authority_revision(target)
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.inner.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.inner.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.inner.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.inner.assurance()
+    }
+
+    fn wire_limits(&self) -> json::Limits {
+        self.inner.wire_limits()
+    }
+
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + Send + 'a {
+        self.inner.protect(input)
+    }
+
+    fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + Send + 'a
+    {
+        self.inner.verify(input)
+    }
+
+    fn authorize_inbound(
+        &self,
+        claims: &EvidenceClaims,
+        request: &RequestBinding,
+    ) -> Result<(), AuthorizationDenial> {
+        self.inner.authorize_inbound(claims, request)
+    }
+
+    fn authorize_forwarding(
+        &self,
+        claims: &EvidenceClaims,
+        request: &RequestBinding,
+    ) -> Result<(), ForwardingRefusal> {
+        self.inner.authorize_forwarding(claims, request)
+    }
+
+    fn discovery_epoch(&self) -> DiscoveryEpoch {
+        self.active_table()
+            .and_then(ActiveGrantTable::high_water_epoch)
+            .map_or_else(
+                || self.inner.discovery_epoch(),
+                |epoch| DiscoveryEpoch::Fenced(epoch.get()),
+            )
+    }
+
+    fn discovery_ttl_millis(&self) -> NonZeroU64 {
+        self.inner.discovery_ttl_millis()
+    }
+
+    fn authority_time(&self) -> AuthorityTime {
+        AuthorityTime(self.clock.now().0.max(self.inner.authority_time().0))
+    }
+
+    fn advertisement_expires_at(&self) -> AuthorityTime {
+        self.inner.advertisement_expires_at()
+    }
+
+    fn route_cache_config(&self) -> RouteCacheConfig {
+        self.inner.route_cache_config()
+    }
+
+    fn authorize_advertisement(
+        &self,
+        advertisement: &NodeAdvertisement,
+    ) -> Result<(), AuthorizationRefusal> {
+        self.inner.authorize_advertisement(advertisement)?;
+        let AdvertisementRoute::Direct(direct) = advertisement.route() else {
+            return Err(AuthorizationRefusal::Hosting);
+        };
+        let table = self.active_table().ok_or(AuthorizationRefusal::Hosting)?;
+        let scopes = direct
+            .protocols()
+            .iter()
+            .map(|entry| self.state.scope(&entry.protocol).cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or(AuthorizationRefusal::Hosting)?;
+        table
+            .check_advertisement(AdvertisementGrantCheck {
+                node: advertisement.node(),
+                runtime: advertisement.runtime(),
+                advertised_epoch: advertisement.version().epoch,
+                scopes: &scopes,
+                now: self.authority_time(),
+            })
+            .map_err(|refusal| advertisement_refusal(&refusal))?;
+        Ok(())
+    }
+
+    fn authorize_redirect(&self, from: &NodeAid, to: &NodeAid) -> Result<(), AuthorizationRefusal> {
+        self.inner.authorize_redirect(from, to)
+    }
+
+    fn query_limits(&self) -> QueryLimits {
+        self.inner.query_limits()
+    }
+
+    fn authorize_hosting(
+        &self,
+        binding: &RequestBinding,
+        expected_epoch: ExpectedEpoch,
+    ) -> Result<Option<OwnershipEpoch>, ResponderGrantRefusal> {
+        let _inner_epoch = self.inner.authorize_hosting(binding, ExpectedEpoch::Any)?;
+        let table = self
+            .active_table()
+            .ok_or(ResponderGrantRefusal::UnauthorizedHost)?;
+        if !hosts(&table.local_holder(), &binding.target) {
+            return Err(ResponderGrantRefusal::UnauthorizedHost);
+        }
+        let scope = self
+            .state
+            .scope(&binding.scope.protocol)
+            .ok_or(ResponderGrantRefusal::UnauthorizedHost)?;
+        let grant = table.check_live(scope, self.authority_time(), expected_epoch.into())?;
+        Ok(Some(grant.claim().epoch))
+    }
+
+    /// Always `Some`: an unmapped, missing, vacant, frozen, unavailable, or foreign-expired
+    /// observation is a revoked authority on the request's own target, never `None`.
+    fn responder_authority(&self, request: &RequestBinding) -> Option<OwnedResponderAuthority> {
+        let Some(scope) = self.state.scope(&request.scope.protocol) else {
+            return Some(revoked_authority(
+                request,
+                request.deployment.clone(),
+                AuthorityTime(u64::MAX),
+            ));
+        };
+        Some(self.state.views.observed(scope).map_or_else(
+            || revoked_authority(request, request.deployment.clone(), AuthorityTime(u64::MAX)),
+            |read| self.observed_authority(request, scope, &read),
+        ))
+    }
+
+    fn authorize_topic(&self, request: &TopicAuthorityRequest) -> Result<(), AuthorizationRefusal> {
+        self.inner.authorize_topic(request)
+    }
+
+    fn authorize_inbound_publication(
+        &self,
+        claims: &EvidenceClaims,
+        binding: &TopicPublicationBinding,
+    ) -> Result<(), AuthorizationDenial> {
+        self.inner.authorize_inbound_publication(claims, binding)
+    }
+
+    fn topic_grant_issuer(&self, topic: &TopicName) -> PrincipalAid {
+        self.inner.topic_grant_issuer(topic)
+    }
+
+    fn topic_authority_revision(&self, topic: &TopicName) -> u64 {
+        self.inner.topic_authority_revision(topic)
+    }
+
+    fn topic_publication_expires_at(&self, topic: &TopicName) -> AuthorityTime {
+        self.inner.topic_publication_expires_at(topic)
+    }
+
+    async fn prepare_placed_session<'a>(
+        &'a self,
+        runtime: &'a RuntimeSessionId,
+        protocols: &'a [AdvertisedProtocol],
+    ) -> Result<(), AuthorizationRefusal> {
+        let table = self.state.bind(&Holder {
+            node: self.inner.node_aid().clone(),
+            runtime: runtime.clone(),
+        })?;
+        match self.startup_mode {
+            StartupPlacementMode::RequireLiveGrant | StartupPlacementMode::Standby => Ok(()),
+            StartupPlacementMode::AcquireOnStart => {
+                self.state.acquire_on_start(&table, protocols).await
+            }
+        }
+    }
+
+    fn advertisable_protocols(
+        &self,
+        phase: DiscoveryPublishPhase,
+        declared: Vec<AdvertisedProtocol>,
+    ) -> Vec<AdvertisedProtocol> {
+        let filtered = matches!(phase, DiscoveryPublishPhase::Republish)
+            || matches!(self.startup_mode, StartupPlacementMode::Standby);
+        if !filtered {
+            return declared;
+        }
+        let Some(table) = self.active_table() else {
+            return Vec::new();
+        };
+        let now = self.authority_time();
+        declared
+            .into_iter()
+            .filter(|entry| {
+                self.state.scope(&entry.protocol).is_some_and(|scope| {
+                    table
+                        .check_live(scope, now, PlacementEpochFence::Any)
+                        .is_ok()
+                })
+            })
+            .collect()
+    }
+}
