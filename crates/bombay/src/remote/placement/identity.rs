@@ -3,14 +3,14 @@
 use core::future::Future;
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use super::super::mesh::MeshIdentity;
 use super::super::{Network, json};
 use super::control::{PlacedMeshControl, PlacedState};
 use super::{
     ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacementViewCache,
-    StartupPlacementMode,
+    StartupPlacementMode, belongs_to,
 };
 use crate::domain::wire::query::{
     ExpectedEpoch, OwnedResponderAuthority, OwnershipEpoch, QueryLimits, ResponderGrantRefusal,
@@ -77,13 +77,12 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
             clock,
             startup_mode: config.startup_mode,
             controller_fallback: config.controller_fallback,
-            state: Arc::new(PlacedState {
+            state: Arc::new(PlacedState::new(
                 authority,
                 bindings,
-                active: OnceLock::new(),
-                views: PlacementViewCache::new(config.peer_views),
-                active_grants: config.active_grants,
-            }),
+                PlacementViewCache::new(config.peer_views),
+                config.active_grants,
+            )),
         }
     }
 
@@ -99,6 +98,11 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         grant_expires_at: AuthorityTime,
     ) -> ControllerView {
         match self.inner.responder_authority(request) {
+            Some(inner) if inner.hosting.deployment != request.deployment => ControllerView {
+                controller: IssuerAuthority::Revoked,
+                revision: 0,
+                expires_at: grant_expires_at,
+            },
             Some(inner) => ControllerView {
                 controller: inner.controller,
                 revision: inner.hosting.controller_revision,
@@ -161,13 +165,20 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         let Some(Ownership::Held(lease)) = read.row().map(|row| &row.ownership) else {
             return revoked_authority(request, request.deployment.clone(), AuthorityTime(u64::MAX));
         };
+        if !belongs_to(scope, &request.deployment, &request.scope.tenant) {
+            return revoked_authority(request, request.deployment.clone(), AuthorityTime(u64::MAX));
+        }
         let now = self.authority_time();
         match read.check_admission(scope, lease.holder(), PlacementEpochFence::Any) {
             Ok(grant) if now < grant.expires_at() => self.live_authority(request, &grant),
             Ok(_) | Err(PlacementAdmissionRefusal::Expired { .. })
                 if hosts(lease.holder(), &request.target) =>
             {
-                revoked_authority(request, scope.deployment.clone(), lease.expires_at())
+                revoked_authority(
+                    request,
+                    scope.deployment.clone(),
+                    lease.expires_at().min(now),
+                )
             }
             Ok(_) | Err(_) => {
                 revoked_authority(request, request.deployment.clone(), AuthorityTime(u64::MAX))
@@ -176,7 +187,7 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
     }
 
     fn active_table(&self) -> Option<&ActiveGrantTable> {
-        self.state.active.get()
+        self.state.session.get().map(|session| &session.table)
     }
 }
 
@@ -213,18 +224,22 @@ fn revoked_authority(
     }
 }
 
-const fn advertisement_refusal(refusal: &PlacementAdmissionRefusal) -> AuthorizationRefusal {
+/// An unavailable authority or source gate is not a hosting refusal (`ADR 0001` Law 2).
+pub(super) const fn advertisement_refusal(
+    refusal: &PlacementAdmissionRefusal,
+) -> AuthorizationRefusal {
     match refusal {
         PlacementAdmissionRefusal::Expired { .. } => AuthorizationRefusal::Expired,
         PlacementAdmissionRefusal::StaleEpoch { .. } => AuthorizationRefusal::Stale,
-        PlacementAdmissionRefusal::Unavailable
-        | PlacementAdmissionRefusal::WrongScope
+        PlacementAdmissionRefusal::Unavailable | PlacementAdmissionRefusal::GateUnavailable => {
+            AuthorizationRefusal::Unavailable(None)
+        }
+        PlacementAdmissionRefusal::WrongScope
         | PlacementAdmissionRefusal::Vacant { .. }
         | PlacementAdmissionRefusal::WrongHost { .. }
         | PlacementAdmissionRefusal::MissingEpoch
         | PlacementAdmissionRefusal::Frozen(_)
-        | PlacementAdmissionRefusal::WrongGate
-        | PlacementAdmissionRefusal::GateUnavailable => AuthorizationRefusal::Hosting,
+        | PlacementAdmissionRefusal::WrongGate => AuthorizationRefusal::Hosting,
     }
 }
 
@@ -313,6 +328,8 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         self.inner.discovery_ttl_millis()
     }
 
+    /// The later of the placement clock and the inner identity's clock; both must count ticks in
+    /// the one authority time domain the placement authority stamps its rows with.
     fn authority_time(&self) -> AuthorityTime {
         AuthorityTime(self.clock.now().0.max(self.inner.authority_time().0))
     }
@@ -337,7 +354,14 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         let scopes = direct
             .protocols()
             .iter()
-            .map(|entry| self.state.scope(&entry.protocol).cloned())
+            .map(|entry| {
+                self.state
+                    .scope(&entry.protocol)
+                    .filter(|scope| {
+                        belongs_to(scope, advertisement.deployment(), advertisement.tenant())
+                    })
+                    .cloned()
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or(AuthorizationRefusal::Hosting)?;
         table
@@ -375,6 +399,7 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         let scope = self
             .state
             .scope(&binding.scope.protocol)
+            .filter(|scope| belongs_to(scope, &binding.deployment, &binding.scope.tenant))
             .ok_or(ResponderGrantRefusal::UnauthorizedHost)?;
         let grant = table.check_live(scope, self.authority_time(), expected_epoch.into())?;
         Ok(Some(grant.claim().epoch))
@@ -425,14 +450,22 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         runtime: &'a RuntimeSessionId,
         protocols: &'a [AdvertisedProtocol],
     ) -> Result<(), AuthorizationRefusal> {
-        let table = self.state.bind(&Holder {
-            node: self.inner.node_aid().clone(),
-            runtime: runtime.clone(),
-        })?;
+        self.inner
+            .prepare_placed_session(runtime, protocols)
+            .await?;
+        self.state
+            .check_bindings(self.inner.deployment(), self.inner.tenant())?;
+        let session = self.state.bind(
+            &Holder {
+                node: self.inner.node_aid().clone(),
+                runtime: runtime.clone(),
+            },
+            protocols,
+        )?;
         match self.startup_mode {
             StartupPlacementMode::RequireLiveGrant | StartupPlacementMode::Standby => Ok(()),
             StartupPlacementMode::AcquireOnStart => {
-                self.state.acquire_on_start(&table, protocols).await
+                self.state.acquire_on_start(session, protocols).await
             }
         }
     }
@@ -442,6 +475,7 @@ impl<Inner: MeshIdentity, Authority: PlacementAuthorityPort, Clock: AuthorityClo
         phase: DiscoveryPublishPhase,
         declared: Vec<AdvertisedProtocol>,
     ) -> Vec<AdvertisedProtocol> {
+        let declared = self.inner.advertisable_protocols(phase, declared);
         let filtered = matches!(phase, DiscoveryPublishPhase::Republish)
             || matches!(self.startup_mode, StartupPlacementMode::Standby);
         if !filtered {

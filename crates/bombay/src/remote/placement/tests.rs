@@ -3,6 +3,10 @@ use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod composition;
+mod control;
+mod views;
+
 use super::super::{CredentialSource, MeshIdentity, Network};
 use super::discovery::next_advertisement_version;
 use super::*;
@@ -56,12 +60,16 @@ fn simulated(aid: &str) -> SimulatedMeshIdentity {
 }
 
 fn counter_scope() -> PlacementScope {
+    actor_scope("Counter")
+}
+
+fn actor_scope(actor: &str) -> PlacementScope {
     PlacementScope {
         deployment: deployment(),
         tenant: TenantId::default(),
         actor: ScopedActorId {
             controller: CONTROLLER_AID.parse().expect("valid controller AID"),
-            name: ActorName::try_from(Box::from("Counter")).expect("valid actor"),
+            name: ActorName::try_from(Box::from(actor)).expect("valid actor"),
         },
     }
 }
@@ -89,6 +97,31 @@ fn counter_binding() -> PlacedProtocolBinding {
         candidate_durability: Durability::Durable,
         candidate_resources: resources,
     }
+}
+
+fn ledger_binding() -> PlacedProtocolBinding {
+    let mut binding = counter_binding();
+    binding.protocol = protocol("Ledger");
+    binding.scope = actor_scope("Ledger");
+    binding.policy.family.protocol = protocol("Ledger");
+    binding
+}
+
+fn host_holder() -> Holder {
+    Holder {
+        node: node(HOST_AID),
+        runtime: runtime("host-rt"),
+    }
+}
+
+fn declared(names: &[&str]) -> Vec<AdvertisedProtocol> {
+    names
+        .iter()
+        .map(|name| AdvertisedProtocol {
+            protocol: protocol(name),
+            schema_version: NonZeroU64::MIN,
+        })
+        .collect()
 }
 
 fn open_authority() -> Arc<InMemoryPlacementAuthority> {
@@ -206,7 +239,8 @@ fn revoked_on_target(
     }
 }
 
-/// A cryptographic inner identity that refuses every forwarded relay.
+/// A cryptographic inner identity that refuses every forwarded relay and placed session and
+/// advertises nothing.
 struct StrictInner(SimulatedMeshIdentity);
 
 impl MeshIdentity for StrictInner {
@@ -255,6 +289,22 @@ impl MeshIdentity for StrictInner {
         _request: &RequestBinding,
     ) -> Result<(), ForwardingRefusal> {
         Err(ForwardingRefusal::UnexpectedGateway)
+    }
+
+    fn prepare_placed_session<'a>(
+        &'a self,
+        _runtime: &'a RuntimeSessionId,
+        _protocols: &'a [AdvertisedProtocol],
+    ) -> impl Future<Output = Result<(), AuthorizationRefusal>> + Send + 'a {
+        ready(Err(AuthorizationRefusal::Assurance))
+    }
+
+    fn advertisable_protocols(
+        &self,
+        _phase: DiscoveryPublishPhase,
+        _declared: Vec<AdvertisedProtocol>,
+    ) -> Vec<AdvertisedProtocol> {
+        Vec::new()
     }
 }
 

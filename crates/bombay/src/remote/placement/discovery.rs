@@ -78,13 +78,13 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let Some(declared) = declared else {
             return Ok(());
         };
-        let advertisable = self
-            .identity_ref()
-            .advertisable_protocols(DiscoveryPublishPhase::Republish, declared.protocols);
         loop {
             let outbox = self.outbox_protocols()?;
             let version = self.republish_version()?;
-            let mut protocols = advertisable.clone();
+            let mut protocols = self.identity_ref().advertisable_protocols(
+                DiscoveryPublishPhase::Republish,
+                declared.protocols.clone(),
+            );
             protocols.extend(outbox.protocols);
             let prepared = self
                 .prepare_advertisement_with_version(protocols, declared.forwarding, version)

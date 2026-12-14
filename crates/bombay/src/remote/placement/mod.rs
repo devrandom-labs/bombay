@@ -13,14 +13,17 @@ use std::collections::{BTreeMap, VecDeque};
 
 use parking_lot::Mutex;
 
-pub use control::{PlacedMeshControl, PlacedMeshControlError};
+pub use control::{PlacedMeshControl, PlacedMeshControlError, UnreleasedClaim};
 pub use identity::PlacedMeshIdentity;
 
 use crate::domain::wire::query::{ExpectedEpoch, ResponderGrantRefusal};
-use crate::ports::identity::{AdvertisedProtocol, ForwardingSupport, ProtocolName};
+use crate::ports::identity::{
+    AdvertisedProtocol, AuthorityTime, DeploymentId, ForwardingSupport, ProtocolName, TenantId,
+};
 use crate::ports::placement::{
-    ActiveGrantConfig, Durability, GrantAcquisitionMode, OwnedPlacementPolicy,
-    PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementScope, Resources,
+    ActiveGrantConfig, Durability, GrantAcquisitionMode, OwnedPlacementPolicy, Ownership,
+    OwnershipEpoch, PlacementAdmissionRefusal, PlacementEpochFence, PlacementRead, PlacementScope,
+    Resources,
 };
 
 /// Whether discovery is running initial startup publication or a later runtime republish.
@@ -96,6 +99,12 @@ pub enum StartupPlacementMode {
     AcquireOnStart,
     /// Require live grants already installed for the real `(node, runtime)`; advertisement
     /// fails closed when one is absent.
+    ///
+    /// The session's active grant table is created empty when the mesh binds its freshly
+    /// opened runtime, and a grant the authority already holds is never installed into it, so
+    /// with any bound protocol declared this mode refuses startup unless a concurrent
+    /// [`PlacedMeshControl::acquire_local_grant`] installs every grant between the binding and
+    /// the advertisement check.
     RequireLiveGrant,
     /// Bind `(node, runtime)` without acquiring: advertise only currently granted protocols
     /// until the node acquires through [`PlacedMeshControl`] and republishes discovery.
@@ -175,9 +184,69 @@ impl Default for PlacedMeshConfig {
     }
 }
 
+/// Authoritative ownership progression of one scope, ordered
+/// `Unassigned < Held(e) < Vacant(e) < Held(e + 1) < ...`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum OwnershipProgress {
+    Unassigned,
+    Issued {
+        epoch: OwnershipEpoch,
+        stage: IssueStage,
+    },
+}
+
+/// Whether an issued epoch is still held or has been vacated.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum IssueStage {
+    Held,
+    Vacated,
+}
+
+impl From<&Ownership> for OwnershipProgress {
+    fn from(ownership: &Ownership) -> Self {
+        match ownership {
+            Ownership::Unassigned => Self::Unassigned,
+            Ownership::Held(lease) => Self::Issued {
+                epoch: lease.epoch(),
+                stage: IssueStage::Held,
+            },
+            Ownership::Vacant(epoch) => Self::Issued {
+                epoch: *epoch,
+                stage: IssueStage::Vacated,
+            },
+        }
+    }
+}
+
+/// Position of one authoritative row: ownership progression first, then authority time.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ObservationMark {
+    progress: OwnershipProgress,
+    now: AuthorityTime,
+}
+
+impl ObservationMark {
+    /// The mark of `read`'s row for exactly `scope`; an unavailable or foreign-scope read has none.
+    fn of(scope: &PlacementScope, read: &PlacementRead) -> Option<Self> {
+        read.row()
+            .filter(|row| &row.scope == scope)
+            .map(|row| Self {
+                progress: OwnershipProgress::from(&row.ownership),
+                now: row.now,
+            })
+    }
+}
+
+/// The latest accepted observation of one scope and the highest row mark it has seen.
+#[derive(Debug)]
+struct CachedView {
+    read: PlacementRead,
+    high_water: Option<ObservationMark>,
+}
+
 #[derive(Debug, Default)]
 struct PlacementViews {
-    reads: BTreeMap<PlacementScope, PlacementRead>,
+    reads: BTreeMap<PlacementScope, CachedView>,
     order: VecDeque<PlacementScope>,
 }
 
@@ -197,13 +266,17 @@ impl PlacementViewCache {
         }
     }
 
-    /// Record one observation, keeping a newer cached one and evicting the oldest scope at capacity.
+    /// Record one observation and evict the oldest scope at capacity.
+    ///
+    /// A row behind the scope's highest seen ownership progression (or, at equal progression,
+    /// behind its authority time) is ignored, so a late read never resurrects a superseded or
+    /// released grant. An unavailable read replaces the cached view (failing closed) but keeps
+    /// the high-water mark, so a stale row arriving after it is still ignored.
     pub(crate) fn record(&self, scope: &PlacementScope, read: PlacementRead) {
+        let next = ObservationMark::of(scope, &read);
         let mut views = self.views.lock();
-        let older = views.reads.get(scope).is_some_and(|cached| {
-            matches!((read.row(), cached.row()), (Some(next), Some(prior)) if next.now < prior.now)
-        });
-        if older {
+        let prior = views.reads.get(scope).and_then(|cached| cached.high_water);
+        if next.is_some_and(|mark| prior.is_some_and(|high_water| mark < high_water)) {
             return;
         }
         if let Some(index) = views.order.iter().position(|queued| queued == scope) {
@@ -217,12 +290,27 @@ impl PlacementViewCache {
             }
         }
         views.order.push_back(scope.clone());
-        views.reads.insert(scope.clone(), read);
+        views.reads.insert(
+            scope.clone(),
+            CachedView {
+                read,
+                high_water: prior.max(next),
+            },
+        );
     }
 
     pub(crate) fn observed(&self, scope: &PlacementScope) -> Option<PlacementRead> {
-        self.views.lock().reads.get(scope).cloned()
+        self.views
+            .lock()
+            .reads
+            .get(scope)
+            .map(|cached| cached.read.clone())
     }
+}
+
+/// Whether `scope` lies in exactly `deployment` and `tenant`.
+fn belongs_to(scope: &PlacementScope, deployment: &DeploymentId, tenant: &TenantId) -> bool {
+    &scope.deployment == deployment && &scope.tenant == tenant
 }
 
 impl From<ExpectedEpoch> for PlacementEpochFence {

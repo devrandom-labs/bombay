@@ -123,12 +123,12 @@ pub mod remote {
         TopicSubscribeRefusal, TopicSubscribeUncertainty, TopicSubscriber, TopicSubscriberConfig,
         TopicSubscriberMatch, TopicSubscriptionEnd, TopicSubscriptionId, TopicSubscriptionReceipt,
         TopicUnsubscribeReceipt, TopicUnsubscribeRefusal, TopicUnsubscribeUncertainty,
-        TransportStartupError, UnsubscribeTopicEffect, VerifiedReplyFrame, WireExpectedEpoch,
-        WireQueryDirective, WireResponderGrant, WithdrawalUpdate, ZenohOutboxError,
-        ZenohOutboxTransport, decode_query_directive, decode_reply_frame, decode_responder_grant,
-        discovery, encode_query_directive, encode_responder_grant, json, key, outbox_key,
-        outbox_protocol_name, query, request_binding, topic_wire, verify_denial_responder_grant,
-        verify_responder_grant,
+        TransportStartupError, UnreleasedClaim, UnsubscribeTopicEffect, VerifiedReplyFrame,
+        WireExpectedEpoch, WireQueryDirective, WireResponderGrant, WithdrawalUpdate,
+        ZenohOutboxError, ZenohOutboxTransport, decode_query_directive, decode_reply_frame,
+        decode_responder_grant, discovery, encode_query_directive, encode_responder_grant, json,
+        key, outbox_key, outbox_protocol_name, query, request_binding, topic_wire,
+        verify_denial_responder_grant, verify_responder_grant,
     };
 }
 mod retirement;

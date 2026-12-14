@@ -694,7 +694,7 @@ async fn advancing_the_authority_clock_expires_grants_at_caller_and_host() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn supersession_during_a_call_prevents_sealing_its_committed_reply() {
+async fn reconciled_supersession_during_a_call_prevents_sealing_its_committed_reply() {
     timeout(BOUND, async {
         let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
         let (release_tx, release_rx) = std_mpsc::sync_channel(1);
