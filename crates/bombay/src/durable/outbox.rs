@@ -33,6 +33,10 @@ use codec::{
     DecodedHead, decode_outbox_head, decode_outbox_intents_metadata, encode_outbox_head,
     outbox_head_key, validate_checkpoint_head,
 };
+#[cfg(all(feature = "conformance", not(bombay_layer_check)))]
+pub(crate) use codec::{
+    OUTBOX_DELIVERY_NAMESPACE_TAG, OUTBOX_HEAD_NAMESPACE_TAG, OUTBOX_INTENTS_EVENT_TYPE,
+};
 pub(crate) use codec::{
     canonical_command_with_outbox_bytes, canonical_outbox_delivery_bytes,
     encode_outbox_intents_metadata, outbox_delivery_command_id, outbox_delivery_command_key,

@@ -33,6 +33,8 @@ use crate::ports::reminder::{
 use super::command::record;
 use super::ledger::Window;
 use super::outbox::OutboxStreamAddressing;
+#[cfg(all(feature = "conformance", not(bombay_layer_check)))]
+pub(crate) use codec::REMINDER_MUTATIONS_EVENT_TYPE;
 pub use codec::ReminderMetadataError;
 use codec::{
     DecodedReminderMutation, decode_reminder_mutations_metadata, decode_reminder_slot,

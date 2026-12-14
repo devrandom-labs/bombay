@@ -19,14 +19,14 @@ use crate::ports::outbox::{
     PublicationAck, PublicationConfirmation,
 };
 
-const OUTBOX_INTENTS_EVENT_TYPE: &str = "bombay.durable.outbox-intents";
+pub(crate) const OUTBOX_INTENTS_EVENT_TYPE: &str = "bombay.durable.outbox-intents";
 const OUTBOX_HEAD_EVENT_TYPE: &str = "bombay.durable.outbox-head";
 const OUTBOX_HEAD_ID_DOMAIN: &[u8] = b"bombay/durable/outbox-head-id/v1\0";
 const OUTBOX_HEAD_SLOT_DOMAIN: &[u8] = b"bombay/durable/outbox-head-slot/v1\0";
 const OUTBOX_DELIVERY_ID_DOMAIN: &[u8] = b"bombay/durable/outbox-delivery-id/v1\0";
 const OUTBOX_DELIVERY_FP_DOMAIN: &[u8] = b"bombay/durable/outbox-delivery-fp/v1\0";
-const OUTBOX_HEAD_NAMESPACE_TAG: u8 = 0x02;
-const OUTBOX_DELIVERY_NAMESPACE_TAG: u8 = 0x03;
+pub(crate) const OUTBOX_HEAD_NAMESPACE_TAG: u8 = 0x02;
+pub(crate) const OUTBOX_DELIVERY_NAMESPACE_TAG: u8 = 0x03;
 const ROUTE_TAG_DURABLE: u8 = 0x01;
 const ROUTE_TAG_EXTERNAL: u8 = 0x02;
 const ACK_TAG_TRANSPORT_ACCEPTED: u8 = 0x01;
