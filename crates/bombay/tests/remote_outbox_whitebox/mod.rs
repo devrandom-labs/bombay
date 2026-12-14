@@ -1424,7 +1424,7 @@ async fn volatile_sender_invalidates_stale_runtime_and_recovers_onto_rt2_without
             .await
             .unwrap();
         drain_one_until_published(&transport, 801, "ledger").await;
-        let rt1 = target_1.runtime().clone();
+        let rt1 = target_1.runtime_ref().clone();
         assert_eq!(
             direct_route_runtime(&sender, &aid(TARGET), "ledger"),
             Some(rt1.clone())
@@ -1450,7 +1450,7 @@ async fn volatile_sender_invalidates_stale_runtime_and_recovers_onto_rt2_without
         target_1.close().await.unwrap();
 
         let target_2 = open_volatile_target(addr).await;
-        let rt2 = target_2.runtime().clone();
+        let rt2 = target_2.runtime_ref().clone();
         assert_ne!(rt1, rt2);
         let exp_2 = target_2
             .expose_outbox(
@@ -1703,7 +1703,7 @@ async fn settle_replies_anti_eclipse_stamp_mismatch_and_live_uncertain_route_pre
             now = now.saturating_add(100);
             sleep(Duration::from_millis(25)).await;
         }
-        let rt1 = target.runtime().clone();
+        let rt1 = target.runtime_ref().clone();
         assert_eq!(
             direct_route_runtime(&sender, &aid(TARGET), "uncertain"),
             Some(rt1),
