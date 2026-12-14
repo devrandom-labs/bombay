@@ -91,7 +91,7 @@ fn redirect_advertisement(
     .unwrap()
 }
 
-async fn sign_redirect_advertisement(
+pub(super) async fn sign_redirect_advertisement(
     from: &NodeAid,
     to: &NodeAid,
     runtime_id: &RuntimeSessionId,

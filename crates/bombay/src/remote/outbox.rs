@@ -43,6 +43,7 @@ use crate::ports::outbox::{
     PublicationRefusal,
 };
 
+pub(crate) use wire::is_outbox_protocol;
 use wire::{
     OUTBOX_DELIVER_OPERATION, ValidatedOutboxPayload, WireOutboxReply, WireOutboxReplyOutcome,
     WireOutboxRequest,

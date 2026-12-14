@@ -13,6 +13,7 @@ mod network;
 mod outbox;
 mod peer_discovery;
 mod peer_subscriptions;
+mod placement;
 mod query_execution;
 mod session;
 mod startup;
@@ -37,6 +38,11 @@ pub use outbox::{
 pub use peer_discovery::DEFAULT_DISCOVERY_TTL_MILLIS;
 #[cfg(all(test, not(bombay_layer_check)))]
 pub(crate) use peer_discovery::DiscoveryPublication;
+pub use placement::{
+    ControllerAuthorityFallback, DiscoveryPublishPhase, PlacedMeshConfig, PlacedMeshControl,
+    PlacedMeshControlError, PlacedMeshIdentity, PlacedProtocolBinding, PlacementViewConfig,
+    StartupPlacementMode, UnreleasedClaim,
+};
 pub(crate) use query_execution::OperationPolicy;
 pub use query_execution::{
     FanOutCaller, FanOutOptionsError, FanOutReadOptions, FanOutReadOutcome, PeerReadFailure,

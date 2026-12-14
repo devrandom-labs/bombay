@@ -160,12 +160,8 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             ForwardingMode::Disabled => ForwardingSupport::Disabled,
             ForwardingMode::Enabled(_) => ForwardingSupport::Enabled,
         };
-        if advertised_protocols.is_empty() && matches!(running.forwarding, ForwardingMode::Disabled)
-        {
-            return Ok(());
-        }
         // Validate every actor protocol (including single-segment `/` disjointness from
-        // `outbox/<family>`) before Phase A discovery signing (`DISC-02`).
+        // `outbox/<family>`) before placement or Phase A discovery signing (`DISC-02`).
         for entry in &advertised_protocols {
             let _validated_key = actor_key(
                 running.mesh.identity().deployment(),
@@ -174,6 +170,18 @@ impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
             )
             .map_err(MeshStartupError::Key)?;
         }
+        // Caller-only nodes bind their placement session too (`PLACE-05`).
+        running
+            .mesh
+            .prepare_placed_session(&advertised_protocols)
+            .await?;
+        if advertised_protocols.is_empty() && matches!(running.forwarding, ForwardingMode::Disabled)
+        {
+            return Ok(());
+        }
+        let advertised_protocols = running
+            .mesh
+            .declare_discovery(advertised_protocols, forwarding_support);
         // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
         let prepared = running
             .mesh
@@ -895,6 +903,20 @@ impl<Actors: Registrations, Store, Identity: AppIdentity> RunningApp<Actors, Sto
         Identity::mesh(&self.mesh)
             .expose_outbox(family, responder)
             .await
+    }
+
+    /// Re-filter this node's declared exposed protocols through its identity and republish its
+    /// signed discovery advertisement at the next strictly monotonic version, after a placement
+    /// grant is acquired, superseded, or lost. A node that declared nothing does nothing.
+    ///
+    /// # Errors
+    /// Returns [`MeshStartupError`] if the version would regress or exhaust, discovery has been
+    /// withdrawn, or the advertisement is refused, unprotected, or unpublished.
+    pub async fn republish_discovery(&self) -> Result<(), MeshStartupError>
+    where
+        Identity: Meshed,
+    {
+        Identity::mesh(&self.mesh).republish_discovery().await
     }
 }
 

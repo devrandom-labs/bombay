@@ -465,6 +465,7 @@ impl<Id: MeshIdentity> PeerFanOutContext<Id> {
             target_epoch: resolved.target_epoch,
             forwarding: None,
             send_key,
+            redirect_hops: resolved.redirect_hops,
         })
     }
 }
@@ -538,6 +539,9 @@ async fn resolve_and_prepare_peer<Id: MeshIdentity>(
         context
             .mesh
             .invalidate_route(&binding.target.node, &binding.target.runtime, None);
+        context
+            .mesh
+            .invalidate_redirect_hops(&resolved.redirect_hops);
         resolved = context.resolve_direct_route().await?;
         binding = build_preliminary_binding(
             &context.mesh,
