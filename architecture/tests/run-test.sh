@@ -37,9 +37,8 @@ chmod +x "$work/bin/bash"
 export PATH="$work/bin:$PATH"
 # Keep defaults and overrides in this suite, including gates and restarts.
 export XDG_CACHE_HOME="$work/cache" RUN_TURN="$work/turn.lock" GATE_LOCK="$work/gate.lock"
-# Without it the supervisor asks git for the host state, which is not the fixture's.
-export HARNESS_STATE="$work/state"
-unset HARNESS_GLOBAL_STATE
+# Without both the supervisor asks git for the host state, which is not the fixture's.
+export HARNESS_STATE="$work/state" HARNESS_GLOBAL_STATE="$work/state"
 mkdir -p "$XDG_CACHE_HOME"
 # Any missed landing seam fails by case name; never reach the installed clients.
 RUN_TEST_GIT=$(command -v git)
@@ -736,7 +735,7 @@ claude_flags() {
 for lead in "$fable_lead" 'claude -p --model=fable --effort=xhigh --strict-mcp-config --permission-mode auto'; do
   name="a claude lead at the Fable limit goes on with Opus in the same session, with no strike and no claude cooldown: $lead"
   dir=$work/case$((case_number + 1))
-  run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
+  run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" \
     HARNESS_CLAUDE_DAILY_LIMIT=2 HARNESS_MAX_ACTIVE_LANES=1 \
     STEP_LEAD="$lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
   sessions "$name" 2; order 1 2
@@ -755,7 +754,7 @@ done
 
 name="a claude lead whose Fable budget is spent goes on with Opus before it launches"
 dir=$work/case$((case_number + 1))
-run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" \
+run_case "$name" 1 'blocked x|blocked y' RUN_QUICK=999 RUN_RETRIES=1 HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" \
   HARNESS_FABLE_DAILY_LIMIT=0 HARNESS_MAX_ACTIVE_LANES=1 \
   STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
 sessions "$name" 2; order 1 2
@@ -767,7 +766,7 @@ expect "$name" "^run: claude \\(fable\\) is disabled \\(daily limit 0\\); the le
 
 name="a claude lead that the account budget refuses stops and does not go on with Opus"
 dir=$work/case$((case_number + 1))
-run_case "$name" 0 'blocked x' RUN_QUICK=999 HARNESS_STATE="$dir/state" HARNESS_CLAUDE_DAILY_LIMIT=0 \
+run_case "$name" 0 'blocked x' RUN_QUICK=999 HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" HARNESS_CLAUDE_DAILY_LIMIT=0 \
   STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
 sessions "$name" 0
 [ ! -e "$dir/claude.args" ] || fail "$name: claude was launched: $(claude_flags)"
@@ -776,7 +775,7 @@ expect "$name" '^run: budget: claude is disabled \(daily limit 0\)$'
 
 name="a claude lead at the account limit cools down and does not go on with Opus"
 dir=$work/case$((case_number + 1))
-run_case "$name" 2 'blocked x' RUN_QUICK=999 RUN_RETRIES=5 HARNESS_STATE="$dir/state" CLAUDE_LIMIT=account \
+run_case "$name" 2 'blocked x' RUN_QUICK=999 RUN_RETRIES=5 HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" CLAUDE_LIMIT=account \
   STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
 sessions "$name" 0
 [ "$(claude_flags)" = "${fable_lead#claude }" ] || fail "$name: wrong claude calls: $(claude_flags)"
@@ -787,7 +786,7 @@ expect "$name" '^run: claude provider quota or rate limit reached \(cooldown rec
 name="a claude session cut by its limit keeps the limit's handling while its log names the Fable limit"
 if command -v timeout > /dev/null; then
   dir=$work/case$((case_number + 1))
-  run_case "$name" 1 'blocked x' STEP_LIMIT=1 HARNESS_STATE="$dir/state" CLAUDE_LIMIT=timeout \
+  run_case "$name" 1 'blocked x' STEP_LIMIT=1 HARNESS_STATE="$dir/state" HARNESS_GLOBAL_STATE="$dir/state" CLAUDE_LIMIT=timeout \
     STEP_LEAD="$fable_lead" LEAD_STUB="$work/lead.sh" PATH="$work/claude-bin:$PATH"
   sessions "$name" 0
   [ "$(claude_flags)" = "$(printf '%s\n' "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }" "${fable_lead#claude }")" ] ||
