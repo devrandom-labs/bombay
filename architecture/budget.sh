@@ -45,7 +45,7 @@ provider_limit() {
   local limit
   case "$1" in
     claude) limit=${HARNESS_CLAUDE_DAILY_LIMIT:-800} ;;
-    agy) limit=${HARNESS_AGY_DAILY_LIMIT:-300} ;;
+    agy) limit=${HARNESS_AGY_DAILY_LIMIT:-25} ;;
     *) echo "budget: unknown provider $1 (expected claude or agy)" >&2; return 2 ;;
   esac
   if ! [[ $limit =~ ^(0|[1-9][0-9]{0,5})$ ]]; then

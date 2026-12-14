@@ -99,6 +99,8 @@ printf '%s\t%s\t%s\t%s\t%s\n' "$0" "$1" "$PWD" "$STEP_LEAD" "${GH_TOKEN:-unset}"
 printf '%s\n' "${LANE_EXTRA-unset}" "${GATE_LOCK-unset}" "${GATE_KEEP-unset}" > "$FIXTURE/$name.environment"
 printf '%s\n' "${GIT_NO_REPLACE_OBJECTS-unset}" "${GIT_ALLOW_PROTOCOL-unset}" \
   "${GIT_PROTOCOL_FROM_USER-unset}" "${GIT_TERMINAL_PROMPT-unset}" > "$FIXTURE/$name.git-environment"
+printf '%s\n' "${HARNESS_CLAUDE_DAILY_LIMIT-unset}" "${HARNESS_AGY_DAILY_LIMIT-unset}" \
+  "${HARNESS_FABLE_DAILY_LIMIT-unset}" "${HARNESS_FABLE_COOLDOWN_SECONDS-unset}" > "$FIXTURE/$name.budget-environment"
 rc=0
 git config --get lane.probe || rc=$?
 [ "$rc" = 1 ]
@@ -344,6 +346,7 @@ assert_stopped() {
 }
 GIT_NO_REPLACE_OBJECTS=0 GIT_PROTOCOL_FROM_USER=0 GIT_TERMINAL_PROMPT=0 \
   GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=lane.probe GIT_CONFIG_VALUE_0=outside \
+  HARNESS_CLAUDE_DAILY_LIMIT=7 HARNESS_AGY_DAILY_LIMIT=3 HARNESS_FABLE_DAILY_LIMIT=2 HARNESS_FABLE_COOLDOWN_SECONDS=60 \
   invoke 0 launch_lane start server </dev/null
 expect "$sweep"$'\n'"$(launch_message server)" "$actual"
 pid=$(cat "$worktrees/server/.cache/run.pid")
@@ -351,6 +354,7 @@ await ready_to_stop "$pid"
 await test -s "$fixture/server.environment"
 expect "$(printf 'unset\nunset\n%s' "$GATE_KEEP")" "$(cat "$fixture/server.environment")"
 expect $'1\nfile\n0\n0' "$(cat "$fixture/server.git-environment")"
+expect $'7\n3\n2\n60' "$(cat "$fixture/server.budget-environment")"
 expect "$(printf '%s\tserver\t%s\tfixture lead\tfixture-token' "$worktrees/server/architecture/run.sh" "$worktrees/server")" "$(cat "$fixture/launches")"
 expect "$(printf 'direnv\tallow .\nnohup\tdirenv exec . caffeinate -i %s %s server\ndirenv\texec . caffeinate -i %s %s server\ncaffeinate\t-i %s %s server' \
   "$BASH" "$worktrees/server/architecture/run.sh" "$BASH" "$worktrees/server/architecture/run.sh" \
