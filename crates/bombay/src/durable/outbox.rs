@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures_util::TryStreamExt;
-use mnesis::Version;
+use mnesis::{ErrorId, Version};
 use mnesis_store::inbox::{
     CommandCommit, CommandKey, CommandLookup, CommandOutcome, GuardedCommit, GuardedWrite,
     PolicyInbox, PolicyRead, PolicyRevision,
@@ -31,7 +31,7 @@ use super::namespace::Namespace;
 pub use codec::OutboxMetadataError;
 use codec::{
     DecodedHead, decode_outbox_head, decode_outbox_intents_metadata, encode_outbox_head,
-    outbox_head_key,
+    outbox_head_key, validate_checkpoint_head,
 };
 pub(crate) use codec::{
     canonical_command_with_outbox_bytes, canonical_outbox_delivery_bytes,
@@ -286,22 +286,24 @@ impl OriginCacheState {
         self.access_clock
     }
 
+    fn touch_existing(&mut self, origin: &OwnedStreamScope) -> Option<&mut OriginCache> {
+        let tick = self.next_tick();
+        let entry = self.origins.get_mut(origin)?;
+        entry.last_access = tick;
+        Some(entry)
+    }
+
     fn ensure_origin(&mut self, origin: &OwnedStreamScope) -> &mut OriginCache {
         let tick = self.next_tick();
-        if self.origins.contains_key(origin) {
-            let entry = self
-                .origins
-                .get_mut(origin)
-                .expect("origin verified present");
-            entry.last_access = tick;
-            return entry;
-        }
-        if self.origins.len() >= self.max_origins {
+        if !self.origins.contains_key(origin) && self.origins.len() >= self.max_origins {
             self.evict_one();
         }
-        self.origins
+        let entry = self
+            .origins
             .entry(origin.clone())
-            .or_insert_with(|| OriginCache::new(tick))
+            .or_insert_with(|| OriginCache::new(tick));
+        entry.last_access = tick;
+        entry
     }
 
     fn evict_one(&mut self) {
@@ -323,6 +325,13 @@ impl OriginCacheState {
     }
 }
 
+fn should_scan(next_scan_version: Option<Version>, stream_head: Option<Version>) -> bool {
+    match (next_scan_version, stream_head) {
+        (Some(next), Some(head)) => next <= head,
+        _ => false,
+    }
+}
+
 fn merge_next_scan_version(
     existing: Option<Version>,
     observed: Option<Version>,
@@ -331,6 +340,11 @@ fn merge_next_scan_version(
         (None, _) | (_, None) => None,
         (Some(left), Some(right)) => Some(left.max(right)),
     }
+}
+
+struct OriginIntentMeta {
+    initial_epoch: HostingEpoch,
+    route: OwnedOutboxRoute,
 }
 
 struct ScannedEntry {
@@ -433,53 +447,96 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
         &self.addressing
     }
 
-    async fn scan_origin_if_needed(
-        &self,
-        origin: &OwnedStreamScope,
-        stream: &StreamKey,
-        stream_head: Option<Version>,
+    fn validate_scanned_entries(
+        existing: &BTreeMap<OwnedDeliveryToken, CachedEntry>,
+        batch: &[ScannedEntry],
     ) -> Result<(), MnesisOutboxError<Backend::Error>> {
-        let start_version = {
-            let mut state = self.cache.lock();
-            let entry = state.ensure_origin(origin);
-            entry.next_scan_version
-        };
-        let should_scan = match (start_version, stream_head) {
-            (Some(next), Some(head)) => next <= head,
-            _ => false,
-        };
-        if !should_scan {
-            return Ok(());
+        let mut seen = BTreeMap::new();
+        for item in batch {
+            if let Some(previous_version) = seen.insert(&item.token, item.entry.event_version) {
+                return Err(MnesisOutboxError::Malformed(format!(
+                    "duplicate outbox delivery token in scanned batch at versions {previous_version:?} and {:?}",
+                    item.entry.event_version
+                )));
+            }
+            if let Some(cached) = existing.get(&item.token)
+                && cached.event_version != item.entry.event_version
+            {
+                return Err(MnesisOutboxError::Malformed(format!(
+                    "duplicate outbox delivery token on stream at versions {:?} and {:?}",
+                    cached.event_version, item.entry.event_version
+                )));
+            }
         }
-        let Some(from_version) = start_version else {
-            return Ok(());
-        };
-        let scanned = self.scan_stream_from(origin, stream, from_version).await?;
-        let mut state = self.cache.lock();
-        let entry = state.ensure_origin(origin);
-        entry.next_scan_version =
-            merge_next_scan_version(entry.next_scan_version, scanned.next_scan_version);
+        Ok(())
+    }
+
+    fn merge_scanned_entries(origin_cache: &mut OriginCache, scanned: ScannedBatch) {
         for ScannedEntry {
             token,
             entry: cached,
         } in scanned.entries
         {
-            match entry.entries.get_mut(&token) {
-                Some(existing) => {
-                    if existing.event_version != cached.event_version {
-                        return Err(MnesisOutboxError::Malformed(format!(
-                            "duplicate outbox delivery token on stream at versions {:?} and {:?}",
-                            existing.event_version, cached.event_version
-                        )));
-                    }
-                    existing.apply_head(cached.head, cached.attempts);
-                }
+            match origin_cache.entries.get_mut(&token) {
+                Some(existing) => existing.apply_head(cached.head, cached.attempts),
                 None => {
-                    entry.entries.insert(token, cached);
+                    origin_cache.entries.insert(token, cached);
                 }
             }
         }
-        Ok(())
+        origin_cache.next_scan_version =
+            merge_next_scan_version(origin_cache.next_scan_version, scanned.next_scan_version);
+    }
+
+    async fn scan_and_read_origin<R, F>(
+        &self,
+        origin: &OwnedStreamScope,
+        stream: &StreamKey,
+        stream_head: Option<Version>,
+        mut read_fn: F,
+    ) -> Result<R, MnesisOutboxError<Backend::Error>>
+    where
+        F: FnMut(&OriginCache) -> R,
+    {
+        loop {
+            let from_version = {
+                let mut state = self.cache.lock();
+                if let Some(entry) = state.touch_existing(origin) {
+                    if !should_scan(entry.next_scan_version, stream_head) {
+                        return Ok(read_fn(entry));
+                    }
+                    entry.next_scan_version
+                } else if stream_head.is_none() {
+                    let entry = state.ensure_origin(origin);
+                    return Ok(read_fn(entry));
+                } else {
+                    Some(Version::INITIAL)
+                }
+            };
+            let Some(from_version) = from_version else {
+                continue;
+            };
+            let scanned = self.scan_stream_from(origin, stream, from_version).await?;
+            let mut state = self.cache.lock();
+            let entry = state.ensure_origin(origin);
+            if entry
+                .next_scan_version
+                .is_some_and(|existing_next| existing_next < from_version)
+            {
+                continue;
+            }
+            Self::validate_scanned_entries(&entry.entries, &scanned.entries)?;
+            Self::merge_scanned_entries(entry, scanned);
+            if !should_scan(entry.next_scan_version, stream_head) {
+                return Ok(read_fn(entry));
+            }
+            return Err(MnesisOutboxError::Malformed(format!(
+                "stream scan from version {} ended at {:?} before observed head {:?}",
+                from_version.as_u64(),
+                entry.next_scan_version.map(Version::as_u64),
+                stream_head.map(Version::as_u64),
+            )));
+        }
     }
 
     async fn scan_stream_from(
@@ -541,6 +598,7 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
         &self,
         stream: &StreamKey,
         token: &OwnedDeliveryToken,
+        route: &OwnedOutboxRoute,
         revision: u64,
     ) -> Result<Option<DecodedHead>, MnesisOutboxError<Backend::Error>> {
         let key = outbox_head_key(stream, token, revision);
@@ -555,9 +613,17 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
             CommandLookup::FingerprintMismatch => Err(MnesisOutboxError::Malformed(format!(
                 "outbox checkpoint slot fingerprint mismatch at revision {revision}"
             ))),
-            CommandLookup::Recorded(recorded) => decode_outbox_head(&recorded.outcome, revision)
-                .map(Some)
-                .map_err(MnesisOutboxError::Malformed),
+            CommandLookup::Recorded(recorded) => {
+                let decoded = decode_outbox_head(&recorded.outcome, revision)
+                    .map_err(MnesisOutboxError::Malformed)?;
+                if !route.supports(decoded.progress) {
+                    return Err(MnesisOutboxError::Malformed(format!(
+                        "outbox checkpoint progress {:?} at revision {revision} is incompatible with route",
+                        decoded.progress
+                    )));
+                }
+                Ok(Some(decoded))
+            }
         }
     }
 
@@ -568,12 +634,16 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
         origin: &OwnedStreamScope,
         stream: &StreamKey,
         token: &OwnedDeliveryToken,
+        route: &OwnedOutboxRoute,
         base_revision: u64,
     ) -> Result<Option<DecodedHead>, MnesisOutboxError<Backend::Error>> {
         let Some(first_probe) = base_revision.checked_add(1) else {
             return Ok(None);
         };
-        let Some(mut best) = self.lookup_head_slot(stream, token, first_probe).await? else {
+        let Some(mut best) = self
+            .lookup_head_slot(stream, token, route, first_probe)
+            .await?
+        else {
             return Ok(None);
         };
         let mut low = first_probe;
@@ -583,7 +653,10 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
             if next_probe == low {
                 break;
             }
-            if let Some(found) = self.lookup_head_slot(stream, token, next_probe).await? {
+            if let Some(found) = self
+                .lookup_head_slot(stream, token, route, next_probe)
+                .await?
+            {
                 low = next_probe;
                 best = found;
                 step = step.saturating_mul(2);
@@ -591,7 +664,7 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
                 let mut high = next_probe;
                 while low + 1 < high {
                     let mid = low + (high - low) / 2;
-                    if let Some(found) = self.lookup_head_slot(stream, token, mid).await? {
+                    if let Some(found) = self.lookup_head_slot(stream, token, route, mid).await? {
                         low = mid;
                         best = found;
                     } else {
@@ -709,49 +782,52 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
         stream_head: Option<Version>,
         proposal: &CheckpointProposal<'_>,
     ) -> Result<Result<(), OutboxRefusal>, MnesisOutboxError<Backend::Error>> {
+        let Some(meta) = self
+            .scan_and_read_origin(origin, stream, stream_head, |cache| {
+                cache
+                    .entries
+                    .get(proposal.token)
+                    .map(|entry| OriginIntentMeta {
+                        initial_epoch: entry.initial_epoch,
+                        route: entry.route.clone(),
+                    })
+            })
+            .await?
+        else {
+            return Ok(Err(OutboxRefusal::WrongIntent));
+        };
+        if !meta.route.supports(proposal.next_progress) {
+            return Ok(Err(OutboxRefusal::InvalidProgress {
+                progress: proposal.next_progress,
+            }));
+        }
         if proposal.expected_revision == 0 {
-            self.scan_origin_if_needed(origin, stream, stream_head)
-                .await?;
-            let found_epoch = {
-                let state = self.cache.lock();
-                state
-                    .origins
-                    .get(origin)
-                    .and_then(|cache| cache.entries.get(proposal.token))
-                    .map(|entry| entry.initial_epoch)
-            };
-            let Some(initial_epoch) = found_epoch else {
-                return Ok(Err(OutboxRefusal::WrongIntent));
-            };
-            if initial_epoch != proposal.expected_epoch {
+            if meta.initial_epoch != proposal.expected_epoch {
                 return Ok(Err(OutboxRefusal::SupersededWrite));
             }
             return Ok(Ok(()));
         }
         let Some(prev) = self
-            .lookup_head_slot(stream, proposal.token, proposal.expected_revision)
+            .lookup_head_slot(
+                stream,
+                proposal.token,
+                &meta.route,
+                proposal.expected_revision,
+            )
             .await?
         else {
-            self.scan_origin_if_needed(origin, stream, stream_head)
-                .await?;
-            let intent_exists = {
-                let state = self.cache.lock();
-                state
-                    .origins
-                    .get(origin)
-                    .is_some_and(|cache| cache.entries.contains_key(proposal.token))
-            };
-            return Ok(Err(if intent_exists {
-                OutboxRefusal::SupersededWrite
-            } else {
-                OutboxRefusal::WrongIntent
-            }));
+            return Ok(Err(OutboxRefusal::SupersededWrite));
         };
         if prev.epoch != proposal.expected_epoch
             || prev.revision != proposal.expected_revision
             || is_terminal_progress(prev.progress)
         {
             return Ok(Err(OutboxRefusal::SupersededWrite));
+        }
+        if proposal.next_attempts < prev.attempts {
+            return Ok(Err(OutboxRefusal::InvalidProgress {
+                progress: proposal.next_progress,
+            }));
         }
         Ok(Ok(()))
     }
@@ -839,16 +915,39 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
                 )))
             }
             Ok(GuardedCommit::HeadRegressed { actual }) => {
-                GuardedStep::Done(Err(MnesisOutboxError::HeadRegressed {
-                    expected: attempt.head,
-                    actual,
-                }))
+                if actual < attempt.head {
+                    GuardedStep::Done(Err(MnesisOutboxError::HeadRegressed {
+                        expected: attempt.head,
+                        actual,
+                    }))
+                } else {
+                    GuardedStep::Done(Err(MnesisOutboxError::Malformed(format!(
+                        "store reported contradictory HeadRegressed (expected {:?}, actual {:?})",
+                        attempt.head, actual
+                    ))))
+                }
             }
             Ok(GuardedCommit::StalePolicy(stale_read)) => {
+                let current_policy = stale_read.policy.as_ref().map(|policy| policy.revision);
+                let unchanged_or_regressed = match (attempt.expected_policy, current_policy) {
+                    (Some(expected), Some(current)) => current.get() <= expected.get(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if unchanged_or_regressed {
+                    return GuardedStep::Done(Err(MnesisOutboxError::Malformed(format!(
+                        "store reported StalePolicy without advancing revision (expected {:?}, current {:?})",
+                        attempt.expected_policy, current_policy
+                    ))));
+                }
                 Self::retry_from_read(proposal.next_epoch, attempt.head, stale_read)
             }
-            Err(AppendError::Conflict { actual, .. }) => {
-                self.handle_conflict_step(proposal.next_epoch, attempt, actual)
+            Err(AppendError::Conflict {
+                stream_id,
+                expected,
+                actual,
+            }) => {
+                self.handle_conflict_step(proposal.next_epoch, attempt, stream_id, expected, actual)
                     .await
             }
             Err(other) => GuardedStep::Done(Err(MnesisOutboxError::Commit(other))),
@@ -879,8 +978,19 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
         &self,
         next_epoch: HostingEpoch,
         attempt: GuardedAttempt<'_>,
+        stream_id: ErrorId,
+        expected: Option<Version>,
         actual: Option<Version>,
     ) -> GuardedStep<Backend::Error> {
+        if expected != attempt.head
+            || stream_id != ErrorId::from_display(attempt.stream)
+            || (actual == attempt.head && actual.is_some())
+        {
+            return GuardedStep::Done(Err(MnesisOutboxError::Malformed(format!(
+                "contradictory Conflict reply for stream {stream_id}: submitted {:?}, expected {:?}, actual {:?}",
+                attempt.head, expected, actual
+            ))));
+        }
         if actual.is_some() && actual < attempt.head {
             return GuardedStep::Done(Err(MnesisOutboxError::HeadRegressed {
                 expected: attempt.head,
@@ -914,6 +1024,17 @@ impl<Backend: PolicyInbox + 'static> MnesisOutbox<Backend> {
         };
         if proposal.expected_revision.checked_add(1) != Some(proposal.next_revision) {
             return Ok(OutboxCommit::Refused(OutboxRefusal::SupersededWrite));
+        }
+        if validate_checkpoint_head(
+            proposal.next_revision,
+            proposal.next_progress,
+            proposal.next_attempts,
+        )
+        .is_err()
+        {
+            return Ok(OutboxCommit::Refused(OutboxRefusal::InvalidProgress {
+                progress: proposal.next_progress,
+            }));
         }
         let slot_key = outbox_head_key(&stream, proposal.token, proposal.next_revision);
         let encoded_head = encode_outbox_head(
@@ -988,30 +1109,27 @@ impl<Backend: PolicyInbox + 'static> OutboxPort for MnesisOutbox<Backend> {
             .await
             .map_err(MnesisOutboxError::Read)?;
         let authority_epoch = read.epoch.map(HostingEpoch::new);
-        self.scan_origin_if_needed(origin, &stream, read.head)
+        let candidates: Vec<CandidateEntry> = self
+            .scan_and_read_origin(origin, &stream, read.head, |origin_cache| {
+                let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+                origin_cache
+                    .entries
+                    .range::<OwnedDeliveryToken, _>((start, Bound::Unbounded))
+                    .filter(|(_, entry)| !is_terminal_progress(entry.head.progress()))
+                    .map(|(token, entry)| CandidateEntry {
+                        token: token.clone(),
+                        entry: entry.clone(),
+                    })
+                    .collect()
+            })
             .await?;
-
-        let candidates: Vec<CandidateEntry> = {
-            let mut state = self.cache.lock();
-            let origin_cache = state.ensure_origin(origin);
-            let start = after.map_or(Bound::Unbounded, Bound::Excluded);
-            origin_cache
-                .entries
-                .range::<OwnedDeliveryToken, _>((start, Bound::Unbounded))
-                .filter(|(_, entry)| !is_terminal_progress(entry.head.progress()))
-                .map(|(token, entry)| CandidateEntry {
-                    token: token.clone(),
-                    entry: entry.clone(),
-                })
-                .collect()
-        };
 
         let mut records = Vec::with_capacity(limit.get().min(candidates.len()));
         let mut has_more = false;
         for CandidateEntry { token, mut entry } in candidates {
             let cached_rev = entry.head.stamp().revision();
             if let Some(synced) = self
-                .sync_entry_head(origin, &stream, &token, cached_rev)
+                .sync_entry_head(origin, &stream, &token, &entry.route, cached_rev)
                 .await?
             {
                 entry.apply_head(synced.to_owned_head(token.clone()), synced.attempts);
@@ -1046,20 +1164,23 @@ impl<Backend: PolicyInbox + 'static> OutboxPort for MnesisOutbox<Backend> {
             .await
             .map_err(MnesisOutboxError::Read)?;
         let authority_epoch = read.epoch.map(HostingEpoch::new);
-        self.scan_origin_if_needed(origin, &stream, read.head)
+        let cached_entry = self
+            .scan_and_read_origin(origin, &stream, read.head, |origin_cache| {
+                origin_cache.entries.get(token).cloned()
+            })
             .await?;
-
-        let cached_entry = {
-            let mut state = self.cache.lock();
-            let origin_cache = state.ensure_origin(origin);
-            origin_cache.entries.get(token).cloned()
-        };
         let Some(mut entry) = cached_entry else {
             return Ok(OutboxSnapshot::new(authority_epoch, None));
         };
         if !is_terminal_progress(entry.head.progress())
             && let Some(synced) = self
-                .sync_entry_head(origin, &stream, token, entry.head.stamp().revision())
+                .sync_entry_head(
+                    origin,
+                    &stream,
+                    token,
+                    &entry.route,
+                    entry.head.stamp().revision(),
+                )
                 .await?
         {
             entry.apply_head(synced.to_owned_head(token.clone()), synced.attempts);

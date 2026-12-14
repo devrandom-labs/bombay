@@ -41,6 +41,8 @@ pub enum PrepareError<EventError> {
     OutboxRequiresEvents,
     #[error("unable to encode outbox intent metadata")]
     OutboxMetadata(#[source] OutboxMetadataError),
+    #[error("outbox drafts require an ordinary command offer with outbox context")]
+    OutboxContextMissing,
 }
 
 /// The nonempty events of one decided change.
@@ -153,7 +155,13 @@ where
                 .map_err(PrepareError::OutboxMetadata)?;
                 Some(meta.into_bytes())
             }
-            _ => None,
+            (CommandIdentity::Ordinary(_), Some(drafts), None) if !drafts.is_empty() => {
+                return Err(PrepareError::OutboxContextMissing);
+            }
+            (CommandIdentity::OutboxDelivery { .. }, Some(drafts), _) if !drafts.is_empty() => {
+                return Err(PrepareError::OutboxContextMissing);
+            }
+            (CommandIdentity::Ordinary(_) | CommandIdentity::OutboxDelivery { .. }, _, _) => None,
         };
         let state = folded::<A>(prior, events.iter());
         let change = encode_change::<A, Codec>(codec, root, events, outbox_metadata)?;

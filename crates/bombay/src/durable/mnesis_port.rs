@@ -856,6 +856,13 @@ struct SubmitFence<'a> {
     writer_revision: &'a mut PolicyRevision,
 }
 
+#[derive(Clone, Copy)]
+enum RunPointMode {
+    ExecuteUnloaded,
+    InspectUnloaded,
+    Loaded,
+}
+
 impl<Backend, A, Codec, Authority> Mnesis<Backend, A, Codec, Authority>
 where
     Backend: PolicyInbox + 'static,
@@ -867,27 +874,27 @@ where
         &self,
         stream: &StreamKey,
         offer: &Offer<'_>,
-        has_command: bool,
+        mode: RunPointMode,
     ) -> Result<Point<Backend::AllPosition>, ResolutionOf<Backend, A, Codec, Authority>> {
         let point = self.point(stream, offer.key).await?;
         let is_pristine_delivery = offer.command.is_outbox_delivery()
+            && !matches!(mode, RunPointMode::Loaded)
             && point.policy.is_none()
             && point.epoch.is_none()
             && point.head.is_none();
-        if !is_pristine_delivery {
+        if !is_pristine_delivery || !matches!(point.lookup, CommandLookup::Missing) {
             return Ok(point);
         }
-        if !has_command {
-            return if matches!(point.lookup, CommandLookup::Missing) {
-                Err(Resolution::Missing)
-            } else {
-                Ok(point)
-            };
+        match mode {
+            RunPointMode::InspectUnloaded => Err(Resolution::Missing),
+            RunPointMode::ExecuteUnloaded => {
+                ledger::open_initial(self.family.store.raw(), stream, FIRST_GENERATION)
+                    .await
+                    .map_err(Resolution::Advance)?;
+                self.point(stream, offer.key).await
+            }
+            RunPointMode::Loaded => Ok(point),
         }
-        ledger::open_initial(self.family.store.raw(), stream, FIRST_GENERATION)
-            .await
-            .map_err(Resolution::Advance)?;
-        self.point(stream, offer.key).await
     }
 
     async fn run(
@@ -902,7 +909,12 @@ where
             Ok(scope) => scope,
             Err(cause) => return Run::Done(Resolution::Authority(cause)),
         };
-        let point = match self.read_run_point(stream, offer, command.is_some()).await {
+        let point_mode = match (command.is_some(), writer.is_some()) {
+            (_, true) => RunPointMode::Loaded,
+            (false, false) => RunPointMode::InspectUnloaded,
+            (true, false) => RunPointMode::ExecuteUnloaded,
+        };
+        let point = match self.read_run_point(stream, offer, point_mode).await {
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };

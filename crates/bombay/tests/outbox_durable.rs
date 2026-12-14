@@ -19,19 +19,20 @@ use bombay::durable::placement::{
     Assignment, AssignmentRequest, Assignments, PlacementClaim, PlacementRead,
 };
 use bombay::durable::{
-    Accepted, AssignedKeys, CommandGeneration, Decision, DeduplicationStop, EntityError, Handled,
-    Hosted, HostingEpoch, MnesisOutbox, MnesisOutboxError, Namespace, OutboxDelivery,
-    OutboxStreamAddressing, PrepareError, Resolution, StoreConfig, Uncertainty,
+    Accepted, AssignedKeys, AuthorityError, CommandGeneration, Decision, DeduplicationStop,
+    EntityError, Handled, Hosted, HostingEpoch, MnesisOutbox, MnesisOutboxError, Namespace,
+    OutboxDelivery, OutboxStreamAddressing, PrepareError, Resolution, StoreConfig, Uncertainty,
 };
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::ports::outbox::{
     CommandId, ExternalEffectContract, OutboxAuthority, OutboxClaimWrite, OutboxCommit,
     OutboxDecision, OutboxDispatch, OutboxDraft, OutboxEvent, OutboxPort, OutboxProgress,
-    OutboxProgressWrite, OutboxRecord, OutboxRefusal, OutboxRelay, OutboxRelayConfig,
-    OutboxRelayMachine, OutboxRetryPolicy, OutboxTime, OutboxTransportPort, OwnedDeliveryToken,
-    OwnedOutboxHead, OwnedOutboxIntent, OwnedOutboxRoute, OwnedStreamScope, PoisonDisposition,
-    PriorPublication, PublicationAck, PublicationConfirmation, PublicationObservation,
-    PublicationOutcome, PublicationRefusal, TerminalPoisonDisposition, UncertainPublication,
+    OutboxProgressWrite, OutboxQuarantine, OutboxRecord, OutboxRefusal, OutboxRelay,
+    OutboxRelayConfig, OutboxRelayMachine, OutboxRetryPolicy, OutboxTime, OutboxTransportPort,
+    OwnedDeliveryToken, OwnedOutboxHead, OwnedOutboxIntent, OwnedOutboxRoute, OwnedStreamScope,
+    PoisonDisposition, PriorPublication, PublicationAck, PublicationConfirmation,
+    PublicationObservation, PublicationOutcome, PublicationRefusal, ReconciliationObservation,
+    TerminalPoisonDisposition, UncertainPublication,
 };
 use bombay::prelude::*;
 use bombay_durable_drivers::fjall::FjallStore;
@@ -52,9 +53,10 @@ use mnesis_store::{
 };
 use parking_lot::Mutex;
 use proptest::prelude::*;
-use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config as ProptestRunnerConfig, TestRunner};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 // =============================================================================
 // Shared Test Aggregates & Helpers
@@ -260,19 +262,35 @@ enum WrapperFault {
     None,
     AlwaysConflict,
     ConflictOnceThenApply,
+    ConflictActualNoneOnceOnOutboxCommit,
+    ContradictoryConflictOnOutboxCommit,
     LoseGuardedCommitReply,
     FailGuardedCommitBeforeWrite,
     AdvancePolicyOnceOnDeliveryCommit,
-    /// Defect inversion: ignores offered epoch in `commit_guarded` and writes using current epoch.
-    DefectIgnoreEpochOnOutboxCommit,
+    AdvancePolicyOnceOnOutboxCommit,
+    NonAdvancingStalePolicyOnOutboxCommit,
+    HeadRegressedOnOutboxCommit,
+    PreCommitSlotRaceOnOutboxCommit,
+    TransferAuthorityBeforeOutboxCommit,
+    /// Defect inversion: transfers authority mid-commit and ignores offered epoch in `commit_guarded`.
+    TransferAuthorityAndIgnoreEpochOnOutboxCommit,
     /// Defect inversion: skips recipient deduplication by forwarding random command key on `0x03`.
     DefectDropOutboxDeliveryDedup,
+    /// Simulates a wiped/regressed backend returning `(policy: None, epoch: None, head: None)`.
+    RegressPolicyToEmptyOnRead,
+}
+
+struct ReadStreamPause {
+    target_stream: StreamKey,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
 }
 
 struct FaultingInbox {
     inner: InMemoryStore,
     mode: Mutex<WrapperFault>,
     delivery_key_counter: AtomicUsize,
+    read_pause: Mutex<Option<ReadStreamPause>>,
 }
 
 impl FaultingInbox {
@@ -281,6 +299,7 @@ impl FaultingInbox {
             inner: InMemoryStore::new(),
             mode: Mutex::new(mode),
             delivery_key_counter: AtomicUsize::new(1),
+            read_pause: Mutex::new(None),
         }
     }
 
@@ -290,6 +309,159 @@ impl FaultingInbox {
 
     fn take_mode(&self) -> WrapperFault {
         *self.mode.lock()
+    }
+
+    fn arm_read_stream_pause(&self, target_stream: StreamKey) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *self.read_pause.lock() = Some(ReadStreamPause {
+            target_stream,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        (entered, release)
+    }
+
+    async fn apply_outbox_commit_fault(
+        &self,
+        mode: WrapperFault,
+        stream: &StreamKey,
+        expected_policy: Option<PolicyRevision>,
+        write: &mut GuardedWrite<'_>,
+    ) -> Result<Option<GuardedCommit<InMemoryAllPos>>, AppendError<InMemoryStoreError>> {
+        match mode {
+            WrapperFault::AlwaysConflict => Err(AppendError::Conflict {
+                stream_id: mnesis::ErrorId::from_display(stream),
+                expected: write.expected,
+                actual: write
+                    .expected
+                    .and_then(Version::next)
+                    .or(Some(Version::INITIAL)),
+            }),
+            WrapperFault::ConflictOnceThenApply => {
+                self.set_mode(WrapperFault::None);
+                let next_ver = self.append_noise_event(stream, write.expected).await;
+                Err(AppendError::Conflict {
+                    stream_id: mnesis::ErrorId::from_display(stream),
+                    expected: write.expected,
+                    actual: Some(next_ver),
+                })
+            }
+            WrapperFault::ConflictActualNoneOnceOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                let _next_ver = self.append_noise_event(stream, write.expected).await;
+                Err(AppendError::Conflict {
+                    stream_id: mnesis::ErrorId::from_display(stream),
+                    expected: write.expected,
+                    actual: None,
+                })
+            }
+            WrapperFault::ContradictoryConflictOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                Err(AppendError::Conflict {
+                    stream_id: mnesis::ErrorId::from_display(stream),
+                    expected: write.expected,
+                    actual: write.expected,
+                })
+            }
+            WrapperFault::AdvancePolicyOnceOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                self.bump_policy_revision(stream, expected_policy).await?;
+                Ok(None)
+            }
+            WrapperFault::NonAdvancingStalePolicyOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                let read = self
+                    .inner
+                    .read_policy(stream, Some(write.key))
+                    .await
+                    .map_err(AppendError::Store)?;
+                Ok(Some(GuardedCommit::StalePolicy(read)))
+            }
+            WrapperFault::HeadRegressedOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                Ok(Some(GuardedCommit::HeadRegressed { actual: None }))
+            }
+            WrapperFault::PreCommitSlotRaceOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                let raced = GuardedWrite {
+                    key: write.key,
+                    epoch: write.epoch,
+                    expected: write.expected,
+                    events: None,
+                    record: write.record.clone(),
+                };
+                let _raced_commit = self
+                    .inner
+                    .commit_guarded(stream, expected_policy, raced)
+                    .await?;
+                Ok(None)
+            }
+            WrapperFault::TransferAuthorityBeforeOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                let _transferred = self
+                    .inner
+                    .transfer_authority(stream, Some(write.epoch))
+                    .await
+                    .map_err(AppendError::Store)?;
+                Ok(None)
+            }
+            WrapperFault::TransferAuthorityAndIgnoreEpochOnOutboxCommit => {
+                self.set_mode(WrapperFault::None);
+                let _transferred = self
+                    .inner
+                    .transfer_authority(stream, Some(write.epoch))
+                    .await
+                    .map_err(AppendError::Store)?;
+                let read = self
+                    .inner
+                    .read_policy(stream, None)
+                    .await
+                    .map_err(AppendError::Store)?;
+                if let Some(current_epoch) = read.epoch {
+                    write.epoch = current_epoch;
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn append_noise_event(&self, stream: &StreamKey, expected: Option<Version>) -> Version {
+        let next_ver = expected.and_then(Version::next).unwrap_or(Version::INITIAL);
+        let env = pending_envelope(next_ver)
+            .event_type("concurrent.noise")
+            .payload(Bytes::from_static(b"{}"))
+            .build()
+            .expect("valid noise envelope");
+        let _appended = self
+            .inner
+            .append(stream, expected, PendingBatch::of(&env))
+            .await
+            .expect("inject concurrent noise event");
+        next_ver
+    }
+
+    async fn bump_policy_revision(
+        &self,
+        stream: &StreamKey,
+        expected_policy: Option<PolicyRevision>,
+    ) -> Result<(), AppendError<InMemoryStoreError>> {
+        if let Some(rev) = expected_policy {
+            let read = self
+                .inner
+                .read_policy(stream, None)
+                .await
+                .map_err(AppendError::Store)?;
+            if let Some(policy) = read.policy {
+                let _advanced = self
+                    .inner
+                    .compare_policy(stream, Some(rev), policy.value)
+                    .await
+                    .map_err(AppendError::Store)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -313,6 +485,21 @@ impl RawEventStore for FaultingInbox {
         stream_id: &StreamKey,
         from_version: Version,
     ) -> Result<Self::Stream, Self::Error> {
+        let pause = {
+            let mut guard = self.read_pause.lock();
+            if guard
+                .as_ref()
+                .is_some_and(|pending| pending.target_stream == *stream_id)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         self.inner.read_stream(stream_id, from_version).await
     }
 
@@ -363,11 +550,18 @@ impl PolicyInbox for FaultingInbox {
         stream: &StreamKey,
         key: Option<CommandKey>,
     ) -> Result<PolicyRead<Self::AllPosition>, Self::Error> {
+        let mode = self.take_mode();
+        if matches!(mode, WrapperFault::RegressPolicyToEmptyOnRead) {
+            return Ok(PolicyRead {
+                policy: None,
+                epoch: None,
+                head: None,
+                command: key.map(|_| CommandLookup::Missing),
+            });
+        }
         let mut read = self.inner.read_policy(stream, key).await?;
-        if matches!(
-            self.take_mode(),
-            WrapperFault::DefectDropOutboxDeliveryDedup
-        ) && key.is_some_and(|k| k.id[0] == 0x03)
+        if matches!(mode, WrapperFault::DefectDropOutboxDeliveryDedup)
+            && key.is_some_and(|k| k.id[0] == 0x03)
         {
             read.command = Some(CommandLookup::Missing);
         }
@@ -390,39 +584,14 @@ impl PolicyInbox for FaultingInbox {
         mut write: GuardedWrite<'_>,
     ) -> Result<GuardedCommit<Self::AllPosition>, AppendError<Self::Error>> {
         let current_mode = self.take_mode();
+        if write.key.id[0] == 0x02
+            && let Some(early) = self
+                .apply_outbox_commit_fault(current_mode, stream, expected_policy, &mut write)
+                .await?
+        {
+            return Ok(early);
+        }
         match current_mode {
-            WrapperFault::AlwaysConflict if write.key.id[0] == 0x02 => {
-                return Err(AppendError::Conflict {
-                    stream_id: mnesis::ErrorId::from_display(stream),
-                    expected: write.expected,
-                    actual: write
-                        .expected
-                        .and_then(Version::next)
-                        .or(Some(Version::INITIAL)),
-                });
-            }
-            WrapperFault::ConflictOnceThenApply if write.key.id[0] == 0x02 => {
-                self.set_mode(WrapperFault::None);
-                let next_ver = write
-                    .expected
-                    .and_then(Version::next)
-                    .unwrap_or(Version::INITIAL);
-                let env = pending_envelope(next_ver)
-                    .event_type("concurrent.noise")
-                    .payload(Bytes::from_static(b"{}"))
-                    .build()
-                    .expect("valid noise envelope");
-                let _appended = self
-                    .inner
-                    .append(stream, write.expected, PendingBatch::of(&env))
-                    .await
-                    .expect("inject concurrent noise event");
-                return Err(AppendError::Conflict {
-                    stream_id: mnesis::ErrorId::from_display(stream),
-                    expected: write.expected,
-                    actual: Some(next_ver),
-                });
-            }
             WrapperFault::LoseGuardedCommitReply => {
                 self.set_mode(WrapperFault::None);
                 let _committed = self
@@ -437,30 +606,7 @@ impl PolicyInbox for FaultingInbox {
             }
             WrapperFault::AdvancePolicyOnceOnDeliveryCommit if write.key.id[0] == 0x03 => {
                 self.set_mode(WrapperFault::None);
-                if let Some(rev) = expected_policy {
-                    let read = self
-                        .inner
-                        .read_policy(stream, None)
-                        .await
-                        .map_err(AppendError::Store)?;
-                    if let Some(policy) = read.policy {
-                        let _advanced = self
-                            .inner
-                            .compare_policy(stream, Some(rev), policy.value)
-                            .await
-                            .map_err(AppendError::Store)?;
-                    }
-                }
-            }
-            WrapperFault::DefectIgnoreEpochOnOutboxCommit if write.key.id[0] == 0x02 => {
-                let read = self
-                    .inner
-                    .read_policy(stream, None)
-                    .await
-                    .map_err(AppendError::Store)?;
-                if let Some(current_epoch) = read.epoch {
-                    write.epoch = current_epoch;
-                }
+                self.bump_policy_revision(stream, expected_policy).await?;
             }
             WrapperFault::DefectDropOutboxDeliveryDedup if write.key.id[0] == 0x03 => {
                 let seq = self.delivery_key_counter.fetch_add(1, Ordering::Relaxed) as u64;
@@ -1032,7 +1178,10 @@ async fn out01_uncertain_recovery_and_stale_authority_leave_no_orphan_intents() 
             )
             .await
             .expect_err("stale writer fenced");
-        assert!(matches!(stale_err, EntityError::Store(_)));
+        assert!(matches!(
+            stale_err,
+            EntityError::Store(res) if matches!(res.as_ref(), Resolution::Authority(AuthorityError::Stale { .. }))
+        ));
         let final_records = outbox
             .load_actionable(
                 &origin_scope,
@@ -1988,6 +2137,28 @@ async fn end_to_end_origin_outbox_relay_to_recipient_dedup_with_duplicate_wire_d
 // 6. Defect Inversions (Proving Guards Catch Broken Stores)
 // =============================================================================
 
+fn decide_claim_write(
+    rec: &OutboxRecord,
+    origin_scope: &OwnedStreamScope,
+    ep: HostingEpoch,
+    now_ms: u64,
+) -> OutboxClaimWrite {
+    let auth = OutboxAuthority::new(origin_scope.as_scope(), Some(ep));
+    let OutboxDecision::Claim(claim) = OutboxRelayMachine::new(&rec.intent().as_intent(), ep)
+        .decide(
+            auth,
+            &rec.head().as_head(),
+            OutboxEvent::Claim {
+                now: OutboxTime::from_unix_millis(now_ms),
+            },
+        )
+        .expect("decide claim")
+    else {
+        panic!("expected claim decision");
+    };
+    OutboxClaimWrite::from_claim(claim, rec.attempts())
+}
+
 #[tokio::test]
 async fn defect_inversion_store_ignoring_epoch_fails_outbox_fencing_check() {
     within(async {
@@ -2002,82 +2173,53 @@ async fn defect_inversion_store_ignoring_epoch_fails_outbox_fencing_check() {
         let outbox = app.outbox_for::<OriginAccount, _>();
         let recipient = OwnedStreamScope::new("local", "", b"r".as_slice());
         origin
-            .handle_with_outbox(Credit(10), &[durable_draft(recipient, b"x")])
+            .handle_with_outbox(Credit(10), &[durable_draft(recipient.clone(), b"x")])
             .await
-            .expect("commit");
-        let rec = outbox
+            .expect("commit first");
+        let origin_scope = origin.outbox_scope();
+        let rec1 = outbox
             .load_actionable(
-                &origin.outbox_scope(),
+                &origin_scope,
                 OutboxTime::from_unix_millis(1),
                 None,
                 one_limit(),
             )
             .await
-            .expect("load")
+            .expect("load rec1")
             .into_records()
             .pop()
-            .expect("record");
+            .expect("rec1");
 
-        let stream = StreamKey::from_slice(b"inv-epoch");
-        let transferred = store
+        // Mid-flight TOCTOU: read_policy sees epoch 1, then authority transfers to epoch 2 inside
+        // commit_guarded; real MnesisOutbox catches CommandCommit::StaleAuthority -> EpochFenced.
+        let claim1 = decide_claim_write(&rec1, &origin_scope, epoch(1), 1);
+        store
             .raw()
-            .transfer_authority(&stream, Some(epoch(1).get()))
-            .await
-            .expect("transfer to epoch 2");
-        assert_eq!(transferred, AuthorityChange::Advanced(epoch(2).get()));
-
-        let origin_scope = origin.outbox_scope();
-        let auth1 = OutboxAuthority::new(origin_scope.as_scope(), Some(epoch(1)));
-        let OutboxDecision::Claim(claim1) =
-            OutboxRelayMachine::new(&rec.intent().as_intent(), epoch(1))
-                .decide(
-                    auth1,
-                    &rec.head().as_head(),
-                    OutboxEvent::Claim {
-                        now: OutboxTime::from_unix_millis(1),
-                    },
-                )
-                .expect("stale claim")
-        else {
-            panic!("expected claim");
-        };
-        let stale_write = OutboxClaimWrite::from_claim(claim1, 0);
-        let fenced = outbox.commit_claim(&stale_write).await.expect("fenced");
+            .set_mode(WrapperFault::TransferAuthorityBeforeOutboxCommit);
+        let fenced = outbox.commit_claim(&claim1).await.expect("fenced");
         assert!(matches!(
             fenced,
             OutboxCommit::Refused(OutboxRefusal::EpochFenced(_))
         ));
 
+        // Defect inversion: transfer authority mid-commit AND ignore offered epoch inside store;
+        // driving MnesisOutbox::commit_claim directly shows the guard fails when fencing is broken.
+        let rec1_epoch2 = outbox
+            .load_record(rec1.intent().token())
+            .await
+            .expect("reload rec1")
+            .into_record()
+            .expect("rec1 exists");
+        assert_eq!(rec1_epoch2.head().stamp().revision(), 0);
+        let claim_epoch2 = decide_claim_write(&rec1_epoch2, &origin_scope, epoch(2), 2);
         store
             .raw()
-            .set_mode(WrapperFault::DefectIgnoreEpochOnOutboxCommit);
-        let read = store
-            .raw()
-            .read_policy(&stream, None)
+            .set_mode(WrapperFault::TransferAuthorityAndIgnoreEpochOnOutboxCommit);
+        let broken_commit = outbox
+            .commit_claim(&claim_epoch2)
             .await
-            .expect("read policy");
-        let broken_write = GuardedWrite {
-            key: CommandKey {
-                id: [0x02; 32],
-                fingerprint: [0xAB; 32],
-            },
-            epoch: epoch(1).get(),
-            expected: read.head,
-            events: None,
-            record: Some(CommandOutcome {
-                schema: SchemaVersion::INITIAL,
-                payload: Payload::from_bytes(Bytes::from_static(b"bad")).expect("payload"),
-            }),
-        };
-        let broken_result = store
-            .raw()
-            .commit_guarded(&stream, read.policy.map(|p| p.revision), broken_write)
-            .await
-            .expect("broken store ignores epoch");
-        assert!(matches!(
-            broken_result,
-            GuardedCommit::Checked(CommandCommit::Committed(_))
-        ));
+            .expect("broken store ignores mid-commit epoch transfer");
+        assert_eq!(broken_commit, OutboxCommit::Applied);
         app.shutdown().await.expect("shutdown");
     })
     .await;
@@ -2127,8 +2269,891 @@ async fn defect_inversion_store_dropping_delivery_dedup_causes_recipient_double_
 }
 
 // =============================================================================
+// 6b. Concurrency, Corrupt Checkpoints, Guarded Races, OUT-07 Reconciled &
+//     OUT-05 Post-Transfer / Loaded-Writer Regression Guards
+// =============================================================================
+
+#[tokio::test]
+async fn concurrent_bounded_cache_eviction_preserves_every_intent_without_holes_or_toctou() {
+    within(async {
+        let store = Store::new(FaultingInbox::new(WrapperFault::None));
+        let app = App::new()
+            .store(store.clone())
+            .actor(OriginAccount)
+            .start()
+            .await
+            .expect("start app");
+        let origin_a = app.entity::<OriginAccount, _>("evict-a".to_owned());
+        let origin_b = app.entity::<OriginAccount, _>("evict-b".to_owned());
+        let rcpt = OwnedStreamScope::new("local", "", b"evict-r".as_slice());
+
+        origin_a
+            .handle_with_outbox(Credit(1), &[durable_draft(rcpt.clone(), b"a-1")])
+            .await
+            .expect("a1");
+        origin_b
+            .handle_with_outbox(Credit(1), &[durable_draft(rcpt.clone(), b"b-1")])
+            .await
+            .expect("b1");
+
+        let outbox = Arc::new(MnesisOutbox::with_cache_capacity(
+            store.clone(),
+            OutboxStreamAddressing::Dedicated,
+            1,
+        ));
+        let scope_a = origin_a.outbox_scope();
+        let scope_b = origin_b.outbox_scope();
+
+        // Warm origin A (caches a-1 at next_scan_version = 2), then append a-2.
+        let initial = outbox
+            .load_actionable(
+                &scope_a,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10),
+            )
+            .await
+            .expect("warm a");
+        assert_eq!(initial.records().len(), 1);
+        origin_a
+            .handle_with_outbox(Credit(2), &[durable_draft(rcpt, b"a-2")])
+            .await
+            .expect("a2");
+
+        // Pause Task 1 mid-incremental-scan of origin A while Task 2 evicts A via origin B.
+        let (entered, release) = store
+            .raw()
+            .arm_read_stream_pause(StreamKey::from_slice(b"evict-a"));
+        let outbox_a = Arc::clone(&outbox);
+        let scope_a_task = scope_a.clone();
+        let scan_a = tokio::spawn(async move {
+            outbox_a
+                .load_actionable(
+                    &scope_a_task,
+                    OutboxTime::from_unix_millis(0),
+                    None,
+                    batch_limit(10),
+                )
+                .await
+        });
+        entered.notified().await;
+        let loaded_b = outbox
+            .load_actionable(
+                &scope_b,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10),
+            )
+            .await
+            .expect("load b evicts a");
+        assert_eq!(loaded_b.records().len(), 1);
+        release.notify_one();
+
+        let loaded_a = scan_a
+            .await
+            .expect("join a")
+            .expect("rescan after eviction");
+        assert_eq!(loaded_a.records().len(), 2);
+        let tok_a1 = loaded_a.records()[0].intent().token().clone();
+
+        // Concurrent reads and claim under capacity-1 eviction must never yield None or WrongIntent.
+        let (r1, r2, r3) = tokio::join!(
+            outbox.load_record(&tok_a1),
+            outbox.load_actionable(
+                &scope_b,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10)
+            ),
+            outbox.load_actionable(
+                &scope_a,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10)
+            ),
+        );
+        let snap1 = r1.expect("load_record a1");
+        assert!(snap1.record().is_some());
+        assert_eq!(r2.expect("load b").records().len(), 1);
+        assert_eq!(r3.expect("load a").records().len(), 2);
+
+        let claim = decide_claim_write(snap1.record().expect("record"), &scope_a, epoch(1), 5);
+        assert_eq!(
+            outbox.commit_claim(&claim).await.expect("commit claim"),
+            OutboxCommit::Applied
+        );
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn duplicate_delivery_token_corruption_is_never_masked_across_repeated_reads() {
+    within(async {
+        let store = Store::new(InMemoryStore::new());
+        let app = App::new()
+            .store(store.clone())
+            .actor(OriginAccount)
+            .start()
+            .await
+            .expect("start app");
+        let origin = app.entity::<OriginAccount, _>("dup-tok".to_owned());
+        let scope = origin.outbox_scope();
+        let rcpt = OwnedStreamScope::new("local", "", b"dup-r".as_slice());
+        origin
+            .handle_with_outbox(Credit(1), &[durable_draft(rcpt, b"dup-payload")])
+            .await
+            .expect("seed original event");
+
+        // Extract the exact outbox-intents metadata from v1 and duplicate it onto v2.
+        let stream = StreamKey::from_slice(b"dup-tok");
+        let events: Vec<_> = store
+            .raw()
+            .read_stream(&stream, Version::INITIAL)
+            .await
+            .expect("read stream")
+            .try_collect()
+            .await
+            .expect("collect");
+        let raw_meta = events[0].metadata().expect("outbox metadata").to_vec();
+        let dup_env = pending_envelope(Version::INITIAL.next().expect("v2"))
+            .event_type("dup.corrupt")
+            .payload(Bytes::from_static(b"{}"))
+            .metadata(Bytes::from(raw_meta))
+            .build()
+            .expect("dup envelope");
+        let _ = store
+            .raw()
+            .append(&stream, Some(Version::INITIAL), PendingBatch::of(&dup_env))
+            .await
+            .expect("append duplicate token");
+
+        let outbox = app.outbox_for::<OriginAccount, _>();
+        let err1 = outbox
+            .load_actionable(
+                &scope,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10),
+            )
+            .await
+            .expect_err("first read must detect duplicate token");
+        assert!(matches!(err1, MnesisOutboxError::Malformed(_)));
+        let err2 = outbox
+            .load_actionable(
+                &scope,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10),
+            )
+            .await
+            .expect_err("second read must still fail, never mask corruption");
+        assert!(matches!(err2, MnesisOutboxError::Malformed(_)));
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+fn test_outbox_head_key(
+    stream: &StreamKey,
+    token: &OwnedDeliveryToken,
+    revision: u64,
+) -> CommandKey {
+    let scope = token.origin_scope();
+    let mut token_bytes = Vec::new();
+    for part in [
+        scope.deployment().as_bytes(),
+        scope.family().as_bytes(),
+        scope.entity_id(),
+    ] {
+        token_bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        token_bytes.extend_from_slice(part);
+    }
+    token_bytes.extend_from_slice(
+        &token
+            .origin_command()
+            .generation()
+            .get()
+            .get()
+            .to_be_bytes(),
+    );
+    token_bytes.extend_from_slice(&token.origin_command().discriminator().get().to_be_bytes());
+    token_bytes.extend_from_slice(&token.ordinal().to_be_bytes());
+
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(b"bombay/durable/outbox-head-id/v1\0");
+    id_hasher.update(&token_bytes);
+    id_hasher.update(revision.to_be_bytes());
+    let mut id: [u8; 32] = id_hasher.finalize().into();
+    id[0] = 0x02;
+
+    let mut fp_hasher = Sha256::new();
+    fp_hasher.update(b"bombay/durable/outbox-head-slot/v1\0");
+    fp_hasher.update((stream.as_bytes().len() as u64).to_be_bytes());
+    fp_hasher.update(stream.as_bytes());
+    fp_hasher.update(id);
+    let fingerprint: [u8; 32] = fp_hasher.finalize().into();
+
+    CommandKey { id, fingerprint }
+}
+
+fn raw_outbox_head_outcome(header_json: &str) -> CommandOutcome {
+    let payload =
+        Payload::from_bytes(Bytes::from(header_json.as_bytes().to_vec())).expect("json payload");
+    let frame = wire::encode_frame(
+        SchemaVersion::INITIAL,
+        &EventType::from_static_str("bombay.durable.outbox-head"),
+        &payload,
+        None,
+    )
+    .expect("encode frame");
+    CommandOutcome {
+        schema: SchemaVersion::INITIAL,
+        payload: Payload::from_bytes(frame.value).expect("frame payload"),
+    }
+}
+
+async fn write_corrupt_head_slot(
+    store: &Store<InMemoryStore>,
+    stream: &StreamKey,
+    token: &OwnedDeliveryToken,
+    revision: u64,
+    header_json: &str,
+) {
+    let read = store
+        .raw()
+        .read_policy(stream, None)
+        .await
+        .expect("read policy");
+    let write = GuardedWrite {
+        key: test_outbox_head_key(stream, token, revision),
+        epoch: read.epoch.expect("epoch"),
+        expected: read.head,
+        events: None,
+        record: Some(raw_outbox_head_outcome(header_json)),
+    };
+    let committed = store
+        .raw()
+        .commit_guarded(stream, read.policy.map(|p| p.revision), write)
+        .await
+        .expect("commit corrupt head");
+    assert!(matches!(
+        committed,
+        GuardedCommit::Checked(CommandCommit::Committed(_))
+    ));
+}
+
+async fn assert_corrupt_head_case_rejected(
+    store: &Store<InMemoryStore>,
+    outbox: &MnesisOutbox<InMemoryStore>,
+    origin: &bombay::durable::EntityRef<OriginAccount, InMemoryStore>,
+    entity_name: &str,
+    rcpt: OwnedStreamScope,
+    bad_json: &str,
+) {
+    origin
+        .handle_with_outbox(Credit(1), &[durable_draft(rcpt, b"p")])
+        .await
+        .expect("seed");
+    let scope = origin.outbox_scope();
+    let rec = outbox
+        .load_actionable(&scope, OutboxTime::from_unix_millis(0), None, one_limit())
+        .await
+        .expect("load seeded")
+        .into_records()
+        .pop()
+        .expect("rec");
+    let token = rec.intent().token().clone();
+    let stream = StreamKey::from_slice(entity_name.as_bytes());
+    write_corrupt_head_slot(store, &stream, &token, 1, bad_json).await;
+
+    let fresh = MnesisOutbox::new(store.clone(), OutboxStreamAddressing::Dedicated);
+    assert!(matches!(
+        fresh
+            .load_actionable(
+                &scope,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10)
+            )
+            .await,
+        Err(MnesisOutboxError::Malformed(_))
+    ));
+    assert!(matches!(
+        fresh.load_record(&token).await,
+        Err(MnesisOutboxError::Malformed(_))
+    ));
+
+    let synth_head = OwnedOutboxHead::new(
+        bombay::ports::outbox::OwnedOutboxStamp::new(token, epoch(1), 1),
+        OutboxProgress::Publishing(PriorPublication::NoUnresolvedAttempt),
+    );
+    let auth = OutboxAuthority::new(scope.as_scope(), Some(epoch(1)));
+    let OutboxDecision::Write(upd) = OutboxRelayMachine::new(&rec.intent().as_intent(), epoch(1))
+        .decide(
+            auth,
+            &synth_head.as_head(),
+            OutboxEvent::Publication {
+                attempt: synth_head.stamp().as_stamp(),
+                observation: PublicationObservation::Confirmed(
+                    PublicationConfirmation::RecipientCommitted,
+                ),
+            },
+        )
+        .expect("decide update")
+    else {
+        panic!("expected write");
+    };
+    let write = OutboxProgressWrite::from_update(upd, 1);
+    assert!(matches!(
+        fresh.commit_progress(&write).await,
+        Err(MnesisOutboxError::Malformed(_))
+    ));
+}
+
+#[tokio::test]
+async fn corrupt_outbox_head_checkpoints_rejected_before_caching_and_invalid_proposals_refused() {
+    within(async {
+        let store = Store::new(InMemoryStore::new());
+        let app = App::new()
+            .store(store.clone())
+            .actor(OriginAccount)
+            .start()
+            .await
+            .expect("start app");
+        let outbox = app.outbox_for::<OriginAccount, _>();
+        let rcpt = OwnedStreamScope::new("local", "", b"corrupt-r".as_slice());
+
+        let corrupt_cases = [
+            ("corrupt-ready", r#"{"epoch":1,"revision":1,"progress":"Ready","attempts":1}"#),
+            (
+                "corrupt-zero-attempts",
+                r#"{"epoch":1,"revision":1,"progress":{"Published":"RecipientCommitted"},"attempts":0}"#,
+            ),
+            (
+                "corrupt-rev-exhausted",
+                r#"{"epoch":1,"revision":1,"progress":{"Quarantined":{"RevisionExhausted":"NoUnresolvedAttempt"}},"attempts":1}"#,
+            ),
+            (
+                "corrupt-route-mismatch",
+                r#"{"epoch":1,"revision":1,"progress":{"Published":"TransportAccepted"},"attempts":1}"#,
+            ),
+        ];
+
+        for (entity_name, bad_json) in corrupt_cases {
+            let origin = app.entity::<OriginAccount, _>(entity_name.to_owned());
+            assert_corrupt_head_case_rejected(&store, &outbox, &origin, entity_name, rcpt.clone(), bad_json).await;
+        }
+
+        // Valid intent with caller attempting attempts == 0 at revision >= 1 must be refused.
+        let good = app.entity::<OriginAccount, _>("valid-attempts".to_owned());
+        good.handle_with_outbox(Credit(1), &[durable_draft(rcpt, b"ok")])
+            .await
+            .expect("seed valid");
+        let scope = good.outbox_scope();
+        let rec = outbox
+            .load_actionable(&scope, OutboxTime::from_unix_millis(0), None, one_limit())
+            .await
+            .expect("load valid")
+            .into_records()
+            .pop()
+            .expect("rec");
+        let claim = decide_claim_write(&rec, &scope, epoch(1), 1);
+        assert_eq!(outbox.commit_claim(&claim).await.expect("claim"), OutboxCommit::Applied);
+        let claimed = outbox
+            .load_record(rec.intent().token())
+            .await
+            .expect("reload")
+            .into_record()
+            .expect("claimed");
+        let auth = OutboxAuthority::new(scope.as_scope(), Some(epoch(1)));
+        let OutboxDecision::Write(upd) =
+            OutboxRelayMachine::new(&claimed.intent().as_intent(), epoch(1))
+                .decide(
+                    auth,
+                    &claimed.head().as_head(),
+                    OutboxEvent::Publication {
+                        attempt: claimed.head().stamp().as_stamp(),
+                        observation: PublicationObservation::Confirmed(
+                            PublicationConfirmation::RecipientCommitted,
+                        ),
+                    },
+                )
+                .expect("decide confirm")
+        else {
+            panic!("expected write");
+        };
+        let zero_attempts = OutboxProgressWrite::from_update(upd, 0);
+        assert!(matches!(
+            outbox.commit_progress(&zero_attempts).await.expect("refused"),
+            OutboxCommit::Refused(OutboxRefusal::InvalidProgress { .. })
+        ));
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+async fn assert_uncertain_outbox_commit_recovery(
+    store: &Store<FaultingInbox>,
+    outbox: &MnesisOutbox<FaultingInbox>,
+    scope: &OwnedStreamScope,
+    rec: &OutboxRecord,
+) {
+    let claim = decide_claim_write(rec, scope, epoch(1), 4);
+    store
+        .raw()
+        .set_mode(WrapperFault::FailGuardedCommitBeforeWrite);
+    assert!(matches!(
+        outbox.commit_claim(&claim).await,
+        Err(MnesisOutboxError::Commit(_))
+    ));
+    assert_eq!(
+        outbox
+            .load_record(rec.intent().token())
+            .await
+            .expect("reload after fail")
+            .into_record()
+            .expect("rec")
+            .head()
+            .stamp()
+            .revision(),
+        0
+    );
+    store.raw().set_mode(WrapperFault::LoseGuardedCommitReply);
+    assert!(matches!(
+        outbox.commit_claim(&claim).await,
+        Err(MnesisOutboxError::Commit(_))
+    ));
+    assert_eq!(
+        outbox
+            .load_record(rec.intent().token())
+            .await
+            .expect("reload after lost reply")
+            .into_record()
+            .expect("rec")
+            .head()
+            .stamp()
+            .revision(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn outbox_commit_handles_stale_policy_replayed_uncertain_conflict_none_and_contradictory_replies()
+ {
+    within(async {
+        let store = Store::new(FaultingInbox::new(WrapperFault::None));
+        let app = App::new()
+            .store(store.clone())
+            .actor(OriginAccount)
+            .start()
+            .await
+            .expect("start app");
+        let origin = app.entity::<OriginAccount, _>("race-origin".to_owned());
+        let rcpt = OwnedStreamScope::new("local", "", b"race-r".as_slice());
+        origin
+            .handle_with_outbox(
+                Credit(5),
+                &[
+                    durable_draft(rcpt.clone(), b"i0"),
+                    durable_draft(rcpt.clone(), b"i1"),
+                    durable_draft(rcpt.clone(), b"i2"),
+                    durable_draft(rcpt.clone(), b"i3"),
+                    durable_draft(rcpt, b"i4"),
+                ],
+            )
+            .await
+            .expect("seed 5 intents");
+        let outbox = app.outbox_for::<OriginAccount, _>();
+        let scope = origin.outbox_scope();
+        let records = outbox
+            .load_actionable(
+                &scope,
+                OutboxTime::from_unix_millis(0),
+                None,
+                batch_limit(10),
+            )
+            .await
+            .expect("load 5")
+            .into_records();
+        assert_eq!(records.len(), 5);
+
+        // 1. StalePolicy retry succeeds when policy advances mid-commit.
+        let w0 = decide_claim_write(&records[0], &scope, epoch(1), 1);
+        store
+            .raw()
+            .set_mode(WrapperFault::AdvancePolicyOnceOnOutboxCommit);
+        assert_eq!(
+            outbox.commit_claim(&w0).await.expect("stale policy retry"),
+            OutboxCommit::Applied
+        );
+
+        // 2. Conflict { actual: None } triggers policy re-read + retry and applies.
+        let w1 = decide_claim_write(&records[1], &scope, epoch(1), 2);
+        store
+            .raw()
+            .set_mode(WrapperFault::ConflictActualNoneOnceOnOutboxCommit);
+        assert_eq!(
+            outbox.commit_claim(&w1).await.expect("conflict none retry"),
+            OutboxCommit::Applied
+        );
+
+        // 3. Concurrent slot race returning CommandCommit::Replayed -> SupersededWrite.
+        let w2 = decide_claim_write(&records[2], &scope, epoch(1), 3);
+        store
+            .raw()
+            .set_mode(WrapperFault::PreCommitSlotRaceOnOutboxCommit);
+        assert_eq!(
+            outbox.commit_claim(&w2).await.expect("replayed slot"),
+            OutboxCommit::Refused(OutboxRefusal::SupersededWrite)
+        );
+
+        // 4. Uncertain commit: fail before write vs lose reply after write, recovered via load_record.
+        assert_uncertain_outbox_commit_recovery(&store, &outbox, &scope, &records[3]).await;
+
+        // 5. Contradictory Conflict, non-advancing StalePolicy, and HeadRegressed surface typed errors.
+        let w4 = decide_claim_write(&records[4], &scope, epoch(1), 5);
+        store
+            .raw()
+            .set_mode(WrapperFault::ContradictoryConflictOnOutboxCommit);
+        assert!(matches!(
+            outbox.commit_claim(&w4).await,
+            Err(MnesisOutboxError::Malformed(_))
+        ));
+        store
+            .raw()
+            .set_mode(WrapperFault::NonAdvancingStalePolicyOnOutboxCommit);
+        assert!(matches!(
+            outbox.commit_claim(&w4).await,
+            Err(MnesisOutboxError::Malformed(_))
+        ));
+        store
+            .raw()
+            .set_mode(WrapperFault::HeadRegressedOnOutboxCommit);
+        assert!(matches!(
+            outbox.commit_claim(&w4).await,
+            Err(MnesisOutboxError::HeadRegressed { .. })
+        ));
+        app.shutdown().await.expect("shutdown");
+    })
+    .await;
+}
+
+async fn seed_fjall_reconciling_pair(
+    path: &Path,
+) -> (OwnedStreamScope, OwnedDeliveryToken, OwnedDeliveryToken) {
+    let store = FjallStore::builder(path)
+        .open()
+        .expect("open fjall 1")
+        .into_store();
+    let app = App::new()
+        .store(store)
+        .actor(OriginAccount)
+        .start()
+        .await
+        .expect("start app 1");
+    let origin = app.entity::<OriginAccount, _>("stripe-acct".to_owned());
+    origin
+        .handle_with_outbox(
+            Credit(100),
+            &[
+                external_draft(b"stripe/charge", ExternalEffectContract::Reconciled, b"c1"),
+                external_draft(b"stripe/charge", ExternalEffectContract::Reconciled, b"c2"),
+            ],
+        )
+        .await
+        .expect("seed reconciled");
+    let scope = origin.outbox_scope();
+    let outbox = app.outbox_for::<OriginAccount, _>();
+    let recs = outbox
+        .load_actionable(
+            &scope,
+            OutboxTime::from_unix_millis(1),
+            None,
+            batch_limit(10),
+        )
+        .await
+        .expect("load 2")
+        .into_records();
+    assert_eq!(recs.len(), 2);
+
+    for rec in &recs {
+        let claim = decide_claim_write(rec, &scope, epoch(1), 1);
+        assert_eq!(
+            outbox.commit_claim(&claim).await.expect("claim"),
+            OutboxCommit::Applied
+        );
+        let claimed = outbox
+            .load_record(rec.intent().token())
+            .await
+            .expect("reload")
+            .into_record()
+            .expect("claimed");
+        let auth = OutboxAuthority::new(scope.as_scope(), Some(epoch(1)));
+        let OutboxDecision::Write(upd) =
+            OutboxRelayMachine::new(&claimed.intent().as_intent(), epoch(1))
+                .decide(
+                    auth,
+                    &claimed.head().as_head(),
+                    OutboxEvent::Publication {
+                        attempt: claimed.head().stamp().as_stamp(),
+                        observation: PublicationObservation::Unknown(
+                            UncertainPublication::Reconcile,
+                        ),
+                    },
+                )
+                .expect("decide reconciling")
+        else {
+            panic!("expected reconciling write");
+        };
+        assert_eq!(
+            outbox
+                .commit_progress(&OutboxProgressWrite::from_update(upd, claimed.attempts()))
+                .await
+                .expect("commit reconciling"),
+            OutboxCommit::Applied
+        );
+    }
+    let t0 = recs[0].intent().token().clone();
+    let t1 = recs[1].intent().token().clone();
+    app.shutdown().await.expect("shutdown 1");
+    (scope, t0, t1)
+}
+
+async fn resolve_reconciled_at_epoch2(
+    outbox: &MnesisOutbox<FjallStore>,
+    scope: &OwnedStreamScope,
+    token: &OwnedDeliveryToken,
+    observation: ReconciliationObservation,
+    expected_progress: OutboxProgress,
+) {
+    let auth2 = OutboxAuthority::new(scope.as_scope(), Some(epoch(2)));
+    let rec = outbox
+        .load_record(token)
+        .await
+        .expect("cold load reconciling")
+        .into_record()
+        .expect("exists");
+    assert_eq!(rec.head().progress(), OutboxProgress::Reconciling);
+    let OutboxDecision::Write(take) = OutboxRelayMachine::new(&rec.intent().as_intent(), epoch(2))
+        .decide(
+            auth2,
+            &rec.head().as_head(),
+            OutboxEvent::TakeReconciliation,
+        )
+        .expect("take reconciliation")
+    else {
+        panic!("expected take reconciliation");
+    };
+    assert_eq!(
+        outbox
+            .commit_progress(&OutboxProgressWrite::from_update(take, rec.attempts()))
+            .await
+            .expect("commit take"),
+        OutboxCommit::Applied
+    );
+    let claimed_rec = outbox
+        .load_record(token)
+        .await
+        .expect("reload taken")
+        .into_record()
+        .expect("taken");
+    let OutboxDecision::Write(resolved) =
+        OutboxRelayMachine::new(&claimed_rec.intent().as_intent(), epoch(2))
+            .decide(
+                auth2,
+                &claimed_rec.head().as_head(),
+                OutboxEvent::Reconciliation {
+                    attempt: claimed_rec.head().stamp().as_stamp(),
+                    observation,
+                },
+            )
+            .expect("decide reconciliation")
+    else {
+        panic!("expected reconciliation write");
+    };
+    assert_eq!(
+        outbox
+            .commit_progress(&OutboxProgressWrite::from_update(
+                resolved,
+                claimed_rec.attempts()
+            ))
+            .await
+            .expect("commit resolved"),
+        OutboxCommit::Applied
+    );
+    let done = outbox
+        .load_record(token)
+        .await
+        .expect("reload resolved")
+        .into_record()
+        .expect("done");
+    assert_eq!(done.head().progress(), expected_progress);
+}
+
+#[tokio::test]
+async fn out07_reconciled_external_effect_persists_across_fjall_reopen_and_epoch_failover() {
+    within(async {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().to_path_buf();
+        let (scope, tok_confirm, tok_quarantine) = seed_fjall_reconciling_pair(&path).await;
+
+        {
+            let store = FjallStore::builder(&path)
+                .open()
+                .expect("open fjall 2")
+                .into_store();
+            let stream = StreamKey::from_slice(b"stripe-acct");
+            assert_eq!(
+                store
+                    .raw()
+                    .transfer_authority(&stream, Some(epoch(1).get()))
+                    .await
+                    .expect("transfer to epoch 2"),
+                AuthorityChange::Advanced(epoch(2).get())
+            );
+            let outbox = MnesisOutbox::new(store, OutboxStreamAddressing::Dedicated);
+            resolve_reconciled_at_epoch2(
+                &outbox,
+                &scope,
+                &tok_confirm,
+                ReconciliationObservation::ConfirmedApplied,
+                OutboxProgress::Published(PublicationConfirmation::ExternalEffectConfirmed),
+            )
+            .await;
+            resolve_reconciled_at_epoch2(
+                &outbox,
+                &scope,
+                &tok_quarantine,
+                ReconciliationObservation::Quarantine,
+                OutboxProgress::Quarantined(OutboxQuarantine::Unresolved),
+            )
+            .await;
+        }
+
+        let store = FjallStore::builder(&path)
+            .open()
+            .expect("open fjall 3")
+            .into_store();
+        let outbox = MnesisOutbox::new(store, OutboxStreamAddressing::Dedicated);
+        let confirmed = outbox
+            .load_record(&tok_confirm)
+            .await
+            .expect("reload confirmed")
+            .into_record()
+            .expect("confirmed");
+        assert_eq!(
+            confirmed.head().progress(),
+            OutboxProgress::Published(PublicationConfirmation::ExternalEffectConfirmed)
+        );
+        assert_eq!(confirmed.intent().payload(), b"c1");
+        let quarantined = outbox
+            .load_record(&tok_quarantine)
+            .await
+            .expect("reload quarantined")
+            .into_record()
+            .expect("quarantined");
+        assert_eq!(
+            quarantined.head().progress(),
+            OutboxProgress::Quarantined(OutboxQuarantine::Unresolved)
+        );
+        assert_eq!(quarantined.intent().payload(), b"c2");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn out05_recipient_deduplicates_after_authority_transfer_and_guards_loaded_writer_regression()
+{
+    within(async {
+        let store = Store::new(FaultingInbox::new(WrapperFault::None));
+        let app = App::new()
+            .store(store.clone())
+            .actor(RecipientAccount)
+            .start()
+            .await
+            .expect("start app");
+        let rcpt = app.entity::<RecipientAccount, _>("xfer-rcpt".to_owned());
+        let token = OwnedDeliveryToken::new(
+            OwnedStreamScope::new("prod", "orders", b"o-xfer".as_slice()),
+            CommandId::new(
+                CommandGeneration::new(NonZeroU64::new(1).expect("g1")),
+                NonZeroU128::new(901).expect("d901"),
+            ),
+            0,
+        );
+        let delivery = OutboxDelivery {
+            token: &token,
+            payload: b"25",
+        };
+        let first = rcpt
+            .deliver_outbox(delivery, Credit(25))
+            .await
+            .expect("first delivery");
+        assert!(matches!(first, Handled::Decided(Decision::Changed(_))));
+
+        // Transfer recipient authority to epoch 2, then open a fresh App instance and redeliver.
+        let stream = StreamKey::from_slice(b"xfer-rcpt");
+        assert_eq!(
+            store
+                .raw()
+                .transfer_authority(&stream, Some(epoch(1).get()))
+                .await
+                .expect("transfer recipient epoch"),
+            AuthorityChange::Advanced(epoch(2).get())
+        );
+        let app2 = App::new()
+            .store(store.clone())
+            .actor(RecipientAccount)
+            .start()
+            .await
+            .expect("start app2");
+        let rcpt2 = app2.entity::<RecipientAccount, _>("xfer-rcpt".to_owned());
+        let dup_after_xfer = rcpt2
+            .deliver_outbox(delivery, Credit(25))
+            .await
+            .expect("dedup after transfer");
+        assert!(matches!(dup_after_xfer, Handled::Recorded(_)));
+        assert_eq!(rcpt2.state().await.expect("state").applied, 1);
+
+        // Loaded writer on `rcpt` encountering a regressed/wiped backend returning (None, None, None)
+        // must NOT call open_initial and must surface AuthorityError::EpochRegressed.
+        let token2 = OwnedDeliveryToken::new(
+            OwnedStreamScope::new("prod", "orders", b"o-xfer".as_slice()),
+            CommandId::new(
+                CommandGeneration::new(NonZeroU64::new(1).expect("g1")),
+                NonZeroU128::new(902).expect("d902"),
+            ),
+            0,
+        );
+        store
+            .raw()
+            .set_mode(WrapperFault::RegressPolicyToEmptyOnRead);
+        let regressed = rcpt
+            .deliver_outbox(
+                OutboxDelivery {
+                    token: &token2,
+                    payload: b"5",
+                },
+                Credit(5),
+            )
+            .await
+            .expect_err("loaded writer must detect regressed empty store");
+        assert!(matches!(
+            regressed,
+            EntityError::Store(res) if matches!(res.as_ref(), Resolution::Authority(AuthorityError::EpochRegressed { .. }))
+        ));
+        store.raw().set_mode(WrapperFault::None);
+        app2.shutdown().await.expect("shutdown app2");
+        app.shutdown().await.expect("shutdown app");
+    })
+    .await;
+}
+
+// =============================================================================
 // 7. Proptest State Machine Over MnesisOutbox Transitions, Epoch Transfers,
-//    Cache Resets (Crash/Restart), and Duplicate Recipient Deliveries
+//    Stale-Epoch Refusals, Reconciled External Effects, Cache Resets, and
+//    Duplicate Recipient Deliveries (with full proptest counterexample shrinking)
 // =============================================================================
 
 #[derive(Clone, Copy, Debug)]
@@ -2137,6 +3162,8 @@ enum ModelOp {
     Confirm,
     UncertainRetry,
     RefuseAttempt,
+    StaleEpochClaim,
+    ReconcileStep,
     TransferEpoch,
     ResetOutboxCache,
     DeliverToRecipient { duplicate: bool },
@@ -2148,6 +3175,8 @@ fn model_op_strategy() -> impl Strategy<Value = ModelOp> {
         2 => Just(ModelOp::Confirm),
         2 => Just(ModelOp::UncertainRetry),
         1 => Just(ModelOp::RefuseAttempt),
+        2 => Just(ModelOp::StaleEpochClaim),
+        2 => Just(ModelOp::ReconcileStep),
         2 => Just(ModelOp::TransferEpoch),
         2 => Just(ModelOp::ResetOutboxCache),
         3 => any::<bool>().prop_map(|duplicate| ModelOp::DeliverToRecipient { duplicate }),
@@ -2158,6 +3187,8 @@ struct ModelTracker {
     expected_epoch: u64,
     expected_revision: u64,
     expected_attempts: u32,
+    reconciled_revision: u64,
+    reconciled_attempts: u32,
     delivered_tokens: BTreeSet<OwnedDeliveryToken>,
     now_ms: u64,
 }
@@ -2205,6 +3236,75 @@ fn publishing_event_for(
     }
 }
 
+async fn step_stale_epoch_claim(
+    outbox: &MnesisOutbox<InMemoryStore>,
+    origin_scope: &OwnedStreamScope,
+    rec: &OutboxRecord,
+    tracker: &ModelTracker,
+) {
+    if tracker.expected_epoch <= 1
+        || !matches!(
+            rec.head().progress(),
+            OutboxProgress::Ready | OutboxProgress::RetryAt { .. }
+        )
+    {
+        return;
+    }
+    let stale_ep = epoch(tracker.expected_epoch - 1);
+    let stale_auth = OutboxAuthority::new(origin_scope.as_scope(), Some(stale_ep));
+    let intent_view = rec.intent().as_intent();
+    if let Ok(OutboxDecision::Claim(claim)) = OutboxRelayMachine::new(&intent_view, stale_ep)
+        .decide(
+            stale_auth,
+            &rec.head().as_head(),
+            OutboxEvent::Claim {
+                now: OutboxTime::from_unix_millis(tracker.now_ms),
+            },
+        )
+    {
+        let res = outbox
+            .commit_claim(&OutboxClaimWrite::from_claim(claim, rec.attempts()))
+            .await
+            .expect("stale claim");
+        assert!(matches!(
+            res,
+            OutboxCommit::Refused(OutboxRefusal::EpochFenced(_))
+        ));
+    }
+}
+
+async fn step_claim_transition(
+    outbox: &MnesisOutbox<InMemoryStore>,
+    origin_scope: &OwnedStreamScope,
+    rec: &OutboxRecord,
+    ep: HostingEpoch,
+    tracker: &mut ModelTracker,
+) {
+    if !matches!(
+        rec.head().progress(),
+        OutboxProgress::Ready | OutboxProgress::RetryAt { .. }
+    ) {
+        return;
+    }
+    let auth = OutboxAuthority::new(origin_scope.as_scope(), Some(ep));
+    let intent_view = rec.intent().as_intent();
+    if let Ok(OutboxDecision::Claim(claim)) = OutboxRelayMachine::new(&intent_view, ep).decide(
+        auth,
+        &rec.head().as_head(),
+        OutboxEvent::Claim {
+            now: OutboxTime::from_unix_millis(tracker.now_ms),
+        },
+    ) {
+        let committed = outbox
+            .commit_claim(&OutboxClaimWrite::from_claim(claim, rec.attempts()))
+            .await
+            .expect("commit claim");
+        assert_eq!(committed, OutboxCommit::Applied);
+        tracker.expected_revision += 1;
+        tracker.expected_attempts += 1;
+    }
+}
+
 async fn step_outbox_transition(
     outbox: &MnesisOutbox<InMemoryStore>,
     origin_scope: &OwnedStreamScope,
@@ -2218,45 +3318,99 @@ async fn step_outbox_transition(
     assert_eq!(rec.head().stamp().revision(), tracker.expected_revision);
     assert_eq!(rec.attempts(), tracker.expected_attempts);
 
-    let ep = epoch(tracker.expected_epoch);
-    let auth = OutboxAuthority::new(origin_scope.as_scope(), Some(ep));
-    let intent_view = rec.intent().as_intent();
-    let machine = OutboxRelayMachine::new(&intent_view, ep);
+    if matches!(op, ModelOp::StaleEpochClaim) {
+        step_stale_epoch_claim(outbox, origin_scope, &rec, tracker).await;
+        return;
+    }
 
-    if matches!(op, ModelOp::Claim)
-        && matches!(
-            rec.head().progress(),
-            OutboxProgress::Ready | OutboxProgress::RetryAt { .. }
-        )
-    {
-        if let Ok(OutboxDecision::Claim(claim)) = machine.decide(
-            auth,
-            &rec.head().as_head(),
-            OutboxEvent::Claim {
-                now: OutboxTime::from_unix_millis(tracker.now_ms),
-            },
-        ) {
-            let committed = outbox
-                .commit_claim(&OutboxClaimWrite::from_claim(claim, rec.attempts()))
-                .await
-                .expect("commit claim");
-            assert_eq!(committed, OutboxCommit::Applied);
-            tracker.expected_revision += 1;
-            tracker.expected_attempts += 1;
-        }
+    let ep = epoch(tracker.expected_epoch);
+    if matches!(op, ModelOp::Claim) {
+        step_claim_transition(outbox, origin_scope, &rec, ep, tracker).await;
         return;
     }
 
     let Some(event) = publishing_event_for(op, &rec, ep, tracker.now_ms) else {
         return;
     };
-    if let Ok(OutboxDecision::Write(upd)) = machine.decide(auth, &rec.head().as_head(), event) {
+    let auth = OutboxAuthority::new(origin_scope.as_scope(), Some(ep));
+    let intent_view = rec.intent().as_intent();
+    if let Ok(OutboxDecision::Write(upd)) =
+        OutboxRelayMachine::new(&intent_view, ep).decide(auth, &rec.head().as_head(), event)
+    {
         let committed = outbox
             .commit_progress(&OutboxProgressWrite::from_update(upd, rec.attempts()))
             .await
             .expect("commit progress");
         assert_eq!(committed, OutboxCommit::Applied);
         tracker.expected_revision += 1;
+    }
+}
+
+async fn step_reconciled_transition(
+    outbox: &MnesisOutbox<InMemoryStore>,
+    origin_scope: &OwnedStreamScope,
+    token: &OwnedDeliveryToken,
+    tracker: &mut ModelTracker,
+) {
+    let rec = outbox
+        .load_record(token)
+        .await
+        .expect("load reconciled")
+        .into_record()
+        .expect("reconciled exists");
+    assert_eq!(rec.head().stamp().revision(), tracker.reconciled_revision);
+    assert_eq!(rec.attempts(), tracker.reconciled_attempts);
+
+    let ep = epoch(tracker.expected_epoch);
+    let auth = OutboxAuthority::new(origin_scope.as_scope(), Some(ep));
+    let intent_view = rec.intent().as_intent();
+    let machine = OutboxRelayMachine::new(&intent_view, ep);
+    let same_epoch = rec.head().stamp().epoch() == ep;
+    let stamp = rec.head().stamp().as_stamp();
+
+    let event = match rec.head().progress() {
+        OutboxProgress::Ready => OutboxEvent::Claim {
+            now: OutboxTime::from_unix_millis(tracker.now_ms),
+        },
+        OutboxProgress::Publishing(_) if same_epoch => OutboxEvent::Publication {
+            attempt: stamp,
+            observation: PublicationObservation::Unknown(UncertainPublication::Reconcile),
+        },
+        OutboxProgress::Publishing(_) => OutboxEvent::Recover {
+            attempt: stamp,
+            disposition: UncertainPublication::Reconcile,
+        },
+        OutboxProgress::Reconciling if !same_epoch => OutboxEvent::TakeReconciliation,
+        OutboxProgress::Reconciling => OutboxEvent::Reconciliation {
+            attempt: stamp,
+            observation: ReconciliationObservation::ConfirmedApplied,
+        },
+        _ => return,
+    };
+
+    match machine.decide(auth, &rec.head().as_head(), event) {
+        Ok(OutboxDecision::Claim(claim)) => {
+            assert_eq!(
+                outbox
+                    .commit_claim(&OutboxClaimWrite::from_claim(claim, rec.attempts()))
+                    .await
+                    .expect("claim reconciled"),
+                OutboxCommit::Applied
+            );
+            tracker.reconciled_revision += 1;
+            tracker.reconciled_attempts += 1;
+        }
+        Ok(OutboxDecision::Write(upd)) => {
+            assert_eq!(
+                outbox
+                    .commit_progress(&OutboxProgressWrite::from_update(upd, rec.attempts()))
+                    .await
+                    .expect("progress reconciled"),
+                OutboxCommit::Applied
+            );
+            tracker.reconciled_revision += 1;
+        }
+        _ => {}
     }
 }
 
@@ -2294,6 +3448,7 @@ async fn verify_final_model_state(
     addressing: OutboxStreamAddressing,
     rcpt: &bombay::durable::EntityRef<RecipientAccount, InMemoryStore>,
     token: &OwnedDeliveryToken,
+    reconciled_token: &OwnedDeliveryToken,
     tracker: &ModelTracker,
 ) {
     let fresh = MnesisOutbox::new(store, addressing);
@@ -2309,6 +3464,20 @@ async fn verify_final_model_state(
     );
     assert_eq!(final_rec.attempts(), tracker.expected_attempts);
     assert_eq!(final_rec.intent().payload(), b"p-payload");
+
+    let rec_final = fresh
+        .load_record(reconciled_token)
+        .await
+        .expect("final reconciled load")
+        .into_record()
+        .expect("reconciled retained");
+    assert_eq!(
+        rec_final.head().stamp().revision(),
+        tracker.reconciled_revision
+    );
+    assert_eq!(rec_final.attempts(), tracker.reconciled_attempts);
+    assert_eq!(rec_final.intent().payload(), b"r-payload");
+
     if !tracker.delivered_tokens.is_empty() {
         assert_eq!(rcpt.state().await.expect("final rcpt state").applied, 1);
     }
@@ -2330,34 +3499,36 @@ async fn run_outbox_model_sequence(ops: Vec<ModelOp>) {
     origin
         .handle_with_outbox(
             Credit(10),
-            &[durable_draft(rcpt.outbox_scope(), b"p-payload")],
+            &[
+                durable_draft(rcpt.outbox_scope(), b"p-payload"),
+                external_draft(b"ext/rec", ExternalEffectContract::Reconciled, b"r-payload"),
+            ],
         )
         .await
-        .expect("seed intent");
+        .expect("seed intents");
 
     let mut outbox = app.outbox_for::<OriginAccount, _>();
     let addressing = outbox.addressing().clone();
     let stream = addressing.stream_key(&origin_scope).expect("origin stream");
-    let token = outbox
+    let seeded = outbox
         .load_actionable(
             &origin_scope,
             OutboxTime::from_unix_millis(0),
             None,
-            one_limit(),
+            batch_limit(10),
         )
         .await
         .expect("initial load")
-        .into_records()
-        .pop()
-        .expect("seeded record")
-        .intent()
-        .token()
-        .clone();
+        .into_records();
+    let token = seeded[0].intent().token().clone();
+    let reconciled_token = seeded[1].intent().token().clone();
 
     let mut tracker = ModelTracker {
         expected_epoch: 1,
         expected_revision: 0,
         expected_attempts: 0,
+        reconciled_revision: 0,
+        reconciled_attempts: 0,
         delivered_tokens: BTreeSet::new(),
         now_ms: 1_000,
     };
@@ -2383,35 +3554,46 @@ async fn run_outbox_model_sequence(ops: Vec<ModelOp>) {
             ModelOp::DeliverToRecipient { duplicate } => {
                 step_deliver_to_recipient(&rcpt, &token, duplicate, &mut tracker).await;
             }
+            ModelOp::ReconcileStep => {
+                step_reconciled_transition(&outbox, &origin_scope, &reconciled_token, &mut tracker)
+                    .await;
+            }
             ModelOp::Claim
             | ModelOp::Confirm
             | ModelOp::UncertainRetry
-            | ModelOp::RefuseAttempt => {
+            | ModelOp::RefuseAttempt
+            | ModelOp::StaleEpochClaim => {
                 step_outbox_transition(&outbox, &origin_scope, &token, op, &mut tracker).await;
             }
         }
     }
 
-    verify_final_model_state(store, addressing, &rcpt, &token, &tracker).await;
+    verify_final_model_state(
+        store,
+        addressing,
+        &rcpt,
+        &token,
+        &reconciled_token,
+        &tracker,
+    )
+    .await;
     app.shutdown().await.expect("shutdown proptest app");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proptest_mnesis_outbox_linearizable_revisions_attempts_and_recipient_once_only() {
-    within(async {
+    let handle = tokio::runtime::Handle::current();
+    let strategy = prop::collection::vec(model_op_strategy(), 1..25);
+    tokio::task::block_in_place(move || {
         let mut runner = TestRunner::new(ProptestRunnerConfig {
             cases: 32,
             ..ProptestRunnerConfig::default()
         });
-        let strategy = prop::collection::vec(model_op_strategy(), 1..25);
-
-        for _ in 0..32 {
-            let ops = strategy
-                .new_tree(&mut runner)
-                .expect("generate model op sequence")
-                .current();
-            run_outbox_model_sequence(ops).await;
-        }
-    })
-    .await;
+        runner
+            .run(&strategy, |ops| {
+                handle.block_on(within(run_outbox_model_sequence(ops)));
+                Ok(())
+            })
+            .expect("proptest linearizable outbox model");
+    });
 }

@@ -455,11 +455,13 @@ pub(super) fn decode_outbox_intents_metadata(
     let origin_scope = header.origin_scope.decode(blob_bytes)?;
     if &origin_scope != expected_origin {
         return Err(format!(
-            "outbox-intents origin scope ({}/{}) does not match stream origin ({}/{})",
+            "outbox-intents origin scope ({}/{}/{:?}) does not match stream origin ({}/{}/{:?})",
             origin_scope.deployment(),
             origin_scope.family(),
+            origin_scope.entity_id(),
             expected_origin.deployment(),
-            expected_origin.family()
+            expected_origin.family(),
+            expected_origin.entity_id()
         ));
     }
     let generation = NonZeroU64::new(header.origin_command.generation)
@@ -664,12 +666,44 @@ impl DecodedHead {
     }
 }
 
+pub(super) fn validate_checkpoint_head(
+    revision: u64,
+    progress: OutboxProgress,
+    attempts: u32,
+) -> Result<(), String> {
+    if revision == 0 {
+        return Err("outbox-head cannot store revision 0".to_owned());
+    }
+    if matches!(progress, OutboxProgress::Ready) {
+        return Err(format!(
+            "outbox-head cannot store Ready progress at revision {revision}"
+        ));
+    }
+    if attempts == 0 {
+        return Err(format!(
+            "outbox-head requires attempts >= 1 at revision {revision}"
+        ));
+    }
+    if matches!(
+        progress,
+        OutboxProgress::Quarantined(OutboxQuarantine::RevisionExhausted(_))
+    ) && revision != u64::MAX
+    {
+        return Err(format!(
+            "outbox-head RevisionExhausted requires revision {}, got {revision}",
+            u64::MAX
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn encode_outbox_head(
     epoch: HostingEpoch,
     revision: u64,
     progress: OutboxProgress,
     attempts: u32,
 ) -> Result<CommandOutcome, String> {
+    validate_checkpoint_head(revision, progress, attempts)?;
     let header = OutboxHeadHeader {
         epoch: epoch.get().get(),
         revision,
@@ -732,10 +766,12 @@ pub(super) fn decode_outbox_head(
             header.revision
         ));
     }
+    let progress: OutboxProgress = header.progress.into();
+    validate_checkpoint_head(header.revision, progress, header.attempts)?;
     Ok(DecodedHead {
         epoch,
         revision: header.revision,
-        progress: header.progress.into(),
+        progress,
         attempts: header.attempts,
     })
 }
